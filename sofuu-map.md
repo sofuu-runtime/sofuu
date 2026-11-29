@@ -35,9 +35,10 @@ Every division operates under strict architectural boundaries to guarantee that 
 | **D06** | **Hardware Inference Engine** | GGUF/SafeTensors loaders, Metal GPU shaders, NEON/AVX2 kernels, quantization | `crates/sofuu-core/src/domains/infer/`, `crates/sofuu-core/src/ml/` | Experimental Preview | `cargo test -p sofuu-core --lib domains::infer` | [D06-hardware-inference.md](docs/sofuu-map/D06-hardware-inference.md) |
 | **D07** | **Robotics, Drones & Edge** | MAVLink 2.0 protocol, GPIO pulse timers, physical safety gates, telemetry | `crates/sofuu-core/src/domains/robotics/`, `kaze/src/hardware.rs` | Preview (live actuation unverified) | `cargo test -p sofuu-core --lib domains::robotics` | [D07-robotics-edge.md](docs/sofuu-map/D07-robotics-edge.md) |
 | **D08** | **CLI, Interactive TUI & REPL** | `sofuu` CLI flags, full-screen `chat` TUI, interactive REPL, inspector | `src/js/chat_tui.js`, `crates/sofuu-core/src/main.rs` | Core | `./sofuu doctor` | [D08-cli-interactive-tui.md](docs/sofuu-map/D08-cli-interactive-tui.md) |
-| **D09** | **Mobile & Native Embeddings** | Android C-API/APK, Swift Package Manager (iOS/macOS), CocoaPods | `sofuu-android/`, `sofuu-ios/`, `crates/sofuu-capi/` | Core / Edge | `cargo test -p sofuu-capi` | [D09-mobile-native-embeddings.md](docs/sofuu-map/D09-mobile-native-embeddings.md) |
+| **D09** | **Mobile & Native Embeddings** | Android C-API/APK, `sofuu-android-v-2` GPU rewrite, Swift Package Manager (iOS/macOS), CocoaPods | `sofuu-android/`, `sofuu-android-v-2/`, `sofuu-ios/`, `crates/sofuu-capi/` | Core / Edge | `cargo test -p sofuu-capi` | [D09-mobile-native-embeddings.md](docs/sofuu-map/D09-mobile-native-embeddings.md) |
 | **D10** | **Desktop App Presentation** | Tauri GUI shell, isolated GTK/WebKit presentation layer | `sofuu-desktop/` | Experimental Preview | `cd sofuu-desktop && npm run build` | [D10-desktop-app.md](docs/sofuu-map/D10-desktop-app.md) |
 | **D11** | **Public Surface & Operations** | Documentation, landing page (`sofuu.xyz`), npm distribution, Cloudflare Pages | `sofuu-landing/`, `npm/`, `docs/`, `README.md`, `CHANGELOG.md`, `sofuu-map.md` | Public Operations | `cd sofuu-landing && npm run build` | [D11-public-surface-operations.md](docs/sofuu-map/D11-public-surface-operations.md) |
+| **D12** | **Native GPU UI Engine, Effects & Emulator** | 120 FPS GPU UI compositor, native shaders (MSL, GLSL/SPIR-V), `sofuu-emu` headless emulator & visual audit, external `sofuu-ui` crate | `crates/sofuu-ui/`, `crates/sofuu-gpu/`, `crates/sofuu-emu/`, `sofuu-ui/`, `src/js/ui.js` | Core / Live | `cargo test -p sofuu-ui -p sofuu-gpu -p sofuu-emu` | [D12-native-gpu-ui.md](docs/sofuu-map/D12-native-gpu-ui.md) |
 
 ---
 
@@ -291,6 +292,31 @@ Every division operates under strict architectural boundaries to guarantee that 
   - [x] Deploy updated release tarballs and static site to Cloudflare Pages (`sofuu.xyz`).
   - [x] Optimize landing and documentation responsive layout for mobile viewports (360px-480px).
   - [x] PLAN-UNIFIED-DIAGNOSTICS: publish `docs/DIAGNOSTICS.md` (contract, mapping, privacy, division gaps) and `sofuu.d.ts` diagnostic types.
+
+---
+
+### Division 12: Native GPU UI Engine, Effects & Platform Emulator (D12)
+> Detailed Specification: [`docs/sofuu-map/D12-native-gpu-ui.md`](docs/sofuu-map/D12-native-gpu-ui.md)
+* **Mission**: Deliver 120 FPS hardware-accelerated 2D UI layout, typography, spring physics, and visual effects directly to GPU surfaces with zero browser/WebView dependencies. Owns the cross-platform platform emulator (`sofuu-emu`) and coordinates with the standalone [`sofuu-ui`](https://github.com/sofuu-runtime/sofuu-ui) crate.
+* **Owned Files**:
+  * `crates/sofuu-ui/` (Core UI compiler, Scene IR, flexbox solver, spring bank, SDF glyphs, hit testing, layout audit)
+  * `crates/sofuu-gpu/` (OS GPU surface backends: Metal, Vulkan, GLES 3.0, GL 3.3, Win32/GL, Wayland, Android EGL, offscreen rendering)
+  * `crates/sofuu-emu/` (Zero-OS platform emulator shell, device profiles, software rasterizer, annotated AI screenshot capture)
+  * `sofuu-ui/` (Standalone Rust crate & repo at `https://github.com/sofuu-runtime/sofuu-ui` with modular component/effect feature flags and MIT license)
+  * `src/js/ui.js`, `src/js/ui_kit.js`, `src/js/emu.js` (Minimal JS execution layer and runtime drivers)
+* **Architectural Boundaries**:
+  * **Pure GPU execution with necessary CPU compute only:** GPU executes 100% of rasterization, SDF passes, blurs, and effects; CPU computes layout, springs, hit-testing, and packs flat `#[repr(C)]` `DrawList`.
+  * **100% Pure Rust & Native Shaders:** Core logic in pure Rust; GPU layer in native backends (`Metal`, `Vulkan`, `GLES`, `Win32/GL`, `Wayland`, `Android EGL`) and native shading languages (`MSL`, `GLSL/SPIR-V`, `HLSL`). Zero JS in core engine.
+  * **0% Idle Power Invariant:** When settled (`needs_next_frame == 0`), GPU rendering halts completely to preserve mobile battery.
+  * **Audit Verification:** `audit.rs` validates geometry, contrast, and clipping invariants on every frame.
+* **Active Tasks**:
+  - [x] **PLAN-CUSTOM-2D-GPU-UI-ENGINE**: Implement zero-browser GPU UI compositor, Metal backend, and 120Hz display link.
+  - [x] **PLAN-CROSS-PLATFORM-GPU-WINDOW-BACKENDS**: Build GLES 3.0, OpenGL 3.3, Vulkan, Linux Wayland, Win32, and Android EGL native backends.
+  - [x] **PLAN-UI-EFFECTS-LIBRARY**: Native GPU fragment passes for Aurora, Shimmer, BorderBeam, TouchRipple, PulseRing, and particles.
+  - [x] **PLAN-GPU-PLATFORM-UI-EMULATOR**: Zero-OS emulator with 19 device presets across 5 platform profiles, offscreen GPU readback, and AI visual audit.
+  - [x] **PLAN-SOFUU-ANDROID-V2-GPU-REWRITE**: Project structure for pure GPU Android rewrite (`sofuu-android-v-2`).
+  - [x] **PLAN-SPLIT-UI-EFFECTS-EXTERNAL-REPO**: Establish standalone `sofuu-ui` repository ([https://github.com/sofuu-runtime/sofuu-ui](https://github.com/sofuu-runtime/sofuu-ui)) with fine-grained Cargo feature flags and MIT license credited to `haruhito`.
+
 
 ---
 

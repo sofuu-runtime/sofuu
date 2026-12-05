@@ -1,0 +1,184 @@
+{
+  "name": "design-v2",
+  "description": "D1 authoring pass over v2: select, move, save, undo/redo/revert, app-only and overlay captures. Restart persistence is covered by design_v2_restart.json.",
+  "steps": [
+    {
+      "do": "wait",
+      "wait": "settled",
+      "screenshot": {
+        "path": "out/design_00_app.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "design",
+      "action": "state",
+      "assert": {
+        "design": {
+          "enabled": true,
+          "dirty": true,
+          "writable": true,
+          "grid_step": 8,
+          "snap": true
+        },
+        "node": "starter_0",
+        "exists": true,
+        "rect": [
+          24,
+          269.62,
+          363.43,
+          81.77
+        ]
+      }
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_0",
+      "assert": {
+        "design": {
+          "selected_ids": [
+            "starter_0"
+          ]
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "move",
+      "dx": 8,
+      "dy": 8,
+      "assert": {
+        "design": {
+          "dirty": true,
+          "undo_depth": 1
+        },
+        "node": "starter_0",
+        "rect": [
+          32,
+          277.62,
+          363.43,
+          81.77
+        ]
+      },
+      "screenshot": {
+        "path": "out/design_01_moved_app.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      },
+      "id": "starter_0"
+    },
+    {
+      "do": "design",
+      "action": "state",
+      "screenshot": {
+        "path": "out/design_02_overlay.png",
+        "mode": "clean",
+        "audit": false,
+        "overlay": true
+      }
+    },
+    {
+      "do": "design",
+      "action": "save",
+      "assert": {
+        "design": {
+          "dirty": false,
+          "doc_path": "v2_ui.bundle.design.json"
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "undo",
+      "assert": {
+        "design": {
+          "undo_depth": 0,
+          "redo_depth": 1
+        },
+        "node": "starter_0",
+        "rect": [
+          24,
+          269.62,
+          363.43,
+          81.77
+        ]
+      }
+    },
+    {
+      "do": "design",
+      "action": "redo",
+      "assert": {
+        "design": {
+          "undo_depth": 1,
+          "redo_depth": 0
+        },
+        "node": "starter_0",
+        "rect": [
+          32,
+          277.62,
+          363.43,
+          81.77
+        ]
+      }
+    },
+    {
+      "do": "design",
+      "action": "move",
+      "dx": 8,
+      "dy": 8,
+      "assert": {
+        "design": {
+          "dirty": true,
+          "undo_depth": 2
+        }
+      },
+      "id": "starter_0"
+    },
+    {
+      "do": "design",
+      "action": "revert",
+      "assert": {
+        "design": {
+          "dirty": false,
+          "undo_depth": 0,
+          "redo_depth": 0
+        },
+        "node": "starter_0",
+        "rect": [
+          32,
+          277.62,
+          363.43,
+          81.77
+        ]
+      }
+    },
+    {
+      "do": "design",
+      "action": "preview",
+      "on": true,
+      "assert": {
+        "design": {
+          "preview": true
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "preview",
+      "on": false,
+      "assert": {
+        "design": {
+          "preview": false
+        }
+      }
+    }
+  ]
+}

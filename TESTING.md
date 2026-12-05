@@ -68,6 +68,16 @@ the Makefile. `tests/` is mostly Git-ignored: its local runner and coverage are
 not guaranteed in a clean checkout, and individual test provenance must be
 checked before relying on its result.
 
+The local agent corpus is registered in `tests/run_js_tests.sh`; the runner
+takes a name filter, not a path. `scripts/check-js-test-registry.py` (run by
+the preflight that `make test` invokes) fails on an unregistered local test,
+and a filter that matches nothing exits 1 instead of reporting success over
+zero cases. Agent-platform gates also include `make panic-ratchet` (the
+recorded `unwrap`/`expect` baseline), `make contract-docs-check` (generated
+contract docs and error catalogue) and `make agent-overhead-check` (real-GGUF
+per-step and prompt-token budgets). A missing local model is reported as
+BLOCKED, never as a pass.
+
 For driver edits run `make bc-check` and the relevant driver/consumer tests.
 For domain-boundary edits run `bash scripts/preflight.sh isolation`. For Kaze
 surface changes consider `make kaze-drift-check`; a missing local prototype is

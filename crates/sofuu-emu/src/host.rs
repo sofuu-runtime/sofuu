@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use sofuu_ui::audit::AuditRules;
 use sofuu_ui::draw::{hex_rgba, rgba8};
-use sofuu_ui::ir::{Align, Axis, BoxStyle, Insets, Node, NodeKind, Scene, SizeSpec};
+use sofuu_ui::ir::{
+    Align, Axis, BoxStyle, InsetHint, Insets, Node, NodeKind, Scene, SizeSpec, StackAlign,
+};
+use sofuu_ui::text::{FontFamily, GlyphAtlas, TextStyle};
 use sofuu_ui::theme::{Theme, ThemeMode, Tone};
 use sofuu_ui::UIEvent;
 
@@ -292,18 +295,17 @@ impl EmulatorHost {
 
     fn device_root(&self, app_root: Node, keyboard_in_flow: bool) -> Node {
         let g = self.geometry();
-        let mut children = Vec::new();
-        if g.status_bar_height > 0.0 {
-            children.push(self.status_bar());
-        } else if g.titlebar_height > 0.0 {
-            children.push(self.titlebar());
-        }
-
         /* The screen behind the host chrome follows the app's root background
          * when it has one. A full-bleed app (v2's cream root) then gets a
          * matching status-bar band instead of the emulator theme's neutral
          * background; apps without a root fill keep the theme default. */
         let screen_bg = node_bg(&app_root).unwrap_or_else(|| self.chrome().bg);
+        let mut children = Vec::new();
+        if g.status_bar_height > 0.0 {
+            children.push(self.status_bar(screen_bg));
+        } else if g.titlebar_height > 0.0 {
+            children.push(self.titlebar());
+        }
         let mut app = app_root;
         if app.width == SizeSpec::Auto {
             app.width = SizeSpec::Fill(1.0);
@@ -385,7 +387,7 @@ impl EmulatorHost {
         }
     }
 
-    fn status_bar(&self) -> Node {
+    fn status_bar(&self, screen_bg: u32) -> Node {
         let t = self.chrome();
         let g = self.geometry();
         let h = g.status_bar_height.max(20.0);
@@ -415,7 +417,50 @@ impl EmulatorHost {
                 kids.push(text("emu_status_right", "5G  100%", 12.0, t.text_secondary, false));
             }
             _ => {
-                kids.push(text("emu_time", "12:00", 12.0, t.text_secondary, false));
+                // Android status chrome mirrors the v1 reference capture: the
+                // clock and notification shield on the left, signal/wifi/
+                // charging-battery glyphs on the right. The reference was
+                // captured at two different wall-clock times, so the emulator
+                // pinning theme-specific text keeps snapshots deterministic.
+                let dark = matches!(self.theme, ThemeMode::Dark);
+                let ink = hex_rgba(if dark { 0xFFFFFF } else { 0x000000 }, 255);
+                let dim = hex_rgba(0x8D8B85, 255);
+                let green = hex_rgba(0x18CC47, 255);
+                // Row children centre on the cross axis and ignore insets, so
+                // the clock lives in a full-height stack to pin it one pixel
+                // above that centre (matching the reference capture). The slot
+                // is sized for the widest reference time so the shield sits at
+                // the same x in every theme and at every minute.
+                let clock_w = {
+                    let style = TextStyle::new(14.0, FontFamily::Roboto, 500);
+                    GlyphAtlas::builtin().measure_styled("3:29", style).0
+                };
+                kids.push(
+                    Node::new(
+                        "emu_clock_box",
+                        NodeKind::Stack {
+                            align: StackAlign::TopLeft,
+                            gap: 0.0,
+                            style: None,
+                            children: vec![text_face_w(
+                                "emu_time",
+                                if dark { "4:01" } else { "3:29" },
+                                14.0,
+                                ink,
+                                false,
+                                Some(FontFamily::Roboto),
+                                500,
+                            )
+                            .with_inset(InsetHint {
+                                bottom: Some(3.28),
+                                ..InsetHint::default()
+                            })],
+                        },
+                    )
+                    .with_size(SizeSpec::Px(clock_w), SizeSpec::Px(h)),
+                );
+                kids.push(hgap("emu_clock_gap", 6.0));
+                kids.push(icon("emu_shield", "status-shield", 17.9, ink));
                 kids.push(spacer("emu_tb_spacer"));
                 if let Some(ref hole) = g.punch_hole {
                     kids.push(
@@ -438,23 +483,35 @@ impl EmulatorHost {
                     );
                     kids.push(spacer("emu_title_spacer"));
                 }
-                kids.push(text("emu_status_right", "Wi-Fi  100%", 12.0, t.text_secondary, false));
+                kids.push(android_signal(dark, ink, dim));
+                kids.push(hgap("emu_wifi_gap", 3.62));
+                kids.push(icon("emu_wifi", "status-wifi", 21.35, ink));
+                kids.push(hgap("emu_battery_gap", 3.5));
+                kids.push(android_battery(dark, ink, green, screen_bg));
             }
         }
-        row(
-            "emu_status",
-            Align::Center,
-            6.0,
-            Insets {
-                top: 0.0,
-                right: 18.0,
-                bottom: 0.0,
-                left: 18.0,
-            },
-            None,
-            kids,
-        )
-        .with_size(SizeSpec::Fill(1.0), SizeSpec::Px(h))
+        let (padding, gap) = match self.profile.chrome {
+            ChromeStyle::Ios => (
+                Insets {
+                    top: 0.0,
+                    right: 18.0,
+                    bottom: 0.0,
+                    left: 18.0,
+                },
+                6.0,
+            ),
+            _ => (
+                Insets {
+                    top: 0.0,
+                    right: 26.67,
+                    bottom: 0.0,
+                    left: 16.6,
+                },
+                0.0,
+            ),
+        };
+        row("emu_status", Align::Center, gap, padding, None, kids)
+            .with_size(SizeSpec::Fill(1.0), SizeSpec::Px(h))
     }
 
     fn titlebar(&self) -> Node {
@@ -502,22 +559,28 @@ impl EmulatorHost {
     }
 
     fn home_bar(&self) -> Node {
-        let t = self.chrome();
         let g = self.geometry();
         let h = g.home_bar_height.max(20.0);
+        // v1's gesture pill is 108.2x3.8 dp of warm neutral ink, centred in the
+        // 24 dp bar; the chrome theme's bluish `text_muted` is visibly wrong.
+        let pill_color = if matches!(self.theme, ThemeMode::Dark) {
+            hex_rgba(0xEEEDED, 255)
+        } else {
+            hex_rgba(0x666460, 255)
+        };
         let pill = Node::new(
             "emu_home_pill",
             NodeKind::Surface {
                 style: BoxStyle {
-                    bg: Some(t.text_muted),
-                    radius: [3.0; 4],
+                    bg: Some(pill_color),
+                    radius: [1.9; 4],
                     ..BoxStyle::default()
                 },
                 interactive: false,
                 child: None,
             },
         )
-        .with_size(SizeSpec::Px(134.0), SizeSpec::Px(5.0));
+        .with_size(SizeSpec::Px(108.2), SizeSpec::Px(3.81));
         let inner = match g.nav_bar {
             NavBar::ThreeButton => row(
                 "emu_nav",
@@ -545,9 +608,9 @@ impl EmulatorHost {
             Align::Center,
             0.0,
             Insets {
-                top: 6.0,
+                top: 10.1,
                 right: 12.0,
-                bottom: 8.0,
+                bottom: 0.0,
                 left: 12.0,
             },
             None,
@@ -877,6 +940,10 @@ impl EmulatorHost {
     }
 }
 
+fn hgap(id: &str, width: f32) -> Node {
+    Node::new(id, NodeKind::Spacer).with_size(SizeSpec::Px(width), SizeSpec::Px(1.0))
+}
+
 fn spacer(id: &str) -> Node {
     let mut n = Node::new(id, NodeKind::Spacer);
     n.width = SizeSpec::Fill(1.0);
@@ -884,6 +951,30 @@ fn spacer(id: &str) -> Node {
 }
 
 fn text(id: &str, content: &str, size: f32, color: u32, wrap: bool) -> Node {
+    text_face(id, content, size, color, wrap, None)
+}
+
+fn text_face(
+    id: &str,
+    content: &str,
+    size: f32,
+    color: u32,
+    wrap: bool,
+    family: Option<FontFamily>,
+) -> Node {
+    text_face_w(id, content, size, color, wrap, family, 400)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_face_w(
+    id: &str,
+    content: &str,
+    size: f32,
+    color: u32,
+    wrap: bool,
+    family: Option<FontFamily>,
+    weight: u16,
+) -> Node {
     Node::new(
         id,
         NodeKind::Text {
@@ -892,8 +983,104 @@ fn text(id: &str, content: &str, size: f32, color: u32, wrap: bool) -> Node {
             color: Some(color),
             mono: false,
             wrap,
+            weight,
+            family,
         },
     )
+}
+
+fn icon(id: &str, name: &str, size: f32, color: u32) -> Node {
+    Node::new(
+        id,
+        NodeKind::Icon {
+            name: name.to_string(),
+            size,
+            color: Some(color),
+        },
+    )
+    .with_size(SizeSpec::Px(size), SizeSpec::Px(size))
+}
+
+/// Android's four-bar signal indicator. Bars 3-4 are dimmed when the radio
+/// reports a weak link, matching the reference capture.
+fn android_signal(dark: bool, ink: u32, dim: u32) -> Node {
+    let mut bars = Vec::with_capacity(4);
+    let heights = [5.33_f32, 7.62, 10.29, 12.19];
+    for (i, height) in heights.into_iter().enumerate() {
+        let color = if dark {
+            ink
+        } else if i < 2 {
+            ink
+        } else {
+            dim
+        };
+        bars.push(
+            Node::new(
+                format!("emu_signal_{i}"),
+                NodeKind::Surface {
+                    style: BoxStyle {
+                        bg: Some(color),
+                        radius: [1.1; 4],
+                        ..BoxStyle::default()
+                    },
+                    interactive: false,
+                    child: None,
+                },
+            )
+            .with_size(SizeSpec::Px(3.0), SizeSpec::Px(height)),
+        );
+    }
+    row(
+        "emu_signal",
+        Align::End,
+        1.7,
+        Insets::ZERO,
+        None,
+        bars,
+    )
+    .with_size(SizeSpec::Auto, SizeSpec::Px(12.19))
+}
+
+/// Green charging pill with a lightning bolt overlapping its right edge.
+fn android_battery(dark: bool, ink: u32, green: u32, screen_bg: u32) -> Node {
+    let body = Node::new(
+        "emu_battery_body",
+        NodeKind::Surface {
+            style: BoxStyle {
+                bg: Some(green),
+                radius: [4.2; 4],
+                ..BoxStyle::default()
+            },
+            interactive: false,
+            child: None,
+        },
+    )
+    .with_size(SizeSpec::Px(24.0), SizeSpec::Px(13.0))
+    .with_inset(InsetHint {
+        left: Some(0.0),
+        ..InsetHint::default()
+    });
+    // Android punches the bolt out of the green pill with a background-coloured
+    // keyline, so the dilated bolt silhouette sits behind the ink one. Both
+    // quads are identical; the halo path itself is 2 px larger.
+    let pinned = InsetHint {
+        right: Some(0.0),
+        bottom: Some(1.5),
+        ..InsetHint::default()
+    };
+    let halo = icon("emu_battery_halo", "status-bolt-halo", 12.4, screen_bg)
+        .with_inset(pinned);
+    let bolt = icon("emu_battery_bolt", "status-bolt", 12.4, ink).with_inset(pinned);
+    Node::new(
+        "emu_battery",
+        NodeKind::Stack {
+            align: StackAlign::Center,
+            gap: 0.0,
+            style: None,
+            children: vec![body, halo, bolt],
+        },
+    )
+    .with_size(SizeSpec::Px(32.4), SizeSpec::Px(15.0))
 }
 
 fn button(id: &str, label: &str) -> Node {
@@ -942,6 +1129,7 @@ fn row(
             gap,
             fold_width: None,
             scrollable: false,
+            interactive: false,
             style,
             children,
         },
@@ -965,6 +1153,7 @@ fn col(
             gap,
             fold_width: None,
             scrollable: false,
+            interactive: false,
             style,
             children,
         },

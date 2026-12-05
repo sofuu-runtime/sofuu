@@ -1,0 +1,54 @@
+{
+  "name": "design-library",
+  "description": "Headless D2 pick simulation: insert kit:card into the selected card's container, apply fx:border_beam to the instance, save and capture the overlay.",
+  "steps": [
+    { "do": "wait", "wait": "settled" },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_0",
+      "assert": { "design": { "selected_ids": ["starter_0"] } }
+    },
+    {
+      "do": "design",
+      "action": "library_pick",
+      "entry": "kit:card",
+      "assert": {
+        "design": { "instances": 1, "dirty": true },
+        "node": "__design_inst_0001",
+        "exists": true
+      }
+    },
+    {
+      "do": "design",
+      "action": "library_pick",
+      "entry": "fx:border_beam",
+      "wait": { "ms": 150 },
+      "assert": {
+        "design": { "instances": 1, "dirty": true },
+        "node": "__design_inst_0001",
+        "exists": true,
+        "fx_kind": "border_beam"
+      }
+    },
+    {
+      "do": "design",
+      "action": "save",
+      "wait": false,
+      "assert": { "design": { "dirty": false, "instances": 1 } },
+      "screenshot": { "path": "out/design_20_library_app.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    },
+    {
+      "do": "design",
+      "action": "state",
+      "wait": false,
+      "screenshot": {
+        "path": "out/design_21_library_overlay.png",
+        "mode": "clean",
+        "audit": false,
+        "overlay": true
+      }
+    }
+  ]
+}

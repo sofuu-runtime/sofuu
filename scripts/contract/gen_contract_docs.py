@@ -392,6 +392,7 @@ def render_knobs(knobs: dict) -> str:
 
 
 def main() -> int:
+    check = "--check" in sys.argv[1:]
     matrix = load(CONTRACT / "matrix.json")
     stability = load(CONTRACT / "stability.json")
 
@@ -403,10 +404,36 @@ def main() -> int:
         return 1
 
     knobs = build_knobs()
-    (CONTRACT / "knobs.json").write_text(json.dumps(knobs, indent=2) + "\n")
-    (CONTRACT / "SURFACE-MATRIX.md").write_text(render_matrix(matrix))
-    (CONTRACT / "STABILITY-INDEX.md").write_text(render_stability(stability))
-    (CONTRACT / "KNOBS.md").write_text(render_knobs(knobs))
+    rendered = {
+        "knobs.json": json.dumps(knobs, indent=2) + "\n",
+        "SURFACE-MATRIX.md": render_matrix(matrix),
+        "STABILITY-INDEX.md": render_stability(stability),
+        "KNOBS.md": render_knobs(knobs),
+    }
+
+    # AGP-003: the tracked docs are generated from the tracked JSON. Without a
+    # drift gate they decay silently: SURFACE-MATRIX.md cited an agent.js line
+    # that had moved by ~2,500 lines before anyone noticed. --check renders in
+    # memory and compares; it never writes.
+    if check:
+        drift = []
+        for name, text in rendered.items():
+            path = CONTRACT / name
+            if not path.is_file():
+                drift.append(f"{name}: missing")
+            elif path.read_text() != text:
+                drift.append(f"{name}: stale")
+        if drift:
+            print("CONTRACT DOCS DRIFT:")
+            for d in drift:
+                print("  -", d)
+            print("  fix: python3 scripts/contract/gen_contract_docs.py")
+            return 1
+        print("contract docs: fresh (4 artifacts)")
+        return 0
+
+    for name, text in rendered.items():
+        (CONTRACT / name).write_text(text)
 
     print(f"OK matrix: {len(matrix['cells'])} cells "
           f"({', '.join(f'{k}={v}' for k, v in sorted({s: sum(1 for c in matrix['cells'] if c['status'] == s) for s in STATUSES}.items()))})")

@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -55,7 +56,21 @@ Snapshot options:
 
 Emulator options:
   --watch                                        hot-reload on file changes
+  --journey <file>                               run an emulator-native journey
+                                                 (tap/drag/scroll/key/text/assert/screenshot)
+  --report <path>                                write the journey report JSON
+  --control <unix-socket>                        local JSON-lines control channel
+  --control-stdio                                JSON-lines control on stdin/stdout
   --headless                                     render one annotated snapshot
+  --design                                       start in Design mode (editing on)
+  --design-doc <path>                            design document (default:
+                                                 sibling <entry>.design.json)
+  --no-design-doc                                do not load a document
+  --design-grid <4|8|16>                         initial grid step
+  --design-no-snap                               start with snapping off
+  --design-autosave                              save the document after committed edits
+  --design-export <out.js|out.json>              write a build input for the designed layout and exit
+  --design-capture <path>                        capture the design overlay and exit
 ";
 
 #[derive(Clone, Debug)]
@@ -72,6 +87,10 @@ struct UiOptions {
     mock: crate::emu_mock::MockOptions,
     slowmo: f32,
     actions: Value,
+    journey: Option<String>,
+    report: Option<String>,
+    control: Option<String>,
+    control_stdio: bool,
     mode: String,
     out: Option<String>,
     audit_json: Option<String>,
@@ -81,6 +100,14 @@ struct UiOptions {
     json_only: bool,
     watch: bool,
     headless: bool,
+    design: bool,
+    design_doc: Option<String>,
+    no_design_doc: bool,
+    design_grid: Option<f32>,
+    design_no_snap: bool,
+    design_autosave: bool,
+    design_export: Option<String>,
+    design_capture: Option<String>,
     name: String,
 }
 
@@ -99,6 +126,10 @@ impl Default for UiOptions {
             mock: crate::emu_mock::MockOptions::default(),
             slowmo: 1.0,
             actions: Value::Array(Vec::new()),
+            journey: None,
+            report: None,
+            control: None,
+            control_stdio: false,
             mode: "clean".to_string(),
             out: None,
             audit_json: None,
@@ -108,6 +139,14 @@ impl Default for UiOptions {
             json_only: false,
             watch: false,
             headless: false,
+            design: false,
+            design_doc: None,
+            no_design_doc: false,
+            design_grid: None,
+            design_no_snap: false,
+            design_autosave: false,
+            design_export: None,
+            design_capture: None,
             name: "sofuu-ui-emu".to_string(),
         }
     }
@@ -141,7 +180,13 @@ pub fn cmd_ui(rt: &SofuuRuntime, args: &[String]) -> i32 {
                     return 2;
                 }
             };
-            if opts.headless {
+            if opts.headless
+                && opts.journey.is_none()
+                && opts.control.is_none()
+                && !opts.control_stdio
+                && opts.design_capture.is_none()
+                && opts.design_export.is_none()
+            {
                 let mut shot = opts.clone();
                 shot.mode = if shot.mode == "clean" {
                     "annotated".to_string()
@@ -220,6 +265,10 @@ fn parse_options(args: &[String], interactive: bool) -> Result<UiOptions, String
                 o.slowmo = v;
             }
             "--actions" => o.actions = parse_json_arg(&take(&mut i)?)?,
+            "--journey" => o.journey = Some(take(&mut i)?),
+            "--report" => o.report = Some(take(&mut i)?),
+            "--control" => o.control = Some(take(&mut i)?),
+            "--control-stdio" => o.control_stdio = true,
             "--mode" | "-m" => o.mode = take(&mut i)?,
             "--out" | "-o" => o.out = Some(take(&mut i)?),
             "--audit-json" => o.audit_json = Some(take(&mut i)?),
@@ -235,6 +284,25 @@ fn parse_options(args: &[String], interactive: bool) -> Result<UiOptions, String
             "--json" => o.json_only = true,
             "--watch" => o.watch = true,
             "--headless" => o.headless = true,
+            "--design" => o.design = true,
+            "--design-doc" => o.design_doc = Some(take(&mut i)?),
+            "--no-design-doc" => o.no_design_doc = true,
+            "--design-grid" => {
+                let raw = take(&mut i)?;
+                let v = raw.parse::<f32>().map_err(|_| {
+                    format!("--design-grid expects 4, 8 or 16, got `{raw}`")
+                })?;
+                if !matches!(v, 4.0 | 8.0 | 16.0) {
+                    return Err(format!(
+                        "--design-grid expects 4, 8 or 16, got `{raw}`"
+                    ));
+                }
+                o.design_grid = Some(v);
+            }
+            "--design-no-snap" => o.design_no_snap = true,
+            "--design-autosave" => o.design_autosave = true,
+            "--design-export" => o.design_export = Some(take(&mut i)?),
+            "--design-capture" => o.design_capture = Some(take(&mut i)?),
             "--name" => o.name = take(&mut i)?,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -758,7 +826,250 @@ fn print_capture_summary(capture: &Value) {
             .get("renderer")
             .and_then(Value::as_str)
             .unwrap_or("software");
-        println!("  \x1b[90m{ms:.1} ms · renderer {renderer}\x1b[0m");
+        let requested = capture
+            .get("renderer_requested")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        if requested == "auto" || requested == renderer {
+            println!("  \x1b[90m{ms:.1} ms · renderer {renderer}\x1b[0m");
+        } else {
+            println!(
+                "  \x1b[90m{ms:.1} ms · renderer {renderer} (requested {requested})\x1b[0m"
+            );
+        }
+    }
+}
+
+/// Set when an automated journey fails so the process can exit non-zero after
+/// the window closes.
+static EMU_AUTOMATION_EXIT: AtomicI32 = AtomicI32::new(0);
+
+/// Launch the journey runner and/or the opt-in control server once the app has
+/// mounted. Both feed the same engine-owned driver (E9).
+fn min_touch_for(platform: &str) -> f32 {
+    match platform {
+        "android" => 48.0,
+        "ios" => 44.0,
+        _ => 0.0,
+    }
+}
+
+/// Audit rules for anything that runs against the live frame (journeys,
+/// control socket, strip Snapshot). `viewport` is overridden by the GPU
+/// thread from the engine, so a runtime device/theme switch stays truthful.
+fn live_audit_rules(opts: &UiOptions, metrics: &Value) -> Value {
+    json!({
+        "platform": opts.platform,
+        "viewport": [
+            metrics
+                .get("screenWidth")
+                .or_else(|| metrics.get("width"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            metrics
+                .get("screenHeight")
+                .or_else(|| metrics.get("height"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+        ],
+        "touch": matches!(opts.platform.as_str(), "ios" | "android"),
+        "min_touch": min_touch_for(&opts.platform),
+        "safe": metrics.get("safe").cloned().unwrap_or_else(|| json!({})),
+        "keyboard_open": opts.keyboard_open,
+        "keyboard_height": metrics
+            .get("keyboardHeight")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+    })
+}
+
+fn start_emu_automation(opts: &UiOptions, metrics: &Value) {
+    if opts.journey.is_none()
+        && opts.control.is_none()
+        && !opts.control_stdio
+        && opts.design_capture.is_none()
+        && opts.design_export.is_none()
+    {
+        return;
+    }
+    let min_touch = min_touch_for(&opts.platform);
+    let driver = crate::emu_driver::EmuDriver::new(opts.platform.clone(), min_touch);
+    let rules = live_audit_rules(opts, metrics);
+
+    if let Some(path) = &opts.design_export {
+        let export_path = path.clone();
+        let export_driver = driver.clone();
+        let shutdown = opts.journey.is_none()
+            && opts.control.is_none()
+            && !opts.control_stdio
+            && opts.design_capture.is_none();
+        std::thread::spawn(move || {
+            let outcome = crate::emu_driver::wait_for_session(Duration::from_secs(30))
+                .and_then(|()| export_driver.wait_settled(10_000).map(|_| ()))
+                .and_then(|()| {
+                    export_driver.design(
+                        "export",
+                        json!({ "path": &export_path }),
+                    )
+                });
+            match outcome {
+                Ok(reply) => {
+                    let nodes = reply
+                        .pointer("/export/nodes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let instances = reply
+                        .pointer("/export/instances")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    eprintln!(
+                        "\x1b[90m  design export\x1b[0m  {nodes} node(s), {instances} instance(s) → {}",
+                        export_path
+                    );
+                }
+                Err(error) => {
+                    eprintln!("\x1b[31mError:\x1b[0m design export failed: {error}");
+                    EMU_AUTOMATION_EXIT.store(2, Ordering::Release);
+                }
+            }
+            if shutdown {
+                let _ = export_driver.command(json!({ "cmd": "shutdown" }));
+            }
+        });
+    }
+
+    if let Some(path) = &opts.design_capture {
+        let path = PathBuf::from(path);
+        let capture_driver = driver.clone();
+        std::thread::spawn(move || {
+            let outcome = crate::emu_driver::wait_for_session(Duration::from_secs(30))
+                .and_then(|()| {
+                    capture_driver.design("enable", json!({ "on": true }))?;
+                    capture_driver.wait_settled(10_000)?;
+                    capture_driver.design_screenshot(&path, true)
+                });
+            match outcome {
+                Ok(reply) => {
+                    let errors = reply
+                        .pointer("/audit/summary/errors")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    eprintln!(
+                        "\x1b[90m  design capture {}\x1b[0m  {errors} app errors",
+                        path.display()
+                    );
+                }
+                Err(error) => {
+                    eprintln!("\x1b[31mError:\x1b[0m design capture failed: {error}");
+                    EMU_AUTOMATION_EXIT.store(2, Ordering::Release);
+                }
+            }
+            let _ = capture_driver.command(json!({ "cmd": "shutdown" }));
+        });
+    }
+
+    if opts.journey.is_none() && opts.control.is_none() && !opts.control_stdio {
+        return;
+    }
+
+    if let Some(path) = &opts.journey {
+        let journey_path = PathBuf::from(path);
+        let text = match std::fs::read_to_string(&journey_path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("\x1b[31mError:\x1b[0m read journey {path}: {e}");
+                EMU_AUTOMATION_EXIT.store(2, Ordering::Release);
+                return;
+            }
+        };
+        let spec: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("\x1b[31mError:\x1b[0m parse journey {path}: {e}");
+                EMU_AUTOMATION_EXIT.store(2, Ordering::Release);
+                return;
+            }
+        };
+        let base_dir = journey_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let report_path = opts.report.clone();
+        let run_rules = rules.clone();
+        let run_driver = driver.clone();
+        std::thread::spawn(move || {
+            let outcome = crate::emu_driver::wait_for_session(Duration::from_secs(30))
+                .and_then(|()| {
+                    crate::emu_driver::run_journey(
+                        &run_driver,
+                        &spec,
+                        &base_dir,
+                        &run_rules,
+                    )
+                });
+            let report = match outcome {
+                Ok(report) => report,
+                Err(error) => json!({ "ok": false, "error": error, "steps": [] }),
+            };
+            if let Some(path) = &report_path {
+                if let Some(dir) = Path::new(path).parent() {
+                    if !dir.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                }
+                match serde_json::to_vec_pretty(&report) {
+                    Ok(bytes) => {
+                        if let Err(e) = std::fs::write(path, bytes) {
+                            eprintln!("\x1b[31mError:\x1b[0m write journey report {path}: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("\x1b[31mError:\x1b[0m encode journey report: {e}"),
+                }
+            }
+            let ok = report.get("ok").and_then(Value::as_bool) == Some(true);
+            let passed = report
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(|s| s.iter().filter(|x| x.get("ok") == Some(&json!(true))).count())
+                .unwrap_or(0);
+            let total = report
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            if ok {
+                eprintln!("\x1b[32m  journey ok\x1b[0m  {passed}/{total} steps");
+            } else {
+                eprintln!(
+                    "\x1b[31m  journey failed\x1b[0m  {}",
+                    report
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error")
+                );
+                EMU_AUTOMATION_EXIT.store(1, Ordering::Release);
+            }
+            let _ = run_driver.command(json!({ "cmd": "shutdown" }));
+        });
+    }
+
+    if let Some(socket) = opts.control.clone() {
+        let control_driver = driver.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = crate::emu_control::serve_socket(&socket, control_driver) {
+                eprintln!("\x1b[31mError:\x1b[0m control socket: {e}");
+                EMU_AUTOMATION_EXIT.store(2, Ordering::Release);
+            }
+        });
+    }
+    if opts.control_stdio {
+        let control_driver = driver.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = crate::emu_control::serve_stdio(control_driver) {
+                eprintln!("\x1b[31mError:\x1b[0m control stdio: {e}");
+            }
+        });
     }
 }
 
@@ -772,6 +1083,12 @@ fn run_interactive(_rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
     if !Path::new(&app).exists() {
         eprintln!("\x1b[31mError:\x1b[0m app entry not found: {app}");
         return 2;
+    }
+    if let Some(journey) = &o.journey {
+        if !Path::new(journey).exists() {
+            eprintln!("\x1b[31mError:\x1b[0m journey file not found: {journey}");
+            return 2;
+        }
     }
     let title = o
         .title
@@ -807,7 +1124,11 @@ fn run_interactive(_rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
             "keyboard closed"
         }
     );
-    eprintln!("\x1b[90m  strip: platform · device · theme · rotate · keys · bounds · snapshot · watch · pause/step (⌘. collapses)\x1b[0m");
+    if o.headless {
+        eprintln!("\x1b[90m  headless: no OS window; commands, gestures and captures run against the same engine\x1b[0m");
+    } else {
+        eprintln!("\x1b[90m  strip: platform · device · theme · rotate · keys · bounds · snapshot · watch · pause/step (⌘. collapses)\x1b[0m");
+    }
 
     let live_config = json!({
         "enabled": true,
@@ -853,12 +1174,23 @@ fn run_interactive(_rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
          globalThis.__sofuu_emu_props = {};\n\
          globalThis.__sofuu_emu_slowmo = {};\n\
          globalThis.__sofuu_emu_live = {};\n\
+         globalThis.__sofuu_emu_options = {};\n\
          globalThis.__sofuu_emu_device = {};\n{}\
 ",
         json!(o.scenario),
         o.props,
         o.slowmo,
         live_config,
+        /* The live shell shrinks the app viewport when the emulator keyboard
+         * is open; the app's `env.keyboard` bottom padding is for the headless
+         * overlay path. Reporting `true` here would lift the composer twice. */
+        json!({
+            "platform": o.platform,
+            "device": o.device,
+            "theme": o.theme,
+            "orientation": o.orientation,
+            "keyboardOpen": false,
+        }),
         device_metrics,
         if o.mock.enabled {
             o.mock.prelude()
@@ -912,6 +1244,8 @@ fn run_interactive(_rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
     /* `--slowmo` scales the live pump, not the deterministic replay: a 2.0
      * factor halves animation speed for inspection/debugging. */
     let frame_ms = (16.0 * o.slowmo).clamp(1.0, 250.0);
+    let automation = o.clone();
+    let automation_metrics = device_metrics.clone();
     let worker = move || -> i32 {
         // `--ui` runs the app on the worker thread, exactly like
         // `sofuu run --ui`; the GPU window owns thread 0.
@@ -957,60 +1291,206 @@ fn run_interactive(_rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
                 return rc;
             }
         }
+        /* E9: journey/control run on their own threads so the JS pump keeps
+         * servicing the events those commands generate. */
+        start_emu_automation(&automation, &automation_metrics);
         // The JS shell skips its own setInterval pump while emu-live is set;
         // this loop forwards host events and drives `sofuu.ui.pump()`.
         let mut newest = newest_source_mtime(&app_path);
+        let mut pending: Option<String> = None;
+        /* D2: the library is a separate child process owned by this worker. */
+        let mut library: Option<crate::design_library::LibraryProcess> = None;
+        let mut library_theme = if automation.theme == "dark" {
+            "dark".to_string()
+        } else {
+            "light".to_string()
+        };
         loop {
             if ui_bridge::window_closed() {
                 break;
             }
             let mut closed = false;
             let mut had_event = false;
-            while let Ok(Some(json)) = ui_bridge::poll_event_raw() {
+            /* One shared ingest path for the event that woke the wait and any
+             * that accumulated behind it. `watch` is host-only: the strip
+             * toggles the Rust reload watcher, not a JS scene flag. */
+            let mut ingest = |json: String, had: &mut bool, closed: &mut bool| {
+                *had = true;
                 if json.contains("\"window_closed\"") {
-                    closed = true;
+                    *closed = true;
+                    return;
                 }
-                had_event = true;
-                ui_bridge::queue_host_event(&json);
-            }
-            while let Some(action) = ui_bridge::poll_host_action_raw() {
-                had_event = true;
-                /* `watch` is host-only: the strip toggles the Rust reload
-                 * watcher, not a JS scene flag. */
-                if action.contains("\"watch:toggle\"") {
+                if json.contains("\"watch:toggle\"") {
                     watch = !watch;
                     eprintln!(
                         "\x1b[90m  watch {}\x1b[0m",
                         if watch { "on" } else { "off" }
                     );
-                    continue;
+                    return;
                 }
-                ui_bridge::queue_host_event(&action);
+                if json.contains("\"design:library\"") {
+                    if !automation.headless {
+                        let running = library
+                            .as_mut()
+                            .map(crate::design_library::LibraryProcess::is_running)
+                            .unwrap_or(false);
+                        if running {
+                            if let Some(process) = library.as_mut() {
+                                let _ = process.raise();
+                            }
+                        } else {
+                            match crate::design_library::LibraryProcess::spawn(
+                                &library_theme,
+                                (560, 720),
+                            ) {
+                                Ok(process) => {
+                                    eprintln!(
+                                        "\x1b[90m  library pid {} {}\x1b[0m",
+                                        process.pid(),
+                                        library_theme
+                                    );
+                                    library = Some(process);
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "\x1b[31mError:\x1b[0m library unavailable: {error}"
+                                    );
+                                }
+                            }
+                        }
+                        crate::design_library::report_status(library.as_mut());
+                    }
+                    return;
+                }
+                if json.contains("\"theme:toggle\"") {
+                    library_theme = if library_theme == "dark" {
+                        "light".to_string()
+                    } else {
+                        "dark".to_string()
+                    };
+                    if let Some(process) = library.as_mut() {
+                        let _ = process.set_theme(&library_theme);
+                    }
+                }
+                ui_bridge::queue_host_event(&json);
+            };
+            if let Some(json) = pending.take() {
+                ingest(json, &mut had_event, &mut closed);
             }
-            /* Skip the JS pump when nothing happened and the app has no
-             * timers/pending I/O: a static scene then costs one sleep per
-             * frame instead of an eval, which is what keeps an idle emulator
-             * near 0% CPU. */
-            if had_event || crate::rt::event_loop::sofuu_loop_alive() {
+            while let Ok(Some(json)) = ui_bridge::poll_event_raw() {
+                ingest(json, &mut had_event, &mut closed);
+            }
+            /* Legacy fallback for a dylib without the EmuAction wake path. */
+            while let Some(action) = ui_bridge::poll_host_action_raw() {
+                ingest(action, &mut had_event, &mut closed);
+            }
+            let was_alive = crate::rt::event_loop::sofuu_loop_alive();
+            /* A settled scene with no timers costs one blocking wait, not an
+             * eval or a 60 Hz wakeup. Events wake the wait immediately. */
+            if had_event {
                 let _ = rt.eval_string(
                     "if (typeof sofuu !== 'undefined' && sofuu.ui && sofuu.ui.pump) sofuu.ui.pump();",
                     "<sofuu-emu-pump>",
                 );
             }
-            rt.run_jobs();
+            if had_event || was_alive {
+                /* The live pump must also turn the libuv loop: `setTimeout`
+                 * continuations (streamed replies, typing indicators) are
+                 * libuv timers, and `run_jobs` only drains microtasks. A
+                 * non-blocking turn fires due timers without stretching the
+                 * frame; when the loop is idle the wait stays indefinite. */
+                unsafe {
+                    crate::rt::event_loop::sofuu_loop_tick_nb(
+                        rt.engine_ctx() as *mut sofuu_ffi::qjs::JSContext
+                    );
+                }
+                rt.run_jobs();
+            }
+            /* Read liveness *after* the pump: a handler may have just started
+             * a timer or animation, and the wait below must pace it instead
+             * of blocking forever. */
+            let alive = crate::rt::event_loop::sofuu_loop_alive();
             if closed {
                 break;
             }
             if let Some(mode) = ui_bridge::take_emu_capture_request() {
-                let mut args = capture_args.clone();
-                if let Some(env) = ui_bridge::take_emu_capture_env() {
-                    if let Ok(v) = serde_json::from_str::<Value>(&env) {
-                        apply_capture_env(&mut args, &v);
+                let env = ui_bridge::take_emu_capture_env()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+                let platform = env
+                    .as_ref()
+                    .and_then(|v| v.get("platform").and_then(Value::as_str))
+                    .unwrap_or(&automation.platform)
+                    .to_string();
+                let min_touch = min_touch_for(&platform);
+                let driver = crate::emu_driver::EmuDriver::new(platform.clone(), min_touch);
+                let mut rules = live_audit_rules(&automation, &automation_metrics);
+                if let Some(obj) = rules.as_object_mut() {
+                    obj.insert("platform".to_string(), json!(platform));
+                    obj.insert(
+                        "touch".to_string(),
+                        json!(matches!(platform.as_str(), "ios" | "android")),
+                    );
+                    obj.insert("min_touch".to_string(), json!(min_touch));
+                }
+                if let Ok(state) = driver.state() {
+                    if let Some(viewport) = state.get("viewport").and_then(Value::as_array) {
+                        rules["viewport"] = json!(viewport);
                     }
                 }
-                args.push("--mode".to_string());
-                args.push(mode.to_string());
-                spawn_live_capture(&args);
+                let device = env
+                    .as_ref()
+                    .and_then(|v| v.get("device").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .or_else(|| automation.device.clone())
+                    .or_else(|| {
+                        profiles_manifest()
+                            .and_then(|m| {
+                                resolve_live_profile(&m, &platform, None, &automation.orientation)
+                            })
+                            .and_then(|v| {
+                                v.get("device")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                            })
+                    })
+                    .unwrap_or_else(|| "device".to_string());
+                let out = automation.out.clone().unwrap_or_else(|| {
+                    format!(".sofu/screenshots/{platform}-{device}-{mode}.png")
+                });
+                match driver.screenshot(
+                    Path::new(&out),
+                    mode == "annotated",
+                    true,
+                    &rules,
+                ) {
+                    Ok(reply) => {
+                        let errors = reply
+                            .pointer("/audit/summary/errors")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let warnings = reply
+                            .pointer("/audit/summary/warnings")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let width = reply.get("width").and_then(Value::as_u64).unwrap_or(0);
+                        let height = reply.get("height").and_then(Value::as_u64).unwrap_or(0);
+                        eprintln!(
+                            "\x1b[90m  snapshot {out}  {width}x{height}  {errors} errors, {warnings} warnings\x1b[0m"
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "\x1b[31mError:\x1b[0m in-process snapshot failed: {e}; falling back to a headless capture"
+                        );
+                        let mut args = capture_args.clone();
+                        if let Some(env) = &env {
+                            apply_capture_env(&mut args, env);
+                        }
+                        args.push("--mode".to_string());
+                        args.push(mode.to_string());
+                        spawn_live_capture(&args);
+                    }
+                }
             }
             if watch {
                 if let Some(modified) = newest_source_mtime(&app_path) {
@@ -1027,26 +1507,155 @@ fn run_interactive(_rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(frame_ms as u64));
+            /* Timers/animations still need a 60 Hz tick; with no JS work in
+             * flight the wait is indefinite and input latency is zero. The
+             * watcher polls at 4 Hz because it has no filesystem wake source. */
+            let wait_ms = if alive {
+                frame_ms as i64
+            } else if library.is_some() {
+                50
+            } else if watch {
+                250
+            } else {
+                -1
+            };
+            /* Forward picks/status from the library child. The library stdio
+             * pipe has no wake source for this loop, so an open library caps
+             * the idle wait above; picks are still applied by the design
+             * command route, never in the library process. */
+            if library.is_some() {
+                let mut closed = false;
+                while let Some(event) = library.as_mut().and_then(|p| p.try_recv()) {
+                    match event {
+                        crate::design_library::LibraryEvent::Pick { .. } => {
+                            crate::design_library::report_status(library.as_mut());
+                        }
+                        crate::design_library::LibraryEvent::Closed => closed = true,
+                        crate::design_library::LibraryEvent::Error(error) => {
+                            eprintln!(
+                                "\x1b[90m  library event: {error}\x1b[0m"
+                            );
+                        }
+                        crate::design_library::LibraryEvent::Ready { entries } => {
+                            eprintln!(
+                                "\x1b[90m  library ready ({entries} entries)\x1b[0m"
+                            );
+                        }
+                    }
+                }
+                if closed || !library.as_mut().map(|p| p.is_running()).unwrap_or(false) {
+                    eprintln!("\x1b[90m  library stopped\x1b[0m");
+                    library = None;
+                    crate::design_library::report_status(None);
+                }
+            }
+            match ui_bridge::wait_event_raw(wait_ms) {
+                Ok(Some(json)) => pending = Some(json),
+                Ok(None) => {}
+                /* -2 means the session is gone (window closed / dylib
+                 * unloaded). Any other error is a transient event fault, so
+                 * keep the window alive instead of tearing the emulator down. */
+                Err(-2) => break,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
         }
+        drop(library.take());
         0
     };
-    let spec = live_window_spec(&resolved, &o.platform, manifest);
-    let rc = ui_bridge::run_with_ui_spec(&title, Some(&spec), worker);
-    if rc == std::process::ExitCode::SUCCESS {
+    let rc = if o.headless {
+        let design = design_launch_config(&o, &resolved, &app);
+        let spec = headless_window_spec(
+            &device_metrics,
+            &o.platform,
+            &resolved,
+            &profiles,
+            design,
+        );
+        ui_bridge::run_with_ui_spec_headless(&title, Some(&spec), worker)
+    } else {
+        let design = design_launch_config(&o, &resolved, &app);
+        let spec = live_window_spec(&resolved, &o.platform, manifest, design);
+        ui_bridge::run_with_ui_spec(&title, Some(&spec), worker)
+    };
+    let automation = EMU_AUTOMATION_EXIT.load(Ordering::Acquire);
+    if automation != 0 {
+        automation
+    } else if rc == std::process::ExitCode::SUCCESS {
         0
     } else {
         1
     }
 }
 
-/// Screen-exact window contract for the live emulator (E6). The client area is
-/// the resolved device size in points; the native strip is attached outside
-/// the render path.
+/// Emulator-only design launch config. Passing this always is safe: the GPU
+/// launcher loads nothing unless the sibling document exists or the user asked
+/// for design mode.
+fn design_launch_config(
+    o: &UiOptions,
+    resolved: &Value,
+    app: &str,
+) -> Option<Value> {
+    // Always present for emulator launches: the strip's Design button can
+    // start a document even when `--no-design-doc` skipped loading.
+    Some(json!({
+        "enabled": o.design || o.design_export.is_some(),
+        "doc_path": o.design_doc,
+        "no_doc": o.no_design_doc,
+        "grid_step": o.design_grid,
+        "no_snap": o.design_no_snap,
+        "autosave": o.design_autosave,
+        "device_id": resolved
+            .get("device")
+            .and_then(Value::as_str)
+            .unwrap_or("default"),
+        "app": app,
+    }))
+}
+
+/// Windowless contract for `--headless --journey`: the engine viewport is the
+/// full device screen, at logical scale 1, with no strip chrome (E9).
+fn headless_window_spec(
+    metrics: &Value,
+    platform: &str,
+    resolved: &Value,
+    profiles: &Value,
+    design: Option<Value>,
+) -> ui_bridge::UiWindowSpec {
+    let num = |key: &str| {
+        metrics
+            .get(key)
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(1.0) as f32
+    };
+    ui_bridge::UiWindowSpec {
+        width: num("screenWidth"),
+        height: num("screenHeight"),
+        decorations: false,
+        resizable: false,
+        scale: Some(1.0),
+        corner_radius: 0.0,
+        strip: false,
+        reticle: false,
+        platform: platform.to_string(),
+        device: resolved
+            .get("device")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        profiles_json: serde_json::to_string(profiles).unwrap_or_else(|_| "[]".to_string()),
+        design,
+    }
+}
+
+/// Screen-exact window contract for the live emulator (E6). The screen subview
+/// is the resolved device size in points; the native strip is a sibling inside
+/// the same window, outside the render path.
 fn live_window_spec(
     resolved: &Value,
     platform: &str,
     manifest: Option<&Value>,
+    design: Option<Value>,
 ) -> ui_bridge::UiWindowSpec {
     ui_bridge::UiWindowSpec {
         width: resolved
@@ -1076,6 +1685,7 @@ fn live_window_spec(
             .unwrap_or_default()
             .to_string(),
         profiles_json: manifest.map(|m| m.to_string()).unwrap_or_default(),
+        design,
     }
 }
 
@@ -1574,7 +2184,7 @@ mod tests {
             }]
         });
         let resolved = resolve_live_profile(&manifest, "android", None, "portrait").unwrap();
-        let spec = live_window_spec(&resolved, "android", Some(&manifest));
+        let spec = live_window_spec(&resolved, "android", Some(&manifest), None);
         // Client area equals the device screen in points, not the app viewport.
         assert_eq!(spec.width, 411.43);
         assert_eq!(spec.height, 914.29);
@@ -1586,7 +2196,7 @@ mod tests {
         assert!(!spec.profiles_json.is_empty());
 
         let rotated = resolve_live_profile(&manifest, "android", None, "landscape").unwrap();
-        let spec = live_window_spec(&rotated, "android", Some(&manifest));
+        let spec = live_window_spec(&rotated, "android", Some(&manifest), None);
         assert_eq!(spec.width, 914.29);
         assert_eq!(spec.height, 411.43);
     }

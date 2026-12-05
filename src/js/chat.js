@@ -1845,6 +1845,12 @@
        * turns override via their own def budgets. */
       budget: { maxSteps: (parseInt(env('SOFUU_CHAT_MAX_STEPS'), 10) || 200),
                 maxDepth: 1, maxTokens: 1e9, maxWallMs: 1e9 },
+      /* Semantic tool selection is a token optimisation, never a silent
+       * revocation of a tool the user configured. MCP tools are pinned so
+       * a large built-in set cannot crowd them out of the wire. */
+      toolSelection: S.mcpTools.length ? {
+        alwaysInclude: S.mcpTools.map(function (mt) { return mt.name; }),
+      } : undefined,
     };
     /* Live context meter (the desktop ring): the FIRST LLM request's
      * prompt is the true size of everything the model saw this turn —

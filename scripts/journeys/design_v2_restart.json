@@ -1,0 +1,93 @@
+{
+  "name": "design-v2-restart",
+  "description": "Restart pass: a saved design document is applied by default and survives editing undo/revert. Run with --design for the windowed gate and without it to prove app-only runs project the doc.",
+  "steps": [
+    {
+      "do": "wait",
+      "wait": "settled"
+    },
+    {
+      "do": "assert",
+      "assert": {
+        "node": "starter_0",
+        "exists": true,
+        "rect": [
+          32,
+          277.62,
+          363.43,
+          81.77
+        ]
+      }
+    },
+    {
+      "do": "design",
+      "action": "state",
+      "assert": {
+        "design": {
+          "dirty": false,
+          "undo_depth": 0,
+          "redo_depth": 0,
+          "doc_path": "v2_ui.bundle.design.json"
+        }
+      },
+      "screenshot": {
+        "path": "out/design_10_restart_app.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_0",
+      "assert": {
+        "design": {
+          "selected_ids": [
+            "starter_0"
+          ]
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "move",
+      "dx": 4,
+      "dy": 0,
+      "assert": {
+        "design": {
+          "dirty": true
+        }
+      },
+      "id": "starter_0"
+    },
+    {
+      "do": "design",
+      "action": "revert",
+      "assert": {
+        "design": {
+          "dirty": false
+        },
+        "node": "starter_0",
+        "rect": [
+          32,
+          277.62,
+          363.43,
+          81.77
+        ]
+      }
+    },
+    {
+      "do": "design",
+      "action": "state",
+      "screenshot": {
+        "path": "out/design_11_restart_overlay.png",
+        "mode": "clean",
+        "audit": false,
+        "overlay": true
+      }
+    }
+  ]
+}

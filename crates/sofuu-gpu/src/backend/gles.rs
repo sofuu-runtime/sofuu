@@ -235,7 +235,7 @@ pub struct GlesRenderer {
     programs: [Program; 4],
     vaos: [GLuint; 4],
     corner_vbo: GLuint,
-    instance_vbos: [StreamingBuffer; 4],
+    instance_vbos: [StreamingBuffer; 5],
     /// Effect, particle and backdrop programs (draw kinds 5, 6, 7).
     fx_programs: [Program; 3],
     fx_vaos: [GLuint; 3],
@@ -248,6 +248,11 @@ pub struct GlesRenderer {
     atlas_h: u32,
     atlas_px_range: f32,
     atlas_pixels: Vec<u8>,
+    /// SDF icon atlas drawn through the glyph pipeline (kind 4 sprites).
+    icon_tex: GLuint,
+    icon_w: u32,
+    icon_h: u32,
+    icon_pixels: Vec<u8>,
     initialized: bool,
 }
 
@@ -258,6 +263,7 @@ impl GlesRenderer {
         F: Fn(&str) -> *const c_void,
     {
         let api = unsafe { GlApi::load(loader) };
+        let icons = sofuu_ui::icons::IconAtlas::builtin();
         let mut renderer = Self {
             api,
             flavor,
@@ -273,6 +279,7 @@ impl GlesRenderer {
             vaos: [0; 4],
             corner_vbo: 0,
             instance_vbos: [
+                StreamingBuffer::new(),
                 StreamingBuffer::new(),
                 StreamingBuffer::new(),
                 StreamingBuffer::new(),
@@ -309,6 +316,10 @@ impl GlesRenderer {
             atlas_h: atlas.height,
             atlas_px_range: atlas.px_range,
             atlas_pixels: atlas.pixels.clone(),
+            icon_tex: 0,
+            icon_w: icons.width,
+            icon_h: icons.height,
+            icon_pixels: icons.pixels.clone(),
             initialized: false,
         };
         renderer.init_resources()?;
@@ -368,7 +379,7 @@ impl GlesRenderer {
                 GL_STATIC_DRAW,
             );
 
-            for i in 0..4 {
+            for i in 0..5 {
                 let mut ids = [0u32; 1];
                 GlApi::req(api.glGenBuffers, "glGenBuffers")?(1, ids.as_mut_ptr());
                 self.instance_vbos[i].id = ids[0];
@@ -472,6 +483,36 @@ impl GlesRenderer {
                 GL_TEXTURE_WRAP_T,
                 GL_CLAMP_TO_EDGE as GLint,
             );
+
+            // Icons share the glyph shader; a second R8 page keeps their SDF
+            // UVs independent from the font atlas (kind-4 sprite batches).
+            let mut icon = 0u32;
+            GlApi::req(api.glGenTextures, "glGenTextures")?(1, &mut icon);
+            self.icon_tex = icon;
+            GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D, icon);
+            GlApi::req(api.glTexImage2D, "glTexImage2D")?(
+                GL_TEXTURE_2D,
+                0,
+                GL_R8 as GLint,
+                self.icon_w as GLsizei,
+                self.icon_h as GLsizei,
+                0,
+                GL_RED,
+                GL_UNSIGNED_BYTE,
+                self.icon_pixels.as_ptr().cast(),
+            );
+            for (param, value) in [
+                (GL_TEXTURE_MIN_FILTER, GL_LINEAR),
+                (GL_TEXTURE_MAG_FILTER, GL_LINEAR),
+                (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE),
+                (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE),
+            ] {
+                GlApi::req(api.glTexParameteri, "glTexParameteri")?(
+                    GL_TEXTURE_2D,
+                    param,
+                    value as GLint,
+                );
+            }
 
             GlApi::req(api.glDisable, "glDisable")?(0x0B71); // GL_DEPTH_TEST
             GlApi::req(api.glEnable, "glEnable")?(GL_BLEND);
@@ -794,10 +835,12 @@ impl GlesRenderer {
             let rbytes = bytes_of(&dl.ribbons);
             let sbytes = bytes_of(&dl.strokes);
             let gbytes = bytes_of(&dl.glyphs);
+            let icon_instances = super::sdf_icon_instances(dl);
             self.upload_streaming(0, qbytes)?;
             self.upload_streaming(1, rbytes)?;
             self.upload_streaming(2, sbytes)?;
             self.upload_streaming(3, gbytes)?;
+            self.upload_streaming(4, bytes_of(&icon_instances))?;
             self.upload_streaming(5, bytes_of(&dl.effects))?;
             self.upload_streaming(6, bytes_of(&dl.particles))?;
             self.upload_streaming(7, bytes_of(&dl.backdrops))?;
@@ -840,7 +883,7 @@ impl GlesRenderer {
                         }
                         continue;
                     }
-                    if kind == 4 || kind > 7 {
+                    if kind > 7 {
                         continue;
                     }
                     let stride = match kind {
@@ -848,6 +891,7 @@ impl GlesRenderer {
                         1 => RIBBON_STRIDE,
                         2 => STROKE_STRIDE,
                         3 => GLYPH_STRIDE,
+                        4 => GLYPH_STRIDE,
                         5 => 80,
                         _ => 32,
                     };
@@ -859,6 +903,7 @@ impl GlesRenderer {
                         1 => dl.ribbons.len(),
                         2 => dl.strokes.len(),
                         3 => dl.glyphs.len(),
+                        4 => icon_instances.len(),
                         5 => dl.effects.len(),
                         _ => dl.particles.len(),
                     };
@@ -919,6 +964,17 @@ impl GlesRenderer {
                                     }
                                 }
                             }
+                            4 => {
+                                for inst in &icon_instances[start..end] {
+                                    if let Some(id) = remap(inst.clip_id) {
+                                        let mut copy = *inst;
+                                        copy.clip_id = id;
+                                        out.extend_from_slice(bytes_of(std::slice::from_ref(
+                                            &copy,
+                                        )));
+                                    }
+                                }
+                            }
                             5 => {
                                 for inst in &dl.effects[start..end] {
                                     let clip = inst.kind_and_clip >> 16;
@@ -957,10 +1013,23 @@ impl GlesRenderer {
 
                     let program = if kind >= 5 {
                         &self.fx_programs[kind - 5]
+                    } else if kind == 4 {
+                        &self.programs[3]
                     } else {
                         &self.programs[kind]
                     };
                     GlApi::req(api.glUseProgram, "glUseProgram")?(program.id);
+                    let (tex, atlas_w, atlas_h) = if kind == 4 {
+                        (self.icon_tex, self.icon_w as f32, self.icon_h as f32)
+                    } else {
+                        (
+                            self.atlas_tex,
+                            uniforms.atlas_size[0],
+                            uniforms.atlas_size[1],
+                        )
+                    };
+                    GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE0);
+                    GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D, tex);
                     if program.loc_viewport >= 0 {
                         if let Some(f) = api.glUniform2f {
                             f(
@@ -972,11 +1041,7 @@ impl GlesRenderer {
                     }
                     if program.loc_atlas_size >= 0 {
                         if let Some(f) = api.glUniform2f {
-                            f(
-                                program.loc_atlas_size,
-                                uniforms.atlas_size[0],
-                                uniforms.atlas_size[1],
-                            );
+                            f(program.loc_atlas_size, atlas_w, atlas_h);
                         }
                     }
                     if program.loc_scale >= 0 {
@@ -992,6 +1057,8 @@ impl GlesRenderer {
 
                     let (vao, vbo) = if kind >= 5 {
                         (self.fx_vaos[kind - 5], self.fx_vbos[kind - 5].id)
+                    } else if kind == 4 {
+                        (self.vaos[3], self.instance_vbos[4].id)
                     } else {
                         (self.vaos[kind], self.instance_vbos[kind].id)
                     };
@@ -1060,6 +1127,9 @@ impl GlesRenderer {
                 if self.atlas_tex != 0 {
                     f(1, &self.atlas_tex);
                 }
+                if self.icon_tex != 0 {
+                    f(1, &self.icon_tex);
+                }
             }
             if let Some(f) = api.glDeleteBuffers {
                 if self.clip_ubo != 0 {
@@ -1108,6 +1178,7 @@ impl GlesRenderer {
             }
         }
         self.atlas_tex = 0;
+        self.icon_tex = 0;
         self.clip_ubo = 0;
         self.corner_vbo = 0;
         self.vaos = [0; 4];

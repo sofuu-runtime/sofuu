@@ -703,7 +703,7 @@ fn clamp_max_output(n: i64) -> i64 {
 
 /// Every slash command — the single source of truth for the C readline's
 /// TAB completion (`__chat_complete`) and for "did you mean" suggestions.
-const ALL_COMMANDS: [&str; 42] = [
+const ALL_COMMANDS: [&str; 43] = [
     "/help",
     "/version",
     "/model",
@@ -725,6 +725,7 @@ const ALL_COMMANDS: [&str; 42] = [
     "/tools",
     "/plugins",
     "/agents",
+    "/runs",
     "/sessions",
     "/context",
     "/work",
@@ -783,6 +784,7 @@ const COMMAND_INFO: &[(&str, &str, &str)] = &[
     ("/tools", "List connected MCP servers + tools, or toggle", "[on|off]"),
     ("/plugins", "List installed plugins and their circuit status", ""),
     ("/agents", "List agent definitions (+ ~/.sofuu/agents/*.js)", ""),
+    ("/runs", "Browse the agent run index", "[list|show <id>]  (bare = 20 newest)"),
     ("/sessions", "Browse sessions on this project", "[id]  (bare = picker · ↑↓ + Enter resumes)"),
     ("/context", "Show a session's full context", "[id]  (default: this session)"),
     ("/work", "Announce what you are working on", "<description>"),
@@ -1373,6 +1375,7 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
         },
         "/plugins" => "plugins",
         "/agents" => "agents",
+        "/runs" => "runs",
         "/scouter" | "/health" => "scouter",
         "/ctx" => {
             // /ctx          → config panel (DRIVER handles "pick_ctx")

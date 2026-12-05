@@ -9,7 +9,7 @@ use std::ffi::{c_void, CString};
 
 use sofuu_ui::{DrawList, FrameUniforms, GlyphAtlas, InputEvent};
 
-use crate::backend::NativeWindowBackend;
+use crate::backend::{NativeWindowBackend, WindowGeometry, WindowRect};
 use crate::WindowConfig;
 
 pub(crate) const MSL_SOURCE: &str = sofuu_ui::shaders::METAL_SRC_NUL;
@@ -41,6 +41,12 @@ extern "C" fn on_strip_action(_ctx: *mut c_void, action: *const libc::c_char) {
     let text = unsafe { std::ffi::CStr::from_ptr(action) }
         .to_string_lossy()
         .into_owned();
+    // A live session forwards chrome actions as UI events so the worker's
+    // blocking wait wakes immediately; the queue is only the fallback for
+    // hosts that poll `sofuu_ui_poll_host_action_json` directly.
+    if crate::ffi::forward_strip_action(&text) {
+        return;
+    }
     if let Ok(mut q) = STRIP_ACTIONS.lock() {
         q.push_back(text);
     }
@@ -70,6 +76,9 @@ extern "C" {
         atlas_pixels: *const u8,
         atlas_w: u32,
         atlas_h: u32,
+        icon_pixels: *const u8,
+        icon_w: u32,
+        icon_h: u32,
         cb: EventCb,
         user_ctx: *mut c_void,
         strip_cb: Option<StripCb>,
@@ -83,6 +92,8 @@ extern "C" {
         out_h: *mut f32,
         out_scale: *mut f32,
     );
+    /// 17 floats: window(4), screen(4), strip(4), visible(4), collapsed(1).
+    fn sofuu_macos_get_window_geometry(win: *mut SofuuMacWindow, out: *mut f32) -> libc::c_int;
     fn sofuu_macos_render(
         win: *mut SofuuMacWindow,
         uniforms: *const FrameUniforms,
@@ -96,6 +107,8 @@ extern "C" {
         strokes_count: u32,
         glyphs: *const c_void,
         glyphs_count: u32,
+        icons: *const c_void,
+        icons_count: u32,
         effects: *const c_void,
         effects_count: u32,
         particles: *const c_void,
@@ -106,8 +119,35 @@ extern "C" {
         cmds_count: u32,
     );
     fn sofuu_macos_window_focused(win: *mut SofuuMacWindow) -> libc::c_int;
+    fn sofuu_macos_strip_panel_size(win: *mut SofuuMacWindow, out: *mut f32) -> libc::c_int;
+    fn sofuu_macos_strip_render_panel(
+        win: *mut SofuuMacWindow,
+        uniforms: *const FrameUniforms,
+        clips: *const c_void,
+        clips_count: u32,
+        quads: *const c_void,
+        quads_count: u32,
+        ribbons: *const c_void,
+        ribbons_count: u32,
+        strokes: *const c_void,
+        strokes_count: u32,
+        glyphs: *const c_void,
+        glyphs_count: u32,
+        icons: *const c_void,
+        icons_count: u32,
+        effects: *const c_void,
+        effects_count: u32,
+        particles: *const c_void,
+        particles_count: u32,
+        backdrops: *const c_void,
+        backdrops_count: u32,
+        cmds: *const c_void,
+        cmds_count: u32,
+    );
     fn sofuu_macos_reduce_motion() -> libc::c_int;
     fn sofuu_macos_strip_set_collapsed(collapsed: libc::c_int);
+    fn sofuu_macos_strip_set_design(json_utf8: *const libc::c_char);
+    fn sofuu_macos_window_activate(win: *mut SofuuMacWindow);
     fn sofuu_macos_poll_or_wait(
         win: *mut SofuuMacWindow,
         wait_forever: libc::c_int,
@@ -131,7 +171,8 @@ extern "C" fn on_native_event(ctx: *mut c_void, kind: u32, x: f32, y: f32, a: f3
         EV_POINTER_DOWN => state.raw_events.push(InputEvent::PointerDown {
             x,
             y,
-            button: u as u8,
+            button: (u & 0x01) as u8,
+            modifiers: u >> 1,
         }),
         EV_POINTER_UP => state.raw_events.push(InputEvent::PointerUp {
             x,
@@ -178,6 +219,9 @@ pub struct MacosMetalBackend {
     collector: Box<EventCollector>,
     /// Frameless emulator screens have no traffic lights, so no top inset.
     decorations: bool,
+    /// Configured device size in points; the geometry probe compares the
+    /// screen subview against this independent expectation.
+    device_size: [f32; 2],
 }
 
 // The backend is created and used exclusively on Thread 0 (the AppKit main thread).
@@ -204,6 +248,7 @@ impl MacosMetalBackend {
             scale_factor: 1.0,
             closed: false,
         });
+        let icons = sofuu_ui::icons::IconAtlas::builtin();
 
         let win = unsafe {
             sofuu_macos_create_window_ex(
@@ -224,6 +269,9 @@ impl MacosMetalBackend {
                 atlas.pixels.as_ptr(),
                 atlas.width,
                 atlas.height,
+                icons.pixels.as_ptr(),
+                icons.width,
+                icons.height,
                 on_native_event,
                 (&*collector as *const EventCollector as *mut EventCollector).cast(),
                 if config.strip {
@@ -244,6 +292,7 @@ impl MacosMetalBackend {
             win,
             collector,
             decorations: config.decorations,
+            device_size: [config.width.max(1.0), config.height.max(1.0)],
         };
         let (_, _, scale) = backend.metrics();
         backend.collector.scale_factor = scale.max(1.0);
@@ -286,6 +335,7 @@ impl NativeWindowBackend for MacosMetalBackend {
     }
 
     fn render(&mut self, uniforms: &FrameUniforms, dl: &DrawList) {
+        let icons = crate::backend::sdf_icon_instances(dl);
         unsafe {
             sofuu_macos_render(
                 self.win,
@@ -300,6 +350,8 @@ impl NativeWindowBackend for MacosMetalBackend {
                 dl.strokes.len() as u32,
                 dl.glyphs.as_ptr().cast(),
                 dl.glyphs.len() as u32,
+                icons.as_ptr().cast(),
+                icons.len() as u32,
                 dl.effects.as_ptr().cast(),
                 dl.effects.len() as u32,
                 dl.particles.as_ptr().cast(),
@@ -318,6 +370,78 @@ impl NativeWindowBackend for MacosMetalBackend {
         } else {
             0.0
         }
+    }
+
+    fn strip_supported(&self) -> bool {
+        true
+    }
+
+    fn set_strip_collapsed(&mut self, collapsed: bool) {
+        unsafe { sofuu_macos_strip_set_collapsed(if collapsed { 1 } else { 0 }) };
+    }
+
+    fn set_strip_design(&mut self, json: &str) {
+        let Ok(c) = std::ffi::CString::new(json) else {
+            return;
+        };
+        unsafe { sofuu_macos_strip_set_design(c.as_ptr()) };
+    }
+
+    fn strip_panel_size(&self) -> Option<[f32; 2]> {
+        let mut out = [0.0f32; 2];
+        let ok = unsafe { sofuu_macos_strip_panel_size(self.win, out.as_mut_ptr()) };
+        (ok != 0).then_some(out)
+    }
+
+    fn render_strip_panel(&mut self, uniforms: &FrameUniforms, dl: &DrawList) {
+        let icons = crate::backend::sdf_icon_instances(dl);
+        unsafe {
+            sofuu_macos_strip_render_panel(
+                self.win,
+                uniforms,
+                dl.clips.as_ptr().cast(),
+                dl.clips.len() as u32,
+                dl.quads.as_ptr().cast(),
+                dl.quads.len() as u32,
+                dl.ribbons.as_ptr().cast(),
+                dl.ribbons.len() as u32,
+                dl.strokes.as_ptr().cast(),
+                dl.strokes.len() as u32,
+                dl.glyphs.as_ptr().cast(),
+                dl.glyphs.len() as u32,
+                icons.as_ptr().cast(),
+                icons.len() as u32,
+                dl.effects.as_ptr().cast(),
+                dl.effects.len() as u32,
+                dl.particles.as_ptr().cast(),
+                dl.particles.len() as u32,
+                dl.backdrops.as_ptr().cast(),
+                dl.backdrops.len() as u32,
+                dl.cmds.as_ptr().cast(),
+                dl.cmds.len() as u32,
+            );
+        }
+    }
+
+    fn activate_window(&mut self) {
+        unsafe { sofuu_macos_window_activate(self.win) };
+    }
+
+    fn window_geometry(&self) -> Option<WindowGeometry> {
+        let mut out = [0.0f32; 17];
+        let ok = unsafe { sofuu_macos_get_window_geometry(self.win, out.as_mut_ptr()) };
+        if ok == 0 {
+            return None;
+        }
+        let rect = |i: usize| WindowRect::new(out[i], out[i + 1], out[i + 2], out[i + 3]);
+        Some(WindowGeometry {
+            window: rect(0),
+            screen: rect(4),
+            strip: rect(8),
+            visible: rect(12),
+            device: WindowRect::new(0.0, 0.0, self.device_size[0], self.device_size[1]),
+            collapsed: out[16] != 0.0,
+        })
     }
 
     fn focused(&self) -> bool {
@@ -349,5 +473,12 @@ impl crate::backend::StripHost for MacosMetalBackend {
 
     fn set_collapsed(&mut self, collapsed: bool) {
         unsafe { sofuu_macos_strip_set_collapsed(if collapsed { 1 } else { 0 }) };
+    }
+
+    fn set_design_json(&mut self, json: &str) {
+        let Ok(c) = std::ffi::CString::new(json) else {
+            return;
+        };
+        unsafe { sofuu_macos_strip_set_design(c.as_ptr()) };
     }
 }

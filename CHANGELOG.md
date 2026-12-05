@@ -4,6 +4,152 @@ All notable changes to the `sofuu` runtime are documented here.
 Versions follow the Cargo crate (`0.3.0-beta` line); npm and the CLI banner
 carry the same version (checked by `scripts/verify-dist.sh`).
 
+## Emulator Design Mode D0–D5 — 2026-12-05 (unreleased)
+
+- **Plan:** `docs/plans/PLAN-EMULATOR-DESIGN-MODE.md` (D4/D5 status and gates).
+  D0–D5 are in the working tree; this entry records the D4 export and D5 panel.
+- **D4 — build export.** `sofuu ui emu app.js --design-doc app.design.json
+  --design-export build/design.js` resolves the document against the projected
+  scene and writes an id-addressed `.js` module or `.json` build input
+  (offsets, size, hidden, paint order, effects, inserted instances, final
+  frames). The `.js` module wraps `sofuu.ui.surface(...).mount` and is loaded
+  after `emu_env.js` and before `app.js`; `build/v2_ui_bundle.js --design`
+  performs the same insertion. Missing/auto ids become warnings, not failures.
+- **D5 — GPU design panel.** macOS replaces the native strip design controls
+  with a `sofuu-ui` scene rendered into a second `CAMetalLayer` in the strip
+  (`SofuuPanelView`). It covers mode, Save/Reload/Revert/Prune, undo/redo,
+  grid/snap/guides/step, align/distribute, autosave, duplicate, X/Y/W/H
+  steppers, layers and effects. Clicks stay strip-local; overlay and panel
+  commands never enter the app draw list, audits or default captures.
+- **API.** `sofuu.emu` gains `designExport(path)` and `designPanelPress(id)`;
+  `ui_emu_design` accepts `action=export|panel_press` plus `path`/`id`.
+- **Gates.** `make ui-design-journeys` (part of `make ui-gates`) passes v2
+  12/12, strip 19/19, D3 32/32 + 5/5 restart, panel 12/12 (headless and
+  windowed), autosave 6/6 + 2/2, library 6/6 + 2/2, and the D4 export gate
+  (all 111 node frames match; 111 unchanged with an empty export).
+  `make ui-gates`, `ui-emu-renderers`, `ui-journeys-windowed`, `bc-check` and
+  `capture_v2_emu.sh` are green; v1 parity is unchanged (4.50/3.58 MAE).
+- **Limits.** Windows/Linux windowed panels wait on their E6 strip hosts;
+  headless design commands work everywhere. Export is runtime-id addressed;
+  source-aware export of declarative trees is not promised.
+
+## UI Component & Effect Catalog — Release 1 — 2026-12-01
+
+- **Plan:** `docs/plans/PLAN-UI-COMPONENT-EFFECT-CATALOG.md` (§0 progress
+  snapshot). Catalog: `docs/UI-COMPONENTS-AND-EFFECTS.md` (§1.1 built slice).
+- **Shipped:** 72 components + 28 effects registered in
+  `sofuu-ui/src/kit/registry.rs` (`schema: "sofuu.ui.catalog/1"`) and exposed as
+  86 `sofuu.uiKit` constructors. Families: typography 8, layout 4, display 12,
+  forms 12, navigation 9, overlays 10, feedback 9, assistant 8. Effects:
+  motion 14, shader 8, text 3, particles 2, backdrop 1; GPU ids 0–6 unchanged.
+- **Behaviour, not styling:** every builder owns one signature (notched plate,
+  drawn check, receipt header, reasoning rail, mono metadata column) and the
+  neutral base stays achromatic — an app supplies the accent.
+- **Callbacks:** 38 components report `KitHandle`s and are wired end-to-end from
+  JS (dialogs, sheets, toasts, banners, nav/sidebar, palette rows, fields,
+  composer, checklist, pagination, tree, footer). The other 34 are declarative
+  by design. Text-size controls are lifted into 44px hit rects
+  (`compose::{tap_target,icon_button,text_action,close_button}`); pagination uses
+  28px plates inside 44px targets.
+- **Gates:** `scripts/check-ui-catalog.sh` + `make ui-catalog-parity` render all
+  8 families × iOS/macOS × light/dark and fail on any error *or* warning;
+  32/32 clean, wired into `make ui-gates`. Three Rust tests guard the handle
+  contract, including `catalog_callback_coverage_matches_the_documented_split`.
+- **JS:** `adoptNamed` routes `select`/`change`/`dismiss` through a `click`
+  fallback, `actionSpec` resolves item-level `onClick` from
+  `actions`/`items`/`links` without double-firing, and the theme follows the
+  host until an app chooses explicitly.
+- **Docs:** catalog status recomputed from the tables (127 ✅ / 32 🟡 / 324 ⬜ of
+  483 components; 33 / 12 / 144 of 189 effects) and the 72 shipped rows marked
+  with their wire names.
+- **Deferred:** per-state golden images, `ui-token-lint`, a single contact sheet,
+  brand-transplant fixtures, and visual review of the specimen sheets
+  (no working vision model). `make size-check` remains red by decision.
+
+## GPU UI Emulator — Vulkan headless, V2 asset parity, fail-closed signing — 2026-12-01
+
+- **R6 — Vulkan headless (MoltenVK).** `SOFUU_EMU_RENDERER=vulkan` renders the
+  real `DrawList` with no surface or swapchain. Light/dark 1080×2400 v2
+  captures report `renderer: "vulkan"` and are byte-identical to Metal
+  (MAE 0.0); the dark capture is clean under `VK_LAYER_KHRONOS_validation`.
+  `make ui-emu-renderers` covers auto/metal/software/vulkan and fails loudly
+  for unavailable egl/wgl.
+- **R8 — V2 asset parity.** Status chrome is engine-drawn from traced
+  `status-*` SDF icons plus a Roboto clock. The SFD3 atlas carries Geist Sans
+  400/500/600/700, Geist Mono 400/700 and Roboto Medium 500; `family`/`weight`
+  thread through layout and draw. Canonical `ui.icon` names replace the quad
+  stand-ins, and the stroked-path parser now keeps its pen after curves. Final
+  v2 captures are 4.50/3.58 full-frame vs the v1 goldens and 2.04/1.72 vs the
+  same-app real-device captures; status band 1.95/1.64, home band 1.06/0.83.
+- **R9 — Android release signing.** `assembleRelease` is fail-closed without
+  `keystore.properties`; `assembleDebug` still works. The positive path was
+  rebuilt with the current UI and all three split APKs passed
+  `apksigner verify --print-certs` with a throwaway key. The production
+  keystore is still required for the final APKs.
+- **Verification.** `make ui-gates` exit 0; 150 `sofuu-ui` tests
+  (+4 integration), 30 + 3 `sofuu-gpu`, 26 `sofuu-emu` tests; five-profile
+  headless journey 16/16 with 0 audit errors; windowed geometry companion
+  19/19; 19/19 driver bytecode snapshots.
+
+## Agent Platform Completeness, Reliability & Polish — 2026-11-30
+
+- **Plan:** `docs/plans/PLAN-AGENT-PLATFORM-COMPLETENESS-AND-RELIABILITY.md`
+  (28 workstreams, AGP-001–055). This entry records what shipped, what is
+  deliberately partial, and what remains blocked; the plan's §0.1 table is the
+  item-by-item evidence.
+- **Truth and reliability:**
+  - Fixed the empty-stream defect in `rt/ai.rs`: a provider stream that closes
+    before its first delta is a typed failure, not a silent empty answer.
+  - `scripts/check-panic-ratchet.py` + `.ci/panic-baseline.tsv` gate
+    `make test`; the 10 `unwrap`/`expect` sites in `rt/{ai,policy}.rs` are now
+    typed returns (0 in `rt/{ai,policy,mcp}`), and `domains/infer/**` ratchets
+    from a recorded 111-site baseline.
+  - `scripts/check-js-test-registry.py` (in the `make test` preflight) refuses
+    a local test that is not registered, and `scripts/contract/gen_contract_docs.py`
+    plus `scripts/gen-error-codes.py` refuse stale contract docs / error catalogue.
+  - Approval is a single-use receipt (sha256 over canonical arguments, 60 s TTL)
+    at every `ask` boundary; the event sink is bounded at 256 events with drop
+    counters; `agent.synthesize` is deterministic and never fabricates an answer.
+- **Completeness:**
+  - Agent lifecycle `register/update/remove/describe`, `sofuu agent
+    show|inspect|dry-run|update|remove|eval`, and a trace-derived run index
+    (`runs`/`runInfo`/`runEvents`) shared by JS, CLI, HTTP and the C ABI.
+  - `sofuu.events.canonicalUsage`, `sofuu.tools.envelope`/`executeEnvelope`,
+    `evalSuite`/`scoreCase`, the prompt registry, the model-routing ladder
+    (`E_ROUTE_EXHAUSTED`/`E_ROUTE_BUDGET`), the documents pack, the JSON-schema
+    subset and the generated error-code registry (`sofuu doctor --errors`).
+  - `sofuu runs list/show/events/gc` and the TUI `/runs` + `/runs show` viewer;
+    paginated `GET /v1/(agent/)runs/:id/events`.
+- **Breadth (opt-in where the plan requires it):**
+  - Multimodal task parts, agent handoff with cycle/depth guards, workflow DAGs,
+    durable execution (journal intent/commit/abort, `argsHash`-gated adoption,
+    `E_EFFECT_UNKNOWN`), and OTel export (`SOFUU_OTEL_ENDPOINT`, allowlisted
+    attributes, export failure never fails the run).
+  - MCP client-side sampling/elicitation/roots (unadvertised requests are
+    `-32601`; roots answer from policy), and content guardrails (detectors,
+    mask/deny, typed moderation; default remains `off`).
+- **Polish:** `agent inspect/dry-run`, `policy check --explain`, `policy
+  dry-run`, refreshed README/D03 limitations, enforced per-step (500 ms) and
+  prompt-token (50%) budgets in `benchmarks/agent_bench.js`
+  (`docs/AGENT-PLATFORM-OVERHEAD-BUDGET.md`), a redaction canary suite
+  (`tests/agent_redaction_canary_test.js`) and a published size budget
+  (`docs/AGENT-PLATFORM-SIZE-BUDGET.md`).
+- **Verification:** all 30 `tests/chat_*_e2e.sh` files pass individually
+  against the existing `SmolLM2-360M-Instruct-Q8_0.gguf`; `tests/agent_test.js`
+  passes (4 declared blocked), `tests/abi_script_test.js` 14/14,
+  `tests/agent_run_api_e2e.sh` and T8.10/T8.24/T8.25 pass; the one chat case
+  that flaked on a short pty passes 3/3 after the viewport fix;
+  `make panic-ratchet`, `make bc-check`, `make contract-docs-check`,
+  `make docs-lint` and `make env-knobs-check` are green. Measured overhead is
+  +9.0 ms/step and +12.4% prompt tokens, inside both budgets.
+- **Limits:** T8.13 (live provider failover) is BLOCKED without a second real
+  endpoint/model and is never reported as PASS. AGP-008 stays open pending its
+  12 trace fixtures. AGP-030 audio, AGP-035 native/HTTP server-initiated
+  sampling and AGP-036's default mode are partial/off by design. `make
+  size-check` is red in this working tree because the uncommitted D12
+  GPU/emulator/UI changes are present (7,371,824 B vs the 5,924,454 B cap; the
+  last D12-free reference is 5,850,656 B).
+
 ## Unified Diagnostics Contract Across All Divisions & Surfaces — 2026-11-21
 
 - **Product-Wide Diagnostic Contract (`rt/diag_contract.rs`):**

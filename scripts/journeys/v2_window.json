@@ -1,0 +1,58 @@
+{
+  "name": "v2-window-geometry",
+  "description": "Windowed companion to v2_interactive: asserts the device-exact screen, the embedded strip and the single-window geometry through the engine, never through a host window list. Run without --headless on macOS.",
+  "extends": "v2_interactive.json",
+  "skip_screenshots": true,
+  "steps": [
+    {
+      "do": "wait",
+      "wait": "settled",
+      "assert": {
+        "window": {
+          "screen": "device",
+          "strip": 176,
+          "strip_height": 914.29,
+          "collapsed": false,
+          "strip_fits": true,
+          "gap": 2,
+          "top_visible": true,
+          "horizontally_visible": true
+        }
+      }
+    },
+    {
+      "do": "action",
+      "action": "collapse",
+      "wait": {
+        "ms": 120
+      },
+      "assert": {
+        "window": {
+          "collapsed": true,
+          "strip": 28,
+          "strip_height": 28,
+          "strip_fits": true,
+          "top_visible": true,
+          "horizontally_visible": true
+        }
+      }
+    },
+    {
+      "do": "action",
+      "action": "expand",
+      "wait": {
+        "ms": 120
+      },
+      "assert": {
+        "window": {
+          "collapsed": false,
+          "strip": 176,
+          "strip_height": 914.29,
+          "strip_fits": true,
+          "top_visible": true,
+          "horizontally_visible": true
+        }
+      }
+    }
+  ]
+}

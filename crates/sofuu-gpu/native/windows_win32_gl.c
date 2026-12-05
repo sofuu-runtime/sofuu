@@ -723,3 +723,151 @@ void* sofuu_windows_window_handle(void* handle) {
 const char* sofuu_windows_last_error(void) {
     return "E_UI_NO_DISPLAY: failed to create a Win32 window / WGL OpenGL 3.3 context";
 }
+
+// ── E2b: headless WGL offscreen context ────────────────────────────────────
+//
+// A hidden 1x1 popup supplies the HDC/WGL context; rendering goes into an FBO
+// owned by the Rust `GlesRenderer`, so no visible window or swapchain exists.
+// The window class is separate from the interactive class: its wndproc never
+// touches `g_window`, never emits input and never posts WM_QUIT.
+
+typedef struct SofuuWglOffscreen {
+    HWND hwnd;
+    HDC hdc;
+    HGLRC hglrc;
+    HMODULE opengl32;
+} SofuuWglOffscreen;
+
+static const wchar_t* kOffscreenClass = L"SofuuGpuOffscreenClass";
+static int g_offscreen_class_registered = 0;
+
+static LRESULT CALLBACK offscreen_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    (void)hwnd;
+    (void)wp;
+    (void)lp;
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static int register_offscreen_class(void) {
+    if (g_offscreen_class_registered) return 1;
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_OWNDC;
+    wc.lpfnWndProc = offscreen_wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.lpszClassName = kOffscreenClass;
+    if (RegisterClassExW(&wc)) {
+        g_offscreen_class_registered = 1;
+        return 1;
+    }
+    return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+}
+
+static int set_offscreen_pixel_format(HDC dc) {
+    PIXELFORMATDESCRIPTOR pfd;
+    memset(&pfd, 0, sizeof(pfd));
+    pfd.nSize = sizeof(pfd);
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    pfd.cAlphaBits = 8;
+    pfd.iLayerType = PFD_MAIN_PLANE;
+    int format = ChoosePixelFormat(dc, &pfd);
+    if (format == 0) return 0;
+    return SetPixelFormat(dc, format, &pfd) ? 1 : 0;
+}
+
+void* sofuu_wgl_offscreen_create(void) {
+    if (!register_offscreen_class()) return NULL;
+    SofuuWglOffscreen* off = (SofuuWglOffscreen*)calloc(1, sizeof(SofuuWglOffscreen));
+    if (!off) return NULL;
+    off->opengl32 = LoadLibraryW(L"opengl32.dll");
+    if (!off->opengl32) {
+        free(off);
+        return NULL;
+    }
+    off->hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kOffscreenClass, L"", WS_POPUP,
+                                0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (!off->hwnd) {
+        FreeLibrary(off->opengl32);
+        free(off);
+        return NULL;
+    }
+    off->hdc = GetDC(off->hwnd);
+    if (!off->hdc || !set_offscreen_pixel_format(off->hdc)) {
+        if (off->hdc) ReleaseDC(off->hwnd, off->hdc);
+        DestroyWindow(off->hwnd);
+        FreeLibrary(off->opengl32);
+        free(off);
+        return NULL;
+    }
+
+    // A legacy context is required before WGL extension pointers exist.
+    HGLRC legacy = wglCreateContext(off->hdc);
+    if (!legacy || !wglMakeCurrent(off->hdc, legacy)) {
+        if (legacy) wglDeleteContext(legacy);
+        ReleaseDC(off->hwnd, off->hdc);
+        DestroyWindow(off->hwnd);
+        FreeLibrary(off->opengl32);
+        free(off);
+        return NULL;
+    }
+    PFN_wglCreateContextAttribsARB create_attribs =
+        (PFN_wglCreateContextAttribsARB)wglGetProcAddress("wglCreateContextAttribsARB");
+    if (create_attribs) {
+        const int attribs[] = {
+            WGL_CONTEXT_MAJOR_VERSION_ARB, 3,
+            WGL_CONTEXT_MINOR_VERSION_ARB, 3,
+            WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+            WGL_CONTEXT_FLAGS_ARB, 0,
+            0,
+        };
+        off->hglrc = create_attribs(off->hdc, NULL, attribs);
+    }
+    wglMakeCurrent(NULL, NULL);
+    wglDeleteContext(legacy);
+    if (!off->hglrc || !wglMakeCurrent(off->hdc, off->hglrc)) {
+        if (off->hglrc) wglDeleteContext(off->hglrc);
+        ReleaseDC(off->hwnd, off->hdc);
+        DestroyWindow(off->hwnd);
+        FreeLibrary(off->opengl32);
+        free(off);
+        return NULL;
+    }
+    return off;
+}
+
+void sofuu_wgl_offscreen_destroy(void* handle) {
+    SofuuWglOffscreen* off = (SofuuWglOffscreen*)handle;
+    if (!off) return;
+    wglMakeCurrent(NULL, NULL);
+    if (off->hglrc) wglDeleteContext(off->hglrc);
+    if (off->hdc && off->hwnd) ReleaseDC(off->hwnd, off->hdc);
+    if (off->hwnd) DestroyWindow(off->hwnd);
+    if (off->opengl32) FreeLibrary(off->opengl32);
+    free(off);
+}
+
+int sofuu_wgl_offscreen_make_current(void* handle) {
+    SofuuWglOffscreen* off = (SofuuWglOffscreen*)handle;
+    if (!off || !off->hdc || !off->hglrc) return 0;
+    return wglMakeCurrent(off->hdc, off->hglrc) ? 1 : 0;
+}
+
+int sofuu_wgl_offscreen_is_gles(void* handle) {
+    (void)handle;
+    return 0; // desktop OpenGL 3.3 Core
+}
+
+void* sofuu_wgl_offscreen_proc(void* handle, const char* name) {
+    SofuuWglOffscreen* off = (SofuuWglOffscreen*)handle;
+    if (!off || !name) return NULL;
+    void* p = (void*)wglGetProcAddress(name);
+    if ((intptr_t)p > 3) return p;
+    if (off->opengl32) p = (void*)GetProcAddress(off->opengl32, name);
+    return ((intptr_t)p > 3) ? p : NULL;
+}

@@ -22,6 +22,7 @@ fn build_demo_scene() -> Scene {
                 gap: 14.0,
                 fold_width: None,
                 scrollable: false,
+                interactive: false,
                 style: None,
                 children: vec![
                     Node::new(
@@ -37,6 +38,7 @@ fn build_demo_scene() -> Scene {
                                     gap: 12.0,
                                     fold_width: Some(540.0),
                                     scrollable: false,
+                                    interactive: false,
                                     style: None,
                                     children: vec![
                                         Node::new(
@@ -46,6 +48,8 @@ fn build_demo_scene() -> Scene {
                                                 size: 18.0,
                                                 color: Some(t.text_primary),
                                                 mono: false,
+                                                family: None,
+                                                weight: 400,
                                                 wrap: false,
                                             },
                                         )
@@ -57,6 +61,8 @@ fn build_demo_scene() -> Scene {
                                                 size: 13.0,
                                                 color: Some(t.info),
                                                 mono: true,
+                                                family: None,
+                                                weight: 400,
                                                 wrap: false,
                                             },
                                         ),
@@ -93,6 +99,8 @@ fn build_demo_scene() -> Scene {
                                                                 size: 14.0,
                                                                 color: None,
                                                                 mono: true,
+                                                                family: None,
+                                                                weight: 400,
                                                                 wrap: true,
                                                             },
                                                         ))),
@@ -113,6 +121,8 @@ fn build_demo_scene() -> Scene {
                                                                 size: 14.0,
                                                                 color: None,
                                                                 mono: true,
+                                                                family: None,
+                                                                weight: 400,
                                                                 wrap: true,
                                                             },
                                                         ))),
@@ -138,6 +148,8 @@ fn build_demo_scene() -> Scene {
                                                     size: 14.0,
                                                     color: None,
                                                     mono: true,
+                                                    family: None,
+                                                    weight: 400,
                                                     wrap: true,
                                                 },
                                             ))),

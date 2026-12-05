@@ -9,9 +9,9 @@
 # repository (or vice versa after cutover). `SOFUU_UI_DIR` supports a sibling
 # checkout, exactly like `SOFUU_QTSQ_DIR` elsewhere in this Makefile.
 #
-# Pre-split the same check compares the runtime copy with the split staging
-# area at `crates/sofuu-ui/js/`. Both directions are byte comparisons; the
-# sync script owns the copy.
+# The standalone `sofuu-ui` checkout is canonical; `src/js/` is generated from
+# `sofuu-ui/js/` (a symlink to `bindings/js/`). Both directions are byte
+# comparisons; the sync script owns the copy.
 #
 # Usage: bash scripts/check_ui_js_sync.sh
 set -euo pipefail
@@ -20,15 +20,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 UI_DIR="${SOFUU_UI_DIR:-}"
+if [ -z "$UI_DIR" ] && [ -f sofuu-ui/js/ui.js ]; then
+    UI_DIR="sofuu-ui"
+fi
 if [ -z "$UI_DIR" ] && [ -f deps/sofuu-ui/js/ui.js ]; then
     UI_DIR="deps/sofuu-ui"
 fi
-if [ -z "$UI_DIR" ] && [ -f crates/sofuu-ui/js/ui.js ]; then
-    UI_DIR="crates/sofuu-ui"
-fi
 
 if [ -z "$UI_DIR" ] || [ ! -d "$UI_DIR/js" ]; then
-    echo "ui-js-sync: no sofuu-ui checkout found (deps/sofuu-ui, SOFUU_UI_DIR, crates/sofuu-ui/js)" >&2
+    echo "ui-js-sync: no sofuu-ui checkout found (sofuu-ui/js, deps/sofuu-ui/js, SOFUU_UI_DIR)" >&2
     exit 1
 fi
 # `SOFUU_UI_DIR` is commonly absolute; keep the displayed path relative to the
@@ -62,9 +62,8 @@ done
 
 if [ "$fail" -ne 0 ]; then
     echo "" >&2
-    echo "  Run 'make sync-ui-js' to reconcile (direction follows the checkout):" >&2
-    echo "    pre-split  src/js -> crates/sofuu-ui/js" >&2
-    echo "    post-split deps/sofuu-ui/js -> src/js (+ bytecode)" >&2
+    echo "  Run 'make sync-ui-js' to reconcile:" >&2
+    echo "    sofuu-ui/js -> src/js (+ bytecode)" >&2
     exit 1
 fi
 
@@ -72,7 +71,7 @@ echo "  ✓ $checked JS source(s) identical"
 
 # The standalone package also carries the UI/FX type declarations extracted
 # from the host `sofuu.d.ts`. Resolve the same checkout the JS gate resolved,
-# so the check survives the cutover from `crates/sofuu-ui` to `deps/sofuu-ui`.
+# so the check survives the cutover from `sofuu-ui` to `deps/sofuu-ui`.
 DTS="$UI_ABS/js/index.d.ts"
 if [ -f "$DTS" ]; then
     bash "$ROOT/scripts/sync_ui_dts.sh" --check

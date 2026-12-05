@@ -956,16 +956,19 @@ fn merge(dst: &mut serde_json::Value, src: &serde_json::Value) {
     match (dst, src) {
         (serde_json::Value::Object(d), serde_json::Value::Object(s)) => {
             for (k, v) in s {
-                if k == "deny" && d.get(k).map_or(false, |x| x.is_array()) {
-                    let existing = d.get_mut(k).unwrap();
-                    if let (Some(existing), Some(new)) = (existing.as_array_mut(), v.as_array()) {
-                        for item in new {
-                            if !existing.contains(item) {
-                                existing.push(item.clone());
+                if k == "deny" {
+                    if let Some(existing) = d.get_mut(k) {
+                        if let Some(existing) = existing.as_array_mut() {
+                            if let Some(new) = v.as_array() {
+                                for item in new {
+                                    if !existing.contains(item) {
+                                        existing.push(item.clone());
+                                    }
+                                }
                             }
+                            continue;
                         }
                     }
-                    continue;
                 }
                 match d.get_mut(k) {
                     Some(slot) if slot.is_object() && v.is_object() => merge(slot, v),

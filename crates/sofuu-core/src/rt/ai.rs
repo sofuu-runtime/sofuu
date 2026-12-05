@@ -168,11 +168,11 @@ fn resolve_request_url(eff: Provider, base: Option<&str>, model: Option<&str>) -
         _ => provider_api_url(eff, model),
     };
     if raw.matches("/chat/completions").count() > 1 {
-        let first = raw.find("/chat/completions").unwrap();
-        raw[..first + "/chat/completions".len()].to_string()
-    } else {
-        raw
+        if let Some(first) = raw.find("/chat/completions") {
+            return raw[..first + "/chat/completions".len()].to_string();
+        }
     }
+    raw
 }
 
 /// For PROVIDER_CUSTOM the wire format (request body + response parsing +
@@ -3245,6 +3245,16 @@ unsafe extern "C" fn stream_write_cb(
             while data.last().is_some_and(|&b| b == b' ' || b == b'\t' || b == b'\r') {
                 data = &data[..data.len() - 1];
             }
+            /* quickjs.h: "'buf' must be zero terminated i.e.
+             * buf[buf_len] = '\0'". `data` is a slice of sse_buf, so the
+             * byte after it belongs to the NEXT line; the tokenizer reads
+             * buf[buf_len] as a lookahead and a frame followed by anything
+             * but NUL can report "unexpected data at the end" — which is
+             * how a well-formed tool-call frame intermittently vanished.
+             * Every parse below gets this NUL-terminated copy. */
+            let mut data_owned = data.to_vec();
+            data_owned.push(0);
+            let data: &[u8] = &data_owned[..data_owned.len() - 1];
 
             if data == b"[DONE]" {
                 /* Stream finished — signal done with token stats (only
@@ -3335,10 +3345,22 @@ unsafe extern "C" fn stream_write_cb(
                 if !qjs::is_exception(ev_use) {
                     let mut use_v = qjs::sofuu_js_get_property_str(ctx, ev_use, c"usage".as_ptr());
                     if qjs::is_undefined(use_v) || qjs::is_null(use_v) {
-                        // Anthropic message_start nests it: message.usage.
+                        /* Anthropic message_start nests it: message.usage.
+                         * Read `usage` only when `message` is an object:
+                         * every OpenAI chunk without a usage block has no
+                         * `message`, and reading a property of undefined
+                         * THROWS a TypeError that QuickJS leaves pending.
+                         * A pending exception makes every later JSON parse
+                         * in this context refuse to overwrite it, so the
+                         * stream silently loses its next tool-call frame
+                         * (the intermittent E_EMPTY_STREAM). */
                         qjs::sofuu_js_free_value(ctx, use_v);
                         let msg = qjs::sofuu_js_get_property_str(ctx, ev_use, c"message".as_ptr());
-                        use_v = qjs::sofuu_js_get_property_str(ctx, msg, c"usage".as_ptr());
+                        use_v = if qjs::is_object(msg) {
+                            qjs::sofuu_js_get_property_str(ctx, msg, c"usage".as_ptr())
+                        } else {
+                            qjs::sofuu_js_undefined()
+                        };
                         qjs::sofuu_js_free_value(ctx, msg);
                     }
                     if !qjs::is_undefined(use_v) && !qjs::is_null(use_v) {
@@ -3387,7 +3409,14 @@ unsafe extern "C" fn stream_write_cb(
                                 use_v,
                                 c"prompt_tokens_details".as_ptr(),
                             );
-                            cr = qjs::sofuu_js_get_property_str(ctx, ptd, c"cached_tokens".as_ptr());
+                            /* Same rule as message.usage: only descend into
+                             * an object. A missing details block used to
+                             * throw here on every usage frame. */
+                            cr = if qjs::is_object(ptd) {
+                                qjs::sofuu_js_get_property_str(ctx, ptd, c"cached_tokens".as_ptr())
+                            } else {
+                                qjs::sofuu_js_undefined()
+                            };
                             qjs::sofuu_js_free_value(ctx, ptd);
                         }
                         let cw = qjs::sofuu_js_get_property_str(
@@ -3443,6 +3472,12 @@ unsafe extern "C" fn stream_write_cb(
                             qjs::sofuu_js_free_value(ctx, tc);
                         }
                         qjs::sofuu_js_free_value(ctx, ev2);
+                    } else {
+                        /* A malformed frame must not leave its SyntaxError
+                         * pending: the next parse would fail on a VALID
+                         * line for no visible reason. */
+                        let exc = qjs::sofuu_js_get_exception(ctx);
+                        qjs::sofuu_js_free_value(ctx, exc);
                     }
                 } else {
                     let ev2 = qjs::JS_ParseJSON(ctx, data.as_ptr() as *const c_char, data.len(), c"<sse_tc>".as_ptr());
@@ -3465,6 +3500,9 @@ unsafe extern "C" fn stream_write_cb(
                         }
                         qjs::sofuu_js_free_value(ctx, choices2);
                         qjs::sofuu_js_free_value(ctx, ev2);
+                    } else {
+                        let exc = qjs::sofuu_js_get_exception(ctx);
+                        qjs::sofuu_js_free_value(ctx, exc);
                     }
                 }
             }
@@ -3616,6 +3654,17 @@ unsafe fn ai_check_multi() {
                                 qjs::sofuu_js_set_property_str(
                                     ctx, usage, c"completionTokens".as_ptr(),
                                     qjs::sofuu_js_new_int64(ctx, u_out),
+                                );
+                                /* AGP-014: the same envelope the agent run
+                                 * reports — total and cost are derived, not
+                                 * a second measurement. */
+                                qjs::sofuu_js_set_property_str(
+                                    ctx, usage, c"totalTokens".as_ptr(),
+                                    qjs::sofuu_js_new_int64(ctx, u_in + u_out),
+                                );
+                                qjs::sofuu_js_set_property_str(
+                                    ctx, usage, c"costUsd".as_ptr(),
+                                    qjs::sofuu_js_new_int64(ctx, 0),
                                 );
                                 qjs::sofuu_js_set_property_str(ctx, result, c"usage".as_ptr(), usage);
                             }
@@ -4450,8 +4499,10 @@ fn get_continuous_server(model_path: &str) -> Result<std::sync::Arc<crate::infer
         ));
         *guard = Some((clean_str, srv));
     }
-    let (_, srv) = guard.as_ref().unwrap();
-    Ok(srv.clone())
+    match guard.as_ref() {
+        Some((_, srv)) => Ok(srv.clone()),
+        None => Err("continuous server was not initialised".to_string()),
+    }
 }
 
 fn with_local_engine<R, F: FnOnce(&mut crate::infer::InferEngine) -> Result<R, String>>(
@@ -4469,8 +4520,10 @@ fn with_local_engine<R, F: FnOnce(&mut crate::infer::InferEngine) -> Result<R, S
         let eng = crate::infer::InferEngine::load(&clean_str)?;
         *guard = Some((clean_str, eng));
     }
-    let (_, eng) = guard.as_mut().unwrap();
-    f(eng)
+    match guard.as_mut() {
+        Some((_, eng)) => f(eng),
+        None => Err("local engine was not initialised".to_string()),
+    }
 }
 
 fn format_chatml(messages: &[AiMessage], system_prompt: Option<&str>, tools: &[AiToolDef]) -> String {
@@ -5213,7 +5266,10 @@ unsafe extern "C" fn js_ai_complete(
 
     req.easy = easy;
     let url_c = CString::new(url).unwrap_or_default();
-    let body = req.post_body.as_ref().unwrap();
+    let body = match req.post_body.as_ref() {
+        Some(body) => body,
+        None => return qjs::JS_ThrowTypeError(ctx, c"internal error: request body missing".as_ptr()),
+    };
     curl::curl_easy_setopt(easy, curl::CURLOPT_URL, url_c.as_ptr());
     curl::curl_easy_setopt(easy, curl::CURLOPT_POSTFIELDS, body.as_ptr());
     curl::curl_easy_setopt(easy, curl::CURLOPT_POSTFIELDSIZE, body.as_bytes().len() as c_long);
@@ -5420,7 +5476,10 @@ unsafe extern "C" fn js_ai_stream(
         || (eff != Provider::LlamaCpp
             && cfg.model.as_deref().map_or(false, looks_like_local_model));
     if is_local {
-        let factory_c = CString::new(STREAM_FACTORY).unwrap();
+        let factory_c = match CString::new(STREAM_FACTORY) {
+        Ok(c) => c,
+        Err(_) => return qjs::JS_ThrowTypeError(ctx, c"internal error: stream factory contains NUL".as_ptr()),
+    };
         let factory = qjs::JS_Eval(
             ctx,
             factory_c.as_ptr(),
@@ -5476,7 +5535,10 @@ unsafe extern "C" fn js_ai_stream(
     let api_key: Option<String> = resolve_api_key(eff, cfg.api_key.as_deref());
     let url = resolve_request_url(eff, cfg.base_url.as_deref(), cfg.model.as_deref());
 
-    let factory_c = CString::new(STREAM_FACTORY).unwrap();
+    let factory_c = match CString::new(STREAM_FACTORY) {
+        Ok(c) => c,
+        Err(_) => return qjs::JS_ThrowTypeError(ctx, c"internal error: stream factory contains NUL".as_ptr()),
+    };
     let factory = qjs::JS_Eval(
         ctx,
         factory_c.as_ptr(),
@@ -5560,7 +5622,10 @@ unsafe extern "C" fn js_ai_stream(
 
     req.easy = easy;
     let url_c = CString::new(url).unwrap_or_default();
-    let body = req.post_body.as_ref().unwrap();
+    let body = match req.post_body.as_ref() {
+        Some(body) => body,
+        None => return qjs::JS_ThrowTypeError(ctx, c"internal error: request body missing".as_ptr()),
+    };
     curl::curl_easy_setopt(easy, curl::CURLOPT_URL, url_c.as_ptr());
     curl::curl_easy_setopt(easy, curl::CURLOPT_POSTFIELDS, body.as_ptr());
     curl::curl_easy_setopt(easy, curl::CURLOPT_POSTFIELDSIZE, body.as_bytes().len() as c_long);
@@ -5889,7 +5954,10 @@ unsafe extern "C" fn js_ai_embed(
 
     req.easy = easy;
     let url_c = CString::new(url).unwrap_or_default();
-    let body = req.post_body.as_ref().unwrap();
+    let body = match req.post_body.as_ref() {
+        Some(body) => body,
+        None => return qjs::JS_ThrowTypeError(ctx, c"internal error: request body missing".as_ptr()),
+    };
     curl::curl_easy_setopt(easy, curl::CURLOPT_URL, url_c.as_ptr());
     curl::curl_easy_setopt(easy, curl::CURLOPT_POSTFIELDS, body.as_ptr());
     curl::curl_easy_setopt(easy, curl::CURLOPT_POSTFIELDSIZE, body.as_bytes().len() as c_long);
@@ -7466,7 +7534,10 @@ unsafe extern "C" fn js_ai_stream_local(
         }
     }
 
-    let factory_c = CString::new(STREAM_FACTORY).unwrap();
+    let factory_c = match CString::new(STREAM_FACTORY) {
+        Ok(c) => c,
+        Err(_) => return qjs::JS_ThrowTypeError(ctx, c"internal error: stream factory contains NUL".as_ptr()),
+    };
     let factory = qjs::JS_Eval(
         ctx,
         factory_c.as_ptr(),

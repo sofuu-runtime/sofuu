@@ -6,16 +6,49 @@
 //! loop (Wayland/X11 `poll`, Win32 `MsgWaitForMultipleObjectsEx`, AppKit `nextEventMatchingMask`)
 //! so a settled UI consumes 0% CPU/GPU. A patch from any thread wakes it immediately.
 
+use std::collections::VecDeque;
+use std::fs;
+use std::io::BufWriter;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use sofuu_ui::{
-    DrawList, FrameUniforms, InputEvent, Scene, ScenePatch, ThemeMode, UIEvent, UiEngine,
+    DrawList, FrameUniforms, InputEvent, Scene, ScenePatch, StrokeInstance, ThemeMode, UIEvent,
+    UiEngine,
 };
 
 use crate::backend;
-use crate::{UiHandle, WindowConfig};
+use crate::backend::{NativeWindowBackend, WindowGeometry};
+use crate::{CaptureMode, CaptureRequest, HostCommand, UiHandle, WindowConfig};
+
+/// Gap between the exact screen subview and the embedded strip (macOS E6).
+const STRIP_GAP: f32 = 2.0;
+
+fn window_reply(geometry: Option<WindowGeometry>) -> String {
+    match geometry {
+        Some(g) => serde_json::json!({ "window": g.to_json(STRIP_GAP) }).to_string(),
+        None => serde_json::json!({ "window": null }).to_string(),
+    }
+}
+
+/// Attach the live window geometry to a state reply. Headless state has no
+/// `window` key, which keeps headless journeys independent of host chrome.
+fn state_with_window(
+    state: serde_json::Value,
+    backend: &dyn NativeWindowBackend,
+) -> serde_json::Value {
+    let Some(geometry) = backend.window_geometry() else {
+        return state;
+    };
+    let mut state = state;
+    if let Some(obj) = state.as_object_mut() {
+        obj.insert("window".to_string(), geometry.to_json(STRIP_GAP));
+    }
+    state
+}
 
 /// Step-frame control (E7). `PAUSED` freezes the engine clock; `PENDING_STEPS`
 /// advances exactly `1/60 s` per request so springs can be inspected mid-flight.
@@ -51,6 +84,187 @@ pub fn is_bounds() -> bool {
     BOUNDS.load(Ordering::Acquire)
 }
 
+/// Load the adjacent design document (when present) into a fresh engine.
+/// Emulator-only: plain app windows pass `config.design = None` and stay
+/// byte-identical to the app-only pipeline.
+fn install_design(engine: &mut UiEngine, config: &WindowConfig) {
+    use sofuu_ui::design::{DesignDoc, DesignSession};
+    let Some(cfg) = config.design.clone() else {
+        return;
+    };
+    let device = if !cfg.device_id.is_empty() {
+        cfg.device_id.clone()
+    } else {
+        config
+            .emulator
+            .as_ref()
+            .map(|e| e.device.clone())
+            .unwrap_or_else(|| "default".to_string())
+    };
+    let app = cfg.app.clone();
+    let path = cfg.doc_path.clone().or_else(|| {
+        if app.is_empty() {
+            None
+        } else {
+            Some(sofuu_ui::design::doc::default_doc_path(&app))
+        }
+    });
+    let mut session = if !cfg.no_doc {
+        match path.as_deref() {
+            Some(p) if p.is_file() => match DesignDoc::load(p) {
+                Ok(mut loaded) => {
+                    if loaded.doc.app.is_empty() {
+                        loaded.doc.app = app.clone();
+                    }
+                    DesignSession::loaded(
+                        loaded.doc,
+                        loaded.path.clone(),
+                        device.clone(),
+                        loaded.writable,
+                    )
+                }
+                Err(error) => {
+                    eprintln!("sofuu design: {error}");
+                    empty_design_session(&cfg, path.clone(), &device)
+                }
+            },
+            _ if cfg.enabled || cfg.doc_path.is_some() => {
+                empty_design_session(&cfg, path.clone(), &device)
+            }
+            _ => return,
+        }
+    } else if cfg.enabled {
+        empty_design_session(&cfg, path.clone(), &device)
+    } else {
+        return;
+    };
+    session.enabled = cfg.enabled;
+    session.set_autosave(cfg.autosave);
+    apply_design_launch_grid(&mut session, &cfg);
+    engine.set_design_session(session);
+}
+
+fn empty_design_session(
+    cfg: &sofuu_ui::design::DesignConfig,
+    path: Option<std::path::PathBuf>,
+    device: &str,
+) -> sofuu_ui::design::DesignSession {
+    let mut session = sofuu_ui::design::DesignSession::empty(device);
+    if !cfg.app.is_empty() {
+        session.doc.app = cfg.app.clone();
+    }
+    if let Some(path) = path {
+        session.set_doc_path(path);
+    }
+    session.enabled = cfg.enabled;
+    session
+}
+
+fn apply_design_launch_grid(
+    session: &mut sofuu_ui::design::DesignSession,
+    cfg: &sofuu_ui::design::DesignConfig,
+) {
+    if let Some(step) = cfg.grid_step {
+        session.set_grid(Some(step), Some(64.0f32.max(step)), None, None);
+    }
+    if cfg.no_snap {
+        session.set_grid(None, None, Some(false), None);
+    }
+}
+
+/// Start a fresh in-memory design document for the native strip's Design
+/// button. Uses the same device/doc path as a `--design` launch.
+fn ensure_design_session(engine: &mut UiEngine, config: &WindowConfig) {
+    if engine.design_state_json().is_some() {
+        return;
+    }
+    let cfg = config.design.clone();
+    let device = cfg
+        .as_ref()
+        .map(|c| c.device_id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| config.emulator.as_ref().map(|e| e.device.clone()))
+        .unwrap_or_else(|| "default".to_string());
+    let mut session = sofuu_ui::design::DesignSession::empty(device);
+    let app = cfg.as_ref().map(|c| c.app.clone()).unwrap_or_default();
+    let path = cfg
+        .as_ref()
+        .and_then(|c| c.doc_path.clone())
+        .or_else(|| (!app.is_empty()).then(|| sofuu_ui::design::doc::default_doc_path(&app)));
+    if let Some(path) = path {
+        session.set_doc_path(path);
+    }
+    session.enabled = true;
+    session.set_autosave(cfg.as_ref().map(|c| c.autosave).unwrap_or(false));
+    engine.set_design_session(session);
+}
+
+/// Apply one `design:*` or GPU-panel action from the native strip. Returns
+/// true when consumed by the design surface.
+fn apply_design_strip_action(
+    engine: &mut UiEngine,
+    config: &WindowConfig,
+    action: &str,
+) -> bool {
+    if let Some(rest) = action.strip_prefix("panel:click:") {
+        let mut parts = rest.split(':');
+        if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
+            if let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>()) {
+                if engine.design_panel_click(x, y, 0).is_err() {
+                    engine.mark_dirty();
+                }
+            }
+        }
+        return true;
+    }
+    if !action.starts_with("design:") {
+        return false;
+    }
+    // The library child process is owned by the emulator shell, not the GPU
+    // loop, so this action is forwarded to the worker (windowed). Headless
+    // runs consume it because there is no second window.
+    if action == "design:library" {
+        /* A library pick turns Design mode on; create the document session
+         * first so the pick route has somewhere to land. */
+        if engine.design_state_json().is_none() {
+            ensure_design_session(engine, config);
+        }
+        return false;
+    }
+    if engine.design_state_json().is_none() {
+        if action == "design:toggle" || action == "design:mode:design" {
+            ensure_design_session(engine, config);
+        } else {
+            return true;
+        }
+    }
+    if engine.design_route(action).is_err() {
+        engine.mark_dirty();
+    }
+    true
+}
+
+/// Push design state to the native strip only when it changed.
+fn sync_strip_design(
+    backend: &mut dyn backend::NativeWindowBackend,
+    engine: &UiEngine,
+    last: &mut Option<String>,
+) {
+    if !backend.strip_supported() {
+        return;
+    }
+    let Some(state) = engine.design_state_json() else {
+        return;
+    };
+    let Ok(json) = serde_json::to_string(&state) else {
+        return;
+    };
+    if last.as_deref() != Some(json.as_str()) {
+        backend.set_strip_design(&json);
+        *last = Some(json);
+    }
+}
+
 /// Compile and present frames until the native window closes.
 pub fn run<F>(config: WindowConfig, initial_scene: Scene, on_ready: F) -> Result<(), String>
 where
@@ -60,6 +274,7 @@ where
         initial_scene,
         [config.width.max(1.0), config.height.max(1.0)],
     );
+    install_design(&mut engine, &config);
     let mut backend = backend::create_window(&config, &engine.atlas)?;
 
     let (w, h, mut scale) = backend.metrics();
@@ -77,11 +292,14 @@ where
 
     let (patch_tx, patch_rx) = mpsc::channel::<ScenePatch>();
     let (input_tx, input_rx) = mpsc::channel::<InputEvent>();
+    let (command_tx, command_rx) = mpsc::channel::<HostCommand>();
     let (ui_ev_tx, ui_ev_rx) = mpsc::channel::<UIEvent>();
 
     on_ready(UiHandle {
         patch_tx,
         input_tx,
+        command_tx,
+        event_tx: ui_ev_tx.clone(),
         event_rx: ui_ev_rx,
         wake_fn: backend::wake_main_loop,
     });
@@ -89,13 +307,143 @@ where
     let start = Instant::now();
     let mut last_frame = start;
     let mut raw_events: Vec<InputEvent> = Vec::with_capacity(32);
+    let mut scheduled: VecDeque<(f64, InputEvent)> = VecDeque::new();
+    let mut pending_wait: Option<(crate::WaitSpec, Option<f64>, Instant, mpsc::Sender<String>)> =
+        None;
     let mut draw_list = DrawList::new();
+    let mut present_list = DrawList::new();
     let mut last_dark: Option<bool> = None;
+    let mut last_design: Option<String> = None;
+    let mut last_design_poll = Instant::now();
+    sync_strip_design(&mut *backend, &engine, &mut last_design);
 
     loop {
         while let Ok(patch) = patch_rx.try_recv() {
             engine.apply_patch(patch);
         }
+
+        /* E9.1: commands are drained here, with patches and before the tick, so
+         * a capture or state read always describes a fully compiled frame. */
+        let mut quit = false;
+        while let Ok(cmd) = command_rx.try_recv() {
+            match cmd {
+                HostCommand::Gesture { events, step_ms } => {
+                    let base_ms = engine.now_s * 1000.0;
+                    let step = step_ms.max(0.0);
+                    for (i, event) in events.into_iter().enumerate() {
+                        scheduled.push_back((base_ms + i as f64 * step, event));
+                    }
+                    engine.mark_dirty();
+                }
+                HostCommand::GetState { reply } => {
+                    let settled = !draw_list.needs_next_frame && scheduled.is_empty();
+                    let state = state_with_window(engine.state_json(settled), &*backend);
+                    let _ = reply.send(state.to_string());
+                }
+                HostCommand::GetWindow { reply } => {
+                    let _ = reply.send(window_reply(backend.window_geometry()));
+                }
+                HostCommand::Wait {
+                    spec,
+                    timeout_ms,
+                    reply,
+                } => {
+                    let target = match spec {
+                        crate::WaitSpec::Ms(ms) => Some(engine.now_s + ms.max(0.0) / 1000.0),
+                        crate::WaitSpec::Settled => None,
+                    };
+                    let deadline = Instant::now()
+                        + std::time::Duration::from_millis(timeout_ms.clamp(1, 120_000));
+                    if let Some((_, _, _, old)) = pending_wait.replace((spec, target, deadline, reply))
+                    {
+                        let settled = !draw_list.needs_next_frame && scheduled.is_empty();
+                        let _ = old.send(engine.state_json(settled).to_string());
+                    }
+                }
+                HostCommand::GetAnchor { id, reply } => {
+                    let out = match engine.hit_rect(&id) {
+                        Some(r) => serde_json::json!({
+                            "ok": true,
+                            "id": id,
+                            "rect": [r.x, r.y, r.w, r.h],
+                            "anchor": [r.x + r.w * 0.5, r.y + r.h * 0.5],
+                        }),
+                        None => serde_json::json!({
+                            "ok": false,
+                            "id": id,
+                            "error": format!("node '{id}' has no compiled hit region"),
+                        }),
+                    };
+                    let _ = reply.send(out.to_string());
+                }
+                HostCommand::Capture { request, reply } => {
+                    let out = match capture_frame(&engine, &draw_list, scale, &request) {
+                        Ok(v) => v,
+                        Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
+                    };
+                    let _ = reply.send(out);
+                }
+                HostCommand::Design { action, args, reply } => {
+                    let out = match engine.design_command(&action, &args) {
+                        Ok(v) => serde_json::to_string(&v)
+                            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()}).to_string()),
+                        Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
+                    };
+                    engine.mark_dirty();
+                    let _ = reply.send(out);
+                }
+                HostCommand::Event(event) => {
+                    /* `collapse`/`expand` are window-chrome verbs, so they are
+                     * applied by the backend before the worker sees them. The
+                     * app's host-action pump intentionally ignores them. */
+                    let mut forward = true;
+                    if let UIEvent::EmuAction { action } = &event {
+                        if apply_design_strip_action(&mut engine, &config, action) {
+                            forward = false;
+                        }
+                        match action.as_str() {
+                            "collapse" | "strip:collapse" => {
+                                backend.set_strip_collapsed(true);
+                                forward = false;
+                            }
+                            "expand" | "strip:expand" => {
+                                backend.set_strip_collapsed(false);
+                                forward = false;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if forward {
+                        let _ = ui_ev_tx.send(event);
+                    }
+                }
+                HostCommand::Activate => backend.activate_window(),
+                HostCommand::Wake => {}
+                HostCommand::Shutdown => quit = true,
+            }
+        }
+        if quit {
+            break;
+        }
+        engine.design_autosave();
+        if engine.design_enabled() && last_design_poll.elapsed().as_millis() >= 500 {
+            last_design_poll = Instant::now();
+            if engine.design_poll_external() {
+                engine.mark_dirty();
+            }
+        }
+        sync_strip_design(&mut *backend, &engine, &mut last_design);
+
+        /* Paced gestures advance on the engine clock, one event per step. A
+         * settled scene never wakes for them early: `needs_next_frame` stays
+         * true while the queue is non-empty. */
+        let due_ms = engine.now_s * 1000.0;
+        while scheduled.front().is_some_and(|(at, _)| *at <= due_ms) {
+            if let Some((_, event)) = scheduled.pop_front() {
+                raw_events.push(event);
+            }
+        }
+
 
         let mut scale_changed = false;
         // Synthetic input from Thread 1 (on-screen keyboard, agent gestures)
@@ -115,11 +463,13 @@ where
                 let _ = ui_ev_tx.send(ui_ev);
             }
         }
+        engine.design_autosave();
         // A scale-only change keeps the logical viewport identical, so `handle_input` does not
         // dirty the scene; force a recompile/repaint at the new physical pixel size anyway.
         if scale_changed {
             engine.mark_dirty();
         }
+        sync_strip_design(&mut *backend, &engine, &mut last_design);
 
         // Rebuild a lost surface/context even if the scene is settled; otherwise an idle
         // window would stay frozen until the next user interaction. When recovery keeps
@@ -178,12 +528,60 @@ where
                 time_sec: (now - start).as_secs_f32(),
                 _pad: [0.0; 2],
             };
-            backend.render(&uniforms, &draw_list);
+            if engine.design_enabled() {
+                present_list.reset(vp);
+                present_list.append(&draw_list);
+                present_list.append(engine.design_overlay_list());
+                backend.render(&uniforms, &present_list);
+            } else {
+                backend.render(&uniforms, &draw_list);
+            }
+
+            /* D5: the GPU design panel is a second surface. It reuses the app
+             * pipelines but never enters the app draw list, audit or capture. */
+            if let Some(size) = backend.strip_panel_size() {
+                engine.set_design_panel_viewport(size);
+                engine.design_panel_refresh();
+                engine.design_panel_tick(dt);
+                if let Some(panel) = engine.design_panel_list() {
+                    let panel_uniforms = FrameUniforms {
+                        viewport_size: size,
+                        scale_factor: scale,
+                        ..uniforms
+                    };
+                    backend.render_strip_panel(&panel_uniforms, panel);
+                }
+            }
 
             if backend.context_lost() {
                 backend.recover_context();
                 // A surface/context rebuild invalidates GPU-side text/layout uploads.
                 engine.mark_dirty();
+            }
+        }
+
+        /* E9 wait: resolve on a settled frame or after emulator-clock time.
+         * The reply is parked here instead of blocking the command channel, so
+         * gestures scheduled for later frames still advance. */
+        if let Some((spec, target, deadline, _)) = &pending_wait {
+            let settled = !draw_list.needs_next_frame && scheduled.is_empty();
+            let clock_due = target.is_some_and(|t| engine.now_s >= t);
+            let due = match spec {
+                crate::WaitSpec::Settled => settled,
+                crate::WaitSpec::Ms(_) => clock_due,
+            };
+            let timed_out = Instant::now() >= *deadline;
+            if due || timed_out {
+                let (spec, _, _, reply) = pending_wait.take().unwrap();
+                let ok = match spec {
+                    crate::WaitSpec::Settled => settled,
+                    crate::WaitSpec::Ms(_) => clock_due,
+                };
+                let mut state = state_with_window(engine.state_json(settled), &*backend);
+                if let Some(obj) = state.as_object_mut() {
+                    obj.insert("timed_out".to_string(), serde_json::json!(!ok));
+                }
+                let _ = reply.send(state.to_string());
             }
         }
 
@@ -198,16 +596,472 @@ where
         let wake_s = draw_list
             .next_wake_s
             .map(|due| (due - engine.now_s).max(0.0));
-        let wait_forever =
+        let mut wait_forever =
             PAUSED.load(Ordering::Acquire) || !draw_list.needs_next_frame;
-        let timeout = wake_s
+        let mut timeout = wake_s
             .map(|s| s.clamp(1.0 / 1000.0, 1.0))
             .unwrap_or(1.0 / 120.0);
+        /* A paced gesture is a wake source even when the last frame settled:
+         * sleep only until the next scheduled event is due. */
+        if let Some((at_ms, _)) = scheduled.front() {
+            wait_forever = false;
+            let remaining = ((*at_ms - engine.now_s * 1000.0) / 1000.0).max(0.0);
+            timeout = timeout.min(remaining.max(1.0 / 1000.0));
+        }
+        if pending_wait.is_some() {
+            wait_forever = false;
+            timeout = timeout.min(1.0 / 120.0);
+        }
+        /* Design mode watches the sidecar for external edits; a 2 Hz wake is
+         * cheap next to the interactive strip and lets a clean document reload
+         * without waiting for the next click. */
+        if engine.design_enabled() {
+            wait_forever = false;
+            timeout = timeout.min(0.5);
+        }
         let alive = backend.poll_or_wait(wait_forever, timeout, &mut raw_events);
         if !alive {
             break;
         }
     }
 
+    Ok(())
+}
+
+/// Windowless counterpart to [`run`] (E9 headless journeys). Same engine,
+/// channels, command handling and offscreen capture, but no `NSWindow`/surface:
+/// the loop ticks only while something moves and otherwise blocks on the
+/// command channel, so a headless emulator still idles at 0% CPU.
+static HEADLESS_WAKE: Mutex<Option<mpsc::Sender<HostCommand>>> = Mutex::new(None);
+
+fn wake_headless() {
+    if let Ok(guard) = HEADLESS_WAKE.lock() {
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(HostCommand::Wake);
+        }
+    }
+}
+
+/// Command handling shared by every wake path in the windowless loop.
+struct HeadlessCore<'a> {
+    engine: &'a mut UiEngine,
+    config: &'a WindowConfig,
+    draw_list: &'a mut DrawList,
+    scheduled: &'a mut VecDeque<(f64, InputEvent)>,
+    pending_wait: &'a mut Option<(crate::WaitSpec, Option<f64>, Instant, mpsc::Sender<String>)>,
+    ui_ev_tx: &'a mpsc::Sender<UIEvent>,
+    scale: f32,
+    quit: bool,
+}
+
+impl HeadlessCore<'_> {
+    fn settled(&self) -> bool {
+        !self.draw_list.needs_next_frame && self.scheduled.is_empty()
+    }
+
+    fn handle(&mut self, cmd: HostCommand) {
+        match cmd {
+            HostCommand::Gesture { events, step_ms } => {
+                let base_ms = self.engine.now_s * 1000.0;
+                let step = step_ms.max(0.0);
+                for (i, event) in events.into_iter().enumerate() {
+                    self.scheduled.push_back((base_ms + i as f64 * step, event));
+                }
+                self.engine.mark_dirty();
+            }
+            HostCommand::GetState { reply } => {
+                let settled = self.settled();
+                let _ = reply.send(self.engine.state_json(settled).to_string());
+            }
+            HostCommand::GetWindow { reply } => {
+                let _ = reply.send(window_reply(None));
+            }
+            HostCommand::Wait {
+                spec,
+                timeout_ms,
+                reply,
+            } => {
+                let target = match spec {
+                    crate::WaitSpec::Ms(ms) => Some(self.engine.now_s + ms.max(0.0) / 1000.0),
+                    crate::WaitSpec::Settled => None,
+                };
+                let deadline =
+                    Instant::now() + Duration::from_millis(timeout_ms.clamp(1, 120_000));
+                if let Some((_, _, _, old)) =
+                    self.pending_wait.replace((spec, target, deadline, reply))
+                {
+                    let settled = self.settled();
+                    let _ = old.send(self.engine.state_json(settled).to_string());
+                }
+            }
+            HostCommand::GetAnchor { id, reply } => {
+                let out = match self.engine.hit_rect(&id) {
+                    Some(r) => serde_json::json!({
+                        "ok": true,
+                        "id": id,
+                        "rect": [r.x, r.y, r.w, r.h],
+                        "anchor": [r.x + r.w * 0.5, r.y + r.h * 0.5],
+                    }),
+                    None => serde_json::json!({
+                        "ok": false,
+                        "id": id,
+                        "error": format!("node '{id}' has no compiled hit region"),
+                    }),
+                };
+                let _ = reply.send(out.to_string());
+            }
+            HostCommand::Capture { request, reply } => {
+                let out = match capture_frame(self.engine, self.draw_list, self.scale, &request) {
+                    Ok(v) => v,
+                    Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
+                };
+                let _ = reply.send(out);
+            }
+            HostCommand::Design { action, args, reply } => {
+                let out = match self.engine.design_command(&action, &args) {
+                    Ok(v) => serde_json::to_string(&v)
+                        .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()}).to_string()),
+                    Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
+                };
+                self.engine.mark_dirty();
+                let _ = reply.send(out);
+            }
+            HostCommand::Event(event) => {
+                let mut forward = true;
+                if let UIEvent::EmuAction { action } = &event {
+                    if action == "design:library" {
+                        forward = false;
+                    } else if apply_design_strip_action(self.engine, self.config, action) {
+                        forward = false;
+                    }
+                }
+                if forward {
+                    let _ = self.ui_ev_tx.send(event);
+                }
+            }
+            HostCommand::Activate => {}
+            HostCommand::Wake => {}
+            HostCommand::Shutdown => self.quit = true,
+        }
+    }
+}
+
+pub fn run_headless<F>(
+    config: WindowConfig,
+    initial_scene: Scene,
+    on_ready: F,
+) -> Result<(), String>
+where
+    F: FnOnce(UiHandle),
+{
+    let width = config.width.max(1.0);
+    let height = config.height.max(1.0);
+    let mut engine = UiEngine::new(initial_scene, [width, height]);
+    install_design(&mut engine, &config);
+    let scale = config.scale.unwrap_or(1.0).max(1.0);
+    if let Some(emu) = &config.emulator {
+        engine.set_scroll_physics(sofuu_ui::hit_test::ScrollPhysics::for_platform(&emu.platform));
+    }
+    let _ = engine.handle_input(InputEvent::Resize {
+        width,
+        height,
+        scale_factor: scale,
+    });
+
+    let (patch_tx, patch_rx) = mpsc::channel::<ScenePatch>();
+    let (input_tx, input_rx) = mpsc::channel::<InputEvent>();
+    let (command_tx, command_rx) = mpsc::channel::<HostCommand>();
+    let (ui_ev_tx, ui_ev_rx) = mpsc::channel::<UIEvent>();
+    if let Ok(mut guard) = HEADLESS_WAKE.lock() {
+        *guard = Some(command_tx.clone());
+    }
+
+    on_ready(UiHandle {
+        patch_tx,
+        input_tx,
+        command_tx,
+        event_tx: ui_ev_tx.clone(),
+        event_rx: ui_ev_rx,
+        wake_fn: wake_headless,
+    });
+
+    let mut last_frame = Instant::now();
+    let mut last_design_poll = Instant::now();
+    let mut raw_events: Vec<InputEvent> = Vec::with_capacity(32);
+    let mut scheduled: VecDeque<(f64, InputEvent)> = VecDeque::new();
+    let mut pending_wait: Option<(crate::WaitSpec, Option<f64>, Instant, mpsc::Sender<String>)> =
+        None;
+    let mut draw_list = DrawList::new();
+    let mut core = HeadlessCore {
+        engine: &mut engine,
+        config: &config,
+        draw_list: &mut draw_list,
+        scheduled: &mut scheduled,
+        pending_wait: &mut pending_wait,
+        ui_ev_tx: &ui_ev_tx,
+        scale,
+        quit: false,
+    };
+
+    while !core.quit {
+        let mut work = false;
+        while let Ok(patch) = patch_rx.try_recv() {
+            core.engine.apply_patch(patch);
+            work = true;
+        }
+        /* Commands observe a compiled frame even when the patch and the
+         * command arrived in the same wake. */
+        if work {
+            core.engine
+                .tick_with_elapsed(0.0, 0.0, core.draw_list);
+        }
+
+        while let Ok(cmd) = command_rx.try_recv() {
+            core.handle(cmd);
+        }
+        if core.quit {
+            break;
+        }
+
+        let due_ms = core.engine.now_s * 1000.0;
+        while core.scheduled.front().is_some_and(|(at, _)| *at <= due_ms) {
+            if let Some((_, event)) = core.scheduled.pop_front() {
+                raw_events.push(event);
+            }
+        }
+        while let Ok(ev) = input_rx.try_recv() {
+            raw_events.push(ev);
+        }
+        for ev in raw_events.drain(..) {
+            for ui_ev in core.engine.handle_input(ev) {
+                let _ = ui_ev_tx.send(ui_ev);
+            }
+            work = true;
+        }
+        if core.engine.design_autosave() {
+            work = true;
+        }
+        if core.engine.design_enabled() && last_design_poll.elapsed().as_millis() >= 500 {
+            last_design_poll = Instant::now();
+            if core.engine.design_poll_external() {
+                work = true;
+            }
+        }
+
+        let now = Instant::now();
+        let elapsed = (now - last_frame).as_secs_f64();
+        let dt = (elapsed as f32).clamp(1.0 / 240.0, 0.05);
+        last_frame = now;
+        let animating = core.draw_list.needs_next_frame
+            || !core.scheduled.is_empty()
+            || core.pending_wait.is_some()
+            || work
+            || core.engine.is_dirty_or_animating();
+        if animating {
+            core.engine
+                .tick_with_elapsed(dt, elapsed, core.draw_list);
+        }
+
+        if let Some((spec, target, deadline, _)) = &*core.pending_wait {
+            let settled = core.settled();
+            let clock_due = target.is_some_and(|t| core.engine.now_s >= t);
+            let due = match spec {
+                crate::WaitSpec::Settled => settled,
+                crate::WaitSpec::Ms(_) => clock_due,
+            };
+            let timed_out = Instant::now() >= *deadline;
+            if due || timed_out {
+                let (spec, _, _, reply) = core.pending_wait.take().unwrap();
+                let ok = match spec {
+                    crate::WaitSpec::Settled => settled,
+                    crate::WaitSpec::Ms(_) => clock_due,
+                };
+                let mut state = core.engine.state_json(settled);
+                if let Some(obj) = state.as_object_mut() {
+                    obj.insert("timed_out".to_string(), serde_json::json!(!ok));
+                }
+                let _ = reply.send(state.to_string());
+            }
+        }
+
+        let active = core.draw_list.needs_next_frame
+            || !core.scheduled.is_empty()
+            || core.pending_wait.is_some()
+            || core.engine.is_dirty_or_animating();
+        let design_watch = core.engine.design_enabled();
+        let cmd = if active {
+            match command_rx.recv_timeout(Duration::from_millis(16)) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if design_watch {
+            /* Design mode polls its sidecar at 2 Hz; a timed wake keeps that
+             * going without a busy loop. */
+            match command_rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match command_rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            }
+        };
+        if let Some(cmd) = cmd {
+            core.handle(cmd);
+        }
+    }
+
+    if let Ok(mut guard) = HEADLESS_WAKE.lock() {
+        *guard = None;
+    }
+    Ok(())
+}
+
+/// Render the current frame through the offscreen backend, write the PNG and
+/// audit the same `DrawList` (E9.2). Runs on Thread 0.
+fn capture_frame(
+    engine: &UiEngine,
+    draw_list: &DrawList,
+    scale: f32,
+    request: &CaptureRequest,
+) -> Result<String, String> {
+    let viewport = engine.viewport();
+    let physical_w = (viewport[0] * scale).round().max(1.0) as u32;
+    let physical_h = (viewport[1] * scale).round().max(1.0) as u32;
+
+    let mut report = engine.audit(draw_list, &request.rules);
+    let annotated = if request.mode == CaptureMode::Annotated {
+        Some(annotate(draw_list, &report, &engine.atlas))
+    } else {
+        None
+    };
+
+    let uniforms = FrameUniforms {
+        viewport_size: viewport,
+        atlas_size: [engine.atlas.width as f32, engine.atlas.height as f32],
+        scale_factor: scale,
+        time_sec: engine.now_s as f32,
+        _pad: [0.0; 2],
+    };
+    let mut renderer = crate::offscreen::OffscreenRenderer::new(&engine.atlas)?;
+    let composed;
+    let frame = if request.overlay {
+        let mut merged = annotated.clone().unwrap_or_else(|| draw_list.clone());
+        merged.append(engine.design_overlay_list());
+        composed = Some(merged);
+        composed.as_ref().unwrap()
+    } else {
+        annotated.as_ref().unwrap_or(draw_list)
+    };
+    let rgba = renderer.render(&uniforms, frame, physical_w, physical_h)?;
+    write_png(&request.path, physical_w, physical_h, &rgba)?;
+
+    report.capture_png = Some(request.path.clone());
+    report.mode = match request.mode {
+        CaptureMode::Clean => "clean".to_string(),
+        CaptureMode::Annotated => "annotated".to_string(),
+    };
+    report.platform = request.rules.platform.clone();
+    report.viewport_px = viewport;
+    report.scale_factor = scale;
+    report.theme = match engine.theme.mode {
+        ThemeMode::Dark => "dark".to_string(),
+        ThemeMode::Light => "light".to_string(),
+    };
+    report.settled = !draw_list.needs_next_frame;
+    report.renderer = renderer.backend_name().to_string();
+    if let Some(path) = &request.audit_path {
+        if let Some(dir) = Path::new(path).parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("create {dir:?}: {e}"))?;
+        }
+        fs::write(path, serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("write {path}: {e}"))?;
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": request.path,
+        "width": physical_w,
+        "height": physical_h,
+        "renderer": report.renderer,
+        "audit": report,
+    })
+    .to_string())
+}
+
+/// Draw audit rects and interactive bounds into a cloned list so annotated
+/// captures are rasterized by the same GPU pass as the frame.
+fn annotate(draw_list: &DrawList, report: &sofuu_ui::audit::AuditReport, atlas: &sofuu_ui::text::GlyphAtlas) -> DrawList {
+    use sofuu_ui::audit::Severity;
+    use sofuu_ui::draw::rgba8;
+
+    let mut dl = draw_list.clone();
+    let blue = rgba8(0x3b, 0x82, 0xf6, 200);
+    let red = rgba8(0xef, 0x44, 0x44, 230);
+    let amber = rgba8(0xf5, 0x9e, 0x0b, 230);
+
+    for node in report.nodes.iter().filter(|n| n.interactive && n.visible) {
+        let [x, y, w, h] = node.rect;
+        outline(&mut dl, x, y, w, h, blue, 1.0);
+    }
+    for issue in &report.issues {
+        let color = if issue.severity == Severity::Error {
+            red
+        } else if issue.severity == Severity::Warning {
+            amber
+        } else {
+            blue
+        };
+        let [x, y, w, h] = issue.rect;
+        outline(&mut dl, x, y, w, h, color, 2.0);
+        if !issue.node_id.is_empty() {
+            let label = format!("#{} {}", issue.tag, issue.node_id);
+            let py = (y - 13.0).max(1.0);
+            let lw = atlas.measure(&label, 10.0, false).0;
+            dl.push_quad(sofuu_ui::draw::QuadInstance {
+                rect: [x, py - 1.0, lw + 6.0, 13.0],
+                radii: [3.0; 4],
+                color_top: color,
+                color_bottom: color,
+                border_color: 0,
+                shadow_color: 0,
+                params: [0.0, 0.0, 0.0, 1.0],
+                clip_id: 0,
+                _pad: [0; 3],
+            });
+            atlas.layout_dl(&label, x + 3.0, py + 1.0, 10.0, rgba8(255, 255, 255, 255), false, None, &mut dl);
+        }
+    }
+    dl
+}
+
+fn outline(dl: &mut DrawList, x: f32, y: f32, w: f32, h: f32, color: u32, width: f32) {
+    let x2 = x + w;
+    let y2 = y + h;
+    for (p0, p1) in [
+        ([x, y], [x2, y]),
+        ([x2, y], [x2, y2]),
+        ([x2, y2], [x, y2]),
+        ([x, y2], [x, y]),
+    ] {
+        dl.push_stroke(StrokeInstance::solid(p0, p1, width, 0.4, color, 0));
+    }
+}
+
+fn write_png(path: &str, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    if let Some(dir) = Path::new(path).parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir).map_err(|e| format!("create {dir:?}: {e}"))?;
+        }
+    }
+    let file = fs::File::create(path).map_err(|e| format!("create {path}: {e}"))?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())?;
     Ok(())
 }

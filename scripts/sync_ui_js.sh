@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 # scripts/sync_ui_js.sh — move the JS SDK across the sofuu-ui repo boundary.
 #
-# The authoritative UI/effects JS lives in the external `sofuu-ui` repository
-# (`js/ui.js`, `js/ui_kit.js`). The host keeps a generated copy at `src/js/`
-# because `crates/sofuu-core/src/shipped.rs` embeds it into the binary and the
-# headless `--no-default-features` build must work without a submodule
-# (PLAN-SPLIT-UI-EFFECTS-EXTERNAL-REPO §4.4, Option A).
+# The authoritative UI/effects JS lives in the standalone `sofuu-ui` repository
+# (`js/ui.js`, `js/ui_kit.js`, a symlink to `bindings/js/`). The host keeps a
+# generated copy at `src/js/` because `crates/sofuu-core/src/shipped.rs` embeds
+# it into the binary and the headless `--no-default-features` build must work
+# without the sibling checkout (PLAN-SPLIT-UI-EFFECTS-EXTERNAL-REPO §4.4).
 #
 # Direction:
-#   post-split  deps/sofuu-ui/js/ (or $SOFUU_UI_DIR/js/) -> src/js/
-#               and rebuilds ui.bc / ui.bc.gz / ui_kit.bc / ui_kit.bc.gz
-#   pre-split   src/js/ -> crates/sofuu-ui/js/   (stage the split snapshot)
+#   sofuu-ui/js/ (or $SOFUU_UI_DIR/js/) -> src/js/
+#   and rebuilds ui.bc / ui.bc.gz / ui_kit.bc / ui_kit.bc.gz
 #
 # An explicit --to-ui / --from-ui overrides the inferred direction.
 #
@@ -35,15 +34,15 @@ elif [ -n "${1:-}" ]; then
 fi
 
 UI_DIR="${SOFUU_UI_DIR:-}"
+if [ -z "$UI_DIR" ] && [ -d sofuu-ui/js ]; then
+    UI_DIR="sofuu-ui"
+fi
 if [ -z "$UI_DIR" ] && [ -d deps/sofuu-ui/js ]; then
     UI_DIR="deps/sofuu-ui"
 fi
-if [ -z "$UI_DIR" ] && [ -d crates/sofuu-ui/js ]; then
-    UI_DIR="crates/sofuu-ui"
-fi
 if [ -z "$UI_DIR" ] || [ ! -d "$UI_DIR/js" ]; then
     echo "sync-ui-js: no UI JS source found" >&2
-    echo "  expected deps/sofuu-ui/js, \$SOFUU_UI_DIR/js, or crates/sofuu-ui/js" >&2
+    echo "  expected sofuu-ui/js, deps/sofuu-ui/js, or \$SOFUU_UI_DIR/js" >&2
     exit 1
 fi
 case "$UI_DIR" in
@@ -52,10 +51,7 @@ case "$UI_DIR" in
 esac
 
 if [ "$mode" = auto ]; then
-    case "$UI_DIR" in
-        crates/sofuu-ui) mode="to-ui" ;;  # pre-split: the runtime copy is canonical
-        *) mode="from-ui" ;;
-    esac
+    mode="from-ui"
 fi
 
 names=()
@@ -87,7 +83,7 @@ if [ "$mode" = to-ui ]; then
     echo "sync-ui-js: src/js -> $UI_DIR/js"
     copy src/js "$UI_ABS/js"
     # Type declarations are derived from the host `sofuu.d.ts` while it owns
-    # the global `sofuu.ui` surface (pre-split direction).
+    # the global `sofuu.ui` surface.
     if [ -f scripts/sync_ui_dts.sh ]; then
         bash scripts/sync_ui_dts.sh
     fi

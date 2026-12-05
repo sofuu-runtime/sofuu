@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "audit_date": "2026-10-23",
-  "rule": "R1.6 / SPEC 1.5 — every public symbol carries exactly one stability tier",
+  "rule": "R1.6 / SPEC 1.5 \u2014 every public symbol carries exactly one stability tier",
   "tier_legend": {
     "T1": "guaranteed: conformance-tested, semver-protected",
     "T2": "supported: documented, may change with a minor bump and a deprecation note",
@@ -43,7 +43,30 @@
         "sofuu_rt_report_pending_rejections": "T2",
         "sofuu_run_jobs": "T2",
         "sofuu_voice_speak": "T1",
-        "sofuu_voice_transcribe": "T1"
+        "sofuu_voice_transcribe": "T1",
+        "sofuu_init_micro": "T3",
+        "sofuu_ui_a11y_json": "T3",
+        "sofuu_ui_attach_runtime": "T3",
+        "sofuu_ui_detach_runtime": "T3",
+        "sofuu_ui_dispatch_input": "T3",
+        "sofuu_ui_focused_keyboard_hint": "T3",
+        "sofuu_ui_image_page_count": "T3",
+        "sofuu_ui_ingest_agent_event_json": "T3",
+        "sofuu_ui_poll_draw_list": "T3",
+        "sofuu_ui_poll_event_json": "T3",
+        "sofuu_ui_push_patch_json": "T3",
+        "sofuu_ui_session_free": "T3",
+        "sofuu_ui_session_get_atlas": "T3",
+        "sofuu_ui_session_get_icon_atlas": "T3",
+        "sofuu_ui_session_get_image_page": "T3",
+        "sofuu_ui_session_new": "T3",
+        "sofuu_ui_session_set_safe_insets": "T3",
+        "sofuu_ui_session_set_wake_cb": "T3",
+        "sofuu_ui_set_image_rgba": "T3",
+        "sofuu_ui_surface_attach_egl": "T3",
+        "sofuu_ui_surface_attach_metal": "T3",
+        "sofuu_ui_surface_detach": "T3",
+        "sofuu_ui_surface_render": "T3"
       }
     },
     "cli": {
@@ -90,154 +113,319 @@
       "namespaces": {
         "sofuu.capabilities": {
           "tier": "T1",
-          "members": { "capabilities": "T1" }
+          "members": {
+            "capabilities": "T1"
+          }
         },
         "sofuu.ai": {
           "tier": "T1",
           "members": {
-            "complete": "T1", "stream": "T1", "inferLocal": "T1", "streamLocal": "T1",
-            "applyChatTemplate": "T2", "embed": "T1", "embedBatch": "T1", "embedImage": "T1",
-            "transcribe": "T1", "speak": "T1", "embedLocal": "T1", "embedLocalSemantic": "T2",
-            "embedInfo": "T2", "embedLocalSemanticV2": "T2", "embedInfoV2": "T2",
-            "similarity": "T1", "dot": "T1", "l2": "T1", "estimateTokens": "T2",
-            "modelCaps": "T2", "resolveCaps": "T2"
+            "complete": "T1",
+            "stream": "T1",
+            "inferLocal": "T1",
+            "streamLocal": "T1",
+            "applyChatTemplate": "T2",
+            "embed": "T1",
+            "embedBatch": "T1",
+            "embedImage": "T1",
+            "transcribe": "T1",
+            "speak": "T1",
+            "embedLocal": "T1",
+            "embedLocalSemantic": "T2",
+            "embedInfo": "T2",
+            "embedLocalSemanticV2": "T2",
+            "embedInfoV2": "T2",
+            "similarity": "T1",
+            "dot": "T1",
+            "l2": "T1",
+            "estimateTokens": "T2",
+            "modelCaps": "T2",
+            "resolveCaps": "T2"
           }
         },
         "sofuu.agent": {
           "tier": "T1",
           "members": {
-            "define": "T1", "run": "T1", "runMany": "T1", "mapContext": "T2",
-            "cancel": "T1", "list": "T1", "loadDir": "T1", "getTrace": "T1",
-            "resume": "T2", "current": "T2", "pinProjectFact": "T2", "renderTrace": "T1",
-            "contextWindow": "T2", "modelCaps": "T2", "maxOutputFor": "T2",
-            "isTransientProviderError": "T3", "brainFor": "T3", "rememberGist": "T2",
-            "resolveApproval": "T1", "pendingApprovals": "T1", "setPermissions": "T1",
-            "getPermissions": "T1", "CORE_PROMPT": "T2", "VERSION": "T2",
+            "define": "T1",
+            "run": "T1",
+            "runMany": "T1",
+            "mapContext": "T2",
+            "cancel": "T1",
+            "list": "T1",
+            "loadDir": "T1",
+            "getTrace": "T1",
+            "resume": "T2",
+            "current": "T2",
+            "pinProjectFact": "T2",
+            "renderTrace": "T1",
+            "contextWindow": "T2",
+            "modelCaps": "T2",
+            "maxOutputFor": "T2",
+            "isTransientProviderError": "T3",
+            "brainFor": "T3",
+            "rememberGist": "T2",
+            "resolveApproval": "T1",
+            "pendingApprovals": "T1",
+            "setPermissions": "T1",
+            "getPermissions": "T1",
+            "CORE_PROMPT": "T2",
+            "VERSION": "T2",
             "create": "T3"
           }
         },
         "sofuu.chat": {
           "tier": "T1",
           "members": {
-            "init": "T1", "submit": "T1", "cancel": "T1", "compact": "T1", "clear": "T1",
-            "resume": "T1", "sessionTurns": "T1", "newSession": "T1", "setProject": "T1",
-            "setPermissions": "T1", "state": "T1", "sessions": "T1", "usage": "T1",
-            "deleteSession": "T1", "clearSessions": "T1", "resolveApproval": "T1",
-            "detectCaps": "T2", "resolveCaps": "T2"
+            "init": "T1",
+            "submit": "T1",
+            "cancel": "T1",
+            "compact": "T1",
+            "clear": "T1",
+            "resume": "T1",
+            "sessionTurns": "T1",
+            "newSession": "T1",
+            "setProject": "T1",
+            "setPermissions": "T1",
+            "state": "T1",
+            "sessions": "T1",
+            "usage": "T1",
+            "deleteSession": "T1",
+            "clearSessions": "T1",
+            "resolveApproval": "T1",
+            "detectCaps": "T2",
+            "resolveCaps": "T2"
           }
         },
         "sofuu.tools": {
           "tier": "T1",
           "members": {
-            "TOOLS": "T1", "GROUP": "T1", "ENABLED": "T2", "VERSION": "T2",
-            "read_file": "T1", "write_file": "T1", "edit_file": "T1", "grep": "T1",
-            "glob": "T1", "list_dir": "T1", "bash": "T1", "code_eval": "T1", "todo_write": "T1"
+            "TOOLS": "T1",
+            "GROUP": "T1",
+            "ENABLED": "T2",
+            "VERSION": "T2",
+            "read_file": "T1",
+            "write_file": "T1",
+            "edit_file": "T1",
+            "grep": "T1",
+            "glob": "T1",
+            "list_dir": "T1",
+            "bash": "T1",
+            "code_eval": "T1",
+            "todo_write": "T1"
           }
         },
         "sofuu.events": {
           "tier": "T2",
           "members": {
-            "schema": "T2", "validate": "T2", "redact": "T2",
-            "append": "T2", "read": "T2", "reconstruct": "T2"
+            "schema": "T2",
+            "validate": "T2",
+            "redact": "T2",
+            "append": "T2",
+            "read": "T2",
+            "reconstruct": "T2"
           }
         },
         "sofuu.async": {
           "tier": "T2",
           "members": {
-            "makeError": "T2", "childDeadline": "T2", "limits": "T2", "codes": "T2"
+            "makeError": "T2",
+            "childDeadline": "T2",
+            "limits": "T2",
+            "codes": "T2"
           }
         },
         "sofuu.policy": {
           "tier": "T2",
           "members": {
-            "evaluate": "T2", "load": "T2", "get": "T2", "set": "T2", "clear": "T2"
+            "evaluate": "T2",
+            "load": "T2",
+            "get": "T2",
+            "set": "T2",
+            "clear": "T2"
           }
         },
         "sofuu.rlm": {
           "tier": "T2",
-          "members": { "query": "T2", "route": "T2", "logRoute": "T3", "VERSION": "T2" }
+          "members": {
+            "query": "T2",
+            "route": "T2",
+            "logRoute": "T3",
+            "VERSION": "T2"
+          }
         },
         "sofuu.storage": {
           "tier": "T2",
           "members": {
-            "open": "T2", "Database": "T2", "TableHandle": "T2",
-            "MessagesCollection": "T2", "TracesCollection": "T2", "KeyValueStore": "T2"
+            "open": "T2",
+            "Database": "T2",
+            "TableHandle": "T2",
+            "MessagesCollection": "T2",
+            "TracesCollection": "T2",
+            "KeyValueStore": "T2"
           }
         },
         "sofuu.web": {
           "tier": "T1",
-          "members": { "search": "T1", "open": "T1", "TOOLS": "T1", "VERSION": "T2", "ENGINES": "T3" }
+          "members": {
+            "search": "T1",
+            "open": "T1",
+            "TOOLS": "T1",
+            "VERSION": "T2",
+            "ENGINES": "T3"
+          }
         },
         "sofuu.memory": {
           "tier": "T1",
           "members": {
-            "open": "T1", "migrate": "T2", "embeddingInfo": "T2", "inspect": "T2",
-            "remember": "T1", "learn": "T1", "recall": "T1", "search": "T1",
-            "count": "T1", "flush": "T1", "forget": "T1", "close": "T1",
-            "list": "T1", "export": "T1", "importRecords": "T1",
-            "stats": "T2", "retain": "T2", "consolidate": "T2", "compact": "T2",
-            "markPositive": "T2", "rememberWorking": "T2", "promoteWorking": "T2",
-            "clearWorking": "T2", "rememberEntity": "T2", "rememberEntityTurn": "T3",
-            "retainAgainst": "T2", "decayTick": "T2", "kvHints": "T2"
+            "open": "T1",
+            "migrate": "T2",
+            "embeddingInfo": "T2",
+            "inspect": "T2",
+            "remember": "T1",
+            "learn": "T1",
+            "recall": "T1",
+            "search": "T1",
+            "count": "T1",
+            "flush": "T1",
+            "forget": "T1",
+            "close": "T1",
+            "list": "T1",
+            "export": "T1",
+            "importRecords": "T1",
+            "stats": "T2",
+            "retain": "T2",
+            "consolidate": "T2",
+            "compact": "T2",
+            "markPositive": "T2",
+            "rememberWorking": "T2",
+            "promoteWorking": "T2",
+            "clearWorking": "T2",
+            "rememberEntity": "T2",
+            "rememberEntityTurn": "T3",
+            "retainAgainst": "T2",
+            "decayTick": "T2",
+            "kvHints": "T2"
           }
         },
         "sofuu.kv": {
           "tier": "T2",
-          "members": { "open": "T2", "save": "T2", "search": "T2", "flush": "T2" }
+          "members": {
+            "open": "T2",
+            "save": "T2",
+            "search": "T2",
+            "flush": "T2"
+          }
         },
         "sofuu.fs": {
           "tier": "T1",
           "members": {
-            "readFile": "T1", "writeFile": "T1", "appendFile": "T1", "exists": "T1",
-            "readdir": "T1", "mkdir": "T1", "rm": "T1", "readFileBytes": "T1", "realpath": "T2"
+            "readFile": "T1",
+            "writeFile": "T1",
+            "appendFile": "T1",
+            "exists": "T1",
+            "readdir": "T1",
+            "mkdir": "T1",
+            "rm": "T1",
+            "readFileBytes": "T1",
+            "realpath": "T2"
           }
         },
         "sofuu.http": {
           "tier": "T1",
-          "members": { "createServer": "T1", "fetch": "T1", "SSEParser": "T2" }
+          "members": {
+            "createServer": "T1",
+            "fetch": "T1",
+            "SSEParser": "T2"
+          }
         },
         "sofuu.mcp": {
           "tier": "T1",
           "members": {
-            "connect": "T1", "serve": "T1", "MCPClient": "T1", "MCPServer": "T1"
+            "connect": "T1",
+            "serve": "T1",
+            "MCPClient": "T1",
+            "MCPServer": "T1"
           }
         },
         "sofuu.ml": {
           "tier": "T2",
           "members": {
-            "track": "T3", "workset": "T3", "info": "T2", "feedback": "T3",
-            "supervisor": "T2", "freshness": "T2", "compaction": "T2",
-            "relevance": "T2", "alloc": "T2"
+            "track": "T3",
+            "workset": "T3",
+            "info": "T2",
+            "feedback": "T3",
+            "supervisor": "T2",
+            "freshness": "T2",
+            "compaction": "T2",
+            "relevance": "T2",
+            "alloc": "T2"
           }
         },
         "sofuu.spawn": {
           "tier": "T1",
-          "members": { "spawn": "T1", "exec": "T1" }
+          "members": {
+            "spawn": "T1",
+            "exec": "T1"
+          }
         },
         "sofuu.process": {
           "tier": "T1",
           "members": {
-            "version": "T1", "runtime": "T1", "platform": "T1", "pid": "T1",
-            "argv": "T1", "env": "T1", "exit": "T1", "cwd": "T1", "chdir": "T1",
-            "on": "T1", "off": "T1"
+            "version": "T1",
+            "runtime": "T1",
+            "platform": "T1",
+            "pid": "T1",
+            "argv": "T1",
+            "env": "T1",
+            "exit": "T1",
+            "cwd": "T1",
+            "chdir": "T1",
+            "on": "T1",
+            "off": "T1"
           }
         },
         "sofuu.sandbox": {
           "tier": "T2",
-          "members": { "run": "T2", "eval": "T2", "create": "T2" }
+          "members": {
+            "run": "T2",
+            "eval": "T2",
+            "create": "T2"
+          }
         },
         "sofuu.context": {
           "tier": "T2",
-          "members": { "AsyncLocalStorage": "T2" }
+          "members": {
+            "AsyncLocalStorage": "T2"
+          }
         },
-        "sofuu.parse": { "tier": "T3", "members": { "default": "T3" } },
-        "sofuu.aotEval": { "tier": "T3", "members": { "default": "T3" } },
-        "sofuu.buffer": { "tier": "T3", "members": { "default": "T3" } },
+        "sofuu.parse": {
+          "tier": "T3",
+          "members": {
+            "default": "T3"
+          }
+        },
+        "sofuu.aotEval": {
+          "tier": "T3",
+          "members": {
+            "default": "T3"
+          }
+        },
+        "sofuu.buffer": {
+          "tier": "T3",
+          "members": {
+            "default": "T3"
+          }
+        },
         "sofuu.extractor": {
           "tier": "T3",
           "members": {
-            "shouldExtract": "T3", "cleanJsonText": "T3", "parseFactsJson": "T3",
-            "extract": "T3", "applyFacts": "T3", "processTurn": "T3", "processTurnAsync": "T3"
+            "shouldExtract": "T3",
+            "cleanJsonText": "T3",
+            "parseFactsJson": "T3",
+            "extract": "T3",
+            "applyFacts": "T3",
+            "processTurn": "T3",
+            "processTurnAsync": "T3"
           }
         }
       }
@@ -291,12 +479,47 @@
     }
   },
   "gaps": [
-    {"symbol": "sofuu_capabilities_json()", "surface": "cabi", "target_tier": "T1", "phase": "P1"},
-    {"symbol": "sofuu.model.describe()", "surface": "js", "target_tier": "T1", "phase": "P1"},
-    {"symbol": "sofuu.model.list()", "surface": "js", "target_tier": "T1", "phase": "P1"},
-    {"symbol": "sofuu.session (namespace)", "surface": "js", "target_tier": "T1", "phase": "P3"},
-    {"symbol": "GET /capabilities", "surface": "http", "target_tier": "T1", "phase": "P1"},
-    {"symbol": "POST /v1/embeddings", "surface": "http", "target_tier": "T2", "phase": "P3"},
-    {"symbol": "session export/import (CLI + JS + HTTP)", "surface": "all", "target_tier": "T1", "phase": "P3"}
+    {
+      "symbol": "sofuu_capabilities_json()",
+      "surface": "cabi",
+      "target_tier": "T1",
+      "phase": "P1"
+    },
+    {
+      "symbol": "sofuu.model.describe()",
+      "surface": "js",
+      "target_tier": "T1",
+      "phase": "P1"
+    },
+    {
+      "symbol": "sofuu.model.list()",
+      "surface": "js",
+      "target_tier": "T1",
+      "phase": "P1"
+    },
+    {
+      "symbol": "sofuu.session (namespace)",
+      "surface": "js",
+      "target_tier": "T1",
+      "phase": "P3"
+    },
+    {
+      "symbol": "GET /capabilities",
+      "surface": "http",
+      "target_tier": "T1",
+      "phase": "P1"
+    },
+    {
+      "symbol": "POST /v1/embeddings",
+      "surface": "http",
+      "target_tier": "T2",
+      "phase": "P3"
+    },
+    {
+      "symbol": "session export/import (CLI + JS + HTTP)",
+      "surface": "all",
+      "target_tier": "T1",
+      "phase": "P3"
+    }
   ]
 }

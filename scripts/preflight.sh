@@ -177,7 +177,15 @@ section_rust() {
     while IFS= read -r t; do
         [ -n "$t" ] || continue
         if [ -n "$filter" ]; then
-            case "$t" in *"$filter"*) ;; *) continue ;; esac
+            # AGP-001: the filter accepts alternation ("a|b|c") so an area can
+            # name more than one module (test-area.sh agent).
+            local matched=0 f
+            local -a filters=()
+            IFS='|' read -r -a filters <<< "$filter"
+            for f in "${filters[@]}"; do
+                case "$t" in *"$f"*) matched=1; break ;; esac
+            done
+            [ "$matched" -eq 1 ] || continue
         fi
         skip+=(--skip "$t")
     done <<< "$scripted"
@@ -421,6 +429,15 @@ section_js() {
         return
     fi
     local out rc
+    # AGP-001: a test file that nobody registers never runs, so a regression it
+    # would have caught stays invisible while this section stays green. The
+    # registry gate runs first and is cheap.
+    out="$(python3 "$ROOT/scripts/check-js-test-registry.py" 2>&1)"; rc=$?
+    case "$rc" in
+        0) detail "registry: $(printf '%s\n' "$out" | tail -1)" ;;
+        2) report_block "js-registry" "$(printf '%s\n' "$out" | tail -1)" ;;
+        *) report_fail "js-registry" "$(printf '%s\n' "$out" | tr '\n' ' ' | cut -c1-260)" ;;
+    esac
     out="$(run_bounded 2700 bash "$runner" 2>&1)"; rc=$?
     printf '%s\n' "$out" | grep -E '^(Passed:|.*(BLOCKED|FAILED): )' | tail -40 \
         | while IFS= read -r line; do detail "$line"; done

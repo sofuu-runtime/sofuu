@@ -178,6 +178,7 @@ fn print_help() {
     println!("  sofuu logs show <id>     Render one run's full event trace and tool calls");
     println!("  sofuu logs --follow      Stream active agent logs in real time (Ctrl-C exits)");
     println!("  sofuu logs --last-error  Post-mortem diagnostics box for the newest crash");
+    println!("  sofuu runs               Trace-derived run index: list | show <id> | events <id> | gc");
     println!("  sofuu resume <id>        Resume an interrupted agent run from its last state checkpoint");
     println!();
     println!("\x1b[1mModel Context Protocol (MCP):\x1b[0m");
@@ -392,15 +393,17 @@ fn print_subcommand_help(cmd: &str) -> bool {
         ),
         "agent" | "agents" => print_agent_help(),
         "logs" => print_logs_help(),
+        "runs" => print_runs_help(),
         "resume" => print_resume_help(),
         "plugin" | "plugins" => print_plugin_help(),
         "session" | "sessions" => print_session_help(),
         "outputs" | "output" => print_outputs_help(),
         "doctor" => println!(
-            "Usage: sofuu doctor [-m <model.gguf>] [--json]\n\n\
+            "Usage: sofuu doctor [-m <model.gguf>] [--json] [--errors]\n\n\
              Health check: QTSQ codec, brain round-trip, context resolution.\n\
                -m, --model <path>   model to probe (default: configured)\n\
-               --json               machine-readable report\n"
+               --json               machine-readable report\n\
+               --errors             print the runtime error catalogue as JSON\n"
         ),
         "script" => sofuu_core::script_cmd::print_help(),
         "daemon" => sofuu_core::daemon_cmd::print_help(),
@@ -415,7 +418,7 @@ fn print_subcommand_help(cmd: &str) -> bool {
         ),
         "policy" => println!(
             "Usage: sofuu policy init [--profile default|strict|offline] [--force] [--global] [--print]\n\
-                    sofuu policy check <policy.json | script.ts> [--policy <file>] [--json]\n\
+                    sofuu policy check <policy.json | script.ts> [--policy <file>] [--json] [--explain]\n\
                     sofuu policy dry-run <script.ts> [--policy <file>]\n\
                     sofuu policy why <op> [key=value …] [--policy <file>]\n\n\
              init    write .sofuu/policy.json (refuses to overwrite without --force)\n\
@@ -629,7 +632,11 @@ fn print_agent_help() {
            list                       list agent definitions (~/.sofuu/agents/*.js)\n\
            run <name> <task…> [--json] run one agent headless\n\
            init <name>                scaffold ~/.sofuu/agents/<name>.js\n\
-           validate <file.js>         dry-run a definition with precise errors\n\n\
+           validate <file.js>         dry-run a definition with precise errors\n\
+           show <name>                print the resolved definition as JSON\n\
+           update <name> --source <f> validate a new source, then replace the file\n\
+           remove <name>              delete the definition (source moves to .trash/)\n\
+           eval <suite.jsonl>         score real runs against declared expectations\n\n\
          \x1b[1mOptions:\x1b[0m\n\
                --json             emit the result as JSON (run)\n\
                --on-error=<mode>  auto-retry | fail-stop | interactive (run)\n\
@@ -1128,9 +1135,103 @@ fn cmd_agent(rt: &SofuuRuntime, args: &[String], on_error: Option<&str>) -> i32 
         eprintln!("  sofuu agent run <name> <task…> [--json] [--log]");
         eprintln!("  sofuu agent init <name>          (scaffold ~/.sofuu/agents/<name>.js)");
         eprintln!("  sofuu agent validate <file.js>   (define dry-run, precise errors)");
+        eprintln!("  sofuu agent show <name>          (JSON: prompt, routing, budget, tools)");
+        eprintln!("  sofuu agent inspect <name>       (alias of show)");
+        eprintln!("  sofuu agent dry-run <name>       (resolve the definition; no provider call)");
+        eprintln!("  sofuu agent update <name> --source <file.js>");
+        eprintln!("  sofuu agent remove <name>        (persisted file moves to .trash/)");
+        eprintln!("  sofuu agent eval <suite.jsonl>   (score real runs against declared expectations)");
         return 1;
     }
     match args[2].as_str() {
+        /* AGP-016: a golden-dataset evaluation over REAL runs. Every case
+         * goes through sofuu.agent.run (no scripted backend exists), a case
+         * with no usable expectation is INVALID rather than passed, and the
+         * exit code is driven by --fail-under. */
+        "eval" => {
+            if args.len() < 4 {
+                eprintln!("\x1b[31mError:\x1b[0m 'sofuu agent eval' requires a suite file");
+                eprintln!("Usage: sofuu agent eval <suite.jsonl> [--agent <name>] [--model <m>] [--fail-under 0.8] [--json]");
+                return 1;
+            }
+            let file_js = serde_json::to_string(&args[3]).unwrap_or_else(|_| "\"\"".into());
+            let mut agent = String::new();
+            let mut model = String::new();
+            let mut fail_under = 1.0f64;
+            let mut json = false;
+            let mut i = 4usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--agent" => {
+                        i += 1;
+                        if let Some(v) = args.get(i) { agent = v.clone(); }
+                    }
+                    "--model" => {
+                        i += 1;
+                        if let Some(v) = args.get(i) { model = v.clone(); }
+                    }
+                    "--fail-under" => {
+                        i += 1;
+                        if let Some(v) = args.get(i) {
+                            fail_under = v.parse::<f64>().unwrap_or(1.0).clamp(0.0, 1.0);
+                        }
+                    }
+                    "--json" => json = true,
+                    other => {
+                        eprintln!("\x1b[31mError:\x1b[0m agent eval: unknown flag '{other}'");
+                        return 2;
+                    }
+                }
+                i += 1;
+            }
+            let agent_js = serde_json::to_string(&agent).unwrap_or_else(|_| "\"\"".into());
+            let model_js = serde_json::to_string(&model).unwrap_or_else(|_| "\"\"".into());
+            let code = format!(
+                r#"(async function () {{
+  const file = {file};
+  let raw;
+  try {{ raw = await sofuu.fs.readFile(file, 'utf8'); }}
+  catch (e) {{ console.error('eval: cannot read ' + file + ': ' + String((e && e.message) || e)); process.exit(1); }}
+  const cases = [];
+  const lines = String(raw).split('\n');
+  for (let i = 0; i < lines.length; i++) {{
+    const line = lines[i].trim();
+    if (!line || line.charAt(0) === '#') continue;
+    try {{ cases.push(JSON.parse(line)); }}
+    catch (e) {{
+      console.error('eval: line ' + (i + 1) + ' is not JSON: ' + String((e && e.message) || e));
+      process.exit(1);
+    }}
+  }}
+  if (!cases.length) {{ console.error('eval: the suite has no cases'); process.exit(1); }}
+  const opts = {{}};
+  const agentName = {agent};
+  const modelName = {model};
+  if (agentName) opts.agent = agentName;
+  if (modelName) {{ opts.model = modelName; opts.runOpts = {{ model: modelName }}; }}
+  const report = await sofuu.agent.evalSuite(cases, opts);
+  if ({json}) {{
+    console.log(JSON.stringify(report, null, 2));
+  }} else {{
+    for (const r of report.results) {{
+      const mark = r.status === 'passed' ? 'PASS' : (r.status === 'invalid' ? 'INVALID' : 'FAIL');
+      console.log(mark + '  ' + r.id + (r.reason ? '  — ' + r.reason : ''));
+    }}
+    console.log('');
+    console.log('eval: ' + report.passed + ' passed, ' + report.failed + ' failed, ' +
+                report.invalid + ' invalid of ' + report.total + ' (model: ' + (report.model || 'default') + ')');
+  }}
+  const rate = report.total ? (report.passed / report.total) : 0;
+  process.exit(rate >= {fail_under} && report.invalid === 0 ? 0 : 1);
+}})().catch(function (e) {{ console.error(String((e && e.message) || e)); process.exit(1); }});"#,
+                file = file_js,
+                agent = agent_js,
+                model = model_js,
+                json = json,
+                fail_under = fail_under
+            );
+            rt.eval_string(&code, "<agent-eval>")
+        }
         "init" => {
             // P4.3 (agentic-core Phase 4): scaffold a def file into the same
             // dir `sofuu agent list`/`run` already load from. Writing happens
@@ -1242,6 +1343,130 @@ fn cmd_agent(rt: &SofuuRuntime, args: &[String], on_error: Option<&str>) -> i32 
                 f = fjs
             );
             rt.eval_string(&code, "<agent-validate>")
+        }
+        "show" | "inspect" | "dry-run" => {
+            let dry = args[2] == "dry-run";
+            if args.len() < 4 {
+                eprintln!("\x1b[31mError:\x1b[0m 'sofuu agent {}' requires a <name>", args[2]);
+                return 1;
+            }
+            let n = serde_json::to_string(&args[3]).unwrap_or_else(|_| "\"\"".into());
+            let code = format!(
+                r#"(async function () {{
+  const name = {n};
+  const dry = {dry_js};
+  const ld = await sofuu.agent.loadDir();
+  for (const b of (ld && ld.broken) || []) console.error('warning: ' + b.file + ': ' + b.error);
+  let d;
+  try {{ d = sofuu.agent.describe(name); }}
+  catch (e) {{ console.error(String((e && e.message) || e)); process.exit(1); }}
+  if (dry) console.log('# dry-run: the definition was resolved and NO provider call was made');
+  console.log(JSON.stringify(d, null, 2));
+}})().catch(function (e) {{ console.error(String((e && e.message) || e)); process.exit(1); }});"#,
+                n = n, dry_js = if dry { "true" } else { "false" }
+            );
+            rt.eval_string(&code, if dry { "<agent-dry-run>" } else { "<agent-show>" })
+        }
+        "remove" | "rm" => {
+            if args.len() < 4 {
+                eprintln!("\x1b[31mError:\x1b[0m 'sofuu agent remove' requires a <name>");
+                return 1;
+            }
+            let n = serde_json::to_string(&args[3]).unwrap_or_else(|_| "\"\"".into());
+            let code = format!(
+                r#"(async function () {{
+  const name = {n};
+  await sofuu.agent.loadDir();
+  let r;
+  try {{ r = await sofuu.agent.remove(name, {{}}); }}
+  catch (e) {{ console.error(String((e && e.message) || e)); process.exit(1); }}
+  console.log('removed ' + r.name + (r.trashed ? ' (source moved to .trash/)' : ' (no persisted source)'));
+}})().catch(function (e) {{ console.error(String((e && e.message) || e)); process.exit(1); }});"#,
+                n = n
+            );
+            rt.eval_string(&code, "<agent-remove>")
+        }
+        "update" => {
+            if args.len() < 4 {
+                eprintln!("\x1b[31mError:\x1b[0m 'sofuu agent update' requires <name> --source <file.js>");
+                return 1;
+            }
+            let name = args[3].clone();
+            let mut source: Option<String> = None;
+            let mut i = 4usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--source" => {
+                        i += 1;
+                        source = args.get(i).cloned();
+                    }
+                    other => {
+                        eprintln!("\x1b[31mError:\x1b[0m agent update: unknown flag '{other}'");
+                        return 2;
+                    }
+                }
+                i += 1;
+            }
+            let Some(src) = source else {
+                eprintln!("\x1b[31mError:\x1b[0m agent update requires --source <file.js>");
+                return 1;
+            };
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_default();
+            if home.is_empty() {
+                eprintln!("\x1b[31mError:\x1b[0m cannot resolve the home directory (HOME/USERPROFILE unset)");
+                return 1;
+            }
+            let n = serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into());
+            let src = serde_json::to_string(&src).unwrap_or_else(|_| "\"\"".into());
+            let dir = serde_json::to_string(&format!("{}/.sofuu/agents", home))
+                .unwrap_or_else(|_| "\"\"".into());
+            let code = format!(
+                r#"(async function () {{
+  const name = {n};
+  const sourcePath = {src};
+  const dir = {d};
+  await sofuu.agent.loadDir();
+  try {{ sofuu.agent.describe(name); }}
+  catch (e) {{ console.error(String((e && e.message) || e)); process.exit(1); }}
+  /* Both suffixes load; write back to whichever one exists so an update
+   * never leaves a stale definition that shadows the new one. */
+  const candidates = [dir + '/' + name + '.agent.js', dir + '/' + name + '.js'];
+  let file = null;
+  for (const c of candidates) {{
+    try {{ if (await sofuu.fs.exists(c)) {{ file = c; break; }} }} catch (eEx) {{ /* no exists(): fall back */ }}
+  }}
+  if (!file) file = candidates[0];
+  let next;
+  try {{ next = await sofuu.fs.readFile(sourcePath); }}
+  catch (e) {{ console.error('read failed: ' + String((e && e.message) || e)); process.exit(1); }}
+  if (typeof next !== 'string') next = String(next);
+  let old = null;
+  try {{ old = await sofuu.fs.readFile(file); }} catch (eOld) {{ /* no persisted source */ }}
+  sofuu.agent.remove(name, {{ trash: false }});
+  try {{ (0, eval)(next); }} catch (e) {{
+    if (old !== null) {{ try {{ await sofuu.fs.writeFile(file, old); (0, eval)(old); }} catch (eR) {{}} }}
+    console.error('DEFINE ERROR in ' + sourcePath + ': ' + String((e && e.message) || e));
+    process.exit(1);
+  }}
+  const defined = sofuu.agent.list().some(function (a) {{ return a.name === name; }});
+  if (!defined) {{
+    if (old !== null) {{ try {{ await sofuu.fs.writeFile(file, old); (0, eval)(old); }} catch (eR2) {{}} }}
+    console.error('the source does not define an agent named ' + JSON.stringify(name) + '; the previous source was kept');
+    process.exit(1);
+  }}
+  await sofuu.fs.writeFile(file, next);
+  for (const c of candidates) {{
+    if (c === file) continue;
+    try {{ if (await sofuu.fs.exists(c)) await sofuu.fs.rm(c); }} catch (eDup) {{ /* nothing to remove */ }}
+  }}
+  const d = sofuu.agent.describe(name);
+  console.log('updated ' + name + ' · version ' + d.version);
+}})().catch(function (e) {{ console.error(String((e && e.message) || e)); process.exit(1); }});"#,
+                n = n, src = src, d = dir
+            );
+            rt.eval_string(&code, "<agent-update>")
         }
         "list" | "ls" => {
             let code = r#"(async function () {
@@ -1404,6 +1629,131 @@ fn cmd_agent(rt: &SofuuRuntime, args: &[String], on_error: Option<&str>) -> i32 
 /// prints, and its return value is the exit code (0 ok, 1 the named run is
 /// missing or unreadable, 2 usage). All of the formatting lives in JS so a
 /// column change never touches the size-capped binary (§0).
+fn print_runs_help() {
+    println!(
+        "Usage: sofuu runs [list | show <runId> | events <runId> | gc] [--limit N] [--offset N] [--json]\n\n\
+         Inspect the agent run index. It is derived from the real traces under\n\
+         <project>/.sofuu/logs/agent-*.jsonl, so it can never drift from them.\n\n\
+           list            newest first (default)\n\
+           show <runId>    one run as JSON\n\
+           events <runId>  paginated trace events (AGP-037)\n\
+           gc              delete completed traces older than 30 days\n\n\
+         Flags:\n\
+           --limit N       rows/events to return (default 20 / 100)\n\
+           --offset N      first event to return (events only)\n\
+           --json          machine-readable output\n"
+    );
+}
+
+fn cmd_runs(rt: &SofuuRuntime, args: &[String]) -> i32 {
+    let mut sub: Option<String> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut limit = 20u32;
+    let mut offset = 0u32;
+    let mut json = false;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--limit" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    limit = v.parse::<u32>().unwrap_or(20).max(1);
+                }
+            }
+            "--offset" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    offset = v.parse::<u32>().unwrap_or(0);
+                }
+            }
+            "--json" => json = true,
+            "-h" | "--help" => {
+                print_runs_help();
+                return 0;
+            }
+            s if sub.is_none() && matches!(s, "list" | "ls" | "show" | "events" | "gc") => {
+                sub = Some(if s == "ls" { "list".to_string() } else { s.to_string() });
+            }
+            s if s.starts_with('-') => {
+                eprintln!("\x1b[31mError:\x1b[0m runs: unknown flag '{s}'");
+                print_runs_help();
+                return 2;
+            }
+            s => rest.push(s.to_string()),
+        }
+        i += 1;
+    }
+    let argv: Vec<String> = if let Some(s) = sub {
+        let mut v = vec![s];
+        v.extend(rest);
+        v
+    } else if !rest.is_empty() {
+        let mut v = vec!["show".to_string()];
+        v.extend(rest);
+        v
+    } else {
+        vec!["list".to_string()]
+    };
+    let argv_js = serde_json::to_string(&argv).unwrap_or_else(|_| "[]".into());
+    let code = format!(
+        r#"(async function () {{
+  var argv = {argv_js};
+  var A = (typeof sofuu !== 'undefined') ? sofuu.agent : null;
+  if (!A || typeof A.runs !== 'function') {{
+    console.error('runs: this build does not ship the agent run index');
+    process.exit(1);
+  }}
+  var limit = {limit};
+  var offset = {offset};
+  var asJson = {json};
+  var sub = argv[0] || 'list';
+  if (sub === 'show') {{
+    if (!argv[1]) {{ console.error('runs show: a runId is required'); process.exit(2); }}
+    try {{
+      var one = await A.runInfo(argv[1]);
+      console.log(asJson ? JSON.stringify(one) : one.runId + '  ' + one.status + '  ' + (one.agent || '-') + '  steps=' + one.steps + '  ' + (one.tracePath || ''));
+      return;
+    }} catch (e) {{
+      console.error('runs show: ' + String((e && e.message) || e));
+      process.exit(1);
+    }}
+  }}
+  if (sub === 'events') {{
+    if (!argv[1]) {{ console.error('runs events: a runId is required'); process.exit(2); }}
+    try {{
+      var page = await A.runEvents(argv[1], {{ offset: offset, limit: limit }});
+      if (asJson) {{ console.log(JSON.stringify(page)); return; }}
+      for (var j = 0; j < page.data.length; j++) {{
+        var e = page.data[j] || {{}};
+        if (e.invalid) {{ console.log('line ' + e.line + '  INVALID  ' + (e.error || '')); continue; }}
+        var pay = e.payload === undefined ? '' : JSON.stringify(e.payload);
+        if (pay.length > 160) pay = pay.slice(0, 157) + '...';
+        console.log((e.seq === undefined ? (offset + j) : e.seq) + '  ' + (e.kind || '?') + '  ' + pay);
+      }}
+      if (page.hasMore) console.log('-- ' + page.total + ' events, next --offset ' + page.nextOffset);
+      return;
+    }} catch (eEv) {{
+      console.error('runs events: ' + String((eEv && eEv.message) || eEv));
+      process.exit(1);
+    }}
+  }}
+  if (sub === 'gc') {{
+    var gc = await A.pruneRuns({{ keepFailed: true }});
+    console.log('runs gc: removed ' + gc.count + ' completed trace(s) older than 30 days');
+    return;
+  }}
+  var rows = await A.runs({{ limit: limit }});
+  if (asJson) {{ console.log(JSON.stringify(rows)); return; }}
+  if (!rows.length) {{ console.log('runs: no traces under .sofuu/logs'); return; }}
+  for (var i = 0; i < rows.length; i++) {{
+    var r = rows[i];
+    console.log((r.runId || '?') + '  ' + (r.status || '?') + '  ' + (r.agent || '-') + '  steps=' + r.steps + '  ' + (r.startedAt || ''));
+  }}
+}})().catch(function (e) {{ console.error(String((e && e.message) || e)); process.exit(1); }});"#
+    );
+    rt.eval_string(&code, "<runs>")
+}
+
 fn cmd_logs(rt: &SofuuRuntime, args: &[String]) -> i32 {
     let mut sub: Option<String> = None;
     let mut rest: Vec<String> = Vec::new();
@@ -4152,6 +4502,14 @@ fn main() -> ExitCode {
             }
         }
         "doctor" => {
+            /* AGP-021: the runtime's own error catalogue, embedded at build
+             * time from the same generated file the docs gate checks. It
+             * answers from the BINARY, so a release archive without docs/
+             * still reports every code it can emit. */
+            if args.iter().any(|a| a == "--errors") {
+                print!("{}", include_str!("../../../src/error_codes.json"));
+                return ExitCode::SUCCESS;
+            }
             let rt = match SofuuRuntime::init() {
                 Some(rt) => rt,
                 None => {
@@ -5107,6 +5465,18 @@ fn main() -> ExitCode {
                 }
             };
             let rc = cmd_logs(&rt, &args);
+            js_exit_code(&rt, rc)
+        }
+        /* AGP-012: the run index over the same traces `logs` reads. */
+        "runs" => {
+            let rt = match SofuuRuntime::init() {
+                Some(rt) => rt,
+                None => {
+                    eprintln!("\x1b[31mFatal:\x1b[0m runtime init failed");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rc = cmd_runs(&rt, &args);
             js_exit_code(&rt, rc)
         }
         /* §4: resume takes --policy like the agent commands next to it,

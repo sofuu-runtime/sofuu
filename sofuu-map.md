@@ -38,7 +38,7 @@ Every division operates under strict architectural boundaries to guarantee that 
 | **D09** | **Mobile & Native Embeddings** | Android C-API/APK, `sofuu-android-v-2` GPU rewrite, Swift Package Manager (iOS/macOS), CocoaPods | `sofuu-android/`, `sofuu-android-v-2/`, `sofuu-ios/`, `crates/sofuu-capi/` | Core / Edge | `cargo test -p sofuu-capi` | [D09-mobile-native-embeddings.md](docs/sofuu-map/D09-mobile-native-embeddings.md) |
 | **D10** | **Desktop App Presentation** | Tauri GUI shell, isolated GTK/WebKit presentation layer | `sofuu-desktop/` | Experimental Preview | `cd sofuu-desktop && npm run build` | [D10-desktop-app.md](docs/sofuu-map/D10-desktop-app.md) |
 | **D11** | **Public Surface & Operations** | Documentation, landing page (`sofuu.xyz`), npm distribution, Cloudflare Pages | `sofuu-landing/`, `npm/`, `docs/`, `README.md`, `CHANGELOG.md`, `sofuu-map.md` | Public Operations | `cd sofuu-landing && npm run build` | [D11-public-surface-operations.md](docs/sofuu-map/D11-public-surface-operations.md) |
-| **D12** | **Native GPU UI Engine, Effects & Emulator** | 120 FPS GPU UI compositor, native shaders (MSL, GLSL/SPIR-V), `sofuu-emu` headless emulator & visual audit, external `sofuu-ui` crate | `crates/sofuu-ui/`, `crates/sofuu-gpu/`, `crates/sofuu-emu/`, `sofuu-ui/`, `src/js/ui.js` | Core / Live | `cargo test -p sofuu-ui -p sofuu-gpu -p sofuu-emu` | [D12-native-gpu-ui.md](docs/sofuu-map/D12-native-gpu-ui.md) |
+| **D12** | **Native GPU UI Engine, Effects & Emulator** | 120 FPS GPU UI compositor, native shaders (MSL, GLSL/SPIR-V), `sofuu-emu` headless emulator & visual audit, external `sofuu-ui` crate | `sofuu-ui/`, `crates/sofuu-gpu/`, `crates/sofuu-emu/`, `sofuu-ui/`, `src/js/ui.js` | Core / Live | `cargo test -p sofuu-ui -p sofuu-gpu -p sofuu-emu` | [D12-native-gpu-ui.md](docs/sofuu-map/D12-native-gpu-ui.md) |
 
 ---
 
@@ -299,7 +299,7 @@ Every division operates under strict architectural boundaries to guarantee that 
 > Detailed Specification: [`docs/sofuu-map/D12-native-gpu-ui.md`](docs/sofuu-map/D12-native-gpu-ui.md)
 * **Mission**: Deliver 120 FPS hardware-accelerated 2D UI layout, typography, spring physics, and visual effects directly to GPU surfaces with zero browser/WebView dependencies. Owns the cross-platform platform emulator (`sofuu-emu`) and coordinates with the standalone [`sofuu-ui`](https://github.com/sofuu-runtime/sofuu-ui) crate.
 * **Owned Files**:
-  * `crates/sofuu-ui/` (Core UI compiler, Scene IR, flexbox solver, spring bank, SDF glyphs, hit testing, layout audit)
+  * `sofuu-ui/` (Core UI compiler, Scene IR, flexbox solver, spring bank, SDF glyphs, hit testing, layout audit)
   * `crates/sofuu-gpu/` (OS GPU surface backends: Metal, Vulkan, GLES 3.0, GL 3.3, Win32/GL, Wayland, Android EGL, offscreen rendering)
   * `crates/sofuu-emu/` (Zero-OS platform emulator shell, device profiles, software rasterizer, annotated AI screenshot capture)
   * `sofuu-ui/` (Standalone Rust crate & repo at `https://github.com/sofuu-runtime/sofuu-ui` with modular component/effect feature flags and MIT license)

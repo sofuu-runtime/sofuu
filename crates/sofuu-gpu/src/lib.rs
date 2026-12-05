@@ -58,6 +58,8 @@ pub struct WindowConfig {
     pub reticle: bool,
     /// Emulator profile/device metadata for the strip. `None` for plain apps.
     pub emulator: Option<EmulatorWindow>,
+    /// Emulator-only design-mode launch config. `None` keeps app-only pixels.
+    pub design: Option<sofuu_ui::design::DesignConfig>,
 }
 
 impl Default for WindowConfig {
@@ -75,14 +77,101 @@ impl Default for WindowConfig {
             strip: false,
             reticle: false,
             emulator: None,
+            design: None,
         }
     }
+}
+
+/// In-process screenshot mode for [`HostCommand::Capture`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    Clean,
+    Annotated,
+}
+
+/// One emulator-owned PNG capture request, executed on the GPU thread against
+/// the current `DrawList` (E9.3). Paths are written from the GPU thread so the
+/// pixels and the audit always describe the same frame.
+#[derive(Clone, Debug)]
+pub struct CaptureRequest {
+    pub path: String,
+    pub mode: CaptureMode,
+    /// Optional path for the matching `audit.json`.
+    pub audit_path: Option<String>,
+    pub rules: sofuu_ui::audit::AuditRules,
+    /// Composite the design overlay into the PNG (design review only). The
+    /// audit always describes the app list, even when this is set.
+    pub overlay: bool,
+}
+
+/// Wait semantics for [`HostCommand::Wait`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WaitSpec {
+    /// Resolve on the first frame with no pending springs, scrolls, effects or
+    /// scheduled gesture events.
+    Settled,
+    /// Resolve after `ms` of emulator clock time.
+    Ms(f64),
+}
+
+/// Commands that must be serialised with GPU frames (E9.1). The GPU loop
+/// drains them at the same point as scene patches and synthetic input, so a
+/// command can never observe a half-compiled frame.
+pub enum HostCommand {
+    /// Schedule `events` one every `step_ms` engine milliseconds. A tap is two
+    /// events at 0/20 ms; a drag is the full pointer-move sequence.
+    Gesture {
+        events: Vec<InputEvent>,
+        step_ms: f64,
+    },
+    GetState {
+        reply: mpsc::Sender<String>,
+    },
+    /// Engine-owned window/strip geometry (R3); replies `{"window": ...}` or
+    /// `{"window": null}` in headless mode.
+    GetWindow {
+        reply: mpsc::Sender<String>,
+    },
+    /// Wait without blocking the command channel: the GPU loop parks the
+    /// reply and resolves it after a frame or the emulator-clock deadline.
+    Wait {
+        spec: WaitSpec,
+        timeout_ms: u64,
+        reply: mpsc::Sender<String>,
+    },
+    GetAnchor {
+        id: String,
+        reply: mpsc::Sender<String>,
+    },
+    Capture {
+        request: CaptureRequest,
+        reply: mpsc::Sender<String>,
+    },
+    /// Frame-serialised design-mode command (emulator only). The reply is the
+    /// JSON returned by `UiEngine::design_command`, including fresh state.
+    Design {
+        action: String,
+        args: serde_json::Value,
+        reply: mpsc::Sender<String>,
+    },
+    /// Bring the emulator/library window to the front (library pick flow and
+    /// the library's own `raise` protocol command). No-op headless.
+    Activate,
+    /// Inject a semantic host event (strip-equivalent actions such as a theme
+    /// toggle) into the worker's event pump.
+    Event(UIEvent),
+    /// No-op wake for the windowless loop (patches use the same `wake_fn`
+    /// pointer as the windowed backend, and must not block on a paint).
+    Wake,
+    Shutdown,
 }
 
 /// Thread-safe handle passed to Thread 1 (agent / runtime loop) to drive the native GPU UI.
 pub struct UiHandle {
     patch_tx: mpsc::Sender<ScenePatch>,
     input_tx: mpsc::Sender<InputEvent>,
+    command_tx: mpsc::Sender<HostCommand>,
+    event_tx: mpsc::Sender<UIEvent>,
     event_rx: mpsc::Receiver<UIEvent>,
     wake_fn: fn(),
 }
@@ -97,6 +186,15 @@ impl UiHandle {
         ok
     }
 
+    /// Send a frame-serialised host command (E9) and wake Thread 0.
+    pub fn command(&self, cmd: HostCommand) -> bool {
+        let ok = self.command_tx.send(cmd).is_ok();
+        if ok {
+            (self.wake_fn)();
+        }
+        ok
+    }
+
     /// Split into a cloneable patch/input sender + event receiver so multiple
     /// agent tasks can push UI updates and synthetic input.
     pub fn split(self) -> (UiPatchSender, mpsc::Receiver<UIEvent>) {
@@ -104,10 +202,17 @@ impl UiHandle {
             UiPatchSender {
                 patch_tx: self.patch_tx,
                 input_tx: self.input_tx,
+                command_tx: self.command_tx,
                 wake_fn: self.wake_fn,
             },
             self.event_rx,
         )
+    }
+
+    /// Cloneable semantic-event sender. Host chrome (the native control strip)
+    /// uses this to wake the blocking event wait with an `EmuAction`.
+    pub fn event_sender(&self) -> mpsc::Sender<UIEvent> {
+        self.event_tx.clone()
     }
 
     pub fn try_recv_event(&self) -> Option<UIEvent> {
@@ -123,6 +228,7 @@ impl UiHandle {
 pub struct UiPatchSender {
     patch_tx: mpsc::Sender<ScenePatch>,
     input_tx: mpsc::Sender<InputEvent>,
+    command_tx: mpsc::Sender<HostCommand>,
     wake_fn: fn(),
 }
 
@@ -143,6 +249,15 @@ impl UiPatchSender {
         }
         ok
     }
+
+    /// Send a frame-serialised host command (E9) and wake Thread 0.
+    pub fn command(&self, cmd: HostCommand) -> bool {
+        let ok = self.command_tx.send(cmd).is_ok();
+        if ok {
+            (self.wake_fn)();
+        }
+        ok
+    }
 }
 
 /// Open the native GPU window on Thread 0 and hand [`UiHandle`] to `on_ready` (e.g. spawn Thread 1).
@@ -151,6 +266,19 @@ where
     F: FnOnce(UiHandle),
 {
     loop_core::run(config, initial_scene, on_ready)
+}
+
+/// Windowless runner for `--headless` journeys/control (E9): same engine,
+/// commands, gestures, waits and offscreen captures as the live window.
+pub fn run_headless<F>(
+    config: WindowConfig,
+    initial_scene: Scene,
+    on_ready: F,
+) -> Result<(), String>
+where
+    F: FnOnce(UiHandle),
+{
+    loop_core::run_headless(config, initial_scene, on_ready)
 }
 
 /// Freeze/unfreeze the live engine clock (E7 step-frame).

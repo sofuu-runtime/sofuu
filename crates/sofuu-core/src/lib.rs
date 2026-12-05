@@ -22,6 +22,9 @@ pub mod daemon_cmd; // `sofuu daemon`: 24/7 autonomous background agent supervis
 pub mod embedding; // compact learned semantic projector for memory recall
 pub mod embed_config; // H2: process-global embedded-mode config (is_embedded, config_root, signals)
 pub mod emu_cli; // `sofuu ui snapshot|emu|profiles|mcp` — headless AI screenshots
+pub mod emu_control; // E9 opt-in local JSON-lines control transport
+pub mod emu_driver; // E9 engine-owned input/capture/assert/journey layer
+pub mod design_library; // D2 separate `sofuu-library` process + pick forwarding
 pub mod emu_mock; // backend-free fetch/sofuu.ai stubs for `sofuu ui --mock`
 pub mod ffi_exports; // C-ABI exports consumed by the remaining C core (Track D3)
 pub mod frontend; // AI-Native Frontend Engine (JSX/TSX transpiler + micro-runtime + dev server)

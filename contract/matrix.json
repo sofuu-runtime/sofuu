@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "audit_date": "2026-10-23 (refreshed 2026-10-26)",
+ "audit_date": "2026-10-23 (refreshed 2026-11-30)",
  "rules": [
   "R1",
   "R2",
@@ -591,51 +591,56 @@
    "surface": "js",
    "status": "full",
    "missing": [],
-   "note": "define/run/runMany/mapContext/cancel/list/loadDir/getTrace/resume/current plus approvals; no update/delete, no durable run store beyond traces",
+   "note": "define/run/runMany/mapContext/cancel/list/loadDir/getTrace/resume/current, approvals, register/update/remove/describe, run index and paginated events",
    "evidence": [
     "src/js/agent.js:5358-5479",
     "src/js/agent.js:2633"
    ],
    "tests": [
     "T2.7",
-    "T7.4"
+    "T7.4",
+    "T8.1",
+    "T8.10"
    ]
   },
   {
    "primitive": "agent",
    "surface": "cli",
-   "status": "partial",
-   "missing": [
-    "update/delete",
-    "durable run management"
-   ],
+   "status": "full",
+   "missing": [],
    "evidence": [
     "crates/sofuu-core/src/main.rs:147-383",
-    "crates/sofuu-core/src/chat.rs:1291"
+    "crates/sofuu-core/src/main.rs:1141-1400",
+    "crates/sofuu-core/src/main.rs:1344-1470"
    ],
    "tests": [
-    "T2.7"
-   ]
+    "T2.7",
+    "T8.1",
+    "T8.10"
+   ],
+   "note": "run, list, show, update, remove, validate, eval; runs list/show/events/gc"
   },
   {
    "primitive": "agent",
    "surface": "http",
-   "status": "unavailable",
+   "status": "full",
    "missing": [],
-   "reason": "no agent routes",
    "evidence": [
-    "crates/sofuu-core/src/main.rs:1434-1435"
+    "src/js/serve.js:1240-1310",
+    "src/js/serve.js:2040-2070"
    ],
    "tests": [
-    "T5.1"
-   ]
+    "T8.5",
+    "T8.10"
+   ],
+   "note": "POST /v1/agent/runs (SSE or JSON), GET /v1/agent/runs, /:id, /:id/events, async approvals"
   },
   {
    "primitive": "agent",
    "surface": "cabi",
    "status": "full",
    "missing": [],
-   "note": "agent.run is special-cased in the funnel; approvals cannot be settled from a C host mid-run",
+   "note": "agent.run is special-cased in the funnel; agent.runs and agent.resolveApproval answer through sofuu_rt_call",
    "evidence": [
     "crates/sofuu-capi/src/lib.rs:889-890",
     "crates/sofuu-capi/src/lib.rs:1235",
@@ -643,7 +648,8 @@
    ],
    "tests": [
     "T2.7",
-    "T7.2"
+    "T7.2",
+    "T8.10"
    ]
   },
   {

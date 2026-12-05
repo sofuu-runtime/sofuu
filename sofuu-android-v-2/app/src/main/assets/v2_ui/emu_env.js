@@ -26,6 +26,8 @@
     top: 0,
     bottom: 0,
     dark: o.theme === 'dark',
+    keyboard: !!o.keyboardOpen,
+    keyboardHeight: Number(d.keyboardHeight) || 0,
     workspace: (p && p.workspace) ? String(p.workspace) : ''
   };
 })();

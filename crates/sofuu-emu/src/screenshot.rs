@@ -177,9 +177,11 @@ pub struct Captured {
     pub device: String,
     pub width: u32,
     pub height: u32,
-    /// Always `software` today. Native offscreen GPU backends can report
-    /// `metal` / `egl` / `vulkan` without changing this contract.
+    /// Backend that produced the pixels (`metal` / `egl` / `wgl` / `vulkan` / `software`).
     pub renderer: String,
+    /// Requested backend (`auto` unless `SOFUU_EMU_RENDERER` says otherwise).
+    #[serde(default)]
+    pub renderer_requested: String,
     pub capture_ms: f64,
     pub audit: sofuu_ui::AuditReport,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -218,8 +220,10 @@ pub struct FrameShot {
     pub scale: f32,
     pub frames: u32,
     pub settled: bool,
-    /// `metal` / `egl` / `vulkan` when the GPU offscreen path ran, else `software`.
+    /// `metal` / `egl` / `wgl` / `vulkan` when the GPU offscreen path ran, else `software`.
     pub renderer: &'static str,
+    /// Requested backend from `SOFUU_EMU_RENDERER` (`auto` by default).
+    pub renderer_requested: &'static str,
 }
 
 /// Compile a frame and audit it. `mode` only affects metadata (annotation is
@@ -287,14 +291,26 @@ pub fn render_frame_actions(
     let device_scene = host.wrap_device_scene(final_app, false);
     let mut device_engine = UiEngine::new(device_scene, [g.width, g.height]);
     device_engine.set_scroll_physics(ScrollPhysics::for_platform(&host.profile.id));
+    if !scrolls.is_empty() {
+        // The pixel engine is a fresh `UiEngine`, so it does not inherit the
+        // audit engine's interaction state. Warm its layout and replay the
+        // gestures here as well; otherwise `--actions scroll` changes the
+        // audit rects but not the PNG.
+        let mut warm = DrawList::new();
+        let _ = device_engine.tick_and_compile(1.0 / 60.0, &mut warm);
+        for scroll in scrolls {
+            device_engine.scroll_by(&scroll.id, scroll.delta_y);
+        }
+    }
     let mut dl = DrawList::new();
     let (device_frames, device_settled) = settle(&mut device_engine, &mut dl);
 
     let scale = pick_scale([g.width, g.height], g.scale, scale_limit);
     let bg = device_engine.theme.bg;
+    let renderer_requested = crate::gpu::requested();
     let (mut img, stats, renderer) =
-        match crate::gpu::render(&dl, &device_engine.atlas, [g.width, g.height], scale) {
-            Some((pixels, render_ms)) => {
+        match crate::gpu::render(&dl, &device_engine.atlas, [g.width, g.height], scale)? {
+            Some((pixels, render_ms, actual)) => {
                 let width = (g.width * scale).round().max(1.0) as u32;
                 let height = (g.height * scale).round().max(1.0) as u32;
                 (
@@ -311,7 +327,7 @@ pub fn render_frame_actions(
                         sprites: dl.sprites.len(),
                         render_ms,
                     },
-                    "metal",
+                    actual,
                 )
             }
             None => {
@@ -353,6 +369,7 @@ pub fn render_frame_actions(
 
     audit.scale_factor = scale;
     audit.renderer = renderer.to_string();
+    audit.renderer_requested = renderer_requested.to_string();
     audit.frames_stepped = audit.frames_stepped.max(device_frames);
     audit.settled = audit.settled && device_settled;
     audit.perf = sofuu_ui::AuditPerf {
@@ -372,6 +389,7 @@ pub fn render_frame_actions(
         frames: device_frames,
         settled: device_settled,
         renderer,
+        renderer_requested,
     })
 }
 
@@ -434,6 +452,7 @@ pub fn capture_patched(
         width: shot.image.width,
         height: shot.image.height,
         renderer: shot.renderer.to_string(),
+        renderer_requested: shot.renderer_requested.to_string(),
         capture_ms: start.elapsed().as_secs_f64() * 1000.0,
         audit: shot.audit,
         tiles: Vec::new(),
@@ -543,6 +562,9 @@ pub fn capture_filmstrip(
         if merged.renderer.is_empty() {
             merged.renderer = shot.audit.renderer.clone();
         }
+        if merged.renderer_requested.is_empty() {
+            merged.renderer_requested = shot.audit.renderer_requested.clone();
+        }
         merged.summary.errors += shot.audit.summary.errors;
         merged.summary.warnings += shot.audit.summary.warnings;
         merged.summary.interactive_nodes += shot.audit.summary.interactive_nodes;
@@ -589,6 +611,11 @@ pub fn capture_filmstrip(
             .first()
             .map(|(_, s)| s.renderer)
             .unwrap_or("software")
+            .to_string(),
+        renderer_requested: rendered
+            .first()
+            .map(|(_, s)| s.renderer_requested)
+            .unwrap_or("auto")
             .to_string(),
         capture_ms: start.elapsed().as_secs_f64() * 1000.0,
         audit: merged,
@@ -681,6 +708,7 @@ fn render_overlay_part(
             gap: 0.0,
             fold_width: None,
             scrollable: false,
+            interactive: false,
             style: None,
             children: vec![part],
         },
@@ -768,6 +796,8 @@ mod tests {
                     size: 24.0,
                     color: None,
                     mono: false,
+                    family: None,
+                    weight: 400,
                     wrap: false,
                 },
             )
@@ -811,6 +841,7 @@ mod tests {
                     gap: 12.0,
                     fold_width: None,
                     scrollable: false,
+                    interactive: false,
                     style: None,
                     children: kids,
                 },
@@ -939,6 +970,68 @@ mod tests {
         assert!(!json.contains("emu_strip"));
         assert!(!json.contains("emu_toolbar"));
         assert!(!json.contains("emu_inspector"));
+    }
+
+    fn scroll_scene() -> Scene {
+        let rows: Vec<Node> = (0..30)
+            .map(|i| {
+                Node::new(
+                    format!("scroll_row_{i}"),
+                    NodeKind::Button {
+                        label: format!("Row {i}"),
+                        tone: sofuu_ui::Tone::Neutral,
+                    },
+                )
+                .with_size(SizeSpec::Fill(1.0), SizeSpec::Px(48.0))
+            })
+            .collect();
+        let list = Node::new(
+            "list",
+            NodeKind::Container {
+                axis: Axis::Column,
+                align: Align::Stretch,
+                gap: 8.0,
+                fold_width: None,
+                scrollable: true,
+                interactive: false,
+                style: None,
+                children: rows,
+            },
+        )
+        .with_size(SizeSpec::Fill(1.0), SizeSpec::Fill(1.0));
+        Scene::new("scroll-test", ThemeMode::Light, list)
+    }
+
+    #[test]
+    fn scroll_actions_change_the_composited_pixels() {
+        let host = EmulatorHost::new(EmulatorConfig {
+            platform: "android".to_string(),
+            device: Some("sofuu-phone-411".to_string()),
+            theme: ThemeMode::Light,
+            ..EmulatorConfig::default()
+        })
+        .unwrap();
+        let before =
+            render_frame_actions(&host, scroll_scene(), &[], &[], CaptureMode::Clean, Some(1.0))
+                .unwrap();
+        let after = render_frame_actions(
+            &host,
+            scroll_scene(),
+            &[],
+            &[ScrollAction {
+                id: "list".to_string(),
+                delta_y: -600.0,
+            }],
+            CaptureMode::Clean,
+            Some(1.0),
+        )
+        .unwrap();
+        assert_eq!(before.image.width, after.image.width);
+        assert_eq!(before.image.height, after.image.height);
+        assert_ne!(
+            before.image.pixels, after.image.pixels,
+            "a scroll action must change the composited PNG, not only audit geometry"
+        );
     }
 
     #[test]

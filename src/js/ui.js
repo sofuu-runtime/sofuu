@@ -13,7 +13,27 @@
   var uidSeq = 0;
   var mounted = false;
   var nodeHandlers = Object.create(null);
+  /* `activeTheme` only wins once the app (or the host strip) has chosen a
+   * theme explicitly. Until then `ui.theme()` follows the host, which is
+   * published as `__sofuu_emu_options.theme` before the app file evaluates.
+   * Kit widgets are often built at module scope, so this must be resolved
+   * lazily rather than at script load. */
   var activeTheme = 'light';
+  var themeExplicit = false;
+
+  function hostTheme() {
+    try {
+      var host = globalThis.__sofuu_emu_options;
+      return host && host.theme === 'dark' ? 'dark' : 'light';
+    } catch (e) {
+      return 'light';
+    }
+  }
+
+  function currentTheme() {
+    return themeExplicit ? activeTheme : hostTheme();
+  }
+  var themeListeners = [];
 
   function isObj(v) {
     return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -143,6 +163,139 @@
     return x;
   }
 
+  /* Recursively find a node by id inside a parsed Scene IR subtree. */
+  function findNodeById(node, id) {
+    if (!node || typeof node !== 'object') return null;
+    if (node.id === id) return node;
+    var k = node.kind;
+    if (!k || typeof k !== 'object') return null;
+    var lists = [k.children, k.routes, k.items];
+    for (var i = 0; i < lists.length; i++) {
+      var list = lists[i];
+      if (Array.isArray(list)) {
+        for (var j = 0; j < list.length; j++) {
+          var found = findNodeById(list[j] && list[j].child ? list[j].child : list[j], id);
+          if (found) return found;
+        }
+      }
+    }
+    var singles = [k.child, k.header, k.body];
+    for (var s = 0; s < singles.length; s++) {
+      var f = findNodeById(singles[s], id);
+      if (f) return f;
+    }
+    return null;
+  }
+
+  /* Adopt a Scene IR node built by the pure-Rust `sofuu.uiKit` layer.
+   * Adds the same handle methods as `makeNode` and wires the returned
+   * `handles` map to the call site's callbacks. No layout or composition
+   * happens here: the Rust builder already produced the subtree. */
+  ui.adopt = function (node, handlers) {
+    if (!node || typeof node !== 'object') return null;
+    put(node, 'toNode', function () { return node; });
+    put(node, 'setVisible', function (v) {
+      node.visible = !!v;
+      if (mounted) sendPatch({ op: 'set_visible', id: node.id, visible: !!v });
+      return node;
+    });
+    var t = node.kind && node.kind.type;
+    if (t === 'container' || t === 'grid' || t === 'stack') {
+      put(node, 'setChildren', function (list) {
+        var next = (list || []).map(unwrapNode).filter(Boolean);
+        node.kind.children = next;
+        if (mounted) sendPatch({ op: 'set_children', id: node.id, children: next });
+        return node;
+      });
+    }
+    if (t === 'checkbox' || t === 'radio') {
+      put(node, 'checked', function () { return !!node.kind.checked; });
+      put(node, 'setChecked', function (v) {
+        node.kind.checked = !!v;
+        if (mounted) sendPatch({ op: 'set_checked', id: node.id, checked: !!v });
+        return node;
+      });
+    }
+    if (t === 'slider') {
+      put(node, 'setValue', function (v) {
+        node.kind.value = Number(v) || 0;
+        if (mounted) sendPatch({ op: 'set_slider', id: node.id, value: node.kind.value });
+        return node;
+      });
+    }
+    if (t === 'range_slider') {
+      put(node, 'setValue', function (low, high) {
+        node.kind.low = Number(low) || 0;
+        if (high !== undefined) node.kind.high = Number(high) || 0;
+        if (mounted) {
+          sendPatch({ op: 'set_range_slider', id: node.id, low: node.kind.low, high: node.kind.high });
+        }
+        return node;
+      });
+    }
+    if (t === 'progress') {
+      put(node, 'setValue', function (value, indeterminate) {
+        var next = Number(value);
+        if (next > 1) next = next / 100;
+        node.kind.value = Math.max(0, Math.min(1, next));
+        if (indeterminate !== undefined) node.kind.indeterminate = !!indeterminate;
+        if (mounted) {
+          sendPatch({
+            op: 'set_progress', id: node.id, value: node.kind.value,
+            indeterminate: node.kind.indeterminate,
+          });
+        }
+        return node;
+      });
+    }
+    if (t === 'select') {
+      put(node, 'setValue', function (i) {
+        var next = Math.max(0, Math.min(Number(i) || 0, (node.kind.options || []).length - 1));
+        node.kind.selected = next;
+        node.kind.open = false;
+        if (mounted) sendPatch({ op: 'set_select', id: node.id, selected: next, open: false });
+        return node;
+      });
+    }
+    if (t === 'disclosure') {
+      put(node, 'setOpen', function (open) {
+        node.kind.open = !!open;
+        if (mounted) sendPatch({ op: 'set_disclosure_open', id: node.id, open: !!open });
+        return node;
+      });
+    }
+    if (t === 'text') {
+      put(node, 'set', function (v) {
+        node.kind.content = String(v === undefined || v === null ? '' : v);
+        if (mounted) sendPatch({ op: 'set_text', id: node.id, content: node.kind.content });
+        return node;
+      });
+    }
+    if (t === 'icon') {
+      put(node, 'setIcon', function (next, color) {
+        node.kind.name = String(next || '');
+        if (color !== undefined) node.kind.color = color;
+        if (mounted) sendPatch({ op: 'set_icon', id: node.id, name: node.kind.name, color: node.kind.color });
+        return node;
+      });
+    }
+    if (t === 'image') {
+      put(node, 'setSrc', function (next) {
+        node.kind.src = String(next || '');
+        if (mounted) sendPatch({ op: 'set_image', id: node.id, src: node.kind.src });
+        return node;
+      });
+    }
+    if (handlers && typeof handlers === 'object') {
+      for (var id in handlers) {
+        if (!Object.prototype.hasOwnProperty.call(handlers, id)) continue;
+        var target = findNodeById(node, id) || node;
+        nodeHandlers[id] = { n: target, o: handlers[id] };
+      }
+    }
+    return node;
+  };
+
   function isContentNode(n) {
     if (!n || !n.kind) return false;
     var t = n.kind.type;
@@ -154,7 +307,14 @@
     var o, kids;
     if (Array.isArray(id)) { o = children || {}; kids = id; id = null; }
     else { o = opts || {}; kids = children || []; }
-    var n = makeNode(id, Object.assign({ children: kids.map(unwrapNode).filter(Boolean) }, kindFn(o)), o);
+    /* A container with a click handler is a real target. The Rust compiler
+     * pushes a `HitKind::Pressable` for `interactive` containers, so no JS
+     * wrapper node is synthesized here. */
+    var kind = kindFn(o);
+    kind.interactive = typeof o.onClick === 'function';
+    var n = makeNode(id, Object.assign({
+      children: kids.map(unwrapNode).filter(Boolean),
+    }, kind), o);
     return put(n, 'setChildren', function (list) {
       var next = (list || []).map(unwrapNode).filter(Boolean);
       n.kind.children = next;
@@ -236,6 +396,8 @@
       color: (o.color !== undefined) ? o.color : null,
       mono: !!o.mono,
       wrap: !!o.wrap,
+      weight: (o.weight !== undefined) ? Number(o.weight) : 400,
+      family: (o.family !== undefined) ? String(o.family) : null,
     }, o);
     return put(n, 'set', function (v) {
       n.kind.content = String(v !== undefined && v !== null ? v : '');
@@ -994,13 +1156,27 @@
   /* Active scene theme (`"light"` / `"dark"`). Component kits use this to
    * pick readable text/icon colors; apps can use it to theme their own
    * custom nodes. */
-  ui.theme = function () { return activeTheme; };
+  ui.theme = function () { return currentTheme(); };
+  /* Theme changes made by the emulator strip/control panel. Listeners run
+   * synchronously; a mounted app can rebuild its scene in the new palette. */
+  ui.onThemeChange = function (fn) {
+    if (typeof fn === 'function') themeListeners.push(fn);
+    return ui;
+  };
+  function setActiveTheme(mode) {
+    activeTheme = (mode === 'dark') ? 'dark' : 'light';
+    themeExplicit = true;
+    for (var i = 0; i < themeListeners.length; i++) {
+      try { themeListeners[i](activeTheme); } catch (e) { /* one listener must not break the rest */ }
+    }
+    return activeTheme;
+  }
 
   ui.app = function (title, opts) {
     var o = opts || {};
     var cfg = {
       title: String(title || 'Sofuu'),
-      theme: (o.theme === 'dark') ? 'dark' : 'light',
+      theme: (o.theme === 'dark') ? 'dark' : ((o.theme === 'light') ? 'light' : currentTheme()),
       padding: (o.padding !== undefined) ? Number(o.padding) : 16.0,
       gap: (o.gap !== undefined) ? Number(o.gap) : 12.0,
       hdr: null,
@@ -1008,9 +1184,10 @@
       bodyNodes: [],
     };
     activeTheme = cfg.theme;
+    themeExplicit = true;
     var b = {
-      dark: function () { cfg.theme = 'dark'; activeTheme = 'dark'; return b; },
-      light: function () { cfg.theme = 'light'; activeTheme = 'light'; return b; },
+      dark: function () { cfg.theme = 'dark'; activeTheme = 'dark'; themeExplicit = true; return b; },
+      light: function () { cfg.theme = 'light'; activeTheme = 'light'; themeExplicit = true; return b; },
       header: function (node) { cfg.hdr = unwrapNode(node); return b; },
       stats: function (list) {
         (list || []).forEach(function (n) { cfg.statNodes.push(unwrapNode(n)); });
@@ -1097,6 +1274,19 @@
       } else if (ev.type === 'switch_toggled') {
         k.checked = !!ev.checked;
         if (o.onChange) o.onChange(!!ev.checked, ev);
+      } else if (ev.type === 'checkbox_toggled') {
+        k.checked = !!ev.checked;
+        if (o.onChange) o.onChange(!!ev.checked, ev);
+      } else if (ev.type === 'radio_selected') {
+        k.checked = true;
+        if (o.onChange) o.onChange(true, ev);
+      } else if (ev.type === 'disclosure_toggled') {
+        k.open = !!ev.open;
+        if (o.onChange) o.onChange(!!ev.open, ev);
+      } else if (ev.type === 'select_changed') {
+        k.selected = ev.index;
+        k.open = false;
+        if (o.onChange) o.onChange(ev.index, (k.options || [])[ev.index], ev);
       } else if (ev.type === 'text_changed' || ev.type === 'input_submitted') {
         k.value = String(ev.value || '');
         var cb = ev.type === 'text_changed' ? o.onChange : o.onSubmit;
@@ -1359,14 +1549,17 @@
       dark: dark,
       bg: dark ? emuRgba(18, 19, 23) : emuRgba(238, 241, 245),
       screen: dark ? emuRgba(12, 13, 16) : emuRgba(255, 255, 255),
-      chrome: dark ? emuRgba(32, 34, 40) : emuRgba(249, 250, 252),
-      text: dark ? emuRgba(232, 234, 238) : emuRgba(28, 30, 34),
-      muted: dark ? emuRgba(150, 155, 164) : emuRgba(108, 112, 120),
+      /* These mirror `sofuu_ui::Theme` exactly so the live shell and the
+       * headless chrome (crates/sofuu-emu/src/host.rs) are pixel-comparable. */
+      chrome: dark ? emuRgba(0x0C, 0x12, 0x1B) : emuRgba(0xF1, 0xF5, 0xFA),
+      text: dark ? emuRgba(0xF8, 0xFA, 0xFC) : emuRgba(0x11, 0x18, 0x27),
+      muted: dark ? emuRgba(0x83, 0x92, 0xA7) : emuRgba(0x52, 0x60, 0x75),
+      statusText: dark ? emuRgba(0xBA, 0xC6, 0xD6) : emuRgba(0x33, 0x41, 0x55),
       border: dark ? emuRgba(255, 255, 255, 46) : emuRgba(0, 0, 0, 40),
       shadow: emuRgba(0, 0, 0, dark ? 120 : 64),
       key: dark ? emuRgba(66, 69, 78) : emuRgba(255, 255, 255),
       keyboard: dark ? emuRgba(42, 44, 50) : emuRgba(214, 218, 224),
-      island: emuRgba(0, 0, 0),
+      island: emuRgba(0x05, 0x07, 0x0A),
     };
   }
 
@@ -1427,6 +1620,8 @@
       color: color,
       mono: !!mono,
       wrap: false,
+      weight: 400,
+      family: null,
     });
   }
 
@@ -1443,8 +1638,10 @@
     var chrome = m.profile ? m.profile.chrome : 'ios';
     var h = m.status > 0 ? Math.max(m.status, 22) : 0;
     if (!h) return null;
-    var left = emuText('__emu_status_time', '9:41', 12, pal.text);
-    var right = emuText('__emu_status_right', chrome === 'android' ? 'WiFi  100%' : '5G  100%', 12, pal.text);
+    var time = chrome === 'ios' ? '9:41' : '12:00';
+    var signal = chrome === 'android' ? 'Wi-Fi  100%' : '5G  100%';
+    var left = emuText('__emu_status_time', time, 12, pal.statusText);
+    var right = emuText('__emu_status_right', signal, 12, pal.statusText);
     var mid;
     if (m.punch) {
       var d = Number(m.punch.diameter || 12);
@@ -1471,7 +1668,8 @@
     kids.push(right);
     return emuRow('__emu_status', kids, {
       height: emuPx(h),
-      padding: { top: 0, right: 16, bottom: 0, left: 16 },
+      padding: { top: 0, right: 18, bottom: 0, left: 18 },
+      gap: 6,
       align: 'center',
       style: { bg: pal.screen, border: null, border_width: 0, radius: [0, 0, 0, 0], opacity: 1 },
     });
@@ -1571,7 +1769,7 @@
     var h = m.home > 0 ? Math.max(m.home, 20) : 0;
     if (!h) return null;
     var bar = emuSurface('__emu_home_indicator', emuPx(134), emuPx(5), {
-      bg: pal.text, border: null, border_width: 0,
+      bg: pal.muted, border: null, border_width: 0,
       radius: [3, 3, 3, 3], opacity: 1,
     }, null);
     return emuRow('__emu_home', [
@@ -1580,7 +1778,8 @@
       emuSpacer('__emu_home_r', emuFill(1), 'auto'),
     ], {
       height: emuPx(h),
-      align: 'center',
+      padding: { top: 6, right: 12, bottom: 8, left: 12 },
+      align: 'start',
       style: { bg: pal.screen, border: null, border_width: 0, radius: [0, 0, 0, 0], opacity: 1 },
     });
   }
@@ -1600,13 +1799,25 @@
       scale: cfg.scale,
     });
     var pal = emuPalette(st.theme);
+    var appRoot = st.app && st.app.root ? st.app.root : st.app;
+
+    /* The simulated status/home bands are part of the screen, not generic
+     * host chrome. They must use the app's own root background or a v2 screen
+     * gets white/black bands around a cream/dark-brown app. */
+    var screenBg = pal.screen;
+    var appStyle = (appRoot && appRoot.kind && appRoot.kind.style) ||
+      (appRoot && appRoot.style);
+    if (appStyle && appStyle.bg !== undefined && appStyle.bg !== null) {
+      screenBg = appStyle.bg;
+    }
+    pal.screen = screenBg;
+
     var screenKids = [];
     var status = emuStatus(st, m, pal);
     var titlebar = emuTitlebar(st, m, pal);
     if (status) screenKids.push(status);
     else if (titlebar) screenKids.push(titlebar);
 
-    var appRoot = st.app && st.app.root ? st.app.root : st.app;
     if (appRoot) {
       if (!appRoot.width || appRoot.width === 'auto') appRoot.width = emuFill(1);
       if (!appRoot.height || appRoot.height === 'auto') appRoot.height = emuFill(1);
@@ -1619,19 +1830,14 @@
     if (st.keyboard && m.keyboardHeight > 0) screenKids.push(emuKeyboard(st, m, pal));
     var home = emuHomeBar(m, pal);
     if (home) screenKids.push(home);
-
-    var screenBg = pal.screen;
-    if (appRoot && appRoot.style && appRoot.style.bg !== undefined && appRoot.style.bg !== null) {
-      screenBg = appRoot.style.bg;
-    }
     var screen = emuSurface('__emu_screen', emuPx(m.width), emuPx(m.height), {
       bg: screenBg,
-      border: pal.border,
-      border_width: 1,
+      border: null,
+      border_width: 0,
       radius: [m.radius, m.radius, m.radius, m.radius],
-      shadow_color: pal.shadow,
-      shadow_blur: 28,
-      shadow_offset_y: 10,
+      shadow_color: null,
+      shadow_blur: 0,
+      shadow_offset_y: 0,
       opacity: 1,
     }, emuCol('__emu_screen_col', screenKids, {
       width: emuFill(1),
@@ -1696,6 +1902,8 @@
       st.device = arg;
     } else if (verb === 'theme') {
       st.theme = st.theme === 'dark' ? 'light' : 'dark';
+      setActiveTheme(st.theme);
+      if (g.__sofuu_emu_options) g.__sofuu_emu_options.theme = st.theme;
     } else if (verb === 'rotate') {
       st.orientation = st.orientation === 'landscape' ? 'portrait' : 'landscape';
     } else if (verb === 'keyboard') {
@@ -1750,12 +1958,26 @@
     }
     var st = cfg.__state;
     st.app = scene;
+    /* `replace_scene` deliberately keeps the host theme across a hot reload
+     * (compiler.rs `replace_scene_preserving`), so a runtime light/dark toggle
+     * must go through the explicit `set_theme` patch *before* swapping the
+     * tree. Without this the emu strip toggled its own palette but every
+     * remount re-sent the old theme and the screen stayed light. */
+    function syncTheme(theme) {
+      theme = (theme === 'dark') ? 'dark' : 'light';
+      if (st.uiTheme === theme) return;
+      st.uiTheme = theme;
+      sendPatch({ op: 'set_theme', mode: theme });
+    }
     function rebuild() {
       var shell = emuBuildShell(cfg, st, rebuild);
+      syncTheme(shell.theme);
       sendPatch({ op: 'replace_scene', title: shell.title, theme: shell.theme, root: shell.root });
     }
     cfg.__rebuild = rebuild;
-    return emuBuildShell(cfg, st, rebuild);
+    var shell = emuBuildShell(cfg, st, rebuild);
+    syncTheme(shell.theme);
+    return shell;
   }
 
   function createSurface(id, opts, isInternalAuto) {
@@ -1780,7 +2002,16 @@
           scene = ui.app(defTitle, { theme: defTheme }).add(target).build();
         }
         var wrapped = emuWrapScene(scene, sendPatch);
-        activeTheme = (wrapped.theme === 'dark') ? 'dark' : 'light';
+        /* An app-driven remount may switch palette (menu > Toggle dark mode,
+         * a settings screen, a stored preference). `replace_scene` preserves
+         * the host theme, so announce the change explicitly first — the same
+         * order the emulator shell uses. */
+        var nextTheme = (wrapped.theme === 'dark') ? 'dark' : 'light';
+        if (nextTheme !== activeTheme) {
+          activeTheme = nextTheme;
+          themeExplicit = true;
+          sendPatch({ op: 'set_theme', mode: nextTheme });
+        }
         sendPatch({
           op: 'replace_scene',
           title: wrapped.title,
@@ -1793,6 +2024,7 @@
       patch: function (p) { return sendPatch(p); },
       setTheme: function (mode) {
         activeTheme = (mode === 'dark') ? 'dark' : 'light';
+        themeExplicit = true;
         return sendPatch({ op: 'set_theme', mode: mode });
       },
       setText: function (nodeId, content) {
@@ -2204,6 +2436,14 @@
   fx.textShimmer = function (x, opts) { return fxAttach(x, fxSpec('text_shimmer', opts)); };
 
   fx.shimmer = function (x, opts) { return fxAttach(x, fxSpec('shimmer', opts)); };
+  fx.caretBlink = function (x, opts) { return fxAttach(x, fxSpec('caret_blink', opts)); };
+  fx.float = function (x, opts) { return fxAttach(x, fxSpec('float', opts)); };
+  fx.breathe = function (x, opts) { return fxAttach(x, fxSpec('breathe', opts)); };
+  fx.drawIn = function (x, opts) { return fxAttach(x, fxSpec('draw_in', opts)); };
+  fx.marquee = function (x, opts) { return fxAttach(x, fxSpec('marquee', opts)); };
+  fx.parallax = function (x, opts) { return fxAttach(x, fxSpec('parallax', opts)); };
+  fx.hoverLift = function (x, opts) { return fxAttach(x, fxSpec('hover_lift', opts)); };
+  fx.pressCompress = function (x, opts) { return fxAttach(x, fxSpec('press_compress', opts)); };
   fx.touchRipple = function (x, opts) { return fxAttach(x, fxSpec('touch_ripple', opts)); };
   fx.borderBeam = function (x, opts) { return fxAttach(x, fxSpec('border_beam', opts)); };
   fx.cursorGlow = function (x, opts) { return fxAttach(x, fxSpec('cursor_glow', opts)); };
@@ -2286,7 +2526,8 @@
   fx.motion = {
     fade: fx.fade, slide: fx.slide, scalePop: fx.scalePop, enter: fx.enter,
     stagger: fx.stagger, shake: fx.shake, shared: fx.shared,
-    sharedHero: fx.shared,
+    sharedHero: fx.shared, drawIn: fx.drawIn, hoverLift: fx.hoverLift,
+    pressCompress: fx.pressCompress, parallax: fx.parallax,
   };
   fx.text = {
     numberRoll: fx.numberRoll, typewriter: fx.typewriter,
@@ -2295,6 +2536,8 @@
   fx.surface = {
     shimmer: fx.shimmer, borderBeam: fx.borderBeam, cursorGlow: fx.cursorGlow,
     aurora: fx.aurora, backdropBlur: fx.backdropBlur,
+    caretBlink: fx.caretBlink, float: fx.float, breathe: fx.breathe,
+    marquee: fx.marquee,
   };
   fx.bursts = {
     ripple: fx.touchRipple, pulseRing: fx.pulseRing, confetti: fx.confetti,

@@ -931,6 +931,13 @@ export interface SofuuTools {
   define<TSchema extends ZodTypeAny, TOutput = unknown>(spec: ToolSpec<TSchema, TOutput>): Tool<TSchema, TOutput>;
   validateArgs?(schema: JSONSchema, args: unknown): ValidateArgsResult;
   execute?(name: string, args: unknown, options?: unknown): Promise<unknown>;
+  /**
+   * AGP-015: the one result envelope every dispatcher normalizes to.
+   * `{ ok, text, data?, error?, meta }`. A plain string becomes `{ok:true,text}`.
+   */
+  envelope?(result: unknown, meta?: Record<string, unknown>): ToolResultEnvelope;
+  /** `execute` with the result run through `envelope`, preserving typed errors. */
+  executeEnvelope?(name: string, args: unknown, options?: unknown): Promise<ToolResultEnvelope>;
   /** Normalises an MCP tool result into the agent text/data envelope. */
   mcpResult?(result: unknown, options?: { maxChars?: number }): unknown;
   endRunScope?(runId: string): void;
@@ -1102,17 +1109,43 @@ export interface SofuuMemory {
   [extension: string]: unknown;
 }
 
+/** Capabilities a client is willing to serve (AGP-035). */
+export interface McpClientCapabilities {
+  sampling?: boolean;
+  elicitation?: boolean;
+  roots?: boolean;
+  /** True when the host's JS handler owns roots/list; false = native policy. */
+  rootsHandler?: boolean;
+}
+
 /** A connected MCP client. */
 export interface McpClient {
   listTools?(): Promise<unknown>;
   callTool?(name: string, args?: Record<string, unknown>): Promise<unknown>;
   close?(): void | Promise<void>;
+  /** Server→client requests (AGP-035). Install once; the handler answers
+   * with respond()/respondError() when it is ready. */
+  onServerRequest?: (id: number, method: string, paramsJson: string) => void;
+  respond?(id: number, result: unknown): boolean;
+  respondError?(id: number, code: number, message: string): boolean;
+  capabilities?(): McpClientCapabilities;
+  onNotification?: ((method: string, paramsJson: string) => void) | ((method: string, handler: (method: string, paramsJson: string) => void) => () => void);
+  [extension: string]: unknown;
+}
+
+/** The in-process MCP server (direct transport) can ask its clients. */
+export interface McpServer {
+  request?(method: string, params?: unknown): Promise<unknown>;
+  requestSampling?(params: unknown): Promise<unknown>;
+  requestElicitation?(params: unknown): Promise<unknown>;
+  listRoots?(): Promise<unknown>;
   [extension: string]: unknown;
 }
 
 /** MCP ingestion. */
 export interface SofuuMcp {
-  connect(spec: Record<string, unknown>, options?: { server?: string }): Promise<McpClient>;
+  connect(spec: Record<string, unknown>, options?: { server?: string; transport?: string; capabilities?: McpClientCapabilities }): Promise<McpClient>;
+  serve?(options: { name: string; version?: string }): McpServer;
   loadConfig?(options?: unknown): unknown;
   [extension: string]: unknown;
 }
@@ -1200,6 +1233,8 @@ export interface SofuuPolicyDocument {
 /** The filesystem driver, adding the host primitives the jail wraps. */
 export interface SofuuFs extends JailedFs {
   appendFile(path: string, data: string): Promise<void>;
+  /** Raw bytes (images, audio, archives) without a UTF-8 round trip. */
+  readFileBytes(path: string): Promise<Uint8Array>;
   mkdir(path: string, options?: { recursive?: boolean }): Promise<void>;
   realpath(path: string): Promise<string>;
   /**
@@ -1586,6 +1621,11 @@ export interface AgentRunOptions {
   onApprovalRequest?(request: AsyncApprovalRequest): void | Promise<void>;
   onStep?(event: { kind: string; payload?: Record<string, unknown>; [k: string]: unknown }): void;
   onError?: OnErrorMode;
+  /** AGP-033: journal every tool effect (intent → committed) so a resumed
+   * attempt can tell "never ran" from "may have applied". Off by default. */
+  durable?: boolean;
+  /** AGP-034: OTLP/HTTP JSON export; `true` uses SOFUU_OTEL_ENDPOINT. */
+  otel?: boolean | AgentOtelOptions;
   [extension: string]: unknown;
 }
 
@@ -1607,6 +1647,12 @@ export interface AgentRunResult {
   expiresAt?: number;
   usage?: Record<string, number>;
   trace?: Array<{ kind: string; payload?: Record<string, unknown>; [k: string]: unknown }>;
+  /** AGP-031: present when control was handed to another agent. */
+  handoff?: HandoffInfo;
+  /** AGP-033: journal summary when the run was durable. */
+  effects?: { intent: number; committed: number; aborted: number; path: string };
+  /** AGP-034: what the export attempt did (absent when not enabled). */
+  otel?: OtelExportInfo;
 }
 
 export interface SofuuAgent {
@@ -1627,7 +1673,523 @@ export interface SofuuAgent {
    * time, single-use, and checked for expiry and R7 policy drift.
    */
   resume?(runId: string, opts?: AgentResumeOptions): Promise<AgentRunResult>;
+  /* ── AGP platform additions (2026-11-30) ─────────────────────────── */
+  /** Register a definition and (when `source` is given) persist it. */
+  register?(def: unknown, opts?: AgentLifecycleOptions): Promise<AgentRegisterResult>;
+  /** Patch a registered definition. Renaming is refused (remove + register). */
+  update?(name: string, patch: Record<string, unknown>, opts?: AgentLifecycleOptions): Promise<AgentRegisterResult>;
+  /** Remove a definition; the persisted file moves to .trash by default. */
+  remove?(name: string, opts?: AgentLifecycleOptions): Promise<{ name: string; removed: boolean; trashed: boolean }>;
+  /** Definition metadata with no prompt text — a hash and a byte count only. */
+  describe?(name: string): AgentDescription;
+  /** Deterministic combination of sub-agent results. No model call. */
+  synthesize?(results: Array<Record<string, unknown>>, opts?: SynthesisOptions): SynthesisResult;
+  /** Run index derived from the real JSONL traces. */
+  runs?(opts?: RunsQuery): Promise<RunSummary[]>;
+  runInfo?(runId: string, opts?: { logDir?: string }): Promise<RunSummary>;
+  /** AGP-037: one page of a trace's events; corrupt lines surface, never vanish. */
+  runEvents?(runId: string, opts?: { logDir?: string; offset?: number; limit?: number }): Promise<RunEventPage>;
+  pruneRuns?(opts?: { logDir?: string; olderThanMs?: number; keepFailed?: boolean }): Promise<{ removed: string[]; count: number }>;
+  /** Subscribe to a run's live event fan-out. Returns an unsubscribe function. */
+  onEvent?(runId: string, listener: (ev: AgentSinkEvent) => boolean | void): () => void;
+  drainEvents?(runId: string, max?: number): number;
+  sinkStats?(runId: string): AgentSinkStats | null;
+  /** Content parts (text/image/audio) and the capability gate. */
+  validateParts?(content: string | ContentPart[]): { ok: boolean; parts?: NormalizedPart[]; code?: string; error?: string };
+  requireParts?(content: string | ContentPart[], model: string): NormalizedPart[];
+  /** Guardrails: off | mask | deny. Off by default. */
+  guard?: AgentGuard;
+  /** Score real runs against declared expectations. */
+  evalSuite?(cases: AgentEvalCase[], opts?: AgentEvalOptions): Promise<AgentEvalReport>;
+  scoreCase?(res: Record<string, unknown>, expect: AgentExpectation): string | null;
+  /** AGP-014: normalize a run/provider usage object into the one envelope. */
+  canonicalUsage?(usage: Record<string, unknown>): UsageEnvelope;
+  /** AGP-017: the versioned prompt registry. */
+  prompts?: AgentPromptRegistry;
+  /** AGP-018: the pure routing planner and its budget gate. */
+  routePlan?(def: Record<string, unknown>, opts?: Record<string, unknown>): RoutePlanEntry[];
+  routeBustsBudget?(def: Record<string, unknown>, usage: Record<string, unknown>, route: RoutePlanEntry): boolean;
+  routeFallbackCodes?(): string[];
+  /** AGP-031: pure handoff plan + the executor used by the `handoff` tool. */
+  handoffPlan?(from: string | Record<string, unknown>, to: string | Record<string, unknown>,
+    chain?: string[], depth?: number): AgentHandoffPlan;
+  handoff?(from: string, to: string, task: string, opts?: Record<string, unknown>): Promise<unknown>;
+  /** AGP-032: the deterministic workflow/DAG engine. */
+  workflow?: AgentWorkflowApi;
+  /** AGP-033: append-only effect journal and durable timers. */
+  effects?: AgentEffects;
+  timers?: AgentTimers;
+  /** AGP-034: pure span mapping and best-effort OTLP export. */
+  otel?: AgentOtel;
+  /** Internal: the executor-facing receipt check (src/js/tools.js calls it). */
+  _approvalAllows?(tool: string, args: unknown): boolean;
+  approvalStats?(): ApprovalReceiptStats;
+  mintApproval?(tool: string, args: unknown, runId?: string): ApprovalReceipt;
   [extension: string]: unknown;
+}
+
+/** AGP-015: the one tool result envelope, shared by every dispatcher. */
+export interface ToolResultEnvelope {
+  ok: boolean;
+  text: string;
+  data?: unknown;
+  error?: { code: string; message: string; details?: unknown };
+  meta: Record<string, unknown>;
+}
+
+/**
+ * AGP-014: the one usage envelope. Provider-reported values win; `estimated`
+ * is true when a count was derived rather than reported.
+ *
+ * The `in`/`out`/`cost_usd` aliases are the trace-event contract (T6.3 render
+ * reads them); they always equal `promptTokens`/`completionTokens`/`costUsd`.
+ */
+export interface UsageEnvelope {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  llmCalls: number;
+  toolCalls: number;
+  wallMs: number;
+  estimated: boolean;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  model?: string;
+  provider?: string;
+  finishReason?: string;
+  in?: number;
+  out?: number;
+  cost_usd?: number;
+}
+
+/** AGP-004: a single-use capability minted after a real human decision. */
+export interface ApprovalReceipt {
+  v: 1;
+  runId: string;
+  tool: string;
+  /** sha256 of the canonical JSON args — key order does not matter. */
+  argsHash: string;
+  issuedAt: number;
+  expiresAt: number;
+  nonce: string;
+}
+
+export interface ApprovalReceiptStats {
+  pending: number;
+  minted: number;
+  consumed: number;
+  expired: number;
+  mismatched: number;
+  refused: number;
+}
+
+export interface AgentLifecycleOptions {
+  /** Directory for the persisted agent + manifest. Default ~/.sofuu/agents. */
+  dir?: string;
+  /** The source text to persist. Without it the agent is memory-only. */
+  source?: string;
+}
+
+export interface AgentRegisterResult {
+  name: string;
+  version: string;
+  persisted: boolean;
+  dir: string;
+  reason: string;
+}
+
+export interface AgentDescription {
+  name: string;
+  version: string;
+  /** AGP-017: the resolved prompt provenance, or null for a literal system. */
+  prompt: { ref: string; version: string; hash: string; path: string } | null;
+  provider: string | null;
+  model: string | null;
+  memory: string;
+  approve: string;
+  guard: string;
+  systemBytes: number;
+  systemHash: string;
+  tools: { inline: number; web: number; code: number; plugin: number; memory: number };
+  agents: string[];
+  budget: Record<string, unknown>;
+  /** AGP-018: the declared fallback ladder (empty when none was declared). */
+  models: Array<{ provider: string; model: string }>;
+  routing: { order: 'declared' | 'cost'; maxCostUsd: number };
+}
+
+/** AGP-017: one resolved prompt version. */
+export interface ResolvedPrompt {
+  name: string;
+  version: string;
+  text: string;
+  /** sha256 hex of the bytes served. */
+  hash: string;
+  path: string;
+}
+
+/** AGP-017: the prompt registry surface (`sofuu.agent.prompts`). */
+export interface AgentPromptRegistry {
+  resolve(ref: string, version: string, opts?: { dir?: string }): ResolvedPrompt;
+  resolveSpec(spec: AgentPromptRef | string, opts?: { dir?: string }): ResolvedPrompt & { ab?: Array<{ version: string; text: string; hash: string; weight: number }> };
+  put(name: string, version: string, text: string, opts?: { dir?: string; ab?: Array<{ version: string; weight: number }> }): { name: string; version: string; hash: string; path: string };
+  list(opts?: { dir?: string }): Array<{ name: string; current: string; versions: string[]; invalid?: boolean }>;
+  dir(opts?: { dir?: string }): string;
+}
+
+/** AGP-017: a prompt reference on a definition. */
+export interface AgentPromptRef {
+  ref: string;
+  version?: string;
+  /** Deterministic A/B split by sha256(runId) against the manifest's `ab` list. */
+  ab?: boolean;
+  dir?: string;
+}
+
+/** AGP-018: one entry in the resolved routing ladder. */
+export interface RoutePlanEntry {
+  provider: string;
+  model: string;
+  baseUrl: string;
+  apiKey: string;
+  effort: string;
+  costUsdPer1k: number;
+  source: 'def' | 'models';
+  index: number;
+  when?: Record<string, unknown>;
+}
+
+export interface SynthesisOptions {
+  mode?: 'auto' | 'concat' | 'rank' | 'llm';
+  maxChars?: number;
+  truncate?: boolean;
+  schema?: Record<string, unknown>;
+  /** Required for mode 'llm': this layer never picks a model itself. */
+  merge?: (results: Array<Record<string, unknown>>, prompt: string) => string | Promise<string>;
+}
+
+export interface SynthesisResult {
+  text: string;
+  mode: string;
+  used: number;
+  dropped: Array<{ index: number; reason: string }>;
+  confidence: number;
+}
+
+export interface RunSummary {
+  runId: string;
+  agent: string;
+  status: 'complete' | 'halted' | 'error' | 'unknown' | (string & {});
+  startedAt: string | null;
+  endedAt: string | null;
+  steps: number;
+  events: number;
+  usage: unknown;
+  tracePath: string | null;
+}
+
+/** AGP-037: a page over the run's JSONL trace. */
+export interface RunEventPage {
+  runId: string;
+  tracePath: string;
+  total: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+  data: Array<Record<string, unknown> & { invalid?: boolean; line?: number; error?: string }>;
+}
+
+export interface RunsQuery {
+  logDir?: string;
+  status?: string;
+  agent?: string;
+  since?: string;
+  limit?: number;
+}
+
+export interface AgentSinkEvent {
+  kind: string;
+  runId: string;
+  ts: number;
+  payload: Record<string, unknown>;
+}
+
+export interface AgentSinkStats {
+  cap: number;
+  queued: number;
+  observers: number;
+  emitted: number;
+  delivered: number;
+  coalesced: number;
+  dropped: number;
+  full: number;
+  observer_errors: number;
+}
+
+export interface ContentPart {
+  type: 'text' | 'image' | 'audio';
+  text?: string;
+  mime?: string;
+  data?: Uint8Array | string;
+  path?: string;
+}
+
+export interface NormalizedPart {
+  type: 'text' | 'image' | 'audio';
+  text?: string;
+  mime?: string;
+  bytes?: number;
+  path?: string;
+}
+
+export interface GuardFinding {
+  id: string;
+  index: number;
+  length: number;
+}
+
+export interface GuardScanResult {
+  mode: string;
+  found: GuardFinding[];
+  clean: boolean;
+}
+
+export interface AgentGuard {
+  scan(text: string, opts?: { mode?: string }): GuardScanResult;
+  mask(text: string, hits?: GuardFinding[]): string;
+  apply(text: string, opts?: { mode?: string }): { text: string; scan: GuardScanResult };
+  redactObject(obj: Record<string, unknown>, opts?: { mode?: string }): number;
+  setMode(mode: 'off' | 'mask' | 'deny'): { ok: boolean; mode: string };
+  getMode(): string;
+  detectors(): string[];
+  /* AGP-036 hooks; same detector table, four boundaries. */
+  beforeModel(text: string, opts?: { mode?: string }): string;
+  afterModel(text: string, opts?: { mode?: string }): string;
+  beforeTool(args: Record<string, unknown>, opts?: { mode?: string }): { args: Record<string, unknown>; masked: number; scan: GuardScanResult };
+  afterTool<T>(result: T, opts?: { mode?: string }): T;
+  /** Explicitly configured moderation; no endpoint is E_CAP_MISSING. */
+  moderate(text: string, opts: { endpoint: string; apiKey?: string; model?: string }): Promise<{
+    flagged: boolean;
+    categories: string[];
+    results: Array<Record<string, unknown>>;
+  }>;
+}
+
+export interface AgentExpectation {
+  exact?: string;
+  contains?: string;
+  regex?: string;
+  schema?: Record<string, unknown>;
+  tools?: string[];
+}
+
+export interface AgentEvalCase {
+  id?: string;
+  agent?: string;
+  task: string;
+  expect: AgentExpectation;
+  budget?: Record<string, unknown>;
+}
+
+export interface AgentEvalOptions {
+  agent?: string;
+  model?: string;
+  runOpts?: Record<string, unknown>;
+}
+
+export interface AgentEvalReport {
+  total: number;
+  passed: number;
+  failed: number;
+  invalid: number;
+  ok: boolean;
+  model: string;
+  results: Array<{ id: string; status: string; reason: string; answer: string; steps: number }>;
+}
+
+/* ── AGP-031: handoff ──────────────────────────────────────────────── */
+
+export interface AgentHandoffPlan {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  from?: string;
+  to?: string;
+  chain?: string[];
+  depth?: number;
+}
+
+export interface HandoffInfo {
+  from: string;
+  to: string;
+  reason?: string;
+  runId?: string;
+  chain: string[];
+}
+
+/* ── AGP-032: workflow / DAG ──────────────────────────────────────── */
+
+export interface AgentWorkflowStep {
+  id: string;
+  /** Exactly one of tool | agent. */
+  tool?: string;
+  agent?: string;
+  /** Values may be `{ from: 'stepId.path' }` references. */
+  input?: Record<string, unknown>;
+  when?: { step: string; ok?: boolean; equals?: unknown };
+  retry?: { max: number; delayMs?: number };
+  timeoutMs?: number;
+}
+
+export interface AgentWorkflowSpec {
+  name: string;
+  version?: string;
+  steps: AgentWorkflowStep[];
+}
+
+export interface AgentWorkflowStepRecord {
+  stepId: string;
+  ok: boolean;
+  skipped?: boolean;
+  blocked?: boolean;
+  output?: unknown;
+  error?: string;
+  code?: string;
+  attempts: number;
+  ms?: number;
+  reason?: string;
+}
+
+export interface AgentWorkflowRun {
+  runId: string;
+  name: string;
+  status: 'ok' | 'failed';
+  steps: Record<string, AgentWorkflowStepRecord>;
+  output?: unknown;
+  trace: Array<Record<string, unknown>>;
+  plan: string[][];
+  error?: AgentWorkflowStepRecord;
+}
+
+export interface AgentWorkflowHandle {
+  spec: AgentWorkflowSpec;
+  plan: { levels: string[][]; deps: Record<string, string[]> };
+  validate(): { ok: boolean; errors: string[] };
+}
+
+export interface AgentWorkflowApi {
+  define(spec: AgentWorkflowSpec): AgentWorkflowHandle;
+  validate(spec: AgentWorkflowSpec): { ok: boolean; errors: string[]; plan?: unknown };
+  run(spec: AgentWorkflowSpec | AgentWorkflowHandle,
+    opts?: {
+      runId?: string;
+      task?: string;
+      tools?: Record<string, (args: Record<string, unknown>) => unknown>;
+      agents?: Record<string, unknown>;
+      executors?: { agent?: (name: string, task: string, input: Record<string, unknown>) => unknown };
+      budget?: Record<string, unknown>;
+      onEvent?: (event: Record<string, unknown>) => void;
+      store?: { get(k: string): unknown; set(k: string, v: unknown): void };
+    }): Promise<AgentWorkflowRun>;
+  resume(runId: string, opts?: Record<string, unknown>): Promise<AgentWorkflowRun>;
+}
+
+/* ── AGP-033: durable execution ───────────────────────────────────── */
+
+export interface EffectJournalRecord {
+  t: string;
+  kind: 'intent' | 'committed' | 'aborted';
+  runId: string;
+  effectId?: string;
+  stepId?: string;
+  tool?: string;
+  argsHash?: string;
+  resultRef?: string;
+  resultInline?: string;
+  error?: string;
+  idempotencyKey?: string;
+}
+
+export interface EffectJournal {
+  runId: string;
+  path: string;
+  records: EffectJournalRecord[];
+  byEffect: Record<string, { intent: EffectJournalRecord | null; commit: EffectJournalRecord | null; abort: EffectJournalRecord | null }>;
+  intents: EffectJournalRecord[];
+  unknown: EffectJournalRecord[];
+  corruptLines: number;
+}
+
+export interface AgentEffects {
+  journalPath(runId: string): string;
+  intent(runId: string, rec: Partial<EffectJournalRecord>): Promise<{ ok: boolean; path: string }>;
+  commit(runId: string, rec: Partial<EffectJournalRecord>): Promise<{ ok: boolean; path: string }>;
+  abort(runId: string, rec: Partial<EffectJournalRecord>): Promise<{ ok: boolean; path: string }>;
+  read(runId: string): Promise<EffectJournal>;
+  /** Resolve every intent without a commit; unresolved ones fail closed. */
+  reconcile(runId: string,
+    resolvers: Record<string, (intent: EffectJournalRecord) => { status: 'committed'; resultRef?: string } | { status: 'aborted'; error?: string } | null>):
+    Promise<{ runId: string; resolved: Array<Record<string, unknown>>; unknown: [] }>;
+  replay(runId: string, opts?: { fromStep?: string; execute?: (step: Record<string, unknown>) => unknown }):
+    Promise<{ runId: string; steps: Array<Record<string, unknown>>; unknown: EffectJournalRecord[] }>;
+  hash(tool: string, args: unknown): string;
+}
+
+export interface DurableTimer {
+  name: string;
+  at: number;
+  action?: unknown;
+  createdAt: number;
+  idempotencyKey?: string;
+}
+
+export interface AgentTimers {
+  set(name: string, atMs: number, action?: unknown, opts?: { idempotencyKey?: string }): DurableTimer;
+  list(): DurableTimer[];
+  due(nowMs?: number): DurableTimer[];
+  fire(name: string, nowMs?: number): DurableTimer | null;
+  cancel(name: string): boolean;
+}
+
+/* ── AGP-034: OpenTelemetry ───────────────────────────────────────── */
+
+export interface AgentOtelOptions {
+  endpoint?: string;
+  timeoutMs?: number;
+}
+
+export interface OtelSpan {
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  name: string;
+  kind: number;
+  startTimeUnixNano: string;
+  endTimeUnixNano: string;
+  attributes: Array<{ key: string; value: Record<string, unknown> }>;
+  status?: { code: number };
+}
+
+export interface OtelExportInfo {
+  traceId?: string;
+  spans?: number;
+  sampled?: boolean;
+  exported?: boolean;
+  skipped?: boolean;
+  error?: string;
+}
+
+export interface AgentOtel {
+  enabled(opts?: AgentOtelOptions | boolean): boolean;
+  spans(trace: Array<Record<string, unknown>>, meta: Record<string, unknown>):
+    { traceId: string; spans: OtelSpan[]; sampled: boolean };
+  payload(spans: OtelSpan[], meta?: Record<string, unknown>): Record<string, unknown>;
+  export(spans: { traceId: string; spans: OtelSpan[]; sampled: boolean }, opts?: AgentOtelOptions):
+    Promise<{ ok: boolean; status?: number; spans?: number; skipped?: boolean; sampled?: boolean; error?: string }>;
+  sampleRate(): number;
+  sampled(runId: string, rate: number): boolean;
 }
 
 /** One row of sofuu.observability.runs(). */
@@ -2437,6 +2999,8 @@ export interface UiContainerKind {
   gap: number;
   fold_width: number | null;
   scrollable: boolean;
+  /** The container itself is a click target (`ui.row(..., {onClick})`). */
+  interactive?: boolean;
   style: UiBoxStyle | null;
   children: UiNode[];
 }
@@ -2503,6 +3067,38 @@ export interface UiSwitchKind {
   type: 'switch';
   checked: boolean;
   label: string | null;
+  tone: UiTone;
+}
+
+export interface UiCheckboxKind {
+  type: 'checkbox';
+  checked: boolean;
+  label: string | null;
+  tone: UiTone;
+  disabled: boolean;
+}
+
+export interface UiRadioKind {
+  type: 'radio';
+  checked: boolean;
+  label: string | null;
+  tone: UiTone;
+  disabled: boolean;
+}
+
+export interface UiDisclosureKind {
+  type: 'disclosure';
+  open: boolean;
+  header: UiNode;
+  body: UiNode;
+}
+
+export interface UiSelectKind {
+  type: 'select';
+  options: Array<{ label: string; value?: string | null }>;
+  selected: number;
+  open: boolean;
+  placeholder: string;
   tone: UiTone;
 }
 
@@ -2748,7 +3344,7 @@ export interface UiDraggableKind {
   child: UiNode | null;
 }
 
-/** Exact serialized `NodeKind` union (matches `crates/sofuu-ui/src/ir.rs`). */
+/** Exact serialized `NodeKind` union (matches `sofuu-ui/src/ir.rs`). */
 export type UiNodeKind =
   | UiContainerKind
   | UiGridKind
@@ -2761,6 +3357,10 @@ export type UiNodeKind =
   | UiSegmentedKind
   | UiButtonKind
   | UiSwitchKind
+  | UiCheckboxKind
+  | UiRadioKind
+  | UiDisclosureKind
+  | UiSelectKind
   | UiInputKind
   | UiStatKind
   | UiPlotKind
@@ -2967,6 +3567,10 @@ export type UiEvent =
   | { type: 'segmented_changed'; id: string; index: number }
   | { type: 'theme_changed'; id: string; mode: UiThemeMode }
   | { type: 'switch_toggled'; id: string; checked: boolean }
+  | { type: 'checkbox_toggled'; id: string; checked: boolean }
+  | { type: 'radio_selected'; id: string; checked: boolean }
+  | { type: 'disclosure_toggled'; id: string; open: boolean }
+  | { type: 'select_changed'; id: string; index: number }
   | { type: 'text_changed'; id: string; value: string }
   | { type: 'input_submitted'; id: string; value: string }
   | { type: 'table_sorted'; id: string; col_index: number; asc: boolean }
@@ -2996,6 +3600,9 @@ export type UiScenePatch =
   | { op: 'set_tab'; id: string; active: number }
   | { op: 'set_segmented'; id: string; active: number }
   | { op: 'set_switch'; id: string; checked: boolean }
+  | { op: 'set_checked'; id: string; checked: boolean }
+  | { op: 'set_disclosure_open'; id: string; open: boolean }
+  | { op: 'set_select'; id: string; selected: number; open?: boolean }
   | { op: 'set_input'; id: string; value: string }
   | { op: 'sort_table'; id: string; col_index: number }
   | { op: 'select_table_row'; id: string; row_id: string | null }
@@ -3611,7 +4218,15 @@ export type UiFxKind =
   | 'text_scramble'
   | 'typewriter'
   | 'confetti'
-  | 'spark_burst';
+  | 'spark_burst'
+  | 'caret_blink'
+  | 'float'
+  | 'breathe'
+  | 'draw_in'
+  | 'marquee'
+  | 'parallax'
+  | 'hover_lift'
+  | 'press_compress';
 
 /** Exact wire shape of one opt-in effect (`Node.fx`). */
 export interface UiFxSpec {
@@ -3701,6 +4316,14 @@ export interface SofuuFx {
   textShimmer<T extends UiNode>(node: T, opts?: UiFxOptions): T;
 
   shimmer<T extends UiNode>(node: T, opts?: UiFxOptions): T;
+  caretBlink<T extends UiNode>(node: T, opts?: UiFxOptions): T;
+  float<T extends UiNode>(node: T, opts?: UiFxOptions): T;
+  breathe<T extends UiNode>(node: T, opts?: UiFxOptions): T;
+  drawIn<T extends UiNode>(node: T, opts?: UiFxOptions): T;
+  marquee<T extends UiNode>(node: T, opts?: UiFxOptions): T;
+  parallax<T extends UiNode>(node: T, opts?: UiFxOptions): T;
+  hoverLift<T extends UiNode>(node: T, opts?: UiFxOptions): T;
+  pressCompress<T extends UiNode>(node: T, opts?: UiFxOptions): T;
   touchRipple<T extends UiNode>(node: T, opts?: UiFxOptions): T;
   borderBeam<T extends UiNode>(node: T, opts?: UiFxOptions): T;
   cursorGlow<T extends UiNode>(node: T, opts?: UiFxOptions): T;
@@ -3736,6 +4359,10 @@ export interface SofuuFx {
     stagger: SofuuFx['stagger'];
     shake: SofuuFx['shake'];
     shared: SofuuFx['shared'];
+    drawIn: SofuuFx['drawIn'];
+    parallax: SofuuFx['parallax'];
+    hoverLift: SofuuFx['hoverLift'];
+    pressCompress: SofuuFx['pressCompress'];
   };
   text: {
     numberRoll: SofuuFx['numberRoll'];
@@ -3749,6 +4376,10 @@ export interface SofuuFx {
     cursorGlow: SofuuFx['cursorGlow'];
     aurora: SofuuFx['aurora'];
     backdropBlur: SofuuFx['backdropBlur'];
+    caretBlink: SofuuFx['caretBlink'];
+    float: SofuuFx['float'];
+    breathe: SofuuFx['breathe'];
+    marquee: SofuuFx['marquee'];
   };
   bursts: {
     ripple: SofuuFx['touchRipple'];
@@ -3759,9 +4390,52 @@ export interface SofuuFx {
   };
 }
 
+/** One catalog action plate: `Dialog`, `Section`, `Artifact`, … */
+export interface UiKitAction {
+  label: string;
+  tone?: UiTone;
+  icon?: string;
+  width?: UiSizeSpec;
+  onClick?: (event: UiEvent) => void;
+}
+
+/**
+ * Shared options for the neutral catalog (`sofuu.uiKit.Heading`, `Field`, …).
+ * Every builder also accepts its own snake_case/camelCase IR props; this
+ * interface only names the cross-component ones so editors complete them.
+ */
+export interface UiKitCatalogOptions {
+  tone?: UiTone;
+  title?: string;
+  subtitle?: string;
+  text?: string;
+  label?: string;
+  value?: string | number;
+  items?: unknown[];
+  lines?: unknown[];
+  actions?: UiKitAction[];
+  density?: 'compact' | 'default' | 'comfortable';
+  width?: UiSizeSpec;
+  gap?: number;
+  padding?: number;
+  active?: number;
+  onClick?: (index: number | undefined, event: UiEvent) => void;
+  onSelect?: (index: number | undefined, event: UiEvent) => void;
+  onChange?: (index: number | undefined, event: UiEvent) => void;
+  onDismiss?: (event: UiEvent) => void;
+  [key: string]: unknown;
+}
+
+/** Body argument accepted by catalog widgets with a primary content slot. */
+export type UiKitBody = string | UiNode | UiNode[] | UiKitCatalogOptions;
+
 export interface SofuuUiKit {
   tokens: {
     tones: Record<string, number>;
+    light: Record<string, number>;
+    dark: Record<string, number>;
+    type: Record<string, number>;
+    density: Record<string, { control: number; row: number }>;
     color(rgb: number, alpha?: number): number;
     tone(name: string, alpha?: number): number;
     radius(value?: number | number[]): [number, number, number, number];
@@ -3841,6 +4515,87 @@ export interface SofuuUiKit {
   Skeleton(id: string, opts?: UiNodeBaseOptions & {
     width?: UiSizeSpec; height?: number; radius?: number; bg?: number; intensity?: number;
   }): UiNodeHandle;
+  /* ── Typography & content ─────────────────────────────────────── */
+  Heading(id: string, props?: UiKitBody): UiNodeHandle;
+  Section(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Label(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Caption(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  CodeText(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Kbd(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Blockquote(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Callout(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+
+  /* ── Layout ───────────────────────────────────────────────────── */
+  Page(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiContainerHandle;
+  Cluster(id: string, items?: UiNode[] | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiContainerHandle;
+  SplitPane(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  StickyHeader(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiContainerHandle;
+
+  /* ── Data display ─────────────────────────────────────────────── */
+  StatRow(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  Delta(id: string, value?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  KeyValue(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  DescriptionList(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  EmptyState(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  ErrorState(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  LoadingState(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Presence(id: string, label?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Meter(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  Rating(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  AvatarGroup(id: string, names?: string[] | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Timeline(id: string, items?: UiKitCatalogOptions['items'], opts?: UiKitCatalogOptions): UiContainerHandle;
+
+  /* ── Forms ────────────────────────────────────────────────────── */
+  Field(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  FormActions(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  SearchField(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  NumberField(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  PasswordField(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  OtpField(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  CheckboxGroup(id: string, items?: UiKitCatalogOptions['items'], opts?: UiKitCatalogOptions): UiContainerHandle;
+  RadioGroup(id: string, items?: UiKitCatalogOptions['items'], opts?: UiKitCatalogOptions): UiContainerHandle;
+  SwitchRow(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  SliderRow(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  ValidationSummary(id: string, errors?: string[] | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  FileDrop(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+
+  /* ── Navigation ───────────────────────────────────────────────── */
+  Breadcrumb(id: string, items?: UiKitCatalogOptions['items'], opts?: UiKitCatalogOptions): UiNodeHandle;
+  Pagination(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  Steps(id: string, items?: UiKitCatalogOptions['items'], opts?: UiKitCatalogOptions): UiContainerHandle;
+  Toolbar(id: string, items?: UiKitCatalogOptions['items'], opts?: UiKitCatalogOptions): UiNodeHandle;
+  Menu(id: string, items?: UiKitCatalogOptions['items'], opts?: UiKitCatalogOptions): UiContainerHandle;
+  Tree(id: string, items?: UiKitCatalogOptions['items'], opts?: UiKitCatalogOptions): UiContainerHandle;
+  Footer(id: string, links?: string[] | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+
+  /* ── Overlays ─────────────────────────────────────────────────── */
+  ConfirmDialog(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Drawer(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Popover(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Tooltip(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Banner(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  CommandPalette(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  ContextMenu(id: string, items?: UiKitCatalogOptions['items'], opts?: UiKitCatalogOptions): UiNodeHandle;
+
+  /* ── Feedback & status ────────────────────────────────────────── */
+  Alert(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  StatusBar(id: string, label?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  ProgressLine(id: string, label?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  ToastStack(id: string, items?: UiKitCatalogOptions['items'], opts?: UiKitCatalogOptions): UiContainerHandle;
+  Checklist(id: string, items?: UiKitCatalogOptions['items'], opts?: UiKitCatalogOptions): UiContainerHandle;
+  NotificationBell(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  ConnectionState(id: string, label?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+
+  /* ── Assistant / agent ────────────────────────────────────────── */
+  AgentMessage(id: string, text?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  ToolCall(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  Reasoning(id: string, steps?: string[] | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Composer(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  Citation(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+  DiffBlock(id: string, lines?: UiKitCatalogOptions['lines'], opts?: UiKitCatalogOptions): UiNodeHandle;
+  AgentStatus(id: string, label?: string | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiNodeHandle;
+  Artifact(id: string, props?: UiKitCatalogOptions): UiNodeHandle;
+
   breakpoint(width: number): 'mobile' | 'tablet' | 'desktop';
   AdaptiveShell(id: string, opts?: UiNodeBaseOptions & {
     width?: number; mode?: 'mobile' | 'tablet' | 'desktop'; title?: string;

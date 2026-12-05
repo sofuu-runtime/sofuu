@@ -202,7 +202,7 @@ static TABLE: &[(&str, i32, i32, Thinking)] = &[
     ("grok-4.5", 500_000, 450_000, Thinking::None),
     ("grok-4.3", 1_000_000, 900_000, Thinking::None),
     ("grok-4.2", 2_000_000, 1_800_000, Thinking::None),
-    ("grok-4", 500_000, 65_536, Thinking::None),
+    ("grok-4", 256_000, 65_536, Thinking::None),
     ("grok", 131_072, 8_192, Thinking::None),
 
     /* ── Mistral ── */

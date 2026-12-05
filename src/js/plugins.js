@@ -1778,7 +1778,12 @@
     return {
       promptTokens: (typeof pt === 'number') ? pt : 0,
       completionTokens: (typeof ct === 'number') ? ct : 0,
-      totalTokens: tt
+      totalTokens: tt,
+      /* AGP-014: the adapter's own cost, when it reports one; 0 otherwise
+       * (local semantics). Never invented from a price table. */
+      costUsd: (u && typeof (u.costUsd === undefined ? u.cost_usd : u.costUsd) === 'number')
+        ? (u.costUsd === undefined ? u.cost_usd : u.costUsd) : 0,
+      estimated: typeof pt !== 'number' && typeof ct !== 'number',
     };
   }
 

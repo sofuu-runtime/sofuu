@@ -1,0 +1,103 @@
+{
+  "name": "design-strip",
+  "description": "Native strip action routing: mode, grid/snap/step, nudge/undo, hide/show and save, all through UIEvent::EmuAction.",
+  "steps": [
+    { "do": "wait", "wait": "settled" },
+    {
+      "do": "design",
+      "action": "state",
+      "assert": { "design": { "enabled": true, "preview": false, "dirty": false } }
+    },
+    {
+      "do": "strip",
+      "action": "design:toggle",
+      "assert": { "design": { "enabled": false } }
+    },
+    {
+      "do": "strip",
+      "action": "design:toggle",
+      "assert": { "design": { "enabled": true } }
+    },
+    {
+      "do": "strip",
+      "action": "design:mode:preview",
+      "assert": { "design": { "enabled": true, "preview": true } }
+    },
+    {
+      "do": "strip",
+      "action": "design:mode:design",
+      "assert": { "design": { "enabled": true, "preview": false } }
+    },
+    {
+      "do": "strip",
+      "action": "design:grid",
+      "assert": { "design": { "enabled": true } }
+    },
+    {
+      "do": "strip",
+      "action": "design:grid",
+      "assert": { "design": { "enabled": true } }
+    },
+    {
+      "do": "strip",
+      "action": "design:snap",
+      "assert": { "design": { "snap": false } }
+    },
+    {
+      "do": "strip",
+      "action": "design:snap",
+      "assert": { "design": { "snap": true } }
+    },
+    {
+      "do": "strip",
+      "action": "design:step:16",
+      "assert": { "design": { "grid_step": 16 } }
+    },
+    {
+      "do": "strip",
+      "action": "design:step:8",
+      "assert": { "design": { "grid_step": 8 } }
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_0"
+    },
+    {
+      "do": "strip",
+      "action": "design:nudge:0:-1",
+      "assert": {
+        "node": "starter_0",
+        "rect": [32, 276.62, 363.43, 81.77]
+      }
+    },
+    {
+      "do": "strip",
+      "action": "design:undo",
+      "assert": {
+        "node": "starter_0",
+        "rect": [32, 277.62, 363.43, 81.77]
+      }
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_0"
+    },
+    {
+      "do": "strip",
+      "action": "design:toggle_hidden",
+      "assert": { "node": "starter_0", "design_hidden": true }
+    },
+    {
+      "do": "strip",
+      "action": "design:toggle_hidden",
+      "assert": { "node": "starter_0", "design_hidden": false }
+    },
+    {
+      "do": "strip",
+      "action": "design:save",
+      "assert": { "design": { "dirty": false } }
+    }
+  ]
+}

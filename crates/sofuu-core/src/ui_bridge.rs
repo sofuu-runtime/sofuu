@@ -48,6 +48,12 @@ type PushPatchJsonFn =
     unsafe extern "C" fn(session: *mut c_void, patch_json: *const u8, patch_len: usize) -> i32;
 type PollEventJsonFn =
     unsafe extern "C" fn(session: *mut c_void, out_buf: *mut u8, out_cap: usize) -> i64;
+type WaitEventJsonFn = unsafe extern "C" fn(
+    session: *mut c_void,
+    timeout_ms: i64,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i64;
 type IngestAgentEventFn =
     unsafe extern "C" fn(session: *mut c_void, event_json: *const u8, event_len: usize) -> i32;
 type UpdateTriggersFn =
@@ -58,7 +64,22 @@ type AutoMountFn =
     unsafe extern "C" fn(session: *mut c_void, config_json: *const u8, config_len: usize) -> i32;
 type AutoSceneFn =
     unsafe extern "C" fn(session: *mut c_void, out_buf: *mut u8, out_cap: usize) -> i64;
+type KitBuildFn = unsafe extern "C" fn(
+    widget: *const c_char,
+    props_json: *const u8,
+    props_len: usize,
+    theme: *const c_char,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i64;
 type HostActionFn = unsafe extern "C" fn(out_buf: *mut u8, out_cap: usize) -> i64;
+type CommandFn = unsafe extern "C" fn(
+    session: *mut c_void,
+    cmd_json: *const u8,
+    cmd_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i64;
 type SendInputFn = unsafe extern "C" fn(session: *mut c_void, json: *const u8, len: usize) -> i32;
 type PauseFn = extern "C" fn(paused: i32) -> i32;
 type StepFn = extern "C" fn() -> i32;
@@ -67,8 +88,10 @@ type BoundsFn = extern "C" fn(on: i32) -> i32;
 static ACTIVE_SESSION: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ACTIVE_PUSH_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ACTIVE_POLL_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static ACTIVE_WAIT_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ACTIVE_HOST_ACTION_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ACTIVE_SEND_INPUT_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static ACTIVE_COMMAND_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ACTIVE_PAUSE_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ACTIVE_STEP_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ACTIVE_BOUNDS_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -77,6 +100,7 @@ static ACTIVE_AUTO_TRIGGERS_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut
 static ACTIVE_AUTO_ROWS_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ACTIVE_AUTO_MOUNT_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ACTIVE_AUTO_SCENE_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static ACTIVE_KIT_BUILD_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static UI_MOUNTED: AtomicBool = AtomicBool::new(false);
 static WINDOW_CLOSED_SEEN: AtomicBool = AtomicBool::new(false);
 
@@ -274,9 +298,12 @@ struct LoadedUiLib {
     handle: *mut c_void,
     run_json: RunJsonFn,
     run_json_ex: Option<RunJsonExFn>,
+    run_headless_ex: Option<RunJsonExFn>,
     push_patch_json: PushPatchJsonFn,
     poll_event_json: PollEventJsonFn,
+    wait_event_json: Option<WaitEventJsonFn>,
     host_action: Option<HostActionFn>,
+    command: Option<CommandFn>,
     send_input: Option<SendInputFn>,
     set_paused: Option<PauseFn>,
     step_frame: Option<StepFn>,
@@ -286,6 +313,7 @@ struct LoadedUiLib {
     auto_rows: Option<AutoStateRowsFn>,
     auto_mount: Option<AutoMountFn>,
     auto_scene: Option<AutoSceneFn>,
+    kit_build: Option<KitBuildFn>,
 }
 
 #[cfg(unix)]
@@ -386,9 +414,12 @@ fn load_ui_lib() -> Result<LoadedUiLib, String> {
         handle,
         run_json: unsafe { sym(handle, c"sofuu_ui_run_json")? },
         run_json_ex: unsafe { opt_sym(handle, c"sofuu_ui_run_json_ex") },
+        run_headless_ex: unsafe { opt_sym(handle, c"sofuu_ui_run_headless_json_ex") },
         push_patch_json: unsafe { sym(handle, c"sofuu_ui_push_patch_json")? },
         poll_event_json: unsafe { sym(handle, c"sofuu_ui_poll_event_json")? },
+        wait_event_json: unsafe { opt_sym(handle, c"sofuu_ui_wait_event_json") },
         host_action: unsafe { opt_sym(handle, c"sofuu_ui_poll_host_action_json") },
+        command: unsafe { opt_sym(handle, c"sofuu_ui_command_json") },
         send_input: unsafe { opt_sym(handle, c"sofuu_ui_send_input_json") },
         set_paused: unsafe { opt_sym(handle, c"sofuu_ui_set_paused") },
         step_frame: unsafe { opt_sym(handle, c"sofuu_ui_step_frame") },
@@ -398,6 +429,7 @@ fn load_ui_lib() -> Result<LoadedUiLib, String> {
         auto_rows: unsafe { opt_sym(handle, c"sofuu_ui_auto_state_rows_json") },
         auto_mount: unsafe { opt_sym(handle, c"sofuu_ui_auto_mount_json") },
         auto_scene: unsafe { opt_sym(handle, c"sofuu_ui_auto_scene_json") },
+        kit_build: unsafe { opt_sym(handle, c"sofuu_ui_kit_build_json") },
     })
 }
 
@@ -512,7 +544,9 @@ extern "C" fn ui_worker_trampoline(session: *mut c_void, user_ctx: *mut c_void) 
 }
 
 /// Screen-exact window contract for the live emulator (E6). `None` keeps the
-/// legacy 1080×720 DevTools window for plain `--ui` apps.
+/// legacy 1080×720 DevTools window for plain `--ui` apps. When `strip` is set,
+/// backends embed the control surface in the same window while keeping the
+/// screen subview at exactly `width × height` points.
 #[derive(Clone, Debug, Default)]
 pub struct UiWindowSpec {
     pub width: f32,
@@ -526,6 +560,9 @@ pub struct UiWindowSpec {
     pub platform: String,
     pub device: String,
     pub profiles_json: String,
+    /// Emulator-only design launch config (`--design*`), passed through to the
+    /// GPU launcher verbatim. `None` keeps the app-only pipeline.
+    pub design: Option<serde_json::Value>,
 }
 
 /// Launch the native GPU UI window on Thread 0 and execute `worker` on Thread 1.
@@ -541,6 +578,31 @@ pub fn run_with_ui_spec<F>(title: &str, spec: Option<&UiWindowSpec>, worker: F) 
 where
     F: FnOnce() -> i32 + Send + 'static,
 {
+    run_with_ui_mode(title, spec, false, worker)
+}
+
+/// Windowless variant of [`run_with_ui_spec`] for `--headless` journeys and
+/// control sessions (E9): same engine/commands/capture, no OS window.
+pub fn run_with_ui_spec_headless<F>(
+    title: &str,
+    spec: Option<&UiWindowSpec>,
+    worker: F,
+) -> ExitCode
+where
+    F: FnOnce() -> i32 + Send + 'static,
+{
+    run_with_ui_mode(title, spec, true, worker)
+}
+
+fn run_with_ui_mode<F>(
+    title: &str,
+    spec: Option<&UiWindowSpec>,
+    headless: bool,
+    worker: F,
+) -> ExitCode
+where
+    F: FnOnce() -> i32 + Send + 'static,
+{
     let lib = match load_ui_lib() {
         Ok(l) => l,
         Err(e) => {
@@ -551,12 +613,21 @@ where
 
     ACTIVE_PUSH_FN.store(lib.push_patch_json as *mut c_void, Ordering::Release);
     ACTIVE_POLL_FN.store(lib.poll_event_json as *mut c_void, Ordering::Release);
+    ACTIVE_WAIT_FN.store(
+        lib.wait_event_json
+            .map_or(ptr::null_mut(), |f| f as *mut c_void),
+        Ordering::Release,
+    );
     ACTIVE_HOST_ACTION_FN.store(
         lib.host_action.map_or(ptr::null_mut(), |f| f as *mut c_void),
         Ordering::Release,
     );
     ACTIVE_SEND_INPUT_FN.store(
         lib.send_input.map_or(ptr::null_mut(), |f| f as *mut c_void),
+        Ordering::Release,
+    );
+    ACTIVE_COMMAND_FN.store(
+        lib.command.map_or(ptr::null_mut(), |f| f as *mut c_void),
         Ordering::Release,
     );
     ACTIVE_PAUSE_FN.store(
@@ -579,6 +650,7 @@ where
     ACTIVE_AUTO_ROWS_FN.store(opt_ptr(lib.auto_rows.map(|f| f as *mut c_void)), Ordering::Release);
     ACTIVE_AUTO_MOUNT_FN.store(opt_ptr(lib.auto_mount.map(|f| f as *mut c_void)), Ordering::Release);
     ACTIVE_AUTO_SCENE_FN.store(opt_ptr(lib.auto_scene.map(|f| f as *mut c_void)), Ordering::Release);
+    ACTIVE_KIT_BUILD_FN.store(opt_ptr(lib.kit_build.map(|f| f as *mut c_void)), Ordering::Release);
 
     let boot_scene = default_boot_scene_json(title);
     let title_c = CString::new(title).unwrap_or_else(|_| CString::new("Sofuu").unwrap());
@@ -589,7 +661,18 @@ where
     });
     let worker_ptr = Box::into_raw(worker_box) as *mut c_void;
 
-    let ui_rc = if let (Some(spec), Some(run_ex)) = (spec, lib.run_json_ex) {
+    let run_ex = if headless {
+        lib.run_headless_ex
+    } else {
+        lib.run_json_ex
+    };
+    if headless && (spec.is_none() || run_ex.is_none()) {
+        eprintln!(
+            "\x1b[31mError:\x1b[0m E_UI_HEADLESS_UNSUPPORTED: {UI_LIB_FILENAME} does not export sofuu_ui_run_headless_json_ex"
+        );
+        return ExitCode::FAILURE;
+    }
+    let ui_rc = if let (Some(spec), Some(run_ex)) = (spec, run_ex) {
         let cfg = serde_json::json!({
             "title": title,
             "width": spec.width,
@@ -605,6 +688,7 @@ where
             "platform": spec.platform,
             "device": spec.device,
             "profiles_json": spec.profiles_json,
+            "design": spec.design,
         })
         .to_string();
         unsafe {
@@ -634,8 +718,10 @@ where
     ACTIVE_SESSION.store(ptr::null_mut(), Ordering::Release);
     ACTIVE_PUSH_FN.store(ptr::null_mut(), Ordering::Release);
     ACTIVE_POLL_FN.store(ptr::null_mut(), Ordering::Release);
+    ACTIVE_WAIT_FN.store(ptr::null_mut(), Ordering::Release);
     ACTIVE_HOST_ACTION_FN.store(ptr::null_mut(), Ordering::Release);
     ACTIVE_SEND_INPUT_FN.store(ptr::null_mut(), Ordering::Release);
+    ACTIVE_COMMAND_FN.store(ptr::null_mut(), Ordering::Release);
     ACTIVE_PAUSE_FN.store(ptr::null_mut(), Ordering::Release);
     ACTIVE_STEP_FN.store(ptr::null_mut(), Ordering::Release);
     ACTIVE_BOUNDS_FN.store(ptr::null_mut(), Ordering::Release);
@@ -644,9 +730,17 @@ where
     ACTIVE_AUTO_ROWS_FN.store(ptr::null_mut(), Ordering::Release);
     ACTIVE_AUTO_MOUNT_FN.store(ptr::null_mut(), Ordering::Release);
     ACTIVE_AUTO_SCENE_FN.store(ptr::null_mut(), Ordering::Release);
+    ACTIVE_KIT_BUILD_FN.store(ptr::null_mut(), Ordering::Release);
 
     if ui_rc != 0 {
-        eprintln!("\x1b[31mError:\x1b[0m E_UI_NO_DISPLAY: UI window exited with status {ui_rc}");
+        eprintln!(
+            "\x1b[31mError:\x1b[0m E_UI_NO_DISPLAY: {} exited with status {ui_rc}",
+            if headless {
+                "headless UI session"
+            } else {
+                "UI window"
+            }
+        );
         return ExitCode::FAILURE;
     }
 
@@ -711,6 +805,46 @@ pub fn poll_event_raw() -> Result<Option<String>, i32> {
     Ok(Some(s))
 }
 
+/// Blocking counterpart to [`poll_event_raw`] for the live pump. Waits up to
+/// `timeout_ms` (`< 0` = indefinitely) and returns `Ok(None)` on timeout.
+/// When the loaded library predates the wait ABI, degrade to a bounded poll so
+/// older dylibs still work.
+pub fn wait_event_raw(timeout_ms: i64) -> Result<Option<String>, i32> {
+    let sess = ACTIVE_SESSION.load(Ordering::Acquire);
+    let wait_ptr = ACTIVE_WAIT_FN.load(Ordering::Acquire);
+    if sess.is_null() {
+        return Err(-2);
+    }
+    if wait_ptr.is_null() {
+        let ms = if timeout_ms < 0 { 100 } else { timeout_ms as u64 };
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        return poll_event_raw();
+    }
+    thread_local! {
+        static EVENT_BUF: std::cell::RefCell<Vec<u8>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let wait_fn: WaitEventJsonFn = unsafe { std::mem::transmute(wait_ptr) };
+    EVENT_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < 65536 {
+            buf.resize(65536, 0);
+        }
+        let n = unsafe { wait_fn(sess, timeout_ms, buf.as_mut_ptr(), buf.len()) };
+        if n == 0 {
+            return Ok(None);
+        }
+        if n < 0 {
+            return Err(-1);
+        }
+        let s = String::from_utf8_lossy(&buf[..n as usize]).into_owned();
+        if s.contains("\"window_closed\"") {
+            WINDOW_CLOSED_SEEN.store(true, Ordering::Release);
+        }
+        Ok(Some(s))
+    })
+}
+
 /// Poll a native control-strip action (E6). Returns `None` when the strip is
 /// absent or idle. The JSON is `{"type":"emu_action","action":"..."}`.
 pub fn poll_host_action_raw() -> Option<String> {
@@ -737,6 +871,33 @@ pub fn send_input_raw(json: &str) -> i32 {
     }
     let f: SendInputFn = unsafe { std::mem::transmute(fp) };
     unsafe { f(sess, json.as_ptr(), json.len()) }
+}
+
+/// Execute one frame-serialised host command (E9) and return its JSON reply.
+/// Blocks until the GPU thread has serviced the command.
+pub fn command_raw(json: &str) -> Result<String, i32> {
+    let sess = ACTIVE_SESSION.load(Ordering::Acquire);
+    let fp = ACTIVE_COMMAND_FN.load(Ordering::Acquire);
+    if sess.is_null() || fp.is_null() {
+        return Err(-2);
+    }
+    let f: CommandFn = unsafe { std::mem::transmute(fp) };
+    let mut cap = 64 * 1024usize;
+    loop {
+        let mut buf = vec![0u8; cap];
+        let n = unsafe { f(sess, json.as_ptr(), json.len(), buf.as_mut_ptr(), buf.len()) };
+        if n >= 0 {
+            return Ok(String::from_utf8_lossy(&buf[..n as usize]).into_owned());
+        }
+        if n >= -3 {
+            return Err(n as i32);
+        }
+        let needed = (-n) as usize;
+        if needed <= cap {
+            return Err(-4);
+        }
+        cap = needed + 1024;
+    }
 }
 
 /// Freeze/unfreeze the live engine clock (E7). Returns `0` on success.
@@ -805,6 +966,118 @@ fn auto_scene_raw() -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+/// Call the loaded `sofuu_ui_kit_build_json` with a growable buffer.
+fn kit_build_raw(widget: &str, props: &str, theme: &str) -> Option<String> {
+    if ACTIVE_KIT_BUILD_FN.load(Ordering::Acquire).is_null() && !ensure_kit_builder() {
+        return None;
+    }
+    let fp = ACTIVE_KIT_BUILD_FN.load(Ordering::Acquire);
+    if fp.is_null() {
+        return None;
+    }
+    let f: KitBuildFn = unsafe { std::mem::transmute(fp) };
+    let widget_c = CString::new(widget).ok()?;
+    let theme_c = CString::new(theme).ok()?;
+    let mut buf = vec![0u8; 8192];
+    let mut n = unsafe {
+        f(
+            widget_c.as_ptr(),
+            props.as_ptr(),
+            props.len(),
+            theme_c.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        let needed = (-n) as usize;
+        if needed == 0 || needed > 8 * 1024 * 1024 {
+            return None;
+        }
+        buf.resize(needed, 0);
+        n = unsafe {
+            f(
+                widget_c.as_ptr(),
+                props.as_ptr(),
+                props.len(),
+                theme_c.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+    }
+    if n <= 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+/// Lazily load `libsofuu_gpu` for the pure-Rust kit builders.
+///
+/// Headless `sofuu ui snapshot` runs the app in this process without opening a
+/// window, so no UI session is attached. The kit builder is still a Rust
+/// function in the dylib; load it once and keep the handle alive for the
+/// process (the dylib is a process-lifetime dependency, like `--ui`).
+fn ensure_kit_builder() -> bool {
+    static TRIED: AtomicBool = AtomicBool::new(false);
+    if !ACTIVE_KIT_BUILD_FN.load(Ordering::Acquire).is_null() {
+        return true;
+    }
+    if TRIED.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    match load_ui_lib() {
+        Ok(lib) => {
+            if let Some(f) = lib.kit_build {
+                ACTIVE_KIT_BUILD_FN.store(f as *mut c_void, Ordering::Release);
+                std::mem::forget(lib);
+                true
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+unsafe extern "C" fn js_ui_kit_build(
+    ctx: *mut JSContext,
+    _this: JSValueConst,
+    argc: c_int,
+    argv: *const JSValueConst,
+) -> JSValue {
+    let err = |code: &str, message: &str| {
+        serde_json::json!({ "error": { "code": code, "message": message } }).to_string()
+    };
+    if argc < 2 || argv.is_null() {
+        return js_new_string(
+            ctx,
+            &err("E_KIT_PROPS", "expected (widget, propsJson, theme?)"),
+        );
+    }
+    let Some(widget) = js_to_string(ctx, *argv) else {
+        return js_new_string(ctx, &err("E_KIT_PROPS", "widget must be a string"));
+    };
+    let Some(props) = js_to_string(ctx, *argv.add(1)) else {
+        return js_new_string(ctx, &err("E_KIT_PROPS", "props must be a JSON string"));
+    };
+    let theme = if argc >= 3 {
+        js_to_string(ctx, *argv.add(2)).unwrap_or_else(|| "light".to_string())
+    } else {
+        "light".to_string()
+    };
+    match kit_build_raw(&widget, &props, &theme) {
+        Some(json) => js_new_string(ctx, &json),
+        None => js_new_string(
+            ctx,
+            &err(
+                "E_KIT_UNAVAILABLE",
+                "libsofuu_gpu does not export sofuu_ui_kit_build_json",
+            ),
+        ),
+    }
 }
 
 unsafe fn first_string(
@@ -1028,6 +1301,9 @@ pub unsafe fn mod_ui_register(ctx: *mut JSContext) {
         register_global_fn(ctx, "__sofuu_ui_auto_mount", js_ui_auto_mount);
         register_global_fn(ctx, "__sofuu_ui_auto_scene", js_ui_auto_scene);
     }
+    // Registered unconditionally: the headless snapshot path lazy-loads
+    // `libsofuu_gpu` on first use instead of requiring a live window.
+    register_global_fn(ctx, "__sofuu_ui_kit_build", js_ui_kit_build);
 }
 
 #[cfg(test)]

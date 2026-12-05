@@ -53,7 +53,8 @@ def main(argv):
         print(__doc__.splitlines()[0])
         return 2
 
-    source = grep_names(["src", "crates", "scripts", "Makefile"])
+    # benchmarks/ is source too: a documented benchmark knob is read there.
+    source = grep_names(["src", "crates", "scripts", "benchmarks", "Makefile"])
     documented = grep_names(["docs"])
     stale = sorted(n for n in documented - source if n not in source)
 

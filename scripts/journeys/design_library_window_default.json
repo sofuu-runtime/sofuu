@@ -1,0 +1,41 @@
+{
+  "name": "design-library-window-default",
+  "description": "Windowed D2 default-mode path: no --design and no document. The Library action creates the session; the pick enables Design mode, arms the ghost, and the tap inserts. Windowed only.",
+  "steps": [
+    { "do": "wait", "wait": "settled" },
+    {
+      "do": "strip",
+      "action": "design:library",
+      "wait": { "ms": 2000 }
+    },
+    {
+      "do": "tap",
+      "x": 200,
+      "y": 460,
+      "assert": {
+        "design": { "enabled": true, "instances": 1, "dirty": true },
+        "node": "__design_inst_0001",
+        "exists": true
+      }
+    },
+    {
+      "do": "design",
+      "action": "save",
+      "wait": false,
+      "assert": { "design": { "dirty": false, "instances": 1 } },
+      "screenshot": { "path": "out/design_25_library_default_app.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    },
+    {
+      "do": "design",
+      "action": "state",
+      "wait": false,
+      "screenshot": {
+        "path": "out/design_26_library_default_overlay.png",
+        "mode": "clean",
+        "audit": false,
+        "overlay": true
+      }
+    }
+  ]
+}

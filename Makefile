@@ -36,13 +36,13 @@ QTSQ_LIB_GUARD = $(firstword $(wildcard $(SOFUU_QTSQ_DIR)/libqtsq.a $(SOFUU_QTSQ
 # Targets
 # ──────────────────────────────────────────────────────────────────
 
-.PHONY: real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check docs-lint bc-check cargo-build sandbox-stress \
-	kaze-drift-check kaze-drift-strict kaze-embed embedded-kaze-gates clippy-ratchet \
+.PHONY: real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check docs-lint bc-check cargo-build sandbox-stress \
+	kaze-drift-check kaze-drift-strict kaze-embed embedded-kaze-gates clippy-ratchet panic-ratchet agent-size-report agent-overhead-check \
 	observability-stress asan fuzz-simd policy-dx modern-npm sbom sign-dist \
         deps scoreboard scoreboard-check cuda-check \
         libsofuu libsofuu-linux-x86_64 zig-install linux linux-x86_64 linux-arm64 windows-x86_64 \
         release-archives dist \
-        headless-test abi-check ui-gates ui-shaders-check ui-js-sync-check sync-ui-js sync-ui-dts ui-update dist-macos dist-linux dist-ios dist-android dist-all \
+        headless-test abi-check ui-gates ui-shaders-check ui-js-sync-check ui-lib-test ui-lib-perf ui-perf-stability ui-journeys ui-journeys-windowed ui-design-journeys ui-emu-renderers ui-gl-parity ui-kit-parity ui-catalog-parity sync-ui-js sync-ui-dts ui-update dist-macos dist-linux dist-ios dist-android dist-all \
         sdk-jvm-check android-sdk android-aar android-publish-local \
         desktop desktop-dev desktop-clean \
         ios-engine ios-engine-deps ios-project ios-typecheck ios-app ios-sim
@@ -113,6 +113,11 @@ $(TARGET): cargo-build
 		if [ "$$(uname -s)" = "Darwin" ]; then strip sofuu-emu 2>/dev/null || true; codesign --force --sign - sofuu-emu 2>/dev/null || true; fi; \
 		echo "  \033[32mBuilt:\033[0m ./sofuu-emu ($$(du -sh sofuu-emu | cut -f1))"; \
 	fi
+	@if [ -f target/release/sofuu-library ]; then \
+		rm -f sofuu-library && cp target/release/sofuu-library sofuu-library; \
+		if [ "$$(uname -s)" = "Darwin" ]; then strip sofuu-library 2>/dev/null || true; codesign --force --sign - sofuu-library 2>/dev/null || true; fi; \
+		echo "  \033[32mBuilt:\033[0m ./sofuu-library ($$(du -sh sofuu-library | cut -f1))"; \
+	fi
 	@# E2b: the emulator loads the GPU offscreen backend at runtime; keep the
 	@# dylib next to the binary so `sofuu ui snapshot` finds it without env vars.
 	@if [ -f target/release/libsofuu_gpu.dylib ]; then \
@@ -164,6 +169,14 @@ scoreboard:
 
 scoreboard-check:
 	@python3 scripts/scoreboard.py --check
+
+# ── AGP-003: generated contract docs must match their sources ─────────
+# SURFACE-MATRIX.md / STABILITY-INDEX.md / knobs.json / KNOBS.md are derived
+# from contract/*.json plus the tree. Without this gate they decay silently:
+# SURFACE-MATRIX.md once cited an agent.js line 2,500 lines out of date.
+contract-docs-check:
+	@python3 scripts/contract/gen_contract_docs.py --check
+	@python3 scripts/gen-error-codes.py --check
 
 # ── Distribution dry-run (funnel plan F3): every channel's LOCAL half ──
 # SwiftPM manifest+checksum, podspec lint, Gradle evaluate, npm pack --dry-run.
@@ -367,6 +380,7 @@ install: $(TARGET)
 	@echo "  Installing sofuu to /usr/local/bin/"
 	cp $(TARGET) /usr/local/bin/$(TARGET)
 	@if [ -f sofuu-emu ]; then cp sofuu-emu /usr/local/bin/sofuu-emu; fi
+	@if [ -f sofuu-library ]; then cp sofuu-library /usr/local/bin/sofuu-library; fi
 	@# E2b: install the offscreen GPU backend where the loader searches.
 	@mkdir -p $$HOME/.sofuu/lib
 	@if [ -f libsofuu_gpu.dylib ]; then cp libsofuu_gpu.dylib $$HOME/.sofuu/lib/; fi
@@ -375,7 +389,7 @@ install: $(TARGET)
 
 clean:
 	@echo "  Cleaning..."
-	rm -f $(TARGET) sofuu-agent sofuu-micro
+	rm -f $(TARGET) sofuu-agent sofuu-micro sofuu-emu sofuu-library
 	cargo clean 2>/dev/null || true
 
 # Rust tests. SOFUU_ALLOW_LOOPBACK=1 is required, not optional: the crate's own
@@ -443,7 +457,7 @@ kaze-js-boundary-check:
 # coverage, and then reports the suites that are still blocked. It exits 2
 # while any of them is blocked: the JS corpus below still asserts against
 # canned-response providers, so the aggregate is not green and is not run.
-test: $(TARGET) kaze-drift-check clippy-ratchet js-swallow-check env-knobs-check swiftpm-consistency-check
+test: $(TARGET) kaze-drift-check clippy-ratchet panic-ratchet js-swallow-check env-knobs-check swiftpm-consistency-check host-automation-check contract-docs-check
 	@echo ""
 	@echo "\033[1m=== Sofuu Test Suite ===\033[0m"
 	@echo ""
@@ -464,6 +478,11 @@ preflight:
 # retire deliberately, not something to sweep blind, so the count may only fall.
 js-swallow-check:
 	@python3 scripts/check-js-swallow.py
+
+# Emulator tests drive and verify the emulator through `EmuDriver` and the
+# GPU thread's own framebuffer; host clicks/screenshots/OCR are banned (E9).
+host-automation-check:
+	@bash scripts/check-no-host-automation.sh
 
 # Documented SOFUU_* names that no code reads (PLAN-AUDIT-REMEDIATION §6 Task
 # 5.5). docs/ is history, so the receipts keep their mentions; the gate is that
@@ -505,12 +524,35 @@ embedded-kaze-gates:
 clippy-ratchet:
 	@scripts/check-clippy-ratchet.sh
 
+# AGP-007: unwrap()/expect() may fall, never rise, on the agent/AI input paths.
+panic-ratchet:
+	@python3 scripts/check-panic-ratchet.py
+
+# AGP-055: report the compressed driver-snapshot cost of the current tree.
+agent-size-report:
+	@python3 scripts/bench/js_size_report.py
+
+# AGP-053: measured per-step and prompt-token overhead budgets. Needs a real
+# local backend: pass SOFUU_BENCH_MODEL=<existing GGUF>. Without one the bench
+# exits 2 (BLOCKED) rather than inventing a number.
+agent-overhead-check: $(TARGET)
+	@SOFUU_ALLOW_LOOPBACK=1 $(TARGET) run benchmarks/agent_bench.js
+
 # Real local inference through the HTTP server, with loop-delay sampling in
 # the same process. SOFUU_LOOP_MODEL must name an existing compatible GGUF;
 # missing prerequisites block the gate rather than substituting responses.
 # Knobs: SOFUU_LOOP_CONCURRENCY / _MAX_TOKENS / _BUDGET_MS / _TIMEOUT_MS / _PORT.
 event-loop-check: $(TARGET)
-	@$(TARGET) run scripts/bench/event_loop_latency.js
+	@if [ -n "$$SOFUU_LOOP_MODEL" ] && [ -f "$$SOFUU_LOOP_MODEL" ]; then \
+	  SOFUU_LOOP_MODEL_SHA256=$$(shasum -a 256 "$$SOFUU_LOOP_MODEL" | awk '{print $$1}') \
+	    $(TARGET) run scripts/bench/event_loop_latency.js; rc=$$?; \
+	  if [ "$$rc" -eq 2 ]; then echo "event-loop-check: BLOCKED (no usable real model; nothing was measured)"; exit 0; fi; \
+	  exit "$$rc"; \
+	else \
+	  $(TARGET) run scripts/bench/event_loop_latency.js; rc=$$?; \
+	  if [ "$$rc" -eq 2 ]; then echo "event-loop-check: BLOCKED (no usable real model; nothing was measured)"; exit 0; fi; \
+	  exit "$$rc"; \
+	fi
 
 # Extreme cold-start characterization (standalone; ~7k process launches).
 # Percentiles over 500 engine boots, spawn floor, env variants, and
@@ -785,20 +827,78 @@ abi-check: libsofuu
 #  • headless `libsofuu` (--no-default-features) exports none of the additive
 #    sofuu_ui_* surface and has no sofuu-ui dependency in its graph;
 #  • 10k DrawList frames hold steady-state RSS flat (no per-frame allocation).
-ui-gates: ui-js-sync-check ui-shaders-check
+ui-gates: ui-js-sync-check ui-shaders-check ui-lib-test ui-journeys ui-design-journeys ui-catalog-parity host-automation-check
 	@bash scripts/check_ui_c_abi.sh
 	@bash scripts/check_ui_headless.sh
 	@cargo test -p sofuu-capi --lib ui_10k_frame_rss_gate -- --ignored --nocapture
 
+# Headless emulator journeys (R10): all five profiles, report/audit assertions
+# and a deliberately failing fixture. No OS window is opened.
+ui-journeys: $(TARGET)
+	@bash scripts/run_journeys.sh
+
+# Opt-in macOS windowed smoke: the same journey plus the engine-owned
+# window/strip geometry probe (R3). Opens one window, so it is not the default.
+ui-journeys-windowed: $(TARGET)
+	@bash scripts/run_journeys.sh --windowed
+
+# Headless Design Mode gate (D1–D5): design_v2/strip/library, D3 alignment,
+# prune, inspector, autosave and restart journeys, the GPU panel controls and
+# the D4 export/apply comparison with isolated sidecars.
+ui-design-journeys: $(TARGET)
+	@SOFUU_BIN="$(abspath $(TARGET))" bash scripts/run_design_journeys.sh
+
+# Requested-vs-actual renderer matrix (R7): auto/metal/software on this host,
+# explicit unavailable backends must fail loudly rather than fall back.
+ui-emu-renderers: $(TARGET)
+	@bash scripts/check_emu_renderers.sh
+
+# Metal↔desktop-GL parity for the shared renderer, including SDF icon sprites
+# (R8b). Needs a GUI login session; the test skips without the env gate.
+ui-gl-parity:
+	@SOFUU_GPU_GL_OFFSCREEN=1 cargo test -p sofuu-gpu --test metal_gl_parity -- --nocapture
+
 # ── sofuu-ui repo boundary (PLAN-SPLIT-UI-EFFECTS-EXTERNAL-REPO) ───
 #
-# Pre-split, `src/js/{ui,ui_kit}.js` is canonical and the same bytes are
-# staged at `crates/sofuu-ui/js/`. After `deps/sofuu-ui` exists (or
-# `SOFUU_UI_DIR` points at a checkout) the direction flips: the external
-# `js/` is canonical, `src/js/` is generated, and the bytecode snapshots are
+# `sofuu-ui/` is the canonical standalone repository (a sibling checkout,
+# gitignored by this repo). `src/js/{ui,ui_kit}.js` is generated from
+# `sofuu-ui/bindings/js/` by `make sync-ui-js`, and the bytecode snapshots are
 # rebuilt in the same step. The drift gate runs in `ui-gates`.
 ui-shaders-check:
 	@bash scripts/check_ui_shaders.sh
+
+# The standalone crate is not a workspace member; run its tests in place.
+ui-lib-test:
+	@cd sofuu-ui && cargo test --quiet
+
+# Wall-clock perf gate (R12). It is `#[ignore]` so parallel test binaries cannot
+# turn scheduler noise into a layout regression; run it serially here.
+ui-lib-perf:
+	@cd sofuu-ui && cargo test --quiet --lib fifty_thousand_row_list_compiles_under_one_ms -- --ignored --test-threads=1 --nocapture
+
+# Twenty serial runs prove the median-of-N gate is stable before ratcheting.
+ui-perf-stability: ui-lib-perf
+	@for i in $$(seq 1 20); do \
+		echo "perf run $$i/20"; \
+		cd sofuu-ui && cargo test --quiet --lib fifty_thousand_row_list_compiles_under_one_ms -- --ignored --test-threads=1 --nocapture >/dev/null; \
+		cd ..; \
+	done
+
+# Pure-Rust `sofuu.uiKit` parity gate: every widget in the gallery must lay out
+# across all five OS profiles with zero audit errors. Requires the companion
+# `sofuu-emu` binary and `libsofuu_gpu` next to `sofuu`.
+ui-kit-parity: $(TARGET)
+	@mkdir -p target/ui-kit-filmstrip
+	@./$(TARGET) ui snapshot examples/ui_kit_gallery.js \
+		--platforms ios,android,macos,windows,linux --mode filmstrip \
+		--out target/ui-kit-filmstrip/gallery.png --fail-on-error
+
+# Catalog craft gate: all eight family specimens on phone + desktop, light +
+# dark, with zero audit errors **and** zero warnings. Uses the same embedded
+# ui_kit snapshot as the binary, so run `make sync-ui-js` first after a kit
+# edit. `SOFUU_BIN` selects a non-default binary.
+ui-catalog-parity: $(TARGET)
+	@SOFUU_BIN=./$(TARGET) bash scripts/check-ui-catalog.sh
 
 ui-js-sync-check:
 	@bash scripts/check_ui_js_sync.sh
@@ -810,12 +910,12 @@ sync-ui-dts:
 	@bash scripts/sync_ui_dts.sh
 
 ui-update:
-	@if [ ! -f .gitmodules ] || ! grep -q 'deps/sofuu-ui' .gitmodules; then \
-		echo "ui-update: deps/sofuu-ui is not a submodule yet (pre-split)"; \
-		echo "  seed/publish it first; see docs/plans/PLAN-SPLIT-UI-EFFECTS-EXTERNAL-REPO.md"; \
+	@if [ ! -d sofuu-ui/.git ]; then \
+		echo "ui-update: sofuu-ui/ is not a checkout"; \
+		echo "  clone https://github.com/sofuu-runtime/sofuu-ui next to this repo"; \
 		exit 1; \
 	fi
-	@git submodule update --remote deps/sofuu-ui
+	@git -C sofuu-ui pull --ff-only
 	@$(MAKE) sync-ui-js
 	@$(MAKE) ui-gates
 

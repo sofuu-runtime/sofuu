@@ -1,0 +1,68 @@
+{
+  "name": "design-panel",
+  "description": "D5: drive the GPU panel model through its control ids (headless). Each press emits the same design:* route the native surface sends; undo, grid, step, mode and effects must update the real session.",
+  "steps": [
+    { "do": "wait", "wait": "settled" },
+    {
+      "do": "design",
+      "action": "state",
+      "assert": { "design": { "enabled": true, "preview": false } }
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_0",
+      "assert": { "design": { "selected_ids": ["starter_0"] } }
+    },
+    { "do": "design", "action": "nudge", "dx": 8, "dy": 0 },
+    {
+      "do": "design",
+      "action": "panel_press",
+      "id": "panel:undo",
+      "assert": { "design": { "undo_depth": 0, "selected": [] } }
+    },
+    {
+      "do": "design",
+      "action": "panel_press",
+      "id": "panel:grid",
+      "assert": { "design": { "grid": { "visible": false } } }
+    },
+    {
+      "do": "design",
+      "action": "panel_press",
+      "id": "panel:step:16",
+      "assert": { "design": { "grid": { "step": 16 } } }
+    },
+    {
+      "do": "design",
+      "action": "panel_press",
+      "id": "panel:mode:preview",
+      "assert": { "design": { "preview": true } }
+    },
+    {
+      "do": "design",
+      "action": "panel_press",
+      "id": "panel:mode:design",
+      "assert": { "design": { "preview": false } }
+    },
+    { "do": "design", "action": "select", "id": "starter_0" },
+    {
+      "do": "design",
+      "action": "panel_press",
+      "id": "panel:fx:border_beam",
+      "wait": { "ms": 150 },
+      "assert": {
+        "design": { "enabled": true },
+        "node": "starter_0",
+        "fx_kind": "border_beam"
+      }
+    },
+    {
+      "do": "design",
+      "action": "panel_press",
+      "id": "panel:prune",
+      "wait": { "ms": 100 },
+      "assert": { "design": { "prunable": 0, "stale_keys": [] } }
+    }
+  ]
+}

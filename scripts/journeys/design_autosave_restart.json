@@ -1,0 +1,22 @@
+{
+  "name": "design-autosave-restart",
+  "description": "Restart pass for design_autosave.json: the autosaved (including undone) document loads clean without the --design-autosave flag.",
+  "steps": [
+    { "do": "wait", "wait": "settled" },
+    {
+      "do": "design",
+      "action": "state",
+      "assert": {
+        "design": {
+          "enabled": true,
+          "dirty": false,
+          "autosave": false,
+          "undo_depth": 0
+        },
+        "node": "starter_0",
+        "exists": true,
+        "rect": [32, 269.624, 363.43, 81.768]
+      }
+    }
+  ]
+}

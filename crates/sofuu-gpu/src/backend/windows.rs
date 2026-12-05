@@ -79,8 +79,7 @@ extern "C" fn on_native_event(ctx: *mut c_void, kind: u32, x: f32, y: f32, a: f3
         EV_POINTER_DOWN => state.raw_events.push(InputEvent::PointerDown {
             x,
             y,
-            button: u as u8,
-        }),
+            button: u as u8, modifiers: 0 }),
         EV_POINTER_UP => state.raw_events.push(InputEvent::PointerUp {
             x,
             y,

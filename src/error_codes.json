@@ -1,0 +1,1165 @@
+{
+  "schema": 1,
+  "generated_by": "scripts/gen-error-codes.py",
+  "codes": [
+    {
+      "code": "E_AGENT_INVALID",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "agent.update: renaming is not supported (remove + register instead)",
+      "hint": ""
+    },
+    {
+      "code": "E_AGENT_NOT_FOUND",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "agent.describe: unknown agent '",
+      "hint": ""
+    },
+    {
+      "code": "E_AI_PROTOCOL",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "speech: provider returned no audio bytes",
+      "hint": ""
+    },
+    {
+      "code": "E_APPROVAL_EXPIRED",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "resume: the approval for run",
+      "hint": ""
+    },
+    {
+      "code": "E_APPROVAL_PENDING",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "",
+      "hint": ""
+    },
+    {
+      "code": "E_APPROVAL_TOKEN_INVALID",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "resume: approvalId does not match the parked checkpoint",
+      "hint": ""
+    },
+    {
+      "code": "E_BACKPRESSURE",
+      "files": [],
+      "message": "",
+      "hint": "A bounded queue was full. Retry with less concurrency."
+    },
+    {
+      "code": "E_BUDGET_DEPTH",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "delegation is disabled for this run (budget.maxDepth =",
+      "hint": ""
+    },
+    {
+      "code": "E_BUDGET_EXCEEDED",
+      "files": [
+        "src/js/triggers.js"
+      ],
+      "message": "sofuu.triggers: budget exceeded for \\",
+      "hint": ""
+    },
+    {
+      "code": "E_CANCELLED",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "cancelled",
+      "hint": ""
+    },
+    {
+      "code": "E_CAPABILITY",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "The checkpoint was redacted or incomplete and cannot be resumed safely; start a new run with the required inputs.",
+      "hint": "The selected model or host lacks this capability. Pick another model, then resume."
+    },
+    {
+      "code": "E_CAP_MISSING",
+      "files": [
+        "kaze/compiler/codegen.kaze",
+        "kaze/compiler/kaze_self.kaze",
+        "src/js/agent.js",
+        "src/js/tools.js"
+      ],
+      "message": "audio message parts are not supported by this chat wire; transcribe the audio first",
+      "hint": ""
+    },
+    {
+      "code": "E_CAP_UNDECLARED",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "#   1. a capability family used but not declared in needs:   E_CAP_UNDECLARED",
+      "hint": ""
+    },
+    {
+      "code": "E_CIRCUIT_OPEN",
+      "files": [],
+      "message": "",
+      "hint": "Five consecutive failures tripped the circuit. Fix the failing step before resuming."
+    },
+    {
+      "code": "E_CONTEXT_CAP",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "agent.mapContext:",
+      "hint": ""
+    },
+    {
+      "code": "E_DENIED",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "resume: policy changed since the approval was parked; refusing to resume under a different R7 document",
+      "hint": "A policy or approval denied the step. Grant access explicitly, then resume."
+    },
+    {
+      "code": "E_DIM_MISMATCH",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "embedding space mismatch (got",
+      "hint": ""
+    },
+    {
+      "code": "E_DUPLICATE_NAME",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "agent.define: duplicate name '",
+      "hint": ""
+    },
+    {
+      "code": "E_EFFECT_IO",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "durable run could not read its effect journal:",
+      "hint": ""
+    },
+    {
+      "code": "E_EFFECT_UNKNOWN",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "effect",
+      "hint": ""
+    },
+    {
+      "code": "E_EMPTY_STREAM",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "provider returned an empty stream",
+      "hint": ""
+    },
+    {
+      "code": "E_ENCODING",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "doc_read:",
+      "hint": ""
+    },
+    {
+      "code": "E_FILE_EXISTS",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "apply_patch: add file already exists:",
+      "hint": ""
+    },
+    {
+      "code": "E_FS_ERROR",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "doc_read: cannot read",
+      "hint": ""
+    },
+    {
+      "code": "E_GUARD_DENIED",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "guard: content refused (",
+      "hint": ""
+    },
+    {
+      "code": "E_INTERNAL",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "",
+      "hint": "Unexpected internal failure. Check the event log for the last completed step."
+    },
+    {
+      "code": "E_INVALID_ARGS",
+      "files": [
+        "src/js/agent.js",
+        "src/js/tools.js"
+      ],
+      "message": "agent.define: bad tools[",
+      "hint": ""
+    },
+    {
+      "code": "E_INVALID_PATTERN",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "glob: invalid pattern",
+      "hint": ""
+    },
+    {
+      "code": "E_INVALID_TARGET",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "agent: target must be a name, handle, or definition",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_ALIAS_CONFLICT",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/module.kaze"
+      ],
+      "message": "cur_diags += [diag_in(\"E_KAZE_ALIAS_CONFLICT\", 1, \"two imports in this module share one alias\", norm)]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_AMBIGUOUS_SYMBOL",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/module.kaze"
+      ],
+      "message": "out += [diag_in(\"E_KAZE_AMBIGUOUS_SYMBOL\", line, (\"'\" + name + \"' is exported by more than one imported module\"), (module).path)]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_BACKEND_UNSUPPORTED",
+      "files": [
+        "kaze/compiler/ir.kaze",
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/main.kaze"
+      ],
+      "message": "# E_KAZE_BACKEND_UNSUPPORTED for a successful empty program.",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_BOUNDS",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "#   7. a constant index outside a literal's length:           E_KAZE_BOUNDS",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_BYTECODE_TEXT",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/main.kaze"
+      ],
+      "message": "return [bc_fail(st, \"E_KAZE_BYTECODE_TEXT: a text constant holds a non-ASCII character; the minimal module writer has no UTF-8 encoder\"), 0]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_CALL_ARGS",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "out += [diag(\"E_KAZE_CALL_ARGS\", (e).line, (\"'\" + name + \"' expects 2 arguments: collection and pure worker routine\"))]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_CAP_DENIED",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/module.kaze"
+      ],
+      "message": "out += [diag_in(\"E_KAZE_CAP_DENIED\", (call).line, (\"calling '\" + mz_basename((target).path) + \".\" + (item).name + \"' needs '\" + f + \"'; declare it in this module's needs: line\"), (module).path)]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_CAP_OP",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "#   2. a capability operation the registry does not know:     E_KAZE_CAP_OP",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_CAP_UNKNOWN",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "#  11. a needs: entry that is not a family or an instance:    E_KAZE_CAP_UNKNOWN",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_CASING",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/module.kaze"
+      ],
+      "message": "out += [diag(\"E_KAZE_CASING\", (f).line, (\"field '\" + (f).name + \"' must start with a lowercase letter or underscore\"))]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_CHANNEL_DEPTH",
+      "files": [
+        "kaze/compiler/codegen.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "h += \"    if (d < 1 || d > KZ_CHAN_MAX) kz_conc_fail(\\\"E_KAZE_CHANNEL_DEPTH\\\", \\\"a channel holds from 1 to 64 values\\\");\\n\"",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_CONTRACT",
+      "files": [
+        "kaze/compiler/codegen.kaze",
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/main.kaze"
+      ],
+      "message": "# E_KAZE_CONTRACT. Elision when every call site is proved comes later; correctness",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_CONTRACT_NOT_BOOL",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "#  10. a requires/ensures clause that is not boolean:         E_KAZE_CONTRACT_NOT_BOOL",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_CYCLIC_IMPORT",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/module.kaze"
+      ],
+      "message": "cur_diags += [diag_in(\"E_KAZE_CYCLIC_IMPORT\", (u).line, (\"cyclic module dependency: \" + mz_cycle_text(next_stack, target)), norm)]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_DIV0",
+      "files": [
+        "kaze/compiler/ir.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "let msg = \"E_KAZE_DIV0: division by zero\"",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_EMBED_API",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/main.kaze"
+      ],
+      "message": "return \"#error \\\"E_KAZE_EMBED_API: compiler/embed_api_c.c is missing\\\"\\n\"",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_FIBER_BYTECODE",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/main.kaze"
+      ],
+      "message": "return (\"compile: E_KAZE_FIBER_BYTECODE at line \" + conc + \": a fiber suspends, and module format 5 has no suspension point; emit the program as C (emit-c) to run it\\n\")",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_FIBER_CALL",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "#   b. a fiber is spawned, never called               E_KAZE_FIBER_CALL",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_FIBER_EFFECT",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "#   c. a fiber may not reach a capability             E_KAZE_FIBER_EFFECT",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_FIBER_TARGET",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "out += [diag(\"E_KAZE_FIBER_TARGET\", (sp).line, (\"'\" + (sp).name + \"' is not a fiber declared in this file; declare it with 'fiber \" + (sp).name + \"(...)'\"))]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_FILTER_FALLTHROUGH",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "#   4. a filter whose body can fall off the end:              E_KAZE_FILTER_FALLTHROUGH",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_FUEL_EXHAUSTED",
+      "files": [
+        "kaze/compiler/codegen.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "h += \"    if (f->fuel <= 0) kz_conc_fail(\\\"E_KAZE_FUEL_EXHAUSTED\\\", \\\"a task spent its whole fuel budget\\\");\\n\"",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_GUARD",
+      "files": [
+        "kaze/compiler/codegen.kaze",
+        "kaze/compiler/ir.kaze",
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/main.kaze"
+      ],
+      "message": "code = (code + ind + \"    fprintf(stderr, \\\"E_KAZE_GUARD: the invariant at line \" + (s).line + \" is false\\\\n\\\");\\n\")",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_HOLE",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "diags += [diag(\"E_KAZE_HOLE\", (e).line, (\"unfinished hole: expected \" + what + \"; run 'kaze check --holes --json' for its context\"))]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_IMPURE_PARALLEL",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "out += [diag(\"E_KAZE_IMPURE_PARALLEL\", (e).line, (\"'\" + name + \"' worker routine '\" + fn_name + \"' is impure; parallel operations require pure actions (needs: [])\"))]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_IR_INVALID",
+      "files": [
+        "kaze/compiler/ir.kaze",
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/qbe_codegen.kaze"
+      ],
+      "message": "errors += [(\"E_KAZE_IR_INVALID: duplicate routine '\" + (f).name + \"'\")]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_LOOP_BOUND",
+      "files": [
+        "kaze/compiler/codegen.kaze",
+        "kaze/compiler/ir.kaze",
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/main.kaze"
+      ],
+      "message": "fout = (fout + ind + \"    if (\" + guard_id + \" >= \" + (bound).val_str + \"L) { fprintf(stderr, \\\"E_KAZE_LOOP_BOUND: loop exceeded its declared bound\\\\n\\\"); KZ_EXIT(70); }\\n\")",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_LOOP_UNBOUNDED",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "#   8. a while loop with no bounded ceiling:                  E_KAZE_LOOP_UNBOUNDED",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_MACHINE_PARSE",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/machine.kaze"
+      ],
+      "message": "if ((item).kind == \"UNKNOWN_ITEM\") and (m2_find_text((item).val_str, \"E_KAZE_MACHINE_PARSE\") == 0):",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_MACHINE_UNSUPPORTED",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/machine.kaze"
+      ],
+      "message": "if m2_find_text(out, (character(1) + \"E_KAZE_MACHINE_UNSUPPORTED\")) >= 0:",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_MISSING_CAPABILITY",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "out += [diag(\"E_KAZE_MISSING_CAPABILITY\", (e).line, (\"'\" + name + \"' touches hardware registers; declare 'needs: regs' at the top of the program\"))]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_MISSING_FALLBACK",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "#      length guard:                                          E_KAZE_MISSING_FALLBACK",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_MODULE_NOT_FOUND",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/module.kaze"
+      ],
+      "message": "cur_diags += [diag_in(\"E_KAZE_MODULE_NOT_FOUND\", (u).line, \"use needs a module path, such as \\\"./lib.kaze\\\" or \\\"std/json\\\"\", norm)]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_MODULE_UNIT",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/main.kaze"
+      ],
+      "message": "return mz_error_c([diag_in(\"E_KAZE_MODULE_UNIT\", 1, \"emit-c-unit needs a source path and a module tag\", path)])",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_OOM",
+      "files": [
+        "kaze/compiler/codegen.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "out += \"    if (!kaze_arena_init_heap(&kz_arena, kz_arena_bytes())) { fprintf(stderr, \\\"E_KAZE_OOM: cannot reserve the arena\\\\n\\\"); return 70; }\\n\"",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_PARAM",
+      "files": [
+        "kaze/compiler/codegen.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "h += \"        fprintf(stderr, \\\"E_KAZE_PARAM: parameter '%s' of '%s' is declared as %s and has no value; provide --arg %s=<value>, the environment variable AGENT_%s, or \\\\\\\"%s\\\\\\\" in the config fil...",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_PARSE",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/lexer.kaze",
+        "kaze/compiler/machine.kaze",
+        "kaze/compiler/main.kaze",
+        "kaze/compiler/parser.kaze"
+      ],
+      "message": "#  12. an expression the parser could not read:               E_KAZE_PARSE",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_PRIVATE_SYMBOL",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/module.kaze"
+      ],
+      "message": "out += [diag_in(\"E_KAZE_PRIVATE_SYMBOL\", (s).line, (\"'\" + name + \"' is private to '\" + mz_basename((u).name) + \"'; mark it pub to export it\"), (module).path)]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_RECORD_NO_FIELDS",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "out += [diag(\"E_KAZE_RECORD_NO_FIELDS\", (item).line, (\"record '\" + (item).name + \"' declares no fields; indent each 'name: type' line under it\"))]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_RECURSION_UNBOUNDED",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "#   9. a recursive routine with no recursion bounded:         E_KAZE_RECURSION_UNBOUNDED",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_RESERVED",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "acc += [diag(\"E_KAZE_RESERVED\", (n).line, (\"'\" + nm + \"' starts with _kz_, which the compiler reserves for its own bookkeeping\"))]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_RESERVED_NAME",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "out += [diag(\"E_KAZE_RESERVED_NAME\", (item).line, (\"'\" + (item).name + \"' is a builtin; a routine may not reuse the name\"))]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_SHAPE_MISMATCH",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/module.kaze"
+      ],
+      "message": "out += [diag_in(\"E_KAZE_SHAPE_MISMATCH\", (call).line, (\"'\" + (item).name + \"' expects \" + render_spec(want_shape) + \" for '\" + (p).name + \"' but the argument is \" + render_spec(got_shape)), (module...",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_TAG_COLLISION",
+      "files": [
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/module.kaze"
+      ],
+      "message": "cur_diags += [diag_in(\"E_KAZE_TAG_COLLISION\", 1, (\"module tag \" + tag + \" is shared by \" + (m).path + \" and \" + norm + \"; rename one path\"), norm)]",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_TASK_BOUND",
+      "files": [
+        "kaze/compiler/codegen.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "h += \"        kz_conc_fail(\\\"E_KAZE_TASK_BOUND\\\", \\\"the task ceiling is reached; raise KAZE_MAX_TASKS or spawn fewer tasks\\\");\\n\"",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_UNIT_MISMATCH",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/module.kaze"
+      ],
+      "message": "# reports as E_KAZE_UNIT_MISMATCH. Literals and in-unit wrappers carry a dimension;",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_UNKNOWN_NAME",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/module.kaze"
+      ],
+      "message": "#   3. a name that is not bound and not a known builtin:      E_KAZE_UNKNOWN_NAME",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_UNSUPPORTED",
+      "files": [
+        "kaze/compiler/codegen.kaze",
+        "kaze/compiler/kaze_self.kaze",
+        "kaze/compiler/machine.kaze"
+      ],
+      "message": "h += \"    fprintf(stderr, \\\"E_KAZE_UNSUPPORTED: %s is not lowered by the pure-Kaze C emitter\\\\n\\\", what);\\n\"",
+      "hint": ""
+    },
+    {
+      "code": "E_KAZE_YIELD",
+      "files": [
+        "kaze/compiler/checker.kaze",
+        "kaze/compiler/kaze_self.kaze"
+      ],
+      "message": "#   a. yield only inside a fiber body                 E_KAZE_YIELD",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_CAPABILITY",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "no connected client advertised '",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_CIRCUIT_OPEN",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_DISCONNECTED",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "MCP client is disconnected",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_FETCH_UNAVAILABLE",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "mcp http: fetch is unavailable in this build",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_HTTP_ERROR",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "mcp http: HTTP",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_HTTP_SERVER_UNAVAILABLE",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "sofuu.http.createServer is required for transport: \"http\"",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_JSON_ERROR",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "mcp http: response is not JSON",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_METHOD_NOT_SUPPORTED",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "Method not supported on direct transport: '",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_OPEN_ERROR",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "mcp sse: cannot open",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_OUTCOME_UNKNOWN",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "MCP request lost its response; completion is unknown. Check the operation before retrying.",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_PROTOCOL_ERROR",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "MCP handler rejected",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_QUEUE_FULL",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_SECRET_UNAVAILABLE",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "mcp.connect: env",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_SERVER_REQUEST",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "the client refused '",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_STREAM_CLOSED",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "mcp sse: event stream closed",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_STREAM_ERROR",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "mcp sse: response body is not streamable in this build",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_TIMEOUT",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "MCP call timed out after",
+      "hint": ""
+    },
+    {
+      "code": "E_MCP_TRANSPORT",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "MCP event stream transport failed",
+      "hint": ""
+    },
+    {
+      "code": "E_NOT_FOUND",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "edit_file: old_string not found in",
+      "hint": ""
+    },
+    {
+      "code": "E_NOT_UNIQUE",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "apply_patch: hunk",
+      "hint": ""
+    },
+    {
+      "code": "E_PATCH_CONTEXT",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "apply_patch: hunk",
+      "hint": ""
+    },
+    {
+      "code": "E_PATCH_FORMAT",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "apply_patch: add-file lines must start with \"+\" (got \"",
+      "hint": ""
+    },
+    {
+      "code": "E_PATH_OUTSIDE",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "",
+      "hint": ""
+    },
+    {
+      "code": "E_PERMISSION_DENIED",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "",
+      "hint": ""
+    },
+    {
+      "code": "E_POLICY_APPROVAL_REQUIRED",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "MCP tool requires approval, but this dispatch has no verifiable approval receipt",
+      "hint": ""
+    },
+    {
+      "code": "E_POLICY_DENIED",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "",
+      "hint": ""
+    },
+    {
+      "code": "E_POLICY_UNAVAILABLE",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "MCP tool policy decision is unavailable",
+      "hint": ""
+    },
+    {
+      "code": "E_PROMPT",
+      "files": [],
+      "message": "",
+      "hint": "You are a helpful AI assistant."
+    },
+    {
+      "code": "E_PROMPT_INVALID",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "agent.define: give either system or prompt, not both",
+      "hint": ""
+    },
+    {
+      "code": "E_PROMPT_NOT_FOUND",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "agent.define: prompt ref '",
+      "hint": ""
+    },
+    {
+      "code": "E_PROMPT_VERSION",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "agent.define: prompt '",
+      "hint": ""
+    },
+    {
+      "code": "E_PROVIDER",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "guard.moderate: endpoint answered",
+      "hint": ""
+    },
+    {
+      "code": "E_RATE_LIMIT",
+      "files": [],
+      "message": "",
+      "hint": "The provider is rate limiting this key. Wait, then resume from the last checkpoint."
+    },
+    {
+      "code": "E_ROUTE_BUDGET",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "fallback to route",
+      "hint": ""
+    },
+    {
+      "code": "E_ROUTE_EXHAUSTED",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "every declared model route failed (",
+      "hint": ""
+    },
+    {
+      "code": "E_RUN_NOT_FOUND",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "agent.runEvents: no trace for run '",
+      "hint": ""
+    },
+    {
+      "code": "E_SCHEMA",
+      "files": [
+        "src/js/agent.js",
+        "src/js/tools.js"
+      ],
+      "message": "MCP tool name must be nonempty text",
+      "hint": "Check the tool call or response schema, fix the shape, then resume from the last checkpoint."
+    },
+    {
+      "code": "E_SCHEMA_REGEX",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "pattern does not compile:",
+      "hint": ""
+    },
+    {
+      "code": "E_SECURITY",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "bash: refused \u2014 the command matches a catastrophic",
+      "hint": ""
+    },
+    {
+      "code": "E_STATE_IO",
+      "files": [
+        "src/js/state.js"
+      ],
+      "message": "sofuu.state.allowAfterCooldown: cooldownMs must be a finite number >= 0",
+      "hint": ""
+    },
+    {
+      "code": "E_SUBSTRATE_UNAVAILABLE",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "code_eval: sofuu.sandbox runtime substrate not available",
+      "hint": ""
+    },
+    {
+      "code": "E_SYNTAX_REJECTED",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "apply_patch: syntax rejected",
+      "hint": ""
+    },
+    {
+      "code": "E_SYNTHESIS_EMPTY",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "synthesize: every child failed, so there is nothing to combine",
+      "hint": ""
+    },
+    {
+      "code": "E_SYNTHESIS_LLM_UNAVAILABLE",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "synthesize: mode \"llm\" needs opts.merge(results, prompt) \u2014 this layer never picks a model on its own",
+      "hint": ""
+    },
+    {
+      "code": "E_SYNTHESIS_OVERFLOW",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "synthesize:",
+      "hint": ""
+    },
+    {
+      "code": "E_SYNTHESIS_SCHEMA",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "synthesize: merged answer violates the schema at",
+      "hint": ""
+    },
+    {
+      "code": "E_TIMEOUT",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "MCP request timed out while waiting for reconnection",
+      "hint": "The provider or tool did not answer in time. Raise the timeout or its budget and resume."
+    },
+    {
+      "code": "E_TOOL",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "doc_read: pdftotext failed (exit",
+      "hint": "A tool failed deterministically. Fix its inputs or the tool, then resume."
+    },
+    {
+      "code": "E_TOOL_DEFINE",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "defineTool is not available",
+      "hint": ""
+    },
+    {
+      "code": "E_TOO_LARGE",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "doc_read:",
+      "hint": ""
+    },
+    {
+      "code": "E_TRACE_INVALID",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "Trace missing agentName for run:",
+      "hint": ""
+    },
+    {
+      "code": "E_TRACE_NOT_FOUND",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "No trace found for run:",
+      "hint": ""
+    },
+    {
+      "code": "E_TRANSPORT",
+      "files": [
+        "src/js/tools.js"
+      ],
+      "message": "",
+      "hint": ""
+    },
+    {
+      "code": "E_TRIGGER_INVALID",
+      "files": [
+        "src/js/triggers.js"
+      ],
+      "message": "sofuu.triggers.emit: unknown trigger \\",
+      "hint": ""
+    },
+    {
+      "code": "E_UNKNOWN_AGENT",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "agent: unknown agent '",
+      "hint": ""
+    },
+    {
+      "code": "E_UNKNOWN_TOOL",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "agent.define: unknown builtin tool '",
+      "hint": ""
+    },
+    {
+      "code": "E_WORKFLOW_INVALID",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "invalid workflow:",
+      "hint": ""
+    },
+    {
+      "code": "E_WORKFLOW_REF",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "step \"",
+      "hint": ""
+    },
+    {
+      "code": "E_WORKFLOW_TIMEOUT",
+      "files": [
+        "src/js/agent.js"
+      ],
+      "message": "workflow step \"",
+      "hint": ""
+    }
+  ]
+}

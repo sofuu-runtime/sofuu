@@ -468,6 +468,52 @@
     }
     out('');
   }
+  /* AGP-050: the TUI run viewer. It reads the same trace-derived index the
+   * CLI and HTTP surfaces serve (sofuu.agent.runs), never a second store. */
+  async function handleRunsCmd(arg) {
+    const parts = String(arg || '').trim().split(/\s+/).filter(Boolean);
+    const sub = parts[0] || 'list';
+    if (!sofuu.agent || typeof sofuu.agent.runs !== 'function') {
+      out('\x1b[90m  agent runtime unavailable\x1b[0m\n');
+      return;
+    }
+    if (sub === 'show') {
+      if (!parts[1]) {
+        out('  \x1b[90mUsage: /runs show <runId>\x1b[0m\n');
+        return;
+      }
+      let info = null;
+      try { info = await sofuu.agent.runInfo(parts[1]); }
+      catch (e) {
+        out('  \x1b[31m' + String((e && e.message) || e) + '\x1b[0m\n');
+        return;
+      }
+      out('\n\x1b[1m  Run ' + info.runId + '\x1b[0m');
+      out('  status ' + info.status + ' · agent ' + (info.agent || '—') +
+          ' · steps ' + (info.steps || 0) + ' · events ' + (info.events || 0));
+      if (info.startedAt) out('  started ' + info.startedAt + (info.endedAt ? ' · ended ' + info.endedAt : ''));
+      if (info.usage) out('  tokens ' + (info.usage.prompt || 0) + '→' + (info.usage.completion || 0));
+      if (info.tracePath) out('  \x1b[90m' + info.tracePath + '\x1b[0m');
+      out('');
+      return;
+    }
+    let list = [];
+    try { list = await sofuu.agent.runs({ limit: 20 }); }
+    catch (e) { out('  \x1b[31m' + String((e && e.message) || e) + '\x1b[0m\n'); return; }
+    if (!list.length) {
+      out('\n\x1b[90m  No agent runs recorded under this project yet.\x1b[0m\n\n');
+      return;
+    }
+    out('\n\x1b[1m  Agent runs\x1b[0m \x1b[90m(newest first)\x1b[0m');
+    for (const r of list) {
+      out('  \x1b[36m' + r.runId + '\x1b[0m  ' + r.status +
+          '  ' + (r.agent || '—') +
+          '  steps=' + (r.steps || 0) +
+          '  events=' + (r.events || 0) +
+          (r.startedAt ? '  \x1b[90m' + r.startedAt + '\x1b[0m' : ''));
+    }
+    out('  \x1b[90m/runs show <runId> for one run\x1b[0m\n');
+  }
   async function callMcpTool(name, args) {
     /* F4a / PLAN-AGENTS A6: route by name→OWNER server. The old
      * first-server-wins loop was dangerously wrong under multiple servers
@@ -3540,8 +3586,15 @@
      * no coding preset, short system prompt, so token overhead does not exhaust budgets. */
     const isLocal = c.provider === 'local' || c.provider === 'ollama' || c.provider === 'llamacpp';
     const isSmallWindow = resolveCaps().window > 0 && resolveCaps().window < 65536;
+    /* Lean SHAPE (no coding preset, short system prompt) is a token-budget
+     * decision. Dropping the built-in toolset is a CAPABILITY decision and
+     * only belongs to local engines, which genuinely cannot drive the tool
+     * protocol. A cloud model with a smaller window must not silently lose
+     * web/file access: the tools cost tokens, but an assistant that cannot
+     * read the file it was asked about is worse than a shorter prompt. */
     const isLean = isLocal || isToolsOff || isSmallWindow;
-    const localTools = isToolsOff ? [] : (isLean ? (mcpTools.length ? chatMcpToolDefs(true) : []) : chatToolDefs());
+    const localTools = isToolsOff ? []
+      : (isLocal ? (mcpTools.length ? chatMcpToolDefs(true) : []) : chatToolDefs());
     const localSys = isLean
       ? (localTools.length
           ? 'You are a helpful AI assistant. When tools are provided, you MUST execute the appropriate tool call to fulfill the user request. Do not describe or list the tools — call them directly.'
@@ -5128,6 +5181,7 @@
         }
         else if (r === 'plugins') { await handlePluginsCmd(); }
         else if (r === 'agents') { await handleAgentsCmd(); }
+        else if (r === 'runs') { await handleRunsCmd(t.replace(/^\/runs\s*/, '').trim()); }
         else if (r === 'scouter' || r === 'health') { showScouterDiagnostics(); }
         // F1–F11 feature dispatch
         else if (r === 'remember') { await handleRemember(t.replace(/^\/remember\s*/, '').trim()); }

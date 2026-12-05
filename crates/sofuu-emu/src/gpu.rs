@@ -12,6 +12,8 @@ use std::sync::{Mutex, OnceLock};
 use sofuu_ui::{DrawList, FrameUniforms, GlyphAtlas};
 
 type CreateFn = unsafe extern "C" fn() -> *mut c_void;
+type CreateWithFn = unsafe extern "C" fn(*const std::ffi::c_char) -> *mut c_void;
+type BackendFn = unsafe extern "C" fn(*mut c_void) -> *const std::ffi::c_char;
 type DestroyFn = unsafe extern "C" fn(*mut c_void);
 type RenderFn = unsafe extern "C" fn(
     handle: *mut c_void,
@@ -28,6 +30,8 @@ type RenderFn = unsafe extern "C" fn(
     strokes_count: u32,
     glyphs: *const c_void,
     glyphs_count: u32,
+    sprites: *const c_void,
+    sprites_count: u32,
     effects: *const c_void,
     effects_count: u32,
     particles: *const c_void,
@@ -41,9 +45,13 @@ type RenderFn = unsafe extern "C" fn(
 ) -> i64;
 
 struct GpuLib {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     handle: *mut c_void,
     create: CreateFn,
+    /// Optional backend-selecting constructor (`auto|metal|egl|wgl|vulkan`).
+    create_with: Option<CreateWithFn>,
+    /// Optional actual-backend name for requested-vs-actual metadata.
+    backend_name: Option<BackendFn>,
     render: RenderFn,
     destroy: DestroyFn,
 }
@@ -57,12 +65,18 @@ impl Drop for GpuLib {
         if !self.handle.is_null() {
             unsafe { libc::dlclose(self.handle) };
         }
+        #[cfg(windows)]
+        if !self.handle.is_null() {
+            unsafe { FreeLibrary(self.handle) };
+        }
     }
 }
 
 struct GpuRenderer {
     lib: GpuLib,
     handle: *mut c_void,
+    /// Backend that actually produced the pixels (`metal`, `egl`, `wgl`, `vulkan`).
+    actual: &'static str,
 }
 
 unsafe impl Send for GpuRenderer {}
@@ -77,6 +91,37 @@ impl Drop for GpuRenderer {
 }
 
 static GPU: OnceLock<Mutex<Option<GpuRenderer>>> = OnceLock::new();
+
+/// Requested renderer from `SOFUU_EMU_RENDERER`.
+///
+/// `auto` (the default) keeps the platform default with a software fallback.
+/// An explicit backend name must either run that backend or fail loudly;
+/// silently rendering with another backend would make capture metadata lie.
+pub fn requested() -> &'static str {
+    match std::env::var("SOFUU_EMU_RENDERER")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "software" | "cpu" => "software",
+        "metal" => "metal",
+        "egl" => "egl",
+        "wgl" => "wgl",
+        "vulkan" => "vulkan",
+        _ => "auto",
+    }
+}
+
+fn static_backend(name: &str) -> &'static str {
+    match name {
+        "metal" => "metal",
+        "egl" => "egl",
+        "wgl" => "wgl",
+        "vulkan" => "vulkan",
+        _ => "gpu",
+    }
+}
 
 fn lib_filename() -> &'static str {
     #[cfg(target_os = "macos")]
@@ -144,6 +189,8 @@ fn load_lib() -> Option<GpuLib> {
             }
         }
         let create = unsafe { sym::<CreateFn>(handle, &CString::new("sofuu_gpu_offscreen_create").ok()?) };
+        let create_with = unsafe { sym::<CreateWithFn>(handle, &CString::new("sofuu_gpu_offscreen_create_with").ok()?) };
+        let backend_name = unsafe { sym::<BackendFn>(handle, &CString::new("sofuu_gpu_offscreen_backend").ok()?) };
         let render = unsafe { sym::<RenderFn>(handle, &CString::new("sofuu_gpu_offscreen_render").ok()?) };
         let destroy = unsafe { sym::<DestroyFn>(handle, &CString::new("sofuu_gpu_offscreen_destroy").ok()?) };
         match (create, render, destroy) {
@@ -151,6 +198,8 @@ fn load_lib() -> Option<GpuLib> {
                 return Some(GpuLib {
                     handle,
                     create,
+                    create_with,
+                    backend_name,
                     render,
                     destroy,
                 });
@@ -163,39 +212,155 @@ fn load_lib() -> Option<GpuLib> {
     None
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn FreeLibrary(module: *mut c_void) -> i32;
+}
+
+#[cfg(windows)]
+fn load_lib() -> Option<GpuLib> {
+    use std::os::windows::ffi::OsStrExt;
+
+    unsafe fn sym<T: Copy>(handle: *mut c_void, name: &str) -> Option<T> {
+        let mut cname = Vec::with_capacity(name.len() + 1);
+        cname.extend_from_slice(name.as_bytes());
+        cname.push(0);
+        let p = unsafe { GetProcAddress(handle, cname.as_ptr()) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&p) })
+        }
+    }
+
+    for path in candidate_paths() {
+        if !path.exists() {
+            continue;
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if handle.is_null() {
+            continue;
+        }
+        let create = unsafe { sym::<CreateFn>(handle, "sofuu_gpu_offscreen_create") };
+        let create_with = unsafe { sym::<CreateWithFn>(handle, "sofuu_gpu_offscreen_create_with") };
+        let backend_name = unsafe { sym::<BackendFn>(handle, "sofuu_gpu_offscreen_backend") };
+        let render = unsafe { sym::<RenderFn>(handle, "sofuu_gpu_offscreen_render") };
+        let destroy = unsafe { sym::<DestroyFn>(handle, "sofuu_gpu_offscreen_destroy") };
+        match (create, render, destroy) {
+            (Some(create), Some(render), Some(destroy)) => {
+                return Some(GpuLib {
+                    handle,
+                    create,
+                    create_with,
+                    backend_name,
+                    render,
+                    destroy,
+                });
+            }
+            _ => unsafe {
+                FreeLibrary(handle);
+            },
+        }
+    }
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
 fn load_lib() -> Option<GpuLib> {
     None
 }
 
-fn renderer() -> Option<std::sync::MutexGuard<'static, Option<GpuRenderer>>> {
+fn default_backend() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "metal"
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    {
+        "egl"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "wgl"
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "windows"
+    )))]
+    {
+        "software"
+    }
+}
+
+fn renderer(
+    requested: &'static str,
+) -> Option<std::sync::MutexGuard<'static, Option<GpuRenderer>>> {
     let cell = GPU.get_or_init(|| Mutex::new(None));
     let mut guard = cell.lock().ok()?;
     if guard.is_none() {
         let lib = load_lib()?;
-        let handle = unsafe { (lib.create)() };
+        let handle = match lib.create_with {
+            Some(create_with) if requested != "auto" => {
+                let name = CString::new(requested).ok()?;
+                unsafe { create_with(name.as_ptr()) }
+            }
+            _ => unsafe { (lib.create)() },
+        };
         if handle.is_null() {
             return None;
         }
-        *guard = Some(GpuRenderer { lib, handle });
+        let actual_name = lib.backend_name.map(|f| unsafe {
+            let p = f(handle);
+            if p.is_null() {
+                None
+            } else {
+                Some(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+            }
+        });
+        let actual = static_backend(
+            actual_name
+                .flatten()
+                .as_deref()
+                .unwrap_or(if requested == "auto" {
+                    default_backend()
+                } else {
+                    requested
+                }),
+        );
+        *guard = Some(GpuRenderer {
+            lib,
+            handle,
+            actual,
+        });
     }
     Some(guard)
 }
 
-/// Render `dl` with the GPU offscreen backend. Returns `(rgba, render_ms)` or
-/// `None` when no GPU library/backend is available.
+/// Render `dl` with the GPU offscreen backend.
+///
+/// `Ok(None)` means the deterministic software rasterizer should run (auto
+/// mode with no GPU). An explicit `SOFUU_EMU_RENDERER=metal|egl|wgl|vulkan`
+/// that cannot run returns `Err`, so a requested backend never silently
+/// degrades to a different one.
 pub fn render(
     dl: &DrawList,
     atlas: &GlyphAtlas,
     logical: [f32; 2],
     scale: f32,
-) -> Option<(Vec<u8>, f64)> {
-    // `SOFUU_EMU_RENDERER=software` forces the deterministic CPU rasterizer
-    // (golden tests, machines without a GPU). `metal`/`gpu` force the GPU path.
-    if let Ok(mode) = std::env::var("SOFUU_EMU_RENDERER") {
-        if mode.eq_ignore_ascii_case("software") || mode.eq_ignore_ascii_case("cpu") {
-            return None;
-        }
+) -> Result<Option<(Vec<u8>, f64, &'static str)>, String> {
+    let requested = requested();
+    if requested == "software" {
+        return Ok(None);
     }
     let width = (logical[0] * scale).round().max(1.0) as u32;
     let height = (logical[1] * scale).round().max(1.0) as u32;
@@ -206,8 +371,25 @@ pub fn render(
         time_sec: 0.0,
         _pad: [0.0; 2],
     };
-    let mut guard = renderer()?;
-    let r = guard.as_mut()?;
+    let mut guard = match renderer(requested) {
+        Some(g) => g,
+        None if requested == "auto" => return Ok(None),
+        None => {
+            return Err(format!(
+                "E_UI_NO_GPU: requested renderer '{requested}' is unavailable on this host"
+            ))
+        }
+    };
+    let r = match guard.as_mut() {
+        Some(r) => r,
+        None if requested == "auto" => return Ok(None),
+        None => {
+            return Err(format!(
+                "E_UI_NO_GPU: requested renderer '{requested}' has no live context"
+            ))
+        }
+    };
+    let actual = r.actual;
     let mut out = vec![0u8; width as usize * height as usize * 4];
     let start = std::time::Instant::now();
     let rc = unsafe {
@@ -226,6 +408,8 @@ pub fn render(
             dl.strokes.len() as u32,
             dl.glyphs.as_ptr().cast(),
             dl.glyphs.len() as u32,
+            dl.sprites.as_ptr().cast(),
+            dl.sprites.len() as u32,
             dl.effects.as_ptr().cast(),
             dl.effects.len() as u32,
             dl.particles.as_ptr().cast(),
@@ -239,9 +423,18 @@ pub fn render(
         )
     };
     if rc != 0 {
-        return None;
+        if requested == "auto" {
+            return Ok(None);
+        }
+        return Err(format!(
+            "E_UI_OFFSCREEN_RENDER: requested renderer '{requested}' returned {rc}"
+        ));
     }
-    Some((out, start.elapsed().as_secs_f64() * 1000.0))
+    Ok(Some((
+        out,
+        start.elapsed().as_secs_f64() * 1000.0,
+        actual,
+    )))
 }
 
 #[cfg(test)]
@@ -267,8 +460,11 @@ mod tests {
             color_bottom: 0x3366FFFF,
             ..Default::default()
         });
-        let Some((gpu, _)) = render(&dl, &atlas, [120.0, 80.0], 2.0) else {
-            return; // no GPU library on this machine — software fallback is the contract
+        let gpu = match render(&dl, &atlas, [120.0, 80.0], 2.0) {
+            Ok(Some((pixels, _ms, _renderer))) => pixels,
+            // no GPU library on this machine — software fallback is the contract
+            Ok(None) => return,
+            Err(err) => panic!("GPU render failed: {err}"),
         };
         let (sw, _) = crate::raster::rasterize(
             &dl,

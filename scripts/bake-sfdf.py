@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bake TrueType faces into compact SDF atlases for `sofuu-ui`.
 
-The runtime never rasterizes text on the CPU: `crates/sofuu-ui/src/text.rs` reads
+The runtime never rasterizes text on the CPU: `sofuu-ui/src/text.rs` reads
 these atlases, and the GPU/software rasterizers sample the single-channel
 distance field analytically at any DPI. This script is the offline half.
 
@@ -40,7 +40,7 @@ Usage
     python3 scripts/bake-sfdf.py --version 3 \
         --face sans:400:path/Geist-Regular.ttf \
         --face mono:400:path/GeistMono-Regular.ttf \
-        --out crates/sofuu-ui/assets/ui_fonts.sfdf
+        --out sofuu-ui/assets/ui_fonts.sfdf
 """
 
 from __future__ import annotations
@@ -164,7 +164,7 @@ def write_atlas(path: str, version: int, faces, cols: int, line_height_em: float
     if version == 3:
         out += struct.pack("<I", len(faces))
         for f in faces:
-            family_tag = 1 if f["family"] == "mono" else 0
+            family_tag = {"sans": 0, "mono": 1, "roboto": 2}[f["family"]]
             out += struct.pack("<BBHII", family_tag, 0, int(f["weight"]), 0, COUNT)
         # Patch the per-block first_entry now that all headers are written.
         block_bytes = 12

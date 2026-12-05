@@ -1,0 +1,54 @@
+{
+  "name": "design-d3-restart",
+  "description": "Restart pass for design_d3.json: pruned stale overrides stay gone, the numeric inspector edit and autosaved move persist, and the document opens clean.",
+  "steps": [
+    { "do": "wait", "wait": "settled" },
+    {
+      "do": "design",
+      "action": "state",
+      "assert": {
+        "design": {
+          "enabled": true,
+          "dirty": false,
+          "writable": true,
+          "prunable": 0,
+          "autosave": false,
+          "undo_depth": 0
+        },
+        "node": "starter_0",
+        "exists": true,
+        "rect": [100, 277.624, 363.43, 81.768]
+      }
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_0",
+      "assert": {
+        "design": {
+          "frame": [100, 277.624, 363.43, 81.768]
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "move",
+      "dx": -4,
+      "dy": 0,
+      "assert": {
+        "node": "starter_0",
+        "rect": [96, 277.624, 363.43, 81.768],
+        "design": { "dirty": true, "undo_depth": 1 }
+      }
+    },
+    {
+      "do": "design",
+      "action": "revert",
+      "assert": {
+        "node": "starter_0",
+        "rect": [100, 277.624, 363.43, 81.768],
+        "design": { "dirty": false, "undo_depth": 0 }
+      }
+    }
+  ]
+}

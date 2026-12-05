@@ -268,3 +268,52 @@ pass only describes the selected run and is not a physical real-time guarantee.
 Without a compatible local model or backend the gate is blocked or fails; it
 does not use a substitute stream. Older generated-stream measurements are not
 comparable to real-inference results.
+
+### Real-inference event-loop receipt (2026-11-30)
+
+**Single machine, local weights, measured for this workload only.** This is
+not a fleet-wide latency claim. The client and server share one process, so
+the delay includes inference, loopback HTTP, the client and GC.
+
+| Field | Value |
+| :--- | :--- |
+| Date | 2026-11-30 |
+| Host | Apple M2 Pro, macOS 15.7.3, arm64 |
+| Model | `SmolLM2-360M-Instruct-Q8_0.gguf` |
+| Model sha256 | `fcb111da119fa42ab856d491088a844b290579e9810bd0792252297d8c6cd7a8` |
+| Prompt | “Explain why reliable error messages help software developers in one sentence.” |
+| Sampling | temperature 0, `max_tokens=24`, timer sample 5 ms |
+| Gate | `make event-loop-check` (16 ms budget) |
+
+| Concurrency | Wall (ms) | p50 (ms) | p95 (ms) | Max (ms) | Result |
+| ---: | ---: | ---: | ---: | ---: | :--- |
+| 2 | 601 | 1.257 | 1.351 | 5.149 | PASS |
+| 8 | 1,602 | 1.061 | 1.344 | 5.171 | PASS |
+| 32 | 5,860 | 1.025 | 1.414 | 4.975 | PASS |
+| 64 | 11,399 | 1.014 | 1.454 | 4.109 | PASS |
+
+The provider sent no usage frame, so token counts in the benchmark output are
+estimates from `sofuu.ai.estimateTokens` (labeled with `~`). The run used 24
+tokens per request; `text_frames` was 48/192/768/1536 for the four rows. Max
+lag stayed under the 16 ms budget at every concurrency, so no yield-point
+change was needed. Reproduce with `SOFUU_ALLOW_LOOPBACK=1` and
+`SOFUU_LOOP_MODEL=<that path>`; without a local model the gate prints
+`BLOCKED` and reports no measurement.
+
+### Agent-layer overhead (AGP-053, 2026-11-30)
+
+`make agent-overhead-check` compares `agent.run` against a hand-rolled
+`ai.stream` loop on the same model. The enforced ceilings are 500 ms median
+per-step delta and 50% prompt tokens; a breach exits 1, and absent weights
+print `BLOCKED` and exit 2.
+
+| Run | `agent.run` median | raw loop median | per-step delta | prompt tokens |
+| :--- | ---: | ---: | ---: | ---: |
+| 2 reps (first) | 245 ms | 101.5 ms | +143.5 ms | 172 vs 153 (+12.4%) |
+| 2 reps (second) | 110 ms | 101 ms | +9.0 ms | 172 vs 153 (+12.4%) |
+
+The latency delta is dominated by the model's own variance (the same local
+server answered identical requests in 358 ms and 132 ms); the stable signal is
+the prompt-token overhead. See
+[`docs/AGENT-PLATFORM-OVERHEAD-BUDGET.md`](docs/AGENT-PLATFORM-OVERHEAD-BUDGET.md)
+for the method and the limits of the claim.

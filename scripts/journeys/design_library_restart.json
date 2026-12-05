@@ -1,0 +1,20 @@
+{
+  "name": "design-library-restart",
+  "description": "Restart pass: the inserted instance and its applied effect survive save/load.",
+  "steps": [
+    { "do": "wait", "wait": { "ms": 200 } },
+    {
+      "do": "design",
+      "action": "state",
+      "wait": false,
+      "assert": {
+        "design": { "instances": 1, "dirty": false },
+        "node": "__design_inst_0001",
+        "exists": true,
+        "fx_kind": "border_beam"
+      },
+      "screenshot": { "path": "out/design_22_library_restart.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    }
+  ]
+}

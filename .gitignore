@@ -9,6 +9,7 @@
 /sofuu-agent
 /sofuu-micro
 /sofuu-emu
+/sofuu-library
 /libsofuu_gpu.dylib
 /libsofuu_gpu.so
 /dist/

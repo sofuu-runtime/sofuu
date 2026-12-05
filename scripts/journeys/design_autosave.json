@@ -1,0 +1,56 @@
+{
+  "name": "design-autosave",
+  "description": "D3.5: --design-autosave writes after committed edits. Run with a fresh --design-doc path, then design_autosave_restart.json with the same path.",
+  "steps": [
+    { "do": "wait", "wait": "settled" },
+    {
+      "do": "design",
+      "action": "state",
+      "assert": {
+        "design": {
+          "enabled": true,
+          "writable": true,
+          "autosave": true,
+          "dirty": false,
+          "undo_depth": 0
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_0"
+    },
+    {
+      "do": "design",
+      "action": "move",
+      "dx": 8,
+      "dy": 0,
+      "assert": {
+        "node": "starter_0",
+        "rect": [32, 269.624, 363.43, 81.768],
+        "design": { "dirty": false, "autosave": true, "undo_depth": 1 }
+      }
+    },
+    {
+      "do": "design",
+      "action": "move",
+      "dx": 8,
+      "dy": 0,
+      "assert": {
+        "node": "starter_0",
+        "rect": [40, 269.624, 363.43, 81.768],
+        "design": { "dirty": false, "undo_depth": 2 }
+      }
+    },
+    {
+      "do": "design",
+      "action": "undo",
+      "assert": {
+        "node": "starter_0",
+        "rect": [32, 269.624, 363.43, 81.768],
+        "design": { "dirty": false, "undo_depth": 1, "redo_depth": 1 }
+      }
+    }
+  ]
+}

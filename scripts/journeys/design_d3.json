@@ -1,0 +1,421 @@
+{
+  "name": "design-d3",
+  "description": "D3 designer polish: stale-override prune, multi-select align/distribute, strip numeric inspector, autosave, and save-before-restart. Run design_d3_restart.json afterwards with the same --design-doc.",
+  "steps": [
+    {
+      "do": "wait",
+      "wait": "settled"
+    },
+    {
+      "do": "design",
+      "action": "state",
+      "assert": {
+        "design": {
+          "enabled": true,
+          "dirty": false,
+          "writable": true,
+          "prunable": 1,
+          "autosave": false,
+          "undo_depth": 0
+        }
+      }
+    },
+    {
+      "do": "strip",
+      "action": "design:prune",
+      "assert": {
+        "design": {
+          "prunable": 0,
+          "dirty": true,
+          "undo_depth": 1
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "save",
+      "assert": {
+        "design": {
+          "dirty": false,
+          "undo_depth": 1
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_0",
+      "assert": {
+        "design": {
+          "selected_ids": [
+            "starter_0"
+          ]
+        }
+      }
+    },
+    {
+      "do": "pointer",
+      "x": 30,
+      "y": 392.08,
+      "action": "down",
+      "button": 0,
+      "modifiers": 1,
+      "assert": {
+        "design": {
+          "selected_ids": [
+            "starter_0",
+            "starter_1"
+          ]
+        }
+      }
+    },
+    {
+      "do": "pointer",
+      "x": 30,
+      "y": 392.08,
+      "action": "up",
+      "button": 0
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_2",
+      "assert": {
+        "design": {
+          "selected_ids": [
+            "starter_2"
+          ]
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "move",
+      "dx": 0,
+      "dy": 40,
+      "assert": {
+        "node": "starter_2",
+        "rect": [
+          24,
+          472.766,
+          363.43,
+          57.375
+        ],
+        "design": {
+          "undo_depth": 2
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "keys": [
+        "starter_0",
+        "starter_1",
+        "starter_2"
+      ],
+      "assert": {
+        "design": {
+          "selected_ids": [
+            "starter_0",
+            "starter_1",
+            "starter_2"
+          ]
+        }
+      }
+    },
+    {
+      "do": "strip",
+      "action": "design:distribute:v",
+      "assert": {
+        "node": "starter_1",
+        "rect": [
+          24,
+          383.391,
+          363.43,
+          57.375
+        ],
+        "design": {
+          "undo_depth": 3
+        }
+      }
+    },
+    {
+      "do": "strip",
+      "action": "design:align:top",
+      "assert": {
+        "node": "starter_1",
+        "rect": [
+          24,
+          269.624,
+          363.43,
+          57.375
+        ],
+        "design": {
+          "undo_depth": 4
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "undo",
+      "assert": {
+        "node": "starter_1",
+        "rect": [
+          24,
+          383.391,
+          363.43,
+          57.375
+        ],
+        "design": {
+          "undo_depth": 3,
+          "redo_depth": 1
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "undo",
+      "assert": {
+        "node": "starter_1",
+        "rect": [
+          24,
+          363.391,
+          363.43,
+          57.375
+        ],
+        "node2": "starter_2",
+        "design": {
+          "undo_depth": 2
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "undo",
+      "assert": {
+        "node": "starter_2",
+        "rect": [
+          24,
+          432.766,
+          363.43,
+          57.375
+        ],
+        "design": {
+          "undo_depth": 1
+        }
+      }
+    },
+    {
+      "do": "strip",
+      "action": "design:layer:starter_0",
+      "assert": {
+        "design": {
+          "selected_ids": [
+            "starter_0"
+          ]
+        }
+      }
+    },
+    {
+      "do": "strip",
+      "action": "design:frame:x:100",
+      "assert": {
+        "node": "starter_0",
+        "rect": [
+          100,
+          269.624,
+          363.43,
+          81.768
+        ],
+        "design": {
+          "undo_depth": 2,
+          "frame": [
+            100,
+            269.624,
+            363.43,
+            81.768
+          ]
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "keys": [
+        "starter_0",
+        "starter_1",
+        "starter_2"
+      ]
+    },
+    {
+      "do": "strip",
+      "action": "design:align:left",
+      "assert": {
+        "node": "starter_0",
+        "rect": [
+          24,
+          269.624,
+          363.43,
+          81.768
+        ],
+        "design": {
+          "undo_depth": 3
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "undo",
+      "assert": {
+        "node": "starter_0",
+        "rect": [
+          100,
+          269.624,
+          363.43,
+          81.768
+        ],
+        "design": {
+          "undo_depth": 2
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "save",
+      "assert": {
+        "design": {
+          "dirty": false
+        }
+      }
+    },
+    {
+      "do": "strip",
+      "action": "design:autosave",
+      "assert": {
+        "design": {
+          "autosave": true
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_0"
+    },
+    {
+      "do": "design",
+      "action": "move",
+      "dx": 0,
+      "dy": 8,
+      "assert": {
+        "node": "starter_0",
+        "rect": [
+          100,
+          277.624,
+          363.43,
+          81.768
+        ],
+        "design": {
+          "autosave": true,
+          "dirty": false,
+          "undo_depth": 3
+        }
+      }
+    },
+    {
+      "do": "strip",
+      "action": "design:autosave",
+      "assert": {
+        "design": {
+          "autosave": false,
+          "dirty": false
+        }
+      }
+    },
+    {
+      "do": "design",
+      "action": "save",
+      "assert": {
+        "design": {
+          "dirty": false,
+          "doc_path": "design_d3.design.json"
+        }
+      }
+    },
+    {
+      "do": "strip",
+      "action": "design:reload",
+      "assert": {
+        "design": {
+          "dirty": false,
+          "undo_depth": 0,
+          "prunable": 0
+        },
+        "node": "starter_0",
+        "rect": [
+          100,
+          277.624,
+          363.43,
+          81.768
+        ]
+      }
+    },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_0"
+    },
+    {
+      "do": "pointer",
+      "x": 110,
+      "y": 317.6,
+      "action": "down",
+      "button": 0,
+      "assert": {
+        "design": {
+          "selected_ids": [
+            "starter_0"
+          ]
+        }
+      }
+    },
+    {
+      "do": "pointer",
+      "x": 110,
+      "y": 313.6,
+      "action": "move",
+      "button": 0,
+      "assert": {
+        "design": {
+          "guides": 2,
+          "measurements": 1
+        }
+      }
+    },
+    {
+      "do": "pointer",
+      "x": 110,
+      "y": 313.6,
+      "action": "up",
+      "button": 0
+    },
+    {
+      "do": "design",
+      "action": "undo",
+      "assert": {
+        "node": "starter_0",
+        "rect": [
+          100,
+          277.624,
+          363.43,
+          81.768
+        ],
+        "design": {
+          "guides": 0,
+          "measurements": 0
+        }
+      }
+    }
+  ]
+}

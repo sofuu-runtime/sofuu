@@ -1,0 +1,35 @@
+# AGP-007 panic-site baseline: `unwrap()`/`expect(` outside test modules.
+# The gate fails when a count rises. Tighten with --update after a fall.
+crates/sofuu-core/src/domains/infer/block_graph.rs	7
+crates/sofuu-core/src/domains/infer/continuous.rs	11
+crates/sofuu-core/src/domains/infer/cuda.rs	0
+crates/sofuu-core/src/domains/infer/cuda_model.rs	1
+crates/sofuu-core/src/domains/infer/dynamic_ffn.rs	8
+crates/sofuu-core/src/domains/infer/gguf.rs	3
+crates/sofuu-core/src/domains/infer/gptx3.rs	0
+crates/sofuu-core/src/domains/infer/kivi.rs	0
+crates/sofuu-core/src/domains/infer/kv4.rs	0
+crates/sofuu-core/src/domains/infer/lfm2.rs	29
+crates/sofuu-core/src/domains/infer/lookahead.rs	0
+crates/sofuu-core/src/domains/infer/metal.rs	0
+crates/sofuu-core/src/domains/infer/mmap.rs	0
+crates/sofuu-core/src/domains/infer/mod.rs	0
+crates/sofuu-core/src/domains/infer/model.rs	24
+crates/sofuu-core/src/domains/infer/npy.rs	2
+crates/sofuu-core/src/domains/infer/paged_kv.rs	0
+crates/sofuu-core/src/domains/infer/prefill_sched.rs	0
+crates/sofuu-core/src/domains/infer/prefix_cache.rs	1
+crates/sofuu-core/src/domains/infer/pytorch.rs	5
+crates/sofuu-core/src/domains/infer/quant.rs	0
+crates/sofuu-core/src/domains/infer/quant_oracle.rs	0
+crates/sofuu-core/src/domains/infer/qwen35.rs	1
+crates/sofuu-core/src/domains/infer/safetensors.rs	1
+crates/sofuu-core/src/domains/infer/sampler.rs	0
+crates/sofuu-core/src/domains/infer/spark.rs	1
+crates/sofuu-core/src/domains/infer/swarm.rs	16
+crates/sofuu-core/src/domains/infer/tensor_table.rs	1
+crates/sofuu-core/src/domains/infer/tokenizer.rs	0
+crates/sofuu-core/src/domains/infer/zip_reader.rs	0
+crates/sofuu-core/src/rt/ai.rs	0
+crates/sofuu-core/src/rt/mcp.rs	0
+crates/sofuu-core/src/rt/policy.rs	0

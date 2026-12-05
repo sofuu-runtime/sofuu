@@ -27,7 +27,7 @@ The project is beta. Features and evidence vary by platform and execution path:
 * **On-Device Vector Memory (QTSQ):** Local vector storage is encrypted by default; plaintext mode and unencrypted exports are available. `embedLocal` uses a 768-dimensional trigram hash, not a trained semantic model.
 * **Agents & Kaze:** JS/TS agent loops and domain toolpacks; Kaze routines and standalone compilation. Pure-Kaze local GGUF model execution on Metal GPU, durable memory persistence (`memory=durable`), real alert sinks (`stdout`, `stderr`, `file:<path>`), and the asynchronous model-and-tool bridge are verified in source; published binaries remain separately unverified.
 * **Model Context Protocol (MCP):** Client and server support for selected protocol versions and transports; see the limitations below.
-* **Policy and sandbox tools:** Selected tool, filesystem, network, and shell paths have policy checks; boundaries and approval handling depend on the execution surface.
+* **Policy and sandbox tools:** Selected tool, filesystem, network, and shell paths have policy checks; boundaries and approval handling depend on the execution surface. The agent run index, approvals and the `tool.run` policy decision are answered by JS, CLI, HTTP and the C ABI from the same trace/policy documents (`T8.10`); MCP server-initiated sampling/roots are available to in-process servers, while native/HTTP servers cannot initiate them yet. Model-backed `sofuu agent eval` needs an existing local GGUF and reports a coverage gap without one; scoring itself is deterministic and never fabricates an answer.
 * **Unified Diagnostics:** Versioned diagnostic contract across all 11 divisions (`rt/diag_contract.rs`). Rustc-style human rendering with source line excerpts, masked literals, and multiline caret spans; structured JSON envelopes, crash-card postmortem integration, and `sofuu.diagnostics.*` JavaScript FFI surface (`sofuu.diagnostics.{classify,make,event}`).
 * **Scouter Integrity Engine:** Deterministic, out-of-band analysis of model context health and cognitive memory integrity — no ML classifier, no second model, and no prompt rewriting. It measures the context it is given; it does not verify what the model said. Active in the interactive TUI, in headless agent runs (`sofuu agent run`), in autonomous agent loops, in the HTTP server (`GET /health`, `GET /v1/scouter`) and in the `system_info` tool. A surface with no Scouter substrate reports `scouter_unavailable` rather than a health verdict, and a score that was never measured is reported as `null`.
 * **Embedding:** A C ABI and mobile wrappers are available; support and testing vary by platform. Hardware and app-store acceptance are not universally established.
@@ -187,7 +187,7 @@ client.disconnect();
 
 * **Transports Supported:** `stdio` (command spawning with newline-delimited JSON-RPC), `http` (Streamable HTTP with session handling), `sse` (HTTP+SSE), and `direct` (in-memory).
 * **Configuration & Policy (`~/.sofuu/mcp.json`):** Configure persistent servers with per-server tool allow/deny filters (`tools: { allow: ["read_file"], deny: ["write_file"] }`) and secret store resolution (`TOKEN: { secret: "MCP_TOKEN" }`).
-* **Current tool limitations:** A lost MCP response or deadline after a potentially effectful call is reported as `E_MCP_OUTCOME_UNKNOWN`; inspect the operation before retrying. Built-in and MCP calls requiring `approval.mode: "always"` currently fail with `E_POLICY_APPROVAL_REQUIRED`, even after an agent prompt, until approval receipts are propagated to the dispatch boundaries.
+* **Current tool limitations:** A lost MCP response or deadline after a potentially effectful call is reported as `E_MCP_OUTCOME_UNKNOWN`; inspect the operation before retrying. Calls requiring `approval.mode: "always"` are settled by a single-use approval receipt minted at the prompt (sha256 over the canonical arguments, 60 s TTL); a dispatch that reaches the tool boundary without a receipt still fails closed with `E_POLICY_APPROVAL_REQUIRED`. Guardrail detectors exist but default to `off`; `mask`/`deny` are opt-in.
 
 #### MCP Server
 Build standalone or in-process MCP servers in TypeScript or JavaScript:
@@ -366,6 +366,10 @@ Built-in append-only JSONL tracing and tamper-proof mathematical health monitori
 sofuu logs                     # List past agent runs
 sofuu logs show <run_id>       # Render colored, step-by-step transcript
 sofuu logs --last-error        # View post-mortem card for the latest failure
+sofuu runs                     # List the trace-derived run index
+sofuu runs show <run_id>       # One run as JSON
+sofuu runs events <run_id>     # Paginated trace events
+sofuu runs gc                  # Delete completed traces older than 30 days
 sofuu resume <run_id>          # Resume an interrupted run from its last checkpoint
 # Inside interactive chat (`sofuu chat`):
 /scouter                       # Inspect mathematical context & memory health HUD
@@ -457,6 +461,9 @@ sofuu repl                     # Interactive JS/TS REPL
 
 # Autonomous Agents & Kaze
 sofuu agent run <name> "task"  # Run an autonomous agent headless
+sofuu agent show <name>        # Print the resolved definition as JSON (inspect/dry-run aliases)
+sofuu agent eval <suite.jsonl> # Score real runs against declared expectations
+sofuu runs list|show|events|gc # Trace-derived run index, events, and cleanup
 sofuu script run <file.kaze>   # Run a pure Kaze agent routine
 sofuu compile <file.kaze|ts>   # Compile agent into standalone native binary (under 10 MB)
 sofuu daemon install|run       # Manage a supervisor daemon

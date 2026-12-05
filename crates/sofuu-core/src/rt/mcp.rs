@@ -213,6 +213,16 @@ struct McpClient {
     initialize_id: i32,   /* req id of the initialize call */
     connect_promise: *mut PromiseHandle,
 
+    /* AGP-035: the client capabilities we advertised at initialize. A server
+     * that sends sampling/elicitation anyway gets -32601 instead of reaching
+     * a handler that was never promised. */
+    caps_sampling: c_int,
+    caps_elicitation: c_int,
+    caps_roots: c_int,
+    /* Whether the host installed a JS roots handler. Without one the native
+     * policy sandbox answers, so a roots request still gets a real reply. */
+    caps_roots_forward: c_int,
+
     /* M1 (2026-10-23): the protocol version the SERVER negotiated, stored
      * from its initialize result so a host can inspect it. Fixed-size —
      * protocol versions are short dates ("2025-06-18"). */
@@ -368,17 +378,71 @@ unsafe fn mcp_process_line(client: *mut McpClient, line: &[u8]) {
     }
 }
 
-/// Answer a server→client request. We declare no sampling/elicitation
-/// capability, so those (and anything unknown) get -32601 — but a `ping`
-/// MUST be answered, and `roots/list` answers the empty root set (we
-/// declare no roots; the reply is still well-formed if a server asks).
+/// Answer a server→client request (AGP-035).
+///
+/// A capability the client did NOT advertise is refused with -32601 before
+/// any JS runs, so a misbehaving server cannot reach an uninstalled handler.
+/// `ping` is always answered natively. `roots/list` is answered from the
+/// policy sandbox unless the host installed an `onServerRequest` handler;
+/// sampling/elicitation are forwarded ONLY when advertised, and the handler
+/// replies later through `client.respond()` / `client.respondError()` —
+/// forwarding cannot block the read loop on a model call.
 unsafe fn mcp_answer_server_request(
     client: *mut McpClient,
     id: u64,
     method: &str,
-    _params: Option<serde_json::Value>,
+    params: Option<serde_json::Value>,
 ) {
     let rid = id as i32;
+    let ctx = (*client).ctx;
+    let allowed = match method {
+        "ping" => true,
+        "roots/list" => (*client).caps_roots != 0,
+        "sampling/createMessage" => (*client).caps_sampling != 0,
+        "elicitation/create" => (*client).caps_elicitation != 0,
+        _ => false,
+    };
+    if !allowed {
+        let resp = jsonrpc_error_cstr(
+            rid,
+            -32601,
+            "Method not found: the client did not advertise this capability",
+        );
+        mcp_client_send(client, resp.as_bytes());
+        return;
+    }
+    let forwardable = method != "roots/list" || (*client).caps_roots_forward != 0;
+    if method != "ping" && forwardable {
+        let cb = qjs::sofuu_js_get_property_str(ctx, (*client).self_val, c"onServerRequest".as_ptr());
+        if qjs::JS_IsFunction(ctx, cb) != 0 {
+            let params_json = params
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "null".into()))
+                .unwrap_or_else(|| "null".into());
+            let idv = qjs::sofuu_js_new_int32(ctx, rid);
+            let m = CString::new(method).unwrap_or_default();
+            let mv = qjs::sofuu_js_new_string(ctx, m.as_ptr());
+            let pm = CString::new(params_json).unwrap_or_default();
+            let pv = qjs::sofuu_js_new_string(ctx, pm.as_ptr());
+            let args: [JSValueConst; 3] = [idv, mv, pv];
+            let ret = qjs::JS_Call(ctx, cb, qjs::sofuu_js_undefined(), 3, args.as_ptr());
+            if qjs::is_exception(ret) {
+                qjs::js_std_dump_error(ctx);
+                /* The handler threw before it could answer: settle the
+                 * server's request with a real JSON-RPC error rather than
+                 * leaving it pending forever. */
+                let resp = jsonrpc_error_cstr(rid, -32603, "MCP client request handler failed");
+                mcp_client_send(client, resp.as_bytes());
+            }
+            qjs::sofuu_js_free_value(ctx, ret);
+            qjs::sofuu_js_free_value(ctx, pv);
+            qjs::sofuu_js_free_value(ctx, mv);
+            qjs::sofuu_js_free_value(ctx, idv);
+            qjs::sofuu_js_free_value(ctx, cb);
+            return;
+        }
+        qjs::sofuu_js_free_value(ctx, cb);
+    }
     let resp = match method {
         "ping" => jsonrpc_response_cstr(rid, "{}"),
         "roots/list" => {
@@ -1188,9 +1252,79 @@ unsafe extern "C" fn js_mcp_protocol_version(
     qjs::sofuu_js_new_string(ctx, buf.as_ptr() as *const c_char)
 }
 
+/// AGP-035: answer a forwarded server request. The result is validated as
+/// JSON before it is framed — a malformed reply would corrupt every later
+/// message on the pipe, not just this one.
+unsafe extern "C" fn js_mcp_respond(
+    ctx: *mut JSContext,
+    this_val: JSValueConst,
+    argc: c_int,
+    argv: *const JSValueConst,
+) -> JSValue {
+    let client = qjs::JS_GetOpaque(this_val, MCP_CLIENT_CLASS_ID.load(Ordering::Relaxed)) as *mut McpClient;
+    if client.is_null() {
+        return qjs::JS_ThrowTypeError(ctx, c"Invalid MCPClient".as_ptr());
+    }
+    if argc < 2 {
+        return qjs::JS_ThrowTypeError(ctx, c"respond(id, result): id and result required".as_ptr());
+    }
+    let mut rid: i32 = 0;
+    if qjs::JS_ToInt32(ctx, &mut rid, *argv) != 0 {
+        return qjs::sofuu_js_exception();
+    }
+    let rp = qjs::sofuu_js_to_cstring(ctx, *argv.add(1));
+    if rp.is_null() {
+        return qjs::sofuu_js_exception();
+    }
+    let text = CStr::from_ptr(rp).to_string_lossy().into_owned();
+    qjs::sofuu_js_free_cstring(ctx, rp);
+    let result = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v) => v.to_string(),
+        Err(_) => {
+            return qjs::JS_ThrowTypeError(ctx, c"respond: result must be JSON".as_ptr());
+        }
+    };
+    let resp = jsonrpc_response_cstr(rid, &result);
+    mcp_client_send(client, resp.as_bytes());
+    qjs::sofuu_js_undefined()
+}
+
+/// AGP-035: answer a forwarded server request with a JSON-RPC error.
+unsafe extern "C" fn js_mcp_respond_error(
+    ctx: *mut JSContext,
+    this_val: JSValueConst,
+    argc: c_int,
+    argv: *const JSValueConst,
+) -> JSValue {
+    let client = qjs::JS_GetOpaque(this_val, MCP_CLIENT_CLASS_ID.load(Ordering::Relaxed)) as *mut McpClient;
+    if client.is_null() {
+        return qjs::JS_ThrowTypeError(ctx, c"Invalid MCPClient".as_ptr());
+    }
+    if argc < 3 {
+        return qjs::JS_ThrowTypeError(ctx, c"respondError(id, code, message): all three required".as_ptr());
+    }
+    let mut rid: i32 = 0;
+    if qjs::JS_ToInt32(ctx, &mut rid, *argv) != 0 {
+        return qjs::sofuu_js_exception();
+    }
+    let mut code: i32 = 0;
+    if qjs::JS_ToInt32(ctx, &mut code, *argv.add(1)) != 0 {
+        return qjs::sofuu_js_exception();
+    }
+    let mp = qjs::sofuu_js_to_cstring(ctx, *argv.add(2));
+    if mp.is_null() {
+        return qjs::sofuu_js_exception();
+    }
+    let message = CStr::from_ptr(mp).to_string_lossy().into_owned();
+    qjs::sofuu_js_free_cstring(ctx, mp);
+    let resp = jsonrpc_error_cstr(rid, code, &message);
+    mcp_client_send(client, resp.as_bytes());
+    qjs::sofuu_js_undefined()
+}
+
 thread_local! {
     // JS_CFUNC_DEF(name, length, func): magic=0, u.func = { length, generic, func }.
-    static MCP_CLIENT_PROTO: [qjs::JSCFunctionListEntry; 6] = [
+    static MCP_CLIENT_PROTO: [qjs::JSCFunctionListEntry; 8] = [
         qjs::JSCFunctionListEntry {
             name: c"call".as_ptr(),
             prop_flags: qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE,
@@ -1233,7 +1367,70 @@ thread_local! {
             magic: 0,
             u: qjs::JSCFunctionListEntryFunc { length: 0, cproto: 0, _pad: [0; 6], cfunc: js_mcp_pid },
         },
+        qjs::JSCFunctionListEntry {
+            name: c"respond".as_ptr(),
+            prop_flags: qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE,
+            def_type: qjs::JS_DEF_CFUNC,
+            magic: 0,
+            u: qjs::JSCFunctionListEntryFunc { length: 2, cproto: 0, _pad: [0; 6], cfunc: js_mcp_respond },
+        },
+        qjs::JSCFunctionListEntry {
+            name: c"respondError".as_ptr(),
+            prop_flags: qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE,
+            def_type: qjs::JS_DEF_CFUNC,
+            magic: 0,
+            u: qjs::JSCFunctionListEntryFunc { length: 3, cproto: 0, _pad: [0; 6], cfunc: js_mcp_respond_error },
+        },
     ];
+}
+
+/// AGP-035: one boolean capability out of a JS object.
+unsafe fn mcp_cap_flag(ctx: *mut JSContext, obj: JSValueConst, key: &std::ffi::CStr) -> bool {
+    let v = qjs::sofuu_js_get_property_str(ctx, obj, key.as_ptr());
+    let b = !qjs::is_undefined(v) && !qjs::is_null(v) && qjs::JS_ToBool(ctx, v) != 0;
+    qjs::sofuu_js_free_value(ctx, v);
+    b
+}
+
+/// AGP-035: which client capabilities the caller asked us to advertise.
+/// `roots` defaults ON because this client always answers `roots/list`; a
+/// caller that does not want to be asked can pass `roots: false`.
+unsafe fn mcp_read_capabilities(ctx: *mut JSContext, opts: JSValueConst) -> (bool, bool, bool, bool) {
+    let mut sampling = false;
+    let mut elicitation = false;
+    let mut roots = false;
+    let mut roots_forward = false;
+    if qjs::is_object(opts) {
+        let caps = qjs::sofuu_js_get_property_str(ctx, opts, c"capabilities".as_ptr());
+        if qjs::is_object(caps) {
+            sampling = mcp_cap_flag(ctx, caps, c"sampling");
+            elicitation = mcp_cap_flag(ctx, caps, c"elicitation");
+            let rv = qjs::sofuu_js_get_property_str(ctx, caps, c"roots".as_ptr());
+            if !qjs::is_undefined(rv) && !qjs::is_null(rv) {
+                roots = qjs::JS_ToBool(ctx, rv) != 0;
+            }
+            qjs::sofuu_js_free_value(ctx, rv);
+            roots_forward = mcp_cap_flag(ctx, caps, c"rootsHandler");
+        }
+        qjs::sofuu_js_free_value(ctx, caps);
+    }
+    (sampling, elicitation, roots, roots_forward)
+}
+
+/// AGP-035: the initialize `capabilities` object. Empty capability groups are
+/// the MCP shape; omitting a group is what makes a server's request illegal.
+fn mcp_capabilities_json(sampling: bool, elicitation: bool, roots: bool) -> serde_json::Value {
+    let mut caps = serde_json::Map::new();
+    if sampling {
+        caps.insert("sampling".into(), serde_json::json!({}));
+    }
+    if elicitation {
+        caps.insert("elicitation".into(), serde_json::json!({}));
+    }
+    if roots {
+        caps.insert("roots".into(), serde_json::json!({ "listChanged": false }));
+    }
+    serde_json::Value::Object(caps)
 }
 
 // ── shell-lite tokenizer (quotes + backslash escapes, max 63 args) ──
@@ -1458,6 +1655,14 @@ unsafe extern "C" fn js_mcp_connect(
     };
     let args_count = args_arr.len();
 
+    /* AGP-035: capabilities are advertised BEFORE connect resolves, because
+     * the initialize handshake is the only place the server can learn them.
+     * The JS wrapper passes booleans under `capabilities`. roots defaults on
+     * (the client answers roots/list); sampling/elicitation default off and
+     * are only advertised when the caller installed a handler. */
+    let (cap_sampling, cap_elicitation, cap_roots, cap_roots_fwd) = mcp_read_capabilities(ctx, opts_val);
+    let caps_json = mcp_capabilities_json(cap_sampling, cap_elicitation, cap_roots);
+
     /* Allocate client */
     let mut client = Box::new(McpClient {
         process: ptr::null_mut(),
@@ -1482,12 +1687,21 @@ unsafe extern "C" fn js_mcp_connect(
         timer_armed: 0,
         initialized: 0,
         initialize_id: 0,
+        caps_sampling: 0,
+        caps_elicitation: 0,
+        caps_roots: 0,
+        caps_roots_forward: 0,
         protocol_version: [0u8; 32],
         protocol_version_len: 0,
         connect_promise: ptr::null_mut(),
         done: 0,
         closing: 0,
     });
+
+    client.caps_sampling = if cap_sampling { 1 } else { 0 };
+    client.caps_elicitation = if cap_elicitation { 1 } else { 0 };
+    client.caps_roots = if cap_roots { 1 } else { 0 };
+    client.caps_roots_forward = if cap_roots_fwd { 1 } else { 0 };
 
     /* Create JS object for the client (the opaque is the Box'd client — the
      * failure path detaches it before dropping the last ref). */
@@ -1678,11 +1892,13 @@ unsafe extern "C" fn js_mcp_connect(
 
     /* Send MCP initialize request */
     let init_id = next_id();
-    let init_msg = jsonrpc_request_cstr(
-        init_id,
-        "initialize",
-        Some("{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"sofuu\",\"version\":\"0.1.0\"}}"),
-    );
+    let init_params = serde_json::json!({
+        "protocolVersion": "2025-06-18",
+        "capabilities": caps_json,
+        "clientInfo": { "name": "sofuu", "version": "0.1.0" },
+    })
+    .to_string();
+    let init_msg = jsonrpc_request_cstr(init_id, "initialize", Some(&init_params));
 
     /* Register initialize as a pending call and remember its id */
     (*client_ptr).initialize_id = init_id;
@@ -3984,6 +4200,10 @@ mod tests {
                 timer_armed: 0,
                 initialized: 0,
                 initialize_id: 0,
+                caps_sampling: 0,
+                caps_elicitation: 0,
+                caps_roots: 0,
+                caps_roots_forward: 0,
                 protocol_version: [0u8; 32],
                 protocol_version_len: 0,
                 connect_promise: ptr::null_mut(),
@@ -4101,6 +4321,10 @@ mod tests {
                 timer_armed: 0,
                 initialized: 0,
                 initialize_id: 0,
+                caps_sampling: 0,
+                caps_elicitation: 0,
+                caps_roots: 0,
+                caps_roots_forward: 0,
                 protocol_version: [0u8; 32],
                 protocol_version_len: 0,
                 connect_promise: ptr::null_mut(),

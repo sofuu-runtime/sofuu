@@ -955,9 +955,31 @@
 
   function usageOf(iter, promptFallback) {
     var u = (iter && iter.usage) || {};
+    var reported = Number(u.promptTokens || 0) > 0;
     var pt = Number(u.promptTokens || 0) || promptFallback || 0;
     var ct = Number(u.completionTokens || 0) || 0;
-    return { prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct };
+    /* AGP-014: one canonical envelope. The OpenAI wire keys stay (clients
+     * parse prompt_tokens/completion_tokens), and the camelCase fields ride
+     * alongside as the same numbers — never a second computation. */
+    var canon = null;
+    try {
+      if (typeof sofuu !== 'undefined' && sofuu.agent &&
+          typeof sofuu.agent.canonicalUsage === 'function') {
+        canon = sofuu.agent.canonicalUsage({ promptTokens: pt, completionTokens: ct,
+                                             estimated: !reported });
+      }
+    } catch (eU) { canon = null; }
+    if (!canon) {
+      canon = { promptTokens: pt, completionTokens: ct, totalTokens: pt + ct,
+                costUsd: 0, estimated: !reported };
+    }
+    return {
+      prompt_tokens: canon.promptTokens, completion_tokens: canon.completionTokens,
+      total_tokens: canon.totalTokens,
+      promptTokens: canon.promptTokens, completionTokens: canon.completionTokens,
+      totalTokens: canon.totalTokens, costUsd: canon.costUsd,
+      estimated: canon.estimated === true,
+    };
   }
 
   function finishReason(toolCalls, stopHit, usage, maxTokens) {
@@ -1941,8 +1963,7 @@
         /* P4 async HITL: POST /v1/agent/runs/:id/approve
          * Body: { approvalId, approvalToken, decision: 'allow' | 'deny' }.
          * The token is validated in constant time by the agent driver; an
-         * expired or consumed checkpoint fails closed. */
-        var approveMatch = /^\/v1\/agent\/runs\/([^/]+)\/approve$/.exec(path);
+         * expired or consumed checkpoint fails closed. */        var approveMatch = /^\/v1\/agent\/runs\/([^/]+)\/approve$/.exec(path);
         if (method === 'POST' && approveMatch) {
           var pbody = readJson(req);
           if (!pbody.ok) { fail(res, 400, pbody.error, 'invalid_request_error', 'invalid_json'); return; }
@@ -1969,6 +1990,60 @@
             fail(res, apStatus, String((eAp && eAp.message) || eAp),
               apStatus === 403 ? 'authentication_error' : 'invalid_request_error',
               apCode || 'approval_failed');
+          }
+          return;
+        }
+
+        /* AGP-013/037: the run index over HTTP. Reads the same traces the CLI
+         * reads; no second source of truth. */
+        if (method === 'GET' && (path === '/v1/agent/runs' || path === '/v1/runs')) {
+          try {
+            var rq = parseQuery(req.url);
+            var rlist = await sofuu.agent.runs({
+              status: rq.status ? str(rq.status) : undefined,
+              agent: rq.agent ? str(rq.agent) : undefined,
+              limit: rq.limit ? parseInt(rq.limit, 10) : 50,
+            });
+            send(res, 200, { object: 'list', data: rlist });
+          } catch (eRl) {
+            fail(res, 500, String((eRl && eRl.message) || eRl), 'server_error', 'run_index_failed');
+          }
+          return;
+        }
+        /* AGP-037: paginated trace events. The page is read from the same
+         * JSONL the CLI reads; `offset` is an event index, not a timestamp,
+         * so pages cannot overlap when two events share a millisecond. */
+        var runEventsMatch = /^\/v1\/(?:agent\/)?runs\/([^/]+)\/events$/.exec(path);
+        if (method === 'GET' && runEventsMatch) {
+          var evId = runEventsMatch[1];
+          try { evId = decodeURIComponent(evId); } catch (eEvId) { /* keep the raw id */ }
+          try {
+            var eq = parseQuery(req.url);
+            var ePage = await sofuu.agent.runEvents(evId, {
+              offset: eq.offset ? parseInt(eq.offset, 10) : 0,
+              limit: eq.limit ? parseInt(eq.limit, 10) : 100,
+            });
+            send(res, 200, Object.assign({ object: 'list' }, ePage));
+          } catch (eEv) {
+            var evCode = String((eEv && eEv.code) || '');
+            fail(res, evCode === 'E_RUN_NOT_FOUND' ? 404 : 500,
+              String((eEv && eEv.message) || eEv), 'invalid_request_error',
+              evCode || 'run_events_failed');
+          }
+          return;
+        }
+        var runGetMatch = /^\/v1\/(?:agent\/)?runs\/([^/]+)$/.exec(path);
+        if (method === 'GET' && runGetMatch) {
+          var gid = runGetMatch[1];
+          try { gid = decodeURIComponent(gid); } catch (eGd) { /* keep the raw id */ }
+          try {
+            var rinfo = await sofuu.agent.runInfo(gid);
+            send(res, 200, rinfo);
+          } catch (eRi) {
+            var riCode = String((eRi && eRi.code) || '');
+            fail(res, riCode === 'E_RUN_NOT_FOUND' ? 404 : 500,
+              String((eRi && eRi.message) || eRi), 'invalid_request_error',
+              riCode || 'run_index_failed');
           }
           return;
         }

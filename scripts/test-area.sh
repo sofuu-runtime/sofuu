@@ -5,7 +5,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 usage() {
-    echo "usage: bash scripts/test-area.sh {kaze|robotics|memory|inference|compiler|mcp|policy|sandbox|runtime|diagnostics|rlm}" >&2
+    echo "usage: bash scripts/test-area.sh {kaze|robotics|memory|inference|compiler|mcp|policy|sandbox|runtime|diagnostics|rlm|agent}" >&2
 }
 [ "$#" -eq 1 ] || { usage; exit 2; }
 case "$1" in
@@ -20,6 +20,32 @@ case "$1" in
     runtime)     filter='rt::' ;;
     diagnostics) filter='rt::diag_contract::' ;;
     rlm)         filter='rlm::' ;;
+    agent)
+        # The agent loop is JS (src/js/agent.js); its Rust substrate is the
+        # policy, state, MCP and sandbox modules. AGP-001: the area exists so a
+        # change to agent.js has a named, runnable lane instead of "run
+        # everything".
+        printf 'Focused area: agent\n'
+        printf '  JS corpus: every registered agent_*/test_agent_*/triggers/state/evaluators case\n'
+        printf '  Rust: policy, state, mcp, sandbox\n'
+        printf 'Cross-area, integration, device and release checks are not included.\n'
+        rc=0
+        ( cd "$ROOT" && python3 scripts/check-js-test-registry.py ) || rc=1
+        SOFUU_RUST_FILTER='rt::policy::|rt::state::|rt::mcp::|rt::sandbox::' \
+            bash "$ROOT/scripts/preflight.sh" rust || rc=1
+        # The JS half is local-only; a clean checkout has no corpus.
+        if [ -f "$ROOT/tests/run_js_tests.sh" ]; then
+            FILTER='agent' bash "$ROOT/tests/run_js_tests.sh" || rc=$?
+            FILTER='triggers' bash "$ROOT/tests/run_js_tests.sh" || rc=$?
+            FILTER='state_test' bash "$ROOT/tests/run_js_tests.sh" || rc=$?
+            FILTER='evaluators' bash "$ROOT/tests/run_js_tests.sh" || rc=$?
+            FILTER='reactive' bash "$ROOT/tests/run_js_tests.sh" || rc=$?
+            FILTER='watch_trigger' bash "$ROOT/tests/run_js_tests.sh" || rc=$?
+        else
+            printf 'BLOCKED: tests/ is local-only and absent from this checkout\n'
+        fi
+        exit "$rc"
+        ;;
     *) usage; exit 2 ;;
 esac
 printf 'Focused area: %s (Rust name filter %s)\n' "$1" "$filter"

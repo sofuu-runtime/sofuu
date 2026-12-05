@@ -1,0 +1,11 @@
+{
+  "name": "failing-assert-fixture",
+  "description": "Deliberately fails: proves the emulator journey runner exits non-zero and records ok=false. Never run this as a success gate.",
+  "steps": [
+    {
+      "do": "wait",
+      "wait": "settled",
+      "assert": { "node": "this_node_must_not_exist", "exists": true }
+    }
+  ]
+}

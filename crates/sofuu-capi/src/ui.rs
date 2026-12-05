@@ -846,6 +846,9 @@ pub unsafe extern "C" fn sofuu_ui_attach_runtime(
         register_global_fn(ctx, "__sofuu_ui_auto_rows", js_ui_auto_rows);
         register_global_fn(ctx, "__sofuu_ui_auto_mount", js_ui_auto_mount);
         register_global_fn(ctx, "__sofuu_ui_auto_scene", js_ui_auto_scene);
+        // Pure-Rust `sofuu.uiKit` builders: the JS layer forwards props and
+        // adopts the returned Scene IR; no component logic runs in JS.
+        register_global_fn(ctx, "__sofuu_ui_kit_build", js_ui_kit_build);
         OK
     })
 }
@@ -937,6 +940,49 @@ unsafe extern "C" fn js_ui_poll_event(
         Some(json) => js_new_string(ctx, &json),
         None => qjs::sofuu_js_null(),
     }
+}
+
+/// `__sofuu_ui_kit_build(widget, propsJson, theme?)` — pure-Rust kit builder.
+unsafe extern "C" fn js_ui_kit_build(
+    ctx: *mut JSContext,
+    _this: JSValueConst,
+    argc: c_int,
+    argv: *const JSValueConst,
+) -> JSValue {
+    let err = |code: &str, message: &str| {
+        serde_json::json!({ "error": { "code": code, "message": message } }).to_string()
+    };
+    if argc < 2 || argv.is_null() {
+        return js_new_string(
+            ctx,
+            &err("E_KIT_PROPS", "expected (widget, propsJson, theme?)"),
+        );
+    }
+    let Some(widget) = js_to_string(ctx, *argv) else {
+        return js_new_string(ctx, &err("E_KIT_PROPS", "widget must be a string"));
+    };
+    let Some(props_json) = js_to_string(ctx, *argv.add(1)) else {
+        return js_new_string(ctx, &err("E_KIT_PROPS", "props must be a JSON string"));
+    };
+    let theme = if argc >= 3 {
+        js_to_string(ctx, *argv.add(2)).unwrap_or_else(|| "light".to_string())
+    } else {
+        "light".to_string()
+    };
+    let props: JsonValue =
+        serde_json::from_str(&props_json).unwrap_or(JsonValue::Object(Default::default()));
+    let mode = if theme == "dark" {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    let payload = match sofuu_ui::kit::build(&widget, &props, mode) {
+        Ok(out) => serde_json::to_value(out).unwrap_or_else(|e| {
+            serde_json::json!({ "error": { "code": "E_KIT_PROPS", "message": e.to_string() } })
+        }),
+        Err(e) => serde_json::json!({ "error": { "code": e.code, "message": e.message } }),
+    };
+    js_new_string(ctx, &payload.to_string())
 }
 
 // ── JS Auto-Composer bridge ───────────────────────────────────────
@@ -1387,8 +1433,7 @@ pub unsafe extern "C" fn sofuu_ui_dispatch_input(
             SOFUU_INPUT_POINTER_DOWN => InputEvent::PointerDown {
                 x: evt.x,
                 y: evt.y,
-                button: evt.button.min(u8::MAX as u32) as u8,
-            },
+                button: evt.button.min(u8::MAX as u32) as u8, modifiers: 0 },
             SOFUU_INPUT_POINTER_UP => InputEvent::PointerUp {
                 x: evt.x,
                 y: evt.y,

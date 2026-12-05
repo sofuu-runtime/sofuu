@@ -40,6 +40,8 @@ typedef struct {
 @protocol SofuuStripActions <NSObject>
 - (void)send:(NSString*)action;
 - (void)toggleCollapse:(id)sender;
+/// Design editing (enabled and not in Preview) captures the design hotkeys.
+- (BOOL)designEditing;
 @end
 static id<SofuuStripActions> g_stripController = nil;
 
@@ -68,6 +70,12 @@ static id<SofuuStripActions> g_stripController = nil;
 }
 
 - (BOOL)acceptsFirstResponder {
+    return YES;
+}
+
+// A single click in a background emulator window is an app interaction, not
+// just a window-activation click.
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
     return YES;
 }
 
@@ -116,18 +124,23 @@ static id<SofuuStripActions> g_stripController = nil;
     [self mouseMoved:event];
 }
 
+// Pointer button + modifier bits travel in the event's `u` word (low bit is
+// the button, bits 1.. are `InputEvent::PointerDown` modifier flags). Shift
+// drives Design Mode multi-select without a second host event type.
+static uint32_t SofuuPointerWord(NSEvent* event, uint32_t button) {
+    uint32_t modifiers = 0;
+    if ((event.modifierFlags & NSEventModifierFlagShift) != 0) modifiers |= 1u;
+    return button | (modifiers << 1);
+}
+
+// The whole screen belongs to the emulated app: a click near the top must
+// reach the app's own top bar. Window dragging lives on the strip background,
+// which is the frameless window's title bar in this single-window model.
 - (void)mouseDown:(NSEvent*)event {
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    if (p.y <= 30.0 && self.window) {
-        if (event.clickCount == 2) {
-            [self.window performZoom:nil];
-            return;
-        }
-        [self.window performWindowDragWithEvent:event];
-        return;
-    }
     if (!self.callback) return;
-    self.callback(self.userCtx, SOFUU_EV_POINTER_DOWN, (float)p.x, (float)p.y, 0.0f, 0.0f, 0);
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    self.callback(self.userCtx, SOFUU_EV_POINTER_DOWN, (float)p.x, (float)p.y, 0.0f, 0.0f,
+                  SofuuPointerWord(event, 0));
 }
 
 - (void)mouseUp:(NSEvent*)event {
@@ -139,7 +152,8 @@ static id<SofuuStripActions> g_stripController = nil;
 - (void)rightMouseDown:(NSEvent*)event {
     if (!self.callback) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    self.callback(self.userCtx, SOFUU_EV_POINTER_DOWN, (float)p.x, (float)p.y, 0.0f, 0.0f, 1);
+    self.callback(self.userCtx, SOFUU_EV_POINTER_DOWN, (float)p.x, (float)p.y, 0.0f, 0.0f,
+                  SofuuPointerWord(event, 1));
 }
 
 - (void)rightMouseUp:(NSEvent*)event {
@@ -162,6 +176,51 @@ static id<SofuuStripActions> g_stripController = nil;
 
 - (void)keyDown:(NSEvent*)event {
     NSEventModifierFlags mods = event.modifierFlags;
+    // Design mode owns the editing hotkeys before the app sees them. Preview
+    // deliberately falls through so pointer and keyboard behavior match a
+    // normal emulator run.
+    if (g_stripController && g_stripController.designEditing) {
+        BOOL cmd = (mods & NSEventModifierFlagCommand) != 0;
+        BOOL shift = (mods & NSEventModifierFlagShift) != 0;
+        BOOL alt = (mods & NSEventModifierFlagOption) != 0;
+        NSString* key = event.charactersIgnoringModifiers.lowercaseString;
+        if (cmd && !alt) {
+            if ([key isEqualToString:@"s"]) { [g_stripController send:@"design:save"]; return; }
+            if ([key isEqualToString:@"z"]) {
+                [g_stripController send:shift ? @"design:redo" : @"design:undo"];
+                return;
+            }
+            if ([key isEqualToString:@"l"]) { [g_stripController send:@"design:library"]; return; }
+            if ([key isEqualToString:@"]"]) { [g_stripController send:@"design:reorder:1"]; return; }
+            if ([key isEqualToString:@"["]) { [g_stripController send:@"design:reorder:-1"]; return; }
+            if ([key isEqualToString:@"d"]) { [g_stripController send:@"design:duplicate"]; return; }
+            if (shift && [key isEqualToString:@"h"]) {
+                [g_stripController send:@"design:toggle_hidden"];
+                return;
+            }
+        }
+        if (!cmd && !alt) {
+            if (shift && [key isEqualToString:@"g"]) { [g_stripController send:@"design:snap"]; return; }
+            if (!shift && [key isEqualToString:@"g"]) { [g_stripController send:@"design:grid"]; return; }
+            if (event.keyCode == 51 || event.keyCode == 117) {
+                [g_stripController send:@"design:delete"];
+                return;
+            }
+            if (event.keyCode == 53) { [g_stripController send:@"design:escape"]; return; }
+            if (event.keyCode >= 123 && event.keyCode <= 126) {
+                float step = shift ? 8.0f : 1.0f;
+                float dx = 0.0f;
+                float dy = 0.0f;
+                if (event.keyCode == 123) dx = -step;
+                if (event.keyCode == 124) dx = step;
+                if (event.keyCode == 125) dy = step;
+                if (event.keyCode == 126) dy = -step;
+                [g_stripController send:[NSString stringWithFormat:
+                    @"design:nudge:%g:%g", dx, dy]];
+                return;
+            }
+        }
+    }
     if ((mods & NSEventModifierFlagCommand) && g_stripController) {
         NSString* key = event.charactersIgnoringModifiers.lowercaseString;
         if ([key isEqualToString:@"."]) {
@@ -195,6 +254,63 @@ static id<SofuuStripActions> g_stripController = nil;
 
 @end
 
+// ── D5: GPU design panel surface ───────────────────────────────────────────
+//
+// The design panel is an ordinary sofuu-ui DrawList rendered through the same
+// Metal pipelines into a second CAMetalLayer inside the strip. It is not part
+// of the app view, so audits and captures cannot see it. A click is forwarded
+// as `panel:click:<x>:<y>`; the GPU loop hit-tests the panel engine and runs
+// the same `design:*` routes as the native controls and the driver.
+static void SofuuPanelNoopEvent(void* ctx, uint32_t kind, float a, float b,
+                                float c, float d, uint32_t u) {
+    (void)ctx; (void)kind; (void)a; (void)b; (void)c; (void)d; (void)u;
+}
+
+@interface SofuuPanelView : SofuuMetalView
+@end
+
+@implementation SofuuPanelView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        // A non-null callback lets SofuuMetalView maintain drawableSize on
+        // resize; panel pointer events are handled below, not by the app path.
+        self.callback = SofuuPanelNoopEvent;
+    }
+    return self;
+}
+
+- (BOOL)acceptsFirstResponder {
+    return NO;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+    return YES;
+}
+
+- (void)mouseDown:(NSEvent*)event {
+}
+
+- (void)rightMouseDown:(NSEvent*)event {
+}
+
+- (void)mouseDragged:(NSEvent*)event {
+}
+
+- (void)scrollWheel:(NSEvent*)event {
+}
+
+- (void)keyDown:(NSEvent*)event {
+}
+
+- (void)mouseUp:(NSEvent*)event {
+    if (!g_stripController) return;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    [(id)g_stripController send:[NSString stringWithFormat:
+        @"panel:click:%g:%g", p.x, p.y]];
+}
+@end
+
 @interface SofuuWindowDelegate : NSObject<NSWindowDelegate>
 @property (nonatomic, assign) BOOL closed;
 @property (nonatomic, assign) SofuuEventCallback callback;
@@ -210,60 +326,163 @@ static id<SofuuStripActions> g_stripController = nil;
 }
 @end
 
-// ── E6: attached, non-activating emulator control strip ────────────────────
+// ── E6: attached emulator control strip (one window) ───────────────────────
 //
-// The strip is host chrome: it is a separate NSPanel so clicking it never
-// steals keyboard focus from the screen window, and it is never part of the
-// app Scene/DrawList, so captures cannot contain it.
+// The strip is host chrome, but it lives in the same NSWindow as the simulated
+// screen: a sibling subview beside (touch profiles) or above (desktop profiles)
+// the exact device-sized Metal view. The window grows by the strip region plus a
+// 2 pt gap; the screen subview never does. Nothing from the strip enters the app
+// Scene/DrawList, so captures and audits cannot see it.
 
 typedef void (*SofuuStripCallback)(void* user_ctx, const char* action);
 
-@interface SofuuStripPanel : NSPanel
+static const CGFloat kSofuuStripWidth = 176.0;
+static const CGFloat kSofuuDesignStripWidth = 208.0;
+static const CGFloat kSofuuStripHeight = 404.0;
+static const CGFloat kSofuuStripTopHeight = 44.0;
+static const CGFloat kSofuuStripTopMinWidth = 1000.0;
+static const CGFloat kSofuuStripCollapsed = 28.0;
+static const CGFloat kSofuuStripGap = 2.0;
+
+@interface SofuuStripView : NSView
 @end
 
-@implementation SofuuStripPanel
-- (BOOL)canBecomeKeyWindow { return NO; }
-- (BOOL)canBecomeMainWindow { return NO; }
+@implementation SofuuStripView
+// The strip is the frameless window's title bar: dragging its background
+// moves the single emulator window. The screen itself stays app-owned.
+- (void)mouseDown:(NSEvent*)event {
+    if (self.window) [self.window performWindowDragWithEvent:event];
+}
+@end
+
+// The emulator is usually run beside a terminal; a single click on a strip
+// control must act immediately instead of being swallowed by window
+// activation the way a stock NSButton does.
+@interface SofuuStripButton : NSButton
+@end
+
+@implementation SofuuStripButton
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+    return YES;
+}
+@end
+
+@interface SofuuStripPopup : NSPopUpButton
+@end
+
+@implementation SofuuStripPopup
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+    return YES;
+}
 @end
 
 @interface SofuuStripController : NSObject<SofuuStripActions>
-@property (nonatomic, strong) SofuuStripPanel* panel;
 @property (nonatomic, weak) NSWindow* mainWindow;
+@property (nonatomic, weak) SofuuMetalView* screenView;
+@property (nonatomic, strong) SofuuStripView* stripView;
+@property (nonatomic, assign) NSSize screenSize;
+@property (nonatomic, assign) BOOL stripOnTop;
 @property (nonatomic, assign) SofuuStripCallback callback;
 @property (nonatomic, assign) void* userCtx;
 @property (nonatomic, assign) BOOL collapsed;
-@property (nonatomic, assign) BOOL desktop;
 @property (nonatomic, assign) BOOL landscape;
 @property (nonatomic, strong) NSStackView* stack;
+@property (nonatomic, strong) NSArray<NSLayoutConstraint*>* horizontalConstraints;
+@property (nonatomic, strong) NSArray<NSLayoutConstraint*>* verticalConstraints;
 @property (nonatomic, strong) NSPopUpButton* platformPopup;
 @property (nonatomic, strong) NSPopUpButton* devicePopup;
 @property (nonatomic, strong) NSButton* collapseButton;
+@property (nonatomic, strong) NSButton* collapsedButton;
 @property (nonatomic, strong) NSButton* pauseButton;
 @property (nonatomic, strong) NSButton* stepButton;
 @property (nonatomic, assign) BOOL paused;
+@property (nonatomic, assign) BOOL designEnabled;
+@property (nonatomic, assign) BOOL designPreview;
+@property (nonatomic, strong) SofuuPanelView* panelView;
+@property (nonatomic, strong) NSLayoutConstraint* panelHeight;
+@property (nonatomic, strong) NSButton* designToggleButton;
+@property (nonatomic, strong) NSStackView* designBox;
+@property (nonatomic, strong) NSSegmentedControl* designModeControl;
+@property (nonatomic, strong) NSButton* designSaveButton;
+@property (nonatomic, strong) NSButton* designReloadButton;
+@property (nonatomic, strong) NSButton* designRevertButton;
+@property (nonatomic, strong) NSButton* designUndoButton;
+@property (nonatomic, strong) NSButton* designRedoButton;
+@property (nonatomic, strong) NSButton* designGridButton;
+@property (nonatomic, strong) NSButton* designSnapButton;
+@property (nonatomic, strong) NSButton* designGuidesButton;
+@property (nonatomic, strong) NSPopUpButton* designStepPopup;
+@property (nonatomic, strong) NSButton* designLibraryButton;
+@property (nonatomic, strong) NSButton* designDuplicateButton;
+@property (nonatomic, strong) NSButton* designPruneButton;
+@property (nonatomic, strong) NSButton* designAutosaveButton;
+@property (nonatomic, strong) NSTextField* designStatusLabel;
+@property (nonatomic, strong) NSTextField* designSelectionLabel;
+@property (nonatomic, strong) NSTextField* designXField;
+@property (nonatomic, strong) NSTextField* designYField;
+@property (nonatomic, strong) NSTextField* designWField;
+@property (nonatomic, strong) NSTextField* designHField;
+@property (nonatomic, strong) NSStepper* designXStepper;
+@property (nonatomic, strong) NSStepper* designYStepper;
+@property (nonatomic, strong) NSStepper* designWStepper;
+@property (nonatomic, strong) NSStepper* designHStepper;
+@property (nonatomic, strong) NSPopUpButton* designLayerPopup;
+@property (nonatomic, copy) NSArray<NSButton*>* designAlignButtons;
+@property (nonatomic, copy) NSArray<NSButton*>* designDistributeButtons;
+@property (nonatomic, copy) NSString* designLayerSignature;
 @property (nonatomic, strong) NSArray* profiles;
 @property (nonatomic, copy) NSString* currentPlatform;
 @property (nonatomic, copy) NSString* currentDevice;
 - (void)send:(NSString*)action;
 - (void)toggleCollapse:(id)sender;
-- (void)setCollapsed:(BOOL)collapsed;
+- (BOOL)designEditing;
+- (void)setDesignJSON:(NSString*)json;
+- (void)designToggle:(id)sender;
+- (void)designModeChanged:(id)sender;
+- (void)designSave:(id)sender;
+- (void)designRevert:(id)sender;
+- (void)designUndo:(id)sender;
+- (void)designRedo:(id)sender;
+- (void)designGrid:(id)sender;
+- (void)designSnap:(id)sender;
+- (void)designGuides:(id)sender;
+- (void)designStepChanged:(id)sender;
+- (void)designLibrary:(id)sender;
+- (void)designReload:(id)sender;
+- (void)designAlign:(id)sender;
+- (void)designDistribute:(id)sender;
+- (void)designFrameField:(id)sender;
+- (void)designFrameStepper:(id)sender;
+- (void)designLayerChanged:(id)sender;
+- (void)designPrune:(id)sender;
+- (void)designAutosave:(id)sender;
+- (void)designDuplicate:(id)sender;
+- (void)resizeDesignPanel;
+- (void)applyCollapsed:(BOOL)collapsed;
+- (void)applyScreenSize:(NSSize)size;
+- (void)applyStripOrientation:(BOOL)top;
+- (BOOL)platformPrefersTop;
+- (void)applyLayout;
 @end
 
 @implementation SofuuStripController
 
-- (instancetype)initWithMainWindow:(NSWindow*)mainWindow
-                     profilesJSON:(const char*)profilesJSON
-                         platform:(const char*)platformUTF8
-                           device:(const char*)deviceUTF8
-                         callback:(SofuuStripCallback)callback
-                          userCtx:(void*)userCtx
-                          desktop:(BOOL)desktop {
+- (instancetype)initWithWindow:(NSWindow*)mainWindow
+                    screenView:(SofuuMetalView*)screenView
+                  profilesJSON:(const char*)profilesJSON
+                      platform:(const char*)platformUTF8
+                        device:(const char*)deviceUTF8
+                      callback:(SofuuStripCallback)callback
+                       userCtx:(void*)userCtx
+                    stripOnTop:(BOOL)stripOnTop {
     self = [super init];
     if (!self) return nil;
     _mainWindow = mainWindow;
+    _screenView = screenView;
+    _screenSize = screenView.bounds.size;
     _callback = callback;
     _userCtx = userCtx;
-    _desktop = desktop;
+    _stripOnTop = stripOnTop;
     _collapsed = NO;
     _profiles = @[];
     if (profilesJSON) {
@@ -290,15 +509,8 @@ typedef void (*SofuuStripCallback)(void* user_ctx, const char* action);
             _currentDevice = devices[0][@"id"] ?: @"";
         }
     }
-    [self buildPanel];
-    [self layoutPanel];
-    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
-    [nc addObserver:self selector:@selector(mainWindowMoved:)
-               name:NSWindowDidMoveNotification object:mainWindow];
-    [nc addObserver:self selector:@selector(mainWindowMoved:)
-               name:NSWindowDidResizeNotification object:mainWindow];
-    [nc addObserver:self selector:@selector(mainWindowMoved:)
-               name:NSWindowDidChangeScreenNotification object:mainWindow];
+    [self buildStrip];
+    [self applyLayout];
     return self;
 }
 
@@ -307,36 +519,94 @@ typedef void (*SofuuStripCallback)(void* user_ctx, const char* action);
 }
 
 - (void)send:(NSString*)action {
+    // The strip now shares the app window, so return first responder to the
+    // Metal screen after any control action and keep typing focus on the app.
+    if (self.mainWindow && self.screenView) {
+        [self.mainWindow makeFirstResponder:self.screenView];
+    }
     if (self.callback) self.callback(self.userCtx, action.UTF8String);
 }
 
 - (NSButton*)button:(NSString*)title action:(SEL)sel {
-    NSButton* b = [NSButton buttonWithTitle:title target:self action:sel];
+    SofuuStripButton* b = [[SofuuStripButton alloc] initWithFrame:NSZeroRect];
+    b.title = title;
+    b.target = self;
+    b.action = sel;
     b.bezelStyle = NSBezelStyleRounded;
     b.controlSize = NSControlSizeSmall;
     b.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
     return b;
 }
 
-- (void)buildPanel {
-    CGFloat w = 176.0;
-    CGFloat h = 404.0;
-    SofuuStripPanel* panel = [[SofuuStripPanel alloc]
-        initWithContentRect:NSMakeRect(0, 0, w, h)
-                  styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                    backing:NSBackingStoreBuffered
-                      defer:NO];
-    panel.level = NSFloatingWindowLevel;
-    panel.opaque = YES;
-    panel.hasShadow = YES;
-    panel.hidesOnDeactivate = NO;
-    panel.becomesKeyOnlyIfNeeded = YES;
-    panel.backgroundColor = [NSColor windowBackgroundColor];
-    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                               NSWindowCollectionBehaviorFullScreenAuxiliary;
-    self.panel = panel;
+- (NSStackView*)designRow:(NSArray<NSView*>*)views {
+    NSStackView* row = [NSStackView stackViewWithViews:views];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.alignment = NSLayoutAttributeCenterY;
+    row.distribution = NSStackViewDistributionFillEqually;
+    row.spacing = 4.0;
+    return row;
+}
 
-    NSView* content = panel.contentView;
+- (NSButton*)designMiniButton:(NSString*)title tag:(NSInteger)tag action:(SEL)sel {
+    NSButton* button = [self button:title action:sel];
+    button.tag = tag;
+    button.font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold];
+    button.toolTip = title;
+    return button;
+}
+
+/// One compact numeric field + stepper. Tags: 0=x, 1=y, 2=width, 3=height.
+- (NSStackView*)designFrameCell:(NSString*)label
+                           tag:(NSInteger)tag
+                         field:(NSTextField**)outField
+                       stepper:(NSStepper**)outStepper {
+    NSTextField* name = [NSTextField labelWithString:label];
+    name.font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightMedium];
+    name.textColor = [NSColor secondaryLabelColor];
+    [name.widthAnchor constraintEqualToConstant:12.0].active = YES;
+
+    NSTextField* field = [NSTextField textFieldWithString:@""];
+    field.tag = tag;
+    field.target = self;
+    field.action = @selector(designFrameField:);
+    field.controlSize = NSControlSizeSmall;
+    field.font = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular];
+    field.alignment = NSTextAlignmentRight;
+    field.placeholderString = @"0";
+    [field.widthAnchor constraintEqualToConstant:44.0].active = YES;
+
+    NSStepper* stepper = [[NSStepper alloc] initWithFrame:NSZeroRect];
+    stepper.tag = tag;
+    stepper.target = self;
+    stepper.action = @selector(designFrameStepper:);
+    stepper.controlSize = NSControlSizeSmall;
+    stepper.minValue = -10000.0;
+    stepper.maxValue = 10000.0;
+    stepper.increment = 1.0;
+    stepper.valueWraps = NO;
+    [stepper.widthAnchor constraintEqualToConstant:14.0].active = YES;
+
+    NSStackView* cell = [NSStackView stackViewWithViews:@[name, field, stepper]];
+    cell.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    cell.alignment = NSLayoutAttributeCenterY;
+    cell.distribution = NSStackViewDistributionFill;
+    cell.spacing = 2.0;
+    *outField = field;
+    *outStepper = stepper;
+    return cell;
+}
+
+- (void)buildStrip {
+    CGFloat w = kSofuuStripWidth;
+    CGFloat h = kSofuuStripHeight;
+    SofuuStripView* strip = [[SofuuStripView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    strip.wantsLayer = YES;
+    strip.layer.backgroundColor = [NSColor windowBackgroundColor].CGColor;
+    strip.autoresizingMask = NSViewNotSizable;
+    self.stripView = strip;
+    [self.mainWindow.contentView addSubview:strip];
+
+    NSView* content = strip;
     content.wantsLayer = YES;
 
     NSTextField* header = [NSTextField labelWithString:@"EMU"];
@@ -344,13 +614,18 @@ typedef void (*SofuuStripCallback)(void* user_ctx, const char* action);
     header.textColor = [NSColor secondaryLabelColor];
     self.collapseButton = [self button:@"»" action:@selector(toggleCollapse:)];
     self.collapseButton.toolTip = @"Collapse strip (⌘.)";
-    NSStackView* head = [NSStackView stackViewWithViews:@[header, self.collapseButton]];
+    self.designToggleButton = [self button:@"Design" action:@selector(designToggle:)];
+    self.designToggleButton.toolTip = @"Toggle design mode (document sidecar)";
+    self.designToggleButton.state = NSControlStateValueOff;
+    NSStackView* head = [NSStackView stackViewWithViews:@[
+        header, self.designToggleButton, self.collapseButton,
+    ]];
     head.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     head.alignment = NSLayoutAttributeCenterY;
     head.distribution = NSStackViewDistributionFill;
     [head setHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-    self.platformPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, w - 24, 24) pullsDown:NO];
+    self.platformPopup = [[SofuuStripPopup alloc] initWithFrame:NSMakeRect(0, 0, w - 24, 24) pullsDown:NO];
     self.platformPopup.controlSize = NSControlSizeSmall;
     self.platformPopup.font = [NSFont systemFontOfSize:11.0];
     [self.platformPopup setTarget:self];
@@ -369,7 +644,7 @@ typedef void (*SofuuStripCallback)(void* user_ctx, const char* action);
         }
     }
 
-    self.devicePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, w - 24, 24) pullsDown:NO];
+    self.devicePopup = [[SofuuStripPopup alloc] initWithFrame:NSMakeRect(0, 0, w - 24, 24) pullsDown:NO];
     self.devicePopup.controlSize = NSControlSizeSmall;
     self.devicePopup.font = [NSFont systemFontOfSize:11.0];
     [self.devicePopup setTarget:self];
@@ -394,25 +669,194 @@ typedef void (*SofuuStripCallback)(void* user_ctx, const char* action);
     frameRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     frameRow.distribution = NSStackViewDistributionFillEqually;
     frameRow.spacing = 6.0;
+
+    // ── Design section (D1) ────────────────────────────────────────────────
+    // Native controls drive the same design commands as the driver. The
+    // section is hidden until the session is enabled; enabling it widens the
+    // strip to 208 pt without touching the exact device-sized screen.
+    self.designModeControl = [NSSegmentedControl
+        segmentedControlWithLabels:@[@"Design", @"Preview"]
+                     trackingMode:NSSegmentSwitchTrackingSelectOne
+                           target:self
+                           action:@selector(designModeChanged:)];
+    self.designModeControl.controlSize = NSControlSizeSmall;
+    self.designModeControl.font = [NSFont systemFontOfSize:11.0];
+    self.designModeControl.selectedSegment = 0;
+
+    self.designSaveButton = [self button:@"Save" action:@selector(designSave:)];
+    self.designSaveButton.toolTip = @"Save the design document (⌘S)";
+    self.designReloadButton = [self button:@"Reload" action:@selector(designReload:)];
+    self.designReloadButton.toolTip = @"Reload the sidecar after an external edit";
+    self.designRevertButton = [self button:@"Revert" action:@selector(designRevert:)];
+    self.designRevertButton.toolTip = @"Reload the last saved document";
+    self.designUndoButton = [self button:@"Undo" action:@selector(designUndo:)];
+    self.designUndoButton.toolTip = @"Undo (⌘Z)";
+    self.designRedoButton = [self button:@"Redo" action:@selector(designRedo:)];
+    self.designRedoButton.toolTip = @"Redo (⇧⌘Z)";
+    self.designGridButton = [self button:@"Grid" action:@selector(designGrid:)];
+    self.designGridButton.toolTip = @"Toggle the 8 pt grid (G)";
+    self.designGridButton.buttonType = NSButtonTypeToggle;
+    self.designSnapButton = [self button:@"Snap" action:@selector(designSnap:)];
+    self.designSnapButton.toolTip = @"Toggle snapping (⇧G)";
+    self.designSnapButton.buttonType = NSButtonTypeToggle;
+    self.designGuidesButton = [self button:@"Guides" action:@selector(designGuides:)];
+    self.designGuidesButton.toolTip = @"Toggle alignment guides";
+    self.designGuidesButton.buttonType = NSButtonTypeToggle;
+    self.designStepPopup = [[SofuuStripPopup alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    self.designStepPopup.controlSize = NSControlSizeSmall;
+    self.designStepPopup.font = [NSFont systemFontOfSize:11.0];
+    [self.designStepPopup setTarget:self];
+    [self.designStepPopup setAction:@selector(designStepChanged:)];
+    for (NSNumber* step in @[@4, @8, @16]) {
+        [self.designStepPopup addItemWithTitle:[NSString stringWithFormat:@"%@ pt", step]];
+        self.designStepPopup.lastItem.representedObject = step;
+    }
+    [self.designStepPopup selectItemAtIndex:1];
+    self.designLibraryButton = [self button:@"Library" action:@selector(designLibrary:)];
+    self.designLibraryButton.toolTip = @"Open the component/effect/icon library (⌘L)";
+
+    // Alignment (tags 0..5) and equal-gap distribution (tags 0..1).
+    NSArray<NSString*>* alignTitles = @[@"L", @"C", @"R", @"T", @"M", @"B"];
+    NSMutableArray<NSButton*>* alignButtons = [NSMutableArray array];
+    for (NSInteger i = 0; i < 6; i++) {
+        NSButton* button = [self designMiniButton:alignTitles[i]
+                                             tag:i
+                                          action:@selector(designAlign:)];
+        button.toolTip = @[
+            @"Align left", @"Align horizontal centers", @"Align right",
+            @"Align top", @"Align vertical centers", @"Align bottom",
+        ][i];
+        [alignButtons addObject:button];
+    }
+    self.designAlignButtons = alignButtons;
+    self.designDistributeButtons = @[
+        [self designMiniButton:@"Dist H" tag:0 action:@selector(designDistribute:)],
+        [self designMiniButton:@"Dist V" tag:1 action:@selector(designDistribute:)],
+    ];
+    self.designDistributeButtons[0].toolTip = @"Equal horizontal gaps (3+ nodes)";
+    self.designDistributeButtons[1].toolTip = @"Equal vertical gaps (3+ nodes)";
+
+    NSTextField* xField = nil;
+    NSTextField* yField = nil;
+    NSTextField* wField = nil;
+    NSTextField* hField = nil;
+    NSStepper* xStepper = nil;
+    NSStepper* yStepper = nil;
+    NSStepper* wStepper = nil;
+    NSStepper* hStepper = nil;
+    NSStackView* xCell = [self designFrameCell:@"X" tag:0 field:&xField stepper:&xStepper];
+    NSStackView* yCell = [self designFrameCell:@"Y" tag:1 field:&yField stepper:&yStepper];
+    NSStackView* wCell = [self designFrameCell:@"W" tag:2 field:&wField stepper:&wStepper];
+    NSStackView* hCell = [self designFrameCell:@"H" tag:3 field:&hField stepper:&hStepper];
+    self.designXField = xField;
+    self.designYField = yField;
+    self.designWField = wField;
+    self.designHField = hField;
+    self.designXStepper = xStepper;
+    self.designYStepper = yStepper;
+    self.designWStepper = wStepper;
+    self.designHStepper = hStepper;
+
+    self.designLayerPopup = [[SofuuStripPopup alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    self.designLayerPopup.controlSize = NSControlSizeSmall;
+    self.designLayerPopup.font = [NSFont systemFontOfSize:10.0];
+    self.designLayerPopup.toolTip = @"Select a layer";
+    [self.designLayerPopup setTarget:self];
+    [self.designLayerPopup setAction:@selector(designLayerChanged:)];
+    [self.designLayerPopup addItemWithTitle:@"Layers"];
+
+    self.designDuplicateButton = [self designMiniButton:@"Dup" tag:0 action:@selector(designDuplicate:)];
+    self.designDuplicateButton.toolTip = @"Duplicate the selected inserted instance";
+    self.designPruneButton = [self designMiniButton:@"Prune" tag:0 action:@selector(designPrune:)];
+    self.designPruneButton.toolTip = @"Remove overrides for nodes that no longer exist";
+    self.designAutosaveButton = [self designMiniButton:@"Autosave" tag:0 action:@selector(designAutosave:)];
+    self.designAutosaveButton.buttonType = NSButtonTypeToggle;
+    self.designAutosaveButton.toolTip = @"Save after committed edits";
+
+    self.designStatusLabel = [NSTextField labelWithString:@"Unsaved"];
+    self.designStatusLabel.font = [NSFont systemFontOfSize:10.0];
+    self.designStatusLabel.textColor = [NSColor secondaryLabelColor];
+    self.designStatusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.designSelectionLabel = [NSTextField labelWithString:@"No selection"];
+    self.designSelectionLabel.font = [NSFont systemFontOfSize:10.0];
+    self.designSelectionLabel.textColor = [NSColor secondaryLabelColor];
+    self.designSelectionLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+
+    self.designBox = [NSStackView stackViewWithViews:@[
+        self.designModeControl,
+        [self designRow:@[self.designSaveButton, self.designReloadButton, self.designRevertButton]],
+        [self designRow:@[self.designUndoButton, self.designRedoButton]],
+        [self designRow:@[self.designGridButton, self.designSnapButton, self.designGuidesButton]],
+        [self designRow:@[self.designStepPopup, self.designLibraryButton]],
+        [self designRow:@[self.designAlignButtons[0], self.designAlignButtons[1], self.designAlignButtons[2]]],
+        [self designRow:@[self.designAlignButtons[3], self.designAlignButtons[4], self.designAlignButtons[5]]],
+        [self designRow:@[self.designDistributeButtons[0], self.designDistributeButtons[1]]],
+        [self designRow:@[xCell, yCell]],
+        [self designRow:@[wCell, hCell]],
+        self.designLayerPopup,
+        [self designRow:@[self.designDuplicateButton, self.designPruneButton, self.designAutosaveButton]],
+        self.designStatusLabel,
+        self.designSelectionLabel,
+    ]];
+    self.designBox.orientation = NSUserInterfaceLayoutOrientationVertical;
+    self.designBox.alignment = NSLayoutAttributeLeading;
+    self.designBox.distribution = NSStackViewDistributionFill;
+    self.designBox.spacing = 4.0;
+    self.designBox.hidden = YES;
+
+    // D5: the GPU panel replaces the native design section. The controls above
+    // stay allocated but are never shown; the panel is the only design UI.
+    self.panelView = [[SofuuPanelView alloc] initWithFrame:NSZeroRect];
+    self.panelView.wantsLayer = YES;
+    self.panelView.hidden = YES;
+    self.panelView.translatesAutoresizingMaskIntoConstraints = NO;
+    CAMetalLayer* panelLayer = (CAMetalLayer*)self.panelView.layer;
+    panelLayer.opaque = NO;
+    panelLayer.masksToBounds = YES;
+    panelLayer.cornerRadius = 8.0;
+    self.panelHeight = [self.panelView.heightAnchor constraintEqualToConstant:520.0];
+    self.panelHeight.active = YES;
+
     self.stack = [NSStackView stackViewWithViews:@[
         head, self.platformPopup, self.devicePopup,
         rows[0], rows[1], rows[2], rows[3], rows[4], rows[5], frameRow,
+        self.panelView,
     ]];
-    self.stack.orientation = NSUserInterfaceLayoutOrientationVertical;
-    self.stack.alignment = NSLayoutAttributeLeading;
-    self.stack.spacing = 6.0;
-    self.stack.edgeInsets = NSEdgeInsetsMake(8, 8, 8, 8);
     self.stack.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:self.stack];
-    [NSLayoutConstraint activateConstraints:@[
-        [self.stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
-        [self.stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
-        [self.stack.topAnchor constraintEqualToAnchor:content.topAnchor],
-    ]];
+
+    NSMutableArray<NSLayoutConstraint*>* vertical = [NSMutableArray array];
+    [vertical addObject:[self.stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor]];
+    [vertical addObject:[self.stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor]];
+    [vertical addObject:[self.stack.topAnchor constraintEqualToAnchor:content.topAnchor]];
     for (NSView* v in self.stack.arrangedSubviews) {
-        [v.widthAnchor constraintEqualToConstant:w - 16].active = YES;
+        [vertical addObject:[v.widthAnchor constraintEqualToConstant:w - 16]];
     }
-    [panel orderFront:nil];
+    self.verticalConstraints = vertical;
+
+    self.platformPopup.translatesAutoresizingMaskIntoConstraints = NO;
+    self.devicePopup.translatesAutoresizingMaskIntoConstraints = NO;
+    self.horizontalConstraints = @[
+        [self.stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [self.stack.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+        [self.platformPopup.widthAnchor constraintEqualToConstant:110.0],
+        [self.devicePopup.widthAnchor constraintEqualToConstant:150.0],
+    ];
+
+    [self applyStripOrientation:self.stripOnTop];
+
+    // Collapsed tab: the same single window shrinks to screen + 28 pt tab.
+    self.collapsedButton = [self button:@"«" action:@selector(toggleCollapse:)];
+    self.collapsedButton.toolTip = @"Expand strip (⌘.)";
+    self.collapsedButton.hidden = YES;
+    self.collapsedButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:self.collapsedButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.collapsedButton.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [self.collapsedButton.topAnchor constraintEqualToAnchor:content.topAnchor],
+        [self.collapsedButton.widthAnchor constraintEqualToConstant:kSofuuStripCollapsed],
+        [self.collapsedButton.heightAnchor constraintEqualToConstant:kSofuuStripCollapsed],
+    ]];
 }
 
 - (void)reloadDevices {
@@ -481,8 +925,7 @@ typedef void (*SofuuStripCallback)(void* user_ctx, const char* action);
         h = t;
     }
     if (w > 100.0 && h > 100.0) {
-        [self.mainWindow setContentSize:NSMakeSize(w, h)];
-        [self layoutPanel];
+        [self applyScreenSize:NSMakeSize(w, h)];
     }
 }
 
@@ -510,76 +953,426 @@ typedef void (*SofuuStripCallback)(void* user_ctx, const char* action);
     [self send:@"step"];
 }
 
-- (void)toggleCollapse:(id)sender {
-    [self setCollapsed:!self.collapsed];
+- (BOOL)designEditing {
+    return self.designEnabled && !self.designPreview;
 }
 
-- (void)setCollapsed:(BOOL)collapsed {
+- (void)designToggle:(id)sender {
+    [self send:@"design:toggle"];
+}
+
+- (void)designModeChanged:(id)sender {
+    [self send:self.designModeControl.selectedSegment == 0
+                     ? @"design:mode:design"
+                     : @"design:mode:preview"];
+}
+
+- (void)designSave:(id)sender { [self send:@"design:save"]; }
+- (void)designRevert:(id)sender { [self send:@"design:revert"]; }
+- (void)designUndo:(id)sender { [self send:@"design:undo"]; }
+- (void)designRedo:(id)sender { [self send:@"design:redo"]; }
+- (void)designGrid:(id)sender { [self send:@"design:grid"]; }
+- (void)designSnap:(id)sender { [self send:@"design:snap"]; }
+- (void)designGuides:(id)sender { [self send:@"design:guides"]; }
+- (void)designLibrary:(id)sender { [self send:@"design:library"]; }
+
+- (void)designStepChanged:(id)sender {
+    NSNumber* step = self.designStepPopup.selectedItem.representedObject;
+    if (![step isKindOfClass:[NSNumber class]]) return;
+    [self send:[NSString stringWithFormat:@"design:step:%@", step]];
+}
+
+- (void)designAlign:(id)sender {
+    NSArray<NSString*>* edges = @[@"left", @"center", @"right", @"top", @"middle", @"bottom"];
+    NSInteger tag = [(NSButton*)sender tag];
+    if (tag < 0 || tag >= (NSInteger)edges.count) return;
+    [self send:[@"design:align:" stringByAppendingString:edges[tag]]];
+}
+
+- (void)designDistribute:(id)sender {
+    NSInteger tag = [(NSButton*)sender tag];
+    [self send:tag == 0 ? @"design:distribute:h" : @"design:distribute:v"];
+}
+
+- (void)designFrameField:(id)sender {
+    NSTextField* field = (NSTextField*)sender;
+    NSInteger tag = field.tag;
+    NSString* axis = @[@"x", @"y", @"w", @"h"][(NSUInteger)tag];
+    [self send:[NSString stringWithFormat:@"design:frame:%@:%g", axis, field.doubleValue]];
+}
+
+- (void)designFrameStepper:(id)sender {
+    NSStepper* stepper = (NSStepper*)sender;
+    NSInteger tag = stepper.tag;
+    NSString* axis = @[@"x", @"y", @"w", @"h"][(NSUInteger)tag];
+    NSTextField* field = @[self.designXField, self.designYField,
+                           self.designWField, self.designHField][(NSUInteger)tag];
+    field.doubleValue = stepper.doubleValue;
+    [self send:[NSString stringWithFormat:@"design:frame:%@:%g", axis, stepper.doubleValue]];
+}
+
+- (void)designLayerChanged:(id)sender {
+    NSString* key = self.designLayerPopup.selectedItem.representedObject;
+    if ([key isKindOfClass:[NSString class]] && key.length > 0) {
+        [self send:[@"design:layer:" stringByAppendingString:key]];
+    }
+}
+
+- (void)designReload:(id)sender { [self send:@"design:reload"]; }
+- (void)designPrune:(id)sender { [self send:@"design:prune"]; }
+- (void)designAutosave:(id)sender { [self send:@"design:autosave"]; }
+- (void)designDuplicate:(id)sender { [self send:@"design:duplicate"]; }
+
+/// Compact design state from `state_json.design`. Updating native chrome
+/// happens here, never by polling JS, and no control enters the app frame.
+/// Fit the panel into the space below the fixed emulator controls. Design
+/// mode always uses the side strip, so the panel grows with the screen height.
+- (void)resizeDesignPanel {
+    if (!self.panelView || !self.stripView) return;
+    CGFloat available = self.stripView.bounds.size.height - 290.0;
+    CGFloat height = MAX(200.0, MIN(760.0, available));
+    if (fabs(self.panelHeight.constant - height) > 0.5) {
+        self.panelHeight.constant = height;
+    }
+}
+
+- (void)setDesignJSON:(NSString*)json {
+    if (![json isKindOfClass:[NSString class]] || json.length == 0) return;    NSData* data = [json dataUsingEncoding:NSUTF8StringEncoding];
+    id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![root isKindOfClass:[NSDictionary class]]) return;
+
+    BOOL enabled = [root[@"enabled"] boolValue];
+    BOOL preview = [root[@"preview"] boolValue];
+    BOOL writable = root[@"writable"] ? [root[@"writable"] boolValue] : YES;
+    BOOL wasEnabled = self.designEnabled;
+    self.designEnabled = enabled;
+    self.designPreview = preview;
+    self.designToggleButton.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    self.designToggleButton.title = enabled ? @"Design ✓" : @"Design";
+    [self.designBox setHidden:YES];
+    // D5: the GPU panel is the design surface. It replaces the native section
+    // whenever the session is enabled and the strip is expanded.
+    BOOL showPanel = enabled && !self.collapsed;
+    if (self.panelView.hidden == showPanel) {
+        [self.panelView setHidden:!showPanel];
+        if (showPanel) [self resizeDesignPanel];
+    }
+    if (wasEnabled != enabled) {
+        [self applyLayout];
+    }
+    self.designModeControl.selectedSegment = preview ? 1 : 0;
+
+    BOOL dirty = [root[@"dirty"] boolValue];
+    id rawError = root[@"last_error"];
+    NSString* error = [rawError isKindOfClass:[NSString class]] ? rawError : nil;
+    NSString* savedAt = [root[@"saved_at"] isKindOfClass:[NSString class]]
+        ? root[@"saved_at"] : nil;
+    if (error.length > 0) {
+        self.designStatusLabel.stringValue = error;
+        self.designStatusLabel.textColor = [NSColor systemRedColor];
+    } else if (!writable) {
+        self.designStatusLabel.stringValue = @"Read-only (newer document)";
+        self.designStatusLabel.textColor = [NSColor systemOrangeColor];
+    } else if (dirty) {
+        self.designStatusLabel.stringValue = @"Unsaved";
+        self.designStatusLabel.textColor = [NSColor systemOrangeColor];
+    } else if (savedAt.length > 0) {
+        self.designStatusLabel.stringValue =
+            [NSString stringWithFormat:@"Saved %@", savedAt];
+        self.designStatusLabel.textColor = [NSColor secondaryLabelColor];
+    } else {
+        self.designStatusLabel.stringValue = @"Saved";
+        self.designStatusLabel.textColor = [NSColor secondaryLabelColor];
+    }
+
+    [self.designSaveButton setEnabled:dirty && writable];
+    [self.designReloadButton setEnabled:writable];
+    BOOL conflict = [root[@"external_conflict"] boolValue];
+    [self.designRevertButton setEnabled:dirty || conflict];
+    NSInteger undo = [root[@"undo_depth"] integerValue];
+    NSInteger redo = [root[@"redo_depth"] integerValue];
+    [self.designUndoButton setEnabled:undo > 0];
+    [self.designRedoButton setEnabled:redo > 0];
+
+    NSDictionary* grid = [root[@"grid"] isKindOfClass:[NSDictionary class]]
+        ? root[@"grid"] : @{};
+    self.designGridButton.state = [grid[@"visible"] boolValue]
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    self.designSnapButton.state = [grid[@"snap"] boolValue]
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    self.designGuidesButton.state = [grid[@"guides"] boolValue]
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    NSNumber* step = [grid[@"step"] isKindOfClass:[NSNumber class]] ? grid[@"step"] : nil;
+    if (step) {
+        for (NSMenuItem* item in self.designStepPopup.itemArray) {
+            if ([item.representedObject isEqualToNumber:step]) {
+                [self.designStepPopup selectItem:item];
+                break;
+            }
+        }
+    }
+
+    NSArray* selected = [root[@"selected"] isKindOfClass:[NSArray class]]
+        ? root[@"selected"] : @[];
+    if (selected.count == 0) {
+        self.designSelectionLabel.stringValue = @"No selection";
+    } else {
+        NSString* key = selected.lastObject;
+        if (key.length > 28) {
+            key = [@"…" stringByAppendingString:
+                [key substringFromIndex:key.length - 27]];
+        }
+        self.designSelectionLabel.stringValue =
+            [NSString stringWithFormat:@"%lu selected · %@",
+                (unsigned long)selected.count, key];
+    }
+
+    NSDictionary* library = [root[@"library"] isKindOfClass:[NSDictionary class]]
+        ? root[@"library"] : @{};
+    BOOL running = [library[@"running"] boolValue];
+    self.designLibraryButton.title = running ? @"Library ●" : @"Library";
+
+    // Numeric inspector (D3.4): primary frame in device points.
+    NSArray* frame = [root[@"frame"] isKindOfClass:[NSArray class]] ? root[@"frame"] : nil;
+    BOOL hasFrame = frame.count == 4 && [frame[0] isKindOfClass:[NSNumber class]];
+    NSArray<NSTextField*>* fields = @[
+        self.designXField, self.designYField, self.designWField, self.designHField,
+    ];
+    NSArray<NSStepper*>* steppers = @[
+        self.designXStepper, self.designYStepper, self.designWStepper, self.designHStepper,
+    ];
+    id firstResponder = self.mainWindow.firstResponder;
+    for (NSInteger i = 0; i < 4; i++) {
+        NSTextField* field = fields[(NSUInteger)i];
+        NSStepper* stepper = steppers[(NSUInteger)i];
+        field.enabled = hasFrame && writable;
+        stepper.enabled = hasFrame && writable;
+        if (!hasFrame) {
+            if (firstResponder != field) field.stringValue = @"";
+            stepper.doubleValue = 0.0;
+            continue;
+        }
+        double value = [frame[(NSUInteger)i] doubleValue];
+        stepper.doubleValue = value;
+        if (firstResponder != field) {
+            BOOL integral = fabs(value - round(value)) < 0.05;
+            field.stringValue = integral
+                ? [NSString stringWithFormat:@"%.0f", value]
+                : [NSString stringWithFormat:@"%.1f", value];
+        }
+    }
+
+    // Layer list: paint order reversed, depth-indented, primary preselected.
+    NSArray* layers = [root[@"layers"] isKindOfClass:[NSArray class]] ? root[@"layers"] : @[];
+    NSMutableString* signature = [NSMutableString string];
+    for (NSDictionary* layer in layers) {
+        if (![layer isKindOfClass:[NSDictionary class]]) continue;
+        [signature appendFormat:@"%@|", layer[@"key"] ?: @""];
+    }
+    if (![signature isEqualToString:self.designLayerSignature ?: @""]) {
+        self.designLayerSignature = signature;
+        [self.designLayerPopup removeAllItems];
+        if (layers.count == 0) {
+            [self.designLayerPopup addItemWithTitle:@"No layers"];
+        } else {
+            for (NSDictionary* layer in layers) {
+                if (![layer isKindOfClass:[NSDictionary class]]) continue;
+                NSString* key = layer[@"key"] ?: @"";
+                NSString* name = layer[@"id"];
+                if (![name isKindOfClass:[NSString class]] || name.length == 0) name = key;
+                NSInteger depth = [layer[@"depth"] integerValue];
+                NSMutableString* title = [NSMutableString string];
+                for (NSInteger i = 0; i < MIN(depth, 8); i++) [title appendString:@"  "];
+                [title appendString:name];
+                if ([layer[@"instance"] boolValue]) [title appendString:@" ·inst"];
+                [self.designLayerPopup addItemWithTitle:title];
+                self.designLayerPopup.lastItem.representedObject = key;
+            }
+        }
+    }
+    NSString* primary = [root[@"primary"] isKindOfClass:[NSString class]]
+        ? root[@"primary"] : nil;
+    self.designLayerPopup.enabled = layers.count > 0;
+    if (primary.length > 0) {
+        for (NSMenuItem* item in self.designLayerPopup.itemArray) {
+            if ([item.representedObject isEqual:primary]) {
+                [self.designLayerPopup selectItem:item];
+                break;
+            }
+        }
+    }
+
+    NSUInteger selectionCount = selected.count;
+    for (NSButton* button in self.designAlignButtons) {
+        button.enabled = writable && selectionCount >= 2;
+    }
+    for (NSButton* button in self.designDistributeButtons) {
+        button.enabled = writable && selectionCount >= 3;
+    }
+    BOOL canDuplicate = [root[@"can_duplicate"] boolValue];
+    self.designDuplicateButton.enabled = writable && canDuplicate;
+    self.designDuplicateButton.toolTip = canDuplicate
+        ? @"Duplicate the selected inserted instance"
+        : @"Only inserted instances can be duplicated; app-owned nodes keep their source tree";
+    NSInteger prunable = [root[@"prunable"] integerValue];
+    self.designPruneButton.title = prunable > 0
+        ? [NSString stringWithFormat:@"Prune %ld", (long)prunable]
+        : @"Prune";
+    self.designPruneButton.enabled = writable && prunable > 0;
+    self.designAutosaveButton.state = [root[@"autosave"] boolValue]
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    self.designAutosaveButton.enabled = writable;
+
+    if ([root[@"external_conflict"] boolValue] && error.length == 0) {
+        self.designStatusLabel.stringValue = @"Disk changed — Reload";
+        self.designStatusLabel.textColor = [NSColor systemOrangeColor];
+    }
+
+    if (wasEnabled != enabled) {
+        [self applyLayout];
+    }
+}
+
+- (void)toggleCollapse:(id)sender {
+    [self applyCollapsed:!self.collapsed];
+}
+
+- (void)applyCollapsed:(BOOL)collapsed {
     if (self.collapsed == collapsed) {
-        [self layoutPanel];
+        [self applyLayout];
         return;
     }
     self.collapsed = collapsed;
-    if (collapsed) {
-        [self.stack setHidden:YES];
-        [self.panel setContentSize:NSMakeSize(28, 28)];
-        self.collapseButton = [self button:@"«" action:@selector(toggleCollapse:)];
-        self.collapseButton.frame = NSMakeRect(0, 0, 28, 28);
-        [self.panel.contentView addSubview:self.collapseButton];
-        [self send:@"collapse"];
-    } else {
-        [self.collapseButton removeFromSuperview];
-        [self.stack setHidden:NO];
-        [self.panel setContentSize:NSMakeSize(176, 404)];
-        [self send:@"expand"];
+    [self.stack setHidden:collapsed];
+    [self.collapsedButton setHidden:!collapsed];
+    if (self.panelView) {
+        [self.panelView setHidden:collapsed || !self.designEnabled];
     }
-    [self.panel orderFront:nil];
-    [self layoutPanel];
+    NSLog(@"[sofuu-gpu] strip %@", collapsed ? @"collapsed" : @"expanded");
+    [self applyLayout];
+    [self send:collapsed ? @"collapse" : @"expand"];
 }
 
-- (void)mainWindowMoved:(NSNotification*)note {
-    [self layoutPanel];
+- (void)applyScreenSize:(NSSize)size {
+    if (size.width < 1.0 || size.height < 1.0) return;
+    self.screenSize = size;
+    [self applyLayout];
 }
 
-- (void)layoutPanel {
-    NSWindow* main = self.mainWindow;
-    if (!main) return;
-    NSRect mf = main.frame;
-    NSSize ps = self.panel.frame.size;
-    NSScreen* screen = main.screen ?: [NSScreen mainScreen];
-    NSRect visible = screen.visibleFrame;
-    const CGFloat gap = 2.0;
+- (BOOL)platformPrefersTop {
+    return [self.currentPlatform isEqualToString:@"macos"] ||
+           [self.currentPlatform isEqualToString:@"windows"] ||
+           [self.currentPlatform isEqualToString:@"linux"];
+}
 
-    /* Adjacent slots, in preference order. The strip must never overlap the
-     * screen: if the preferred slot is off-screen we try the other three
-     * sides before collapsing to the 28 pt tab. */
-    NSPoint slots[4];
-    int count = 0;
-    if (self.desktop) {
-        slots[count++] = NSMakePoint(NSMinX(mf), NSMaxY(mf) + gap);
-        slots[count++] = NSMakePoint(NSMinX(mf), NSMinY(mf) - ps.height - gap);
-        slots[count++] = NSMakePoint(NSMaxX(mf) + gap, NSMaxY(mf) - ps.height);
-        slots[count++] = NSMakePoint(NSMinX(mf) - ps.width - gap, NSMaxY(mf) - ps.height);
+- (void)applyStripOrientation:(BOOL)top {
+    [NSLayoutConstraint deactivateConstraints:self.verticalConstraints];
+    [NSLayoutConstraint deactivateConstraints:self.horizontalConstraints];
+    self.stripOnTop = top;
+    if (top) {
+        // Desktop: one compact horizontal bar spanning the screen width.
+        self.stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        self.stack.alignment = NSLayoutAttributeCenterY;
+        self.stack.distribution = NSStackViewDistributionFill;
+        self.stack.spacing = 6.0;
+        self.stack.edgeInsets = NSEdgeInsetsMake(6, 8, 6, 8);
+        [NSLayoutConstraint activateConstraints:self.horizontalConstraints];
     } else {
-        slots[count++] = NSMakePoint(NSMaxX(mf) + gap, NSMaxY(mf) - ps.height);
-        slots[count++] = NSMakePoint(NSMinX(mf) - ps.width - gap, NSMaxY(mf) - ps.height);
-        slots[count++] = NSMakePoint(NSMinX(mf), NSMaxY(mf) + gap);
-        slots[count++] = NSMakePoint(NSMinX(mf), NSMinY(mf) - ps.height - gap);
+        self.stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+        self.stack.alignment = NSLayoutAttributeLeading;
+        self.stack.distribution = NSStackViewDistributionFill;
+        self.stack.spacing = 6.0;
+        self.stack.edgeInsets = NSEdgeInsetsMake(8, 8, 8, 8);
+        [NSLayoutConstraint activateConstraints:self.verticalConstraints];
     }
-    for (int i = 0; i < count; i++) {
-        NSRect r = NSMakeRect(slots[i].x, slots[i].y, ps.width, ps.height);
-        if (NSContainsRect(visible, r)) {
-            [self.panel setFrameOrigin:r.origin];
-            return;
+}
+
+// One window: the screen subview stays exactly `screenSize`; the strip is a
+// sibling inside the same content view and the window grows around both.
+- (void)applyLayout {
+    NSWindow* window = self.mainWindow;
+    if (!window || !self.screenView || !self.stripView) return;
+    NSSize screen = self.screenSize;
+
+    // Touch profiles keep the strip beside the screen. Wide desktop profiles
+    // use a full-width bar above it; narrow desktop widths stay beside so the
+    // controls never clip. The orientation follows platform/device switches.
+    BOOL wantsTop = !self.designEnabled &&
+                    [self platformPrefersTop] &&
+                    screen.width >= kSofuuStripTopMinWidth;
+    if (wantsTop) {
+        NSScreen* hostScreen = window.screen ?: [NSScreen mainScreen];
+        CGFloat neededH = screen.height + kSofuuStripGap + kSofuuStripTopHeight;
+        if (hostScreen && neededH > hostScreen.visibleFrame.size.height) {
+            wantsTop = NO;
         }
     }
-    if (!self.collapsed) {
-        [self setCollapsed:YES];
-        return;
+    if (wantsTop != self.stripOnTop) {
+        [self applyStripOrientation:wantsTop];
     }
-    /* No adjacent slot fits even for the tab: hide rather than paint over the
-     * simulated screen. The hotkey still brings it back. */
-    [self.panel orderOut:nil];
+
+    CGFloat stripW;
+    CGFloat stripH;
+    CGFloat contentW;
+    CGFloat contentH;
+    NSRect screenFrame;
+    NSRect stripFrame;
+
+    if (self.stripOnTop) {
+        screenFrame = NSMakeRect(0, 0, screen.width, screen.height);
+        if (self.collapsed) {
+            stripW = kSofuuStripCollapsed;
+            stripH = kSofuuStripCollapsed;
+            contentW = screen.width;
+            contentH = screen.height + kSofuuStripGap + stripH;
+            stripFrame = NSMakeRect(screen.width - stripW,
+                                    screen.height + kSofuuStripGap, stripW, stripH);
+        } else {
+            // A compact full-width bar above the screen; it can never leave a
+            // transparent column the way a fixed 176 pt panel would.
+            stripW = screen.width;
+            stripH = kSofuuStripTopHeight;
+            contentW = screen.width;
+            contentH = screen.height + kSofuuStripGap + stripH;
+            stripFrame = NSMakeRect(0, screen.height + kSofuuStripGap, stripW, stripH);
+        }
+    } else {
+        stripW = self.collapsed
+            ? kSofuuStripCollapsed
+            : (self.designEnabled ? kSofuuDesignStripWidth : kSofuuStripWidth);
+        stripH = self.collapsed ? kSofuuStripCollapsed : MAX(screen.height, kSofuuStripHeight);
+        contentW = screen.width + kSofuuStripGap + stripW;
+        contentH = MAX(screen.height, stripH);
+        screenFrame = NSMakeRect(0, contentH - screen.height, screen.width, screen.height);
+        stripFrame = NSMakeRect(screen.width + kSofuuStripGap,
+                                contentH - stripH, stripW, stripH);
+    }
+
+    // Resize the window first, then pin both subviews: the Metal screen never
+    // absorbs the strip region, so app metrics/captures stay device-exact.
+    [window setContentSize:NSMakeSize(contentW, contentH)];
+    self.screenView.frame = screenFrame;
+    self.stripView.frame = stripFrame;
+    [self resizeDesignPanel];
+
+    // Keep the whole single window on the host display after platform/device
+    // switches and strip collapse, including when it was parked at an edge.
+    // A device can be taller than the work area (411x914 next to a 176 pt
+    // strip on a 1512x884 desktop). In that case top-align and let the bottom
+    // run past the dock: moving it down to the work-area floor would hide the
+    // app under the menu bar, which is the regression R3 asserts against.
+    NSScreen* hostScreen = window.screen ?: [NSScreen mainScreen];
+    if (hostScreen) {
+        NSRect visible = hostScreen.visibleFrame;
+        NSRect wf = window.frame;
+        if (NSMaxX(wf) > NSMaxX(visible)) wf.origin.x = NSMaxX(visible) - wf.size.width;
+        if (NSMaxY(wf) > NSMaxY(visible)) wf.origin.y = NSMaxY(visible) - wf.size.height;
+        if (wf.origin.x < NSMinX(visible)) wf.origin.x = NSMinX(visible);
+        if (wf.size.height <= visible.size.height && wf.origin.y < NSMinY(visible)) {
+            wf.origin.y = NSMinY(visible);
+        }
+        [window setFrameOrigin:wf.origin];
+    }
 }
 
 @end
@@ -620,6 +1413,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> blurDownPipeline;
 @property (nonatomic, strong) id<MTLComputePipelineState> blurKawasePipeline;
 @property (nonatomic, strong) id<MTLTexture> atlasTexture;
+@property (nonatomic, strong) id<MTLTexture> iconTexture;
 @property (nonatomic, strong) id<MTLSamplerState> atlasSampler;
 @property (nonatomic, strong) id<MTLTexture> snapshotTexture;
 @property (nonatomic, strong) id<MTLTexture> blurTextureA;
@@ -631,6 +1425,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLBuffer> ribbonBuf;
 @property (nonatomic, strong) id<MTLBuffer> strokeBuf;
 @property (nonatomic, strong) id<MTLBuffer> glyphBuf;
+@property (nonatomic, strong) id<MTLBuffer> iconBuf;
 @property (nonatomic, strong) id<MTLBuffer> effectBuf;
 @property (nonatomic, strong) id<MTLBuffer> particleBuf;
 @property (nonatomic, strong) id<MTLBuffer> backdropBuf;
@@ -724,7 +1519,10 @@ static SofuuMacWindow* create_renderer(
     const char* msl_source_utf8,
     const uint8_t* atlas_pixels,
     uint32_t atlas_w,
-    uint32_t atlas_h
+    uint32_t atlas_h,
+    const uint8_t* icon_pixels,
+    uint32_t icon_w,
+    uint32_t icon_h
 ) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -767,6 +1565,21 @@ static SofuuMacWindow* create_renderer(
                       withBytes:atlas_pixels
                     bytesPerRow:atlas_w];
 
+        id<MTLTexture> iconTex = nil;
+        if (icon_pixels && icon_w > 0 && icon_h > 0) {
+            MTLTextureDescriptor* iconDesc = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                             width:icon_w
+                                            height:icon_h
+                                         mipmapped:NO];
+            iconDesc.usage = MTLTextureUsageShaderRead;
+            iconTex = [device newTextureWithDescriptor:iconDesc];
+            [iconTex replaceRegion:MTLRegionMake2D(0, 0, icon_w, icon_h)
+                       mipmapLevel:0
+                         withBytes:icon_pixels
+                       bytesPerRow:icon_w];
+        }
+
         MTLSamplerDescriptor* sampDesc = [[MTLSamplerDescriptor alloc] init];
         sampDesc.minFilter = MTLSamplerMinMagFilterLinear;
         sampDesc.magFilter = MTLSamplerMinMagFilterLinear;
@@ -787,6 +1600,7 @@ static SofuuMacWindow* create_renderer(
         r.blurDownPipeline = blurDownPipe;
         r.blurKawasePipeline = blurKawasePipe;
         r.atlasTexture = atlasTex;
+        r.iconTexture = iconTex;
         r.atlasSampler = atlasSampler;
         return r;
     }
@@ -810,6 +1624,9 @@ void* sofuu_macos_create_window_ex(
     const uint8_t* atlas_pixels,
     uint32_t atlas_w,
     uint32_t atlas_h,
+    const uint8_t* icon_pixels,
+    uint32_t icon_w,
+    uint32_t icon_h,
     SofuuEventCallback cb,
     void* user_ctx,
     SofuuStripCallback strip_cb,
@@ -821,11 +1638,39 @@ void* sofuu_macos_create_window_ex(
         [NSApp finishLaunching];
 
         SofuuMacWindow* handle = create_renderer(
-            msl_source_utf8, atlas_pixels, atlas_w, atlas_h);
+            msl_source_utf8, atlas_pixels, atlas_w, atlas_h,
+            icon_pixels, icon_w, icon_h);
         if (!handle) return NULL;
         id<MTLDevice> device = handle.device;
 
-        NSRect frame = NSMakeRect(0, 0, MAX(200.0f, width), MAX(160.0f, height));
+        CGFloat screenW = MAX(200.0f, width);
+        CGFloat screenH = MAX(160.0f, height);
+        BOOL wantsStrip = (strip && strip_cb) ? YES : NO;
+        BOOL stripOnTop = NO;
+        CGFloat contentW = screenW;
+        CGFloat contentH = screenH;
+        if (wantsStrip) {
+            NSString* platform = platform_utf8 ? [NSString stringWithUTF8String:platform_utf8] : @"";
+            BOOL desktop = [platform isEqualToString:@"macos"] ||
+                           [platform isEqualToString:@"windows"] ||
+                           [platform isEqualToString:@"linux"];
+            stripOnTop = NO;
+            if (desktop && screenW >= kSofuuStripTopMinWidth) {
+                NSScreen* screen = [NSScreen mainScreen];
+                CGFloat probeH = screenH + kSofuuStripGap + kSofuuStripTopHeight;
+                if (!screen || probeH <= screen.visibleFrame.size.height) {
+                    stripOnTop = YES;
+                }
+            }
+            if (stripOnTop) {
+                contentW = screenW;
+                contentH = screenH + kSofuuStripGap + kSofuuStripTopHeight;
+            } else {
+                contentW = screenW + kSofuuStripGap + kSofuuStripWidth;
+                contentH = MAX(screenH, kSofuuStripHeight);
+            }
+        }
+        NSRect frame = NSMakeRect(0, 0, contentW, contentH);
         NSWindowStyleMask style;
         if (decorations) {
             style = NSWindowStyleMaskTitled |
@@ -855,10 +1700,16 @@ void* sofuu_macos_create_window_ex(
         }
         window.acceptsMouseMovedEvents = YES;
         [window center];
-        NSLog(@"[sofuu-gpu] screen window %.0fx%.0f decorations=%d resizable=%d scale_cap=%.2f",
-              frame.size.width, frame.size.height, decorations, resizable, scale_cap);
+        NSLog(@"[sofuu-gpu] window %.0fx%.0f screen %.0fx%.0f strip=%d%@ decorations=%d resizable=%d scale_cap=%.2f",
+              contentW, contentH, screenW, screenH, wantsStrip,
+              stripOnTop ? @" top" : @" right", decorations, resizable, scale_cap);
 
-        SofuuMetalView* view = [[SofuuMetalView alloc] initWithFrame:frame];
+        NSRect screenFrame = NSMakeRect(0, 0, screenW, screenH);
+        if (wantsStrip && !stripOnTop) {
+            screenFrame.origin.y = contentH - screenH;
+        }
+        SofuuMetalView* view = [[SofuuMetalView alloc] initWithFrame:screenFrame];
+        view.autoresizingMask = NSViewNotSizable;
         view.wantsLayer = YES;
         view.callback = cb;
         view.userCtx = user_ctx;
@@ -878,34 +1729,38 @@ void* sofuu_macos_create_window_ex(
         CGFloat scale = window.backingScaleFactor > 0.0 ? window.backingScaleFactor : 1.0;
         if (scale_cap > 0.0f) scale = MIN(scale, (CGFloat)scale_cap);
         metalLayer.contentsScale = scale;
-        metalLayer.drawableSize = CGSizeMake(frame.size.width * scale, frame.size.height * scale);
+        metalLayer.drawableSize = CGSizeMake(screenW * scale, screenH * scale);
 
         SofuuWindowDelegate* delegate = [[SofuuWindowDelegate alloc] init];
         delegate.closed = NO;
         delegate.callback = cb;
         delegate.userCtx = user_ctx;
         window.delegate = delegate;
-        window.contentView = view;
+        NSView* rootView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, contentW, contentH)];
+        rootView.wantsLayer = YES;
+        rootView.layer.backgroundColor = [NSColor clearColor].CGColor;
+        rootView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        window.contentView = rootView;
+        [rootView addSubview:view];
 
         [window makeKeyAndOrderFront:nil];
         [window makeFirstResponder:view];
         [NSApp activateIgnoringOtherApps:YES];
 
-        if (strip && strip_cb) {
-            NSString* platform = platform_utf8 ? [NSString stringWithUTF8String:platform_utf8] : @"";
-            BOOL desktop = [platform isEqualToString:@"macos"] ||
-                           [platform isEqualToString:@"windows"] ||
-                           [platform isEqualToString:@"linux"];
+        if (wantsStrip) {
             g_stripController = [[SofuuStripController alloc]
-                initWithMainWindow:window
-                     profilesJSON:profiles_json
-                         platform:platform_utf8
-                           device:device_utf8
-                         callback:strip_cb
-                          userCtx:strip_ctx
-                          desktop:desktop];
-            NSLog(@"[sofuu-gpu] strip attached (%@) window=%@",
-                  desktop ? @"top" : @"right", NSStringFromRect(window.frame));
+                initWithWindow:window
+                    screenView:view
+                  profilesJSON:profiles_json
+                      platform:platform_utf8
+                        device:device_utf8
+                      callback:strip_cb
+                       userCtx:strip_ctx
+                    stripOnTop:stripOnTop];
+            NSSize content = window.contentView.bounds.size;
+            NSLog(@"[sofuu-gpu] strip attached inside window (%@) screen %.0fx%.0f content %.0fx%.0f",
+                  stripOnTop ? @"top" : @"right", screenW, screenH,
+                  content.width, content.height);
         }
 
         handle.window = window;
@@ -934,6 +1789,7 @@ void* sofuu_macos_create_window(
         1, 1, 0.0f, 18.0f, 0,
         NULL, NULL, NULL,
         msl_source_utf8, atlas_pixels, atlas_w, atlas_h,
+        NULL, 0, 0,
         cb, user_ctx, NULL, NULL);
 }
 
@@ -941,6 +1797,7 @@ void sofuu_macos_destroy_window(void* winPtr) {
     if (!winPtr) return;
     @autoreleasepool {
         SofuuMacWindow* win = (__bridge_transfer SofuuMacWindow*)winPtr;
+        g_stripController = nil;
         win.view.callback = NULL;
         win.delegate.callback = NULL;
         if (win.window) {
@@ -955,6 +1812,7 @@ void sofuu_macos_destroy_window(void* winPtr) {
         win.ribbonBuf = nil;
         win.strokeBuf = nil;
         win.glyphBuf = nil;
+        win.iconBuf = nil;
         win.effectBuf = nil;
         win.particleBuf = nil;
         win.backdropBuf = nil;
@@ -963,6 +1821,7 @@ void sofuu_macos_destroy_window(void* winPtr) {
         win.blurTextureB = nil;
         win.atlasSampler = nil;
         win.atlasTexture = nil;
+        win.iconTexture = nil;
         win.quadPipeline = nil;
         win.ribbonPipeline = nil;
         win.strokePipeline = nil;
@@ -997,6 +1856,44 @@ void sofuu_macos_wake(void) {
     }
 }
 
+int sofuu_macos_get_window_geometry(void* winPtr, float* out) {
+    if (!winPtr || !out) return 0;
+    SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
+    NSWindow* window = win.window;
+    if (!window || !win.view) return 0;
+
+    NSRect content = [window contentRectForFrameRect:window.frame];
+    NSRect screen = win.view.frame;
+    NSRect strip = NSZeroRect;
+    BOOL collapsed = NO;
+    if (g_stripController) {
+        SofuuStripController* ctl = (SofuuStripController*)g_stripController;
+        if (ctl.stripView) strip = ctl.stripView.frame;
+        collapsed = ctl.collapsed;
+    }
+    NSScreen* host = window.screen ?: [NSScreen mainScreen];
+    NSRect visible = host ? host.visibleFrame : NSZeroRect;
+
+    out[0] = (float)content.origin.x;
+    out[1] = (float)content.origin.y;
+    out[2] = (float)content.size.width;
+    out[3] = (float)content.size.height;
+    out[4] = (float)screen.origin.x;
+    out[5] = (float)screen.origin.y;
+    out[6] = (float)screen.size.width;
+    out[7] = (float)screen.size.height;
+    out[8] = (float)strip.origin.x;
+    out[9] = (float)strip.origin.y;
+    out[10] = (float)strip.size.width;
+    out[11] = (float)strip.size.height;
+    out[12] = (float)visible.origin.x;
+    out[13] = (float)visible.origin.y;
+    out[14] = (float)visible.size.width;
+    out[15] = (float)visible.size.height;
+    out[16] = collapsed ? 1.0f : 0.0f;
+    return 1;
+}
+
 void sofuu_macos_get_metrics(void* winPtr, float* out_w, float* out_h, float* out_scale) {
     if (!winPtr) return;
     SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
@@ -1025,6 +1922,8 @@ static int render_drawlist(
     uint32_t strokes_count,
     const void* glyphs,
     uint32_t glyphs_count,
+    const void* icons,
+    uint32_t icons_count,
     const void* effects,
     uint32_t effects_count,
     const void* particles,
@@ -1041,6 +1940,7 @@ static int render_drawlist(
         if (ribbons_count > 0) win.ribbonBuf = ensure_upload_buffer(win.device, win.ribbonBuf, ribbons, (NSUInteger)ribbons_count * 48);
         if (strokes_count > 0) win.strokeBuf = ensure_upload_buffer(win.device, win.strokeBuf, strokes, (NSUInteger)strokes_count * 48);
         if (glyphs_count > 0) win.glyphBuf = ensure_upload_buffer(win.device, win.glyphBuf, glyphs, (NSUInteger)glyphs_count * 48);
+        if (icons_count > 0) win.iconBuf = ensure_upload_buffer(win.device, win.iconBuf, icons, (NSUInteger)icons_count * 48);
         if (effects_count > 0) win.effectBuf = ensure_upload_buffer(win.device, win.effectBuf, effects, (NSUInteger)effects_count * 80);
         if (particles_count > 0) win.particleBuf = ensure_upload_buffer(win.device, win.particleBuf, particles, (NSUInteger)particles_count * 32);
         if (backdrops_count > 0) win.backdropBuf = ensure_upload_buffer(win.device, win.backdropBuf, backdrops, (NSUInteger)backdrops_count * 64);
@@ -1050,6 +1950,7 @@ static int render_drawlist(
         id<MTLBuffer> ribbonB = ribbons_count > 0 ? win.ribbonBuf : nil;
         id<MTLBuffer> strokeB = strokes_count > 0 ? win.strokeBuf : nil;
         id<MTLBuffer> glyphB = glyphs_count > 0 ? win.glyphBuf : nil;
+        id<MTLBuffer> iconB = icons_count > 0 ? win.iconBuf : nil;
         id<MTLBuffer> effectB = effects_count > 0 ? win.effectBuf : nil;
         id<MTLBuffer> particleB = particles_count > 0 ? win.particleBuf : nil;
         id<MTLBuffer> backdropB = backdrops_count > 0 ? win.backdropBuf : nil;
@@ -1075,9 +1976,21 @@ static int render_drawlist(
         bind_common(enc);
 
         uint32_t last_kind = 0xffffffffu;
+        SofuuFrameUniforms iconUniforms = *uniforms;
+        if (win.iconTexture) {
+            iconUniforms.atlas_size[0] = (float)win.iconTexture.width;
+            iconUniforms.atlas_size[1] = (float)win.iconTexture.height;
+        }
+        BOOL using_icons = NO;
         for (uint32_t i = 0; i < cmds_count; i++) {
             SofuuDrawCmd dc = cmds[i];
             if (dc.count == 0) continue;
+
+            if (dc.kind != 4 && using_icons) {
+                [enc setFragmentTexture:win.atlasTexture atIndex:0];
+                [enc setFragmentBytes:uniforms length:sizeof(SofuuFrameUniforms) atIndex:0];
+                using_icons = NO;
+            }
 
             if (dc.kind == 7) {
                 if (!backdropB || !win.blurDownPipeline || !win.blurKawasePipeline) {
@@ -1148,6 +2061,7 @@ static int render_drawlist(
                         vertexCount:6
                       instanceCount:1];
                 [enc setFragmentTexture:win.atlasTexture atIndex:0];
+                using_icons = NO;
                 last_kind = 0xffffffffu;
                 continue;
             }
@@ -1188,6 +2102,19 @@ static int render_drawlist(
                     last_kind = 3;
                 }
                 [enc setVertexBuffer:glyphB offset:(NSUInteger)dc.start * 48 atIndex:1];
+            } else if (dc.kind == 4 && iconB && win.iconTexture) {
+                if (last_kind != 4) {
+                    [enc setRenderPipelineState:win.glyphPipeline];
+                    last_kind = 4;
+                }
+                [enc setVertexBuffer:iconB offset:(NSUInteger)dc.start * 48 atIndex:1];
+                if (!using_icons) {
+                    [enc setFragmentTexture:win.iconTexture atIndex:0];
+                    [enc setFragmentBytes:&iconUniforms
+                                   length:sizeof(SofuuFrameUniforms)
+                                  atIndex:0];
+                    using_icons = YES;
+                }
             } else {
                 continue;
             }
@@ -1237,6 +2164,8 @@ void sofuu_macos_render(
     uint32_t strokes_count,
     const void* glyphs,
     uint32_t glyphs_count,
+    const void* icons,
+    uint32_t icons_count,
     const void* effects,
     uint32_t effects_count,
     const void* particles,
@@ -1256,7 +2185,84 @@ void sofuu_macos_render(
             win, drawable.texture, drawable, 0, nil, uniforms,
             clips, clips_count, quads, quads_count,
             ribbons, ribbons_count, strokes, strokes_count,
-            glyphs, glyphs_count, effects, effects_count,
+            glyphs, glyphs_count, icons, icons_count, effects, effects_count,
+            particles, particles_count, backdrops, backdrops_count,
+            cmds, cmds_count);
+    }
+}
+
+int sofuu_macos_strip_panel_size(void* winPtr, float* out) {
+    (void)winPtr;
+    if (!out) return 0;
+    SofuuStripController* ctl = (SofuuStripController*)g_stripController;
+    if (!ctl || !ctl.panelView || ctl.panelView.hidden || ctl.collapsed ||
+        ctl.panelView.isHiddenOrHasHiddenAncestor) {
+        return 0;
+    }
+    NSSize size = ctl.panelView.bounds.size;
+    if (size.width < 1.0 || size.height < 1.0) return 0;
+    out[0] = (float)size.width;
+    out[1] = (float)size.height;
+    return 1;
+}
+
+void sofuu_macos_strip_render_panel(
+    void* winPtr,
+    const SofuuFrameUniforms* uniforms,
+    const void* clips,
+    uint32_t clips_count,
+    const void* quads,
+    uint32_t quads_count,
+    const void* ribbons,
+    uint32_t ribbons_count,
+    const void* strokes,
+    uint32_t strokes_count,
+    const void* glyphs,
+    uint32_t glyphs_count,
+    const void* icons,
+    uint32_t icons_count,
+    const void* effects,
+    uint32_t effects_count,
+    const void* particles,
+    uint32_t particles_count,
+    const void* backdrops,
+    uint32_t backdrops_count,
+    const SofuuDrawCmd* cmds,
+    uint32_t cmds_count
+) {
+    if (!winPtr) return;
+    SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
+    SofuuStripController* ctl = (SofuuStripController*)g_stripController;
+    if (!ctl || !ctl.panelView || ctl.panelView.hidden || win.delegate.closed) return;
+    @autoreleasepool {
+        CAMetalLayer* layer = (CAMetalLayer*)ctl.panelView.layer;
+        if (!layer) return;
+        if (layer.device != win.device) {
+            layer.device = win.device;
+            layer.pixelFormat = win.metalLayer.pixelFormat;
+            layer.framebufferOnly = NO;
+            layer.presentsWithTransaction = NO;
+            layer.opaque = NO;
+        }
+        CGFloat scale = ctl.panelView.window
+            ? MAX(1.0, ctl.panelView.window.backingScaleFactor) : 1.0;
+        NSSize size = ctl.panelView.bounds.size;
+        layer.contentsScale = scale;
+        layer.drawableSize = CGSizeMake(MAX(1.0, size.width * scale),
+                                        MAX(1.0, size.height * scale));
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!drawable) return;
+        static BOOL loggedPanel = NO;
+        if (!loggedPanel) {
+            loggedPanel = YES;
+            NSLog(@"[sofuu-gpu] design panel %.0fx%.0f (%u cmds)",
+                  size.width, size.height, cmds_count);
+        }
+        render_drawlist(
+            win, drawable.texture, drawable, 0, nil, uniforms,
+            clips, clips_count, quads, quads_count,
+            ribbons, ribbons_count, strokes, strokes_count,
+            glyphs, glyphs_count, icons, icons_count, effects, effects_count,
             particles, particles_count, backdrops, backdrops_count,
             cmds, cmds_count);
     }
@@ -1266,10 +2272,15 @@ void* sofuu_macos_create_offscreen(
     const char* msl_source_utf8,
     const uint8_t* atlas_pixels,
     uint32_t atlas_w,
-    uint32_t atlas_h
+    uint32_t atlas_h,
+    const uint8_t* icon_pixels,
+    uint32_t icon_w,
+    uint32_t icon_h
 ) {
     @autoreleasepool {
-        SofuuMacWindow* r = create_renderer(msl_source_utf8, atlas_pixels, atlas_w, atlas_h);
+        SofuuMacWindow* r = create_renderer(
+            msl_source_utf8, atlas_pixels, atlas_w, atlas_h,
+            icon_pixels, icon_w, icon_h);
         if (!r) return NULL;
         return (__bridge_retained void*)r;
     }
@@ -1290,6 +2301,8 @@ int sofuu_macos_render_offscreen(
     uint32_t strokes_count,
     const void* glyphs,
     uint32_t glyphs_count,
+    const void* icons,
+    uint32_t icons_count,
     const void* effects,
     uint32_t effects_count,
     const void* particles,
@@ -1323,7 +2336,7 @@ int sofuu_macos_render_offscreen(
             win, target, nil, 1, readback, uniforms,
             clips, clips_count, quads, quads_count,
             ribbons, ribbons_count, strokes, strokes_count,
-            glyphs, glyphs_count, effects, effects_count,
+            glyphs, glyphs_count, icons, icons_count, effects, effects_count,
             particles, particles_count, backdrops, backdrops_count,
             cmds, cmds_count);
         if (rc != 0) return -6;
@@ -1384,5 +2397,20 @@ int sofuu_macos_poll_or_wait(void* winPtr, int wait_forever, double timeout_sec)
 
 void sofuu_macos_strip_set_collapsed(int collapsed) {
     if (!g_stripController) return;
-    [(id)g_stripController setCollapsed:collapsed ? YES : NO];
+    [(id)g_stripController applyCollapsed:collapsed ? YES : NO];
+}
+
+void sofuu_macos_window_activate(void* winPtr) {
+    if (!winPtr) return;
+    SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
+    @autoreleasepool {
+        if (win.window) [win.window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+}
+
+void sofuu_macos_strip_set_design(const char* json_utf8) {
+    if (!g_stripController || !json_utf8) return;
+    NSString* json = [NSString stringWithUTF8String:json_utf8];
+    [(id)g_stripController setDesignJSON:json];
 }

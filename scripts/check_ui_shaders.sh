@@ -23,13 +23,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 # Same checkout resolution as the JS/dts gates: an explicit SOFUU_UI_DIR wins,
-# then the post-split submodule, then the pre-split in-tree crate.
+# then the sibling standalone repo, then a `deps/sofuu-ui` checkout.
 UI_DIR="${SOFUU_UI_DIR:-}"
+if [ -z "$UI_DIR" ] && [ -d sofuu-ui/shaders ]; then
+    UI_DIR="sofuu-ui"
+fi
 if [ -z "$UI_DIR" ] && [ -d deps/sofuu-ui/shaders ]; then
     UI_DIR="deps/sofuu-ui"
-fi
-if [ -z "$UI_DIR" ] && [ -d crates/sofuu-ui/shaders ]; then
-    UI_DIR="crates/sofuu-ui"
 fi
 if [ -z "$UI_DIR" ]; then
     echo "check-ui-shaders: no sofuu-ui checkout found" >&2

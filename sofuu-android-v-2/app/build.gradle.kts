@@ -13,6 +13,7 @@ plugins {
 val uiShaderSource = sequenceOf(
     rootProject.file("../deps/sofuu-ui/shaders/glsl/ui_shaders_es3.glsl"),
     rootProject.file("../crates/sofuu-ui/shaders/glsl/ui_shaders_es3.glsl"),
+    rootProject.file("../sofuu-ui/shaders/glsl/ui_shaders_es3.glsl"),
 ).firstOrNull { it.exists() }
     ?: error("ui_shaders_es3.glsl not found (expected deps/sofuu-ui or crates/sofuu-ui)")
 val uiShaderAssets = layout.buildDirectory.dir("generated/uiAssets")
@@ -29,9 +30,10 @@ tasks.named("preBuild").configure { dependsOn(syncUiShader) }
 val prebuiltJniDir: String = (findProperty("sofuuPrebuiltJniDir") as String?)
     ?: rootProject.file("../sofuu-android/app/src/main/jniLibs").absolutePath
 
-// Release signing. Optional on purpose: keystore.properties is not checked
-// in, so a fresh clone still configures and still runs `assembleDebug`.
-// Without it, assembleRelease is signed with the debug key and warns loudly.
+// Release signing. `keystore.properties` is not checked in, so a fresh clone
+// still configures and still runs `assembleDebug`. Release builds are
+// fail-closed: without it, assembleRelease fails instead of shipping an APK
+// signed with the debug key.
 val keystorePropsFile = rootProject.file("keystore.properties")
 val keystoreProps = Properties().apply {
     if (keystorePropsFile.exists()) {
@@ -98,12 +100,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = if (hasSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                logger.warn("keystore.properties not found — signing the release APK with the DEBUG key (test builds only)")
-                signingConfigs.getByName("debug")
-            }
+            signingConfig = if (hasSigning) signingConfigs.getByName("release") else null
         }
     }
 
@@ -125,6 +122,24 @@ android {
         jniLibs.useLegacyPackaging = false
     }
 }
+
+// Fail the release graph, not configuration, when the production key is
+// missing. `assembleDebug` remains usable on a fresh clone.
+val requireReleaseKeystore = tasks.register("requireReleaseKeystore") {
+    doFirst {
+        if (!hasSigning) {
+            throw GradleException(
+                "keystore.properties is required for release builds. Copy " +
+                    "sofuu-android-v-2/keystore.properties.example to " +
+                    "sofuu-android-v-2/keystore.properties and point storeFile at " +
+                    "the production keystore."
+            )
+        }
+    }
+}
+tasks.matching {
+    it.name == "assembleRelease" || it.name == "bundleRelease" || it.name == "packageRelease"
+}.configureEach { dependsOn(requireReleaseKeystore) }
 
 dependencies {
     implementation(libs.androidx.core.ktx)

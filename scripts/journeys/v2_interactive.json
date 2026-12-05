@@ -1,0 +1,132 @@
+{
+  "name": "v2-interactive",
+  "description": "Starter -> thread -> reply -> menu -> host theme -> keyboard -> send -> restart -> app dark mode, entirely inside the emulator.",
+  "steps": [
+    {
+      "do": "wait",
+      "wait": "settled",
+      "assert": { "node": "starter_0", "visible": true, "min_touch": true },
+      "screenshot": { "path": "out/v2_01_home_light.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    },
+    {
+      "do": "tap",
+      "id": "starter_0",
+      "wait": { "ms": 120 },
+      "assert": { "node": "thread_title", "text": "New chat" }
+    },
+    {
+      "do": "wait",
+      "wait": { "ms": 700 },
+      "assert": { "node": "thread_msg_1_text", "exists": true },
+      "screenshot": { "path": "out/v2_02_thread.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    },
+    {
+      "do": "tap",
+      "id": "comp_send",
+      "wait": { "ms": 900 },
+      "assert": [
+        { "node": "thread_msg_2_text", "text": "Tell me more" },
+        { "node": "thread_msg_3_text", "exists": true }
+      ],
+      "screenshot": { "path": "out/v2_03_reply.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    },
+    {
+      "do": "tap",
+      "id": "tb_more",
+      "wait": { "ms": 120 },
+      "assert": [
+        { "node": "menu_theme", "visible": true, "min_touch": true },
+        { "node": "menu_about", "visible": true }
+      ]
+    },
+    {
+      "do": "tap",
+      "id": "menu_about",
+      "wait": { "ms": 120 },
+      "assert": { "node": "menu", "exists": false }
+    },
+    {
+      "do": "action",
+      "action": "theme",
+      "wait": { "ms": 300 },
+      "assert": { "theme": "dark" },
+      "screenshot": { "path": "out/v2_04_dark.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    },
+    {
+      "do": "action",
+      "action": "theme",
+      "wait": { "ms": 300 },
+      "assert": { "theme": "light" }
+    },
+    {
+      "do": "keyboard",
+      "open": true,
+      "wait": { "ms": 300 },
+      "assert": { "node": "composer", "visible": true },
+      "screenshot": { "path": "out/v2_05_keyboard.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    },
+    {
+      "do": "keyboard",
+      "open": false,
+      "wait": { "ms": 300 }
+    },
+    {
+      "do": "tap",
+      "id": "comp_send",
+      "wait": { "ms": 900 },
+      "assert": [
+        { "node": "thread_msg_4_text", "text": "Tell me more" },
+        { "node": "thread_msg_5_text", "exists": true }
+      ],
+      "screenshot": { "path": "out/v2_06_send.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    },
+    {
+      "do": "tap",
+      "id": "tb_plus",
+      "wait": { "ms": 700 },
+      "assert": [
+        { "node": "starter_0", "visible": true },
+        { "node": "thread_title", "exists": false }
+      ]
+    },
+    {
+      "do": "tap",
+      "id": "tb_more",
+      "wait": { "ms": 120 },
+      "assert": { "node": "menu_theme", "visible": true }
+    },
+    {
+      "do": "tap",
+      "id": "menu_theme",
+      "wait": { "ms": 300 },
+      "assert": { "node": "home_notice", "text": "Dark palette" },
+      "screenshot": { "path": "out/v2_07_home_dark.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    },
+    {
+      "do": "action",
+      "action": "theme",
+      "wait": { "ms": 300 },
+      "assert": [
+        { "theme": "dark" },
+        { "node": "home_notice", "text": "Dark palette" }
+      ],
+      "screenshot": { "path": "out/v2_08_host_dark.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    },
+    {
+      "do": "action",
+      "action": "theme",
+      "wait": { "ms": 300 },
+      "assert": { "theme": "light" },
+      "screenshot": { "path": "out/v2_09_host_light.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    }
+  ]
+}

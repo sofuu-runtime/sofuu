@@ -356,9 +356,18 @@ unsafe fn call_ui_hook(ctx: *mut JSContext, name: &str) {
 
 static GOT_SIGINT: AtomicI32 = AtomicI32::new(0);
 static GOT_SIGTERM: AtomicI32 = AtomicI32::new(0);
+/// Write end of the self-pipe that wakes the SIGINT watchdog. `-1` until the
+/// watchdog installs it; the handler only writes (async-signal-safe).
+static SIGINT_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn posix_sigint_handler(_sig: c_int) {
     GOT_SIGINT.store(1, Ordering::SeqCst);
+    let fd = SIGINT_WAKE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        // A full pipe is fine: the flag above is the source of truth.
+        unsafe { libc::write(fd, &byte as *const u8 as *const libc::c_void, 1) };
+    }
 }
 extern "C" fn posix_sigterm_handler(_sig: c_int) {
     GOT_SIGTERM.store(1, Ordering::SeqCst);
@@ -394,17 +403,54 @@ unsafe fn install_sigaction(_signum: c_int, _handler: extern "C" fn(c_int)) {}
 /// dispatch it. SIGTERM is deliberately left untouched (rc 143).
 #[cfg(not(target_os = "windows"))]
 pub fn cli_install_sigint_stop() {
+    // Self-pipe: the handler writes one byte so the watchdog can block in
+    // `poll()` indefinitely instead of waking every 50 ms. Idle CPU stays at
+    // 0.0% while the emulator/control channel is connected.
+    let mut fds = [0i32; 2];
+    let pipe_ok = unsafe { libc::pipe(fds.as_mut_ptr()) == 0 };
+    if pipe_ok {
+        unsafe {
+            for fd in fds {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+            let flags = libc::fcntl(fds[1], libc::F_GETFL);
+            let _ = libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        SIGINT_WAKE_FD.store(fds[1], Ordering::SeqCst);
+    }
     unsafe { install_sigaction(libc::SIGINT, posix_sigint_handler) };
-    std::thread::spawn(|| {
+    let read_fd = if pipe_ok { fds[0] } else { -1 };
+    std::thread::spawn(move || {
         // 4 x 50 ms of grace: the loop path exits far sooner, so this only
         // fires for a run that cannot dispatch (a tool holding the thread).
-        const TICK_MS: u64 = 50;
+        const GRACE_MS: i32 = 200;
         let mut since: Option<std::time::Instant> = None;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(TICK_MS));
+            if read_fd >= 0 {
+                let mut pfd = libc::pollfd {
+                    fd: read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // Block forever until SIGINT; after it, wake at the grace
+                // deadline so a blocked loop is force-exited.
+                let timeout = if since.is_some() { GRACE_MS } else { -1 };
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+                if rc > 0 {
+                    let mut buf = [0u8; 64];
+                    while unsafe {
+                        libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    } > 0
+                    {}
+                }
+            } else {
+                // Pipe unavailable: keep the old polling fallback.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             if GOT_SIGINT.load(Ordering::SeqCst) != 0 {
                 let t0 = *since.get_or_insert_with(std::time::Instant::now);
-                if t0.elapsed() >= std::time::Duration::from_millis(TICK_MS * 4) {
+                if t0.elapsed() >= std::time::Duration::from_millis(GRACE_MS as u64) {
                     // _exit, not exit: atexit handlers would run concurrently
                     // with the blocked JS thread. The kernel closes every fd
                     // (listeners included), so nothing is left half-open.

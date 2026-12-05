@@ -1,0 +1,47 @@
+{
+  "name": "design-library-window",
+  "description": "Windowed D2 end-to-end: open the library from the strip, receive an engine-native auto-pick, place the ghost with a tap, save and capture. Run only in a windowed session (headless consumes library actions).",
+  "steps": [
+    { "do": "wait", "wait": "settled" },
+    {
+      "do": "design",
+      "action": "select",
+      "id": "starter_0",
+      "assert": { "design": { "selected_ids": ["starter_0"] } }
+    },
+    {
+      "do": "strip",
+      "action": "design:library",
+      "wait": { "ms": 2500 }
+    },
+    {
+      "do": "tap",
+      "x": 200,
+      "y": 460,
+      "assert": {
+        "design": { "instances": 1, "dirty": true },
+        "node": "__design_inst_0001",
+        "exists": true
+      }
+    },
+    {
+      "do": "design",
+      "action": "save",
+      "wait": false,
+      "assert": { "design": { "dirty": false, "instances": 1 } },
+      "screenshot": { "path": "out/design_23_library_window_app.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    },
+    {
+      "do": "design",
+      "action": "state",
+      "wait": false,
+      "screenshot": {
+        "path": "out/design_24_library_window_overlay.png",
+        "mode": "clean",
+        "audit": false,
+        "overlay": true
+      }
+    }
+  ]
+}

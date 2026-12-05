@@ -1,10 +1,12 @@
 /*
- * v2_ui/icons.js — geometry-first icons for the GPU shell.
+ * v2_ui/icons.js — icon builders for the GPU shell.
  *
- * sofuu-ui's SDF atlas is ASCII Geist Mono only, so app-bar glyphs that v1
- * drew with Material vectors are composed from rounded quads here. This keeps
- * every icon crisp at any DPI without a sprite/icon node (which the UI
- * library plan adds later).
+ * Every mark now comes from `ui.icon`, the canonical SDF icon atlas in
+ * sofuu-ui (`icons.rs`). That renders through the same analytic-coverage path
+ * as text, so Material-shaped icons stay crisp at any DPI instead of being
+ * approximated with rounded quads. The atlas covers the v1 set used here:
+ * menu, more-vertical, plus, chevron-right/down, message, shield, sparkles,
+ * paperclip, layers, mic, circle and arrow-up.
  *
  * Sizing contract: every builder returns a box whose intrinsic size matches
  * the slot it is used in (44dp app-bar targets, 40dp composer actions), with
@@ -55,81 +57,63 @@
     return ui.col(null, [child], { width: w, height: h, padding: pad, gap: 0, align: 'center' });
   }
 
-  /** Three-bar hamburger (16 x 10.8 inside a 44 box). */
+  /** Three-bar hamburger, matching v1's Menu vector. */
   function menu(color) {
-    return ui.col(null, [
-      box(16, 1.6, { bg: color, radius: 0.8 }),
-      box(16, 1.6, { bg: color, radius: 0.8 }),
-      box(16, 1.6, { bg: color, radius: 0.8 })
-    ], { width: 44, height: 44, gap: 3, padding: { top: 16.6 }, align: 'center' });
+    return slot(44, 44, ui.icon('menu', { size: 24.8, color: color }), 24.8);
   }
 
-  /** Vertical ellipsis (3.5 x 17.5 inside a 44 box). */
+  /** Vertical ellipsis, matching v1's MoreVert vector. */
   function more(color) {
-    return ui.col(null, [
-      box(3.5, 3.5, { bg: color, radius: 1.75 }),
-      box(3.5, 3.5, { bg: color, radius: 1.75 }),
-      box(3.5, 3.5, { bg: color, radius: 1.75 })
-    ], { width: 44, height: 44, gap: 3.5, padding: { top: 13.25 }, align: 'center' });
+    return slot(44, 44, ui.icon('more-vertical', { size: 21, color: color }), 21);
   }
 
   function plus(color) {
-    return glyph('+', 26, color, 44, 44);
+    return slot(44, 44, ui.icon('plus', { size: 21.8, color: color }), 21.8);
   }
 
   /** v1's 16dp ChevronRight. The 26dp-tall slot centres ink on the row. */
   function chevron(color) {
-    return glyph('>', 14, color, 16, 26);
+    return slot(16, 26, ui.icon('chevron-right', { size: 16, color: color }), 16);
   }
 
   /** 13dp ArrowDropDown (the composer pills' disclosure caret). */
   function caret(color) {
-    return glyph('v', 13, color, 13, 20);
+    return slot(13, 20, ui.icon('caret-down', { size: 8.5, color: color }), 8.5);
   }
 
-  /** ChatBubbleOutline stand-in: 11 x 9 rounded outline + a small tail. */
+  /** ChatBubbleOutline, from the canonical icon atlas instead of quad stand-ins. */
   function chat(color) {
-    return ui.col(null, [
-      box(11, 9, { border: color, borderWidth: 1.2, radius: 3 }),
-      box(4, 2, { bg: color, radius: 1 })
-    ], { width: 14, height: 14, gap: 0, padding: { top: 2 }, align: 'center' });
+    return slot(14, 14, ui.icon('message', { size: 14, color: color }), 14);
   }
 
-  /** Shield outline stand-in: a 10 x 12 rounded outline. */
+  /** Shield outline, matching v1's Shield vector. */
   function shield(color) {
-    return slot(14, 14, box(10, 12, { border: color, borderWidth: 1.2, radius: 3 }));
+    return slot(14, 14, ui.icon('shield', { size: 14, color: color }), 14);
   }
 
-  /** AutoAwesome stand-in: the atlas' four-point asterisk. */
+  /** AutoAwesome sparkle, matching v1's Sparkles vector. */
   function spark(color) {
-    return glyph('*', 18, color, 14, 20);
+    return slot(16, 20, ui.icon('sparkles', { size: 16, color: color }), 16);
   }
 
-  /** Paperclip stand-in: v1's Attach vector ink is 9.1 x 18.3 dp. */
+  /** Paperclip, matching v1's Attach vector ink (9.1 x 18.3 dp). */
   function attach(color) {
-    return slot(40, 40, box(10, 18, { border: color, borderWidth: 1.6, radius: 5 }), 18);
+    return slot(40, 40, ui.icon('paperclip', { size: 26.5, color: color }), 26.5);
   }
 
-  /** Stacked layers: three hairlines with descending width (10.8 high). */
+  /** Stacked layers, matching v1's Layers vector. */
   function layers(color) {
-    return ui.col(null, [
-      box(15, 1.6, { bg: color, radius: 0.8 }),
-      box(11, 1.6, { bg: color, radius: 0.8 }),
-      box(7, 1.6, { bg: color, radius: 0.8 })
-    ], { width: 40, height: 40, gap: 3, padding: { top: 14.6 }, align: 'center' });
+    return slot(40, 40, ui.icon('layers', { size: 22, color: color }), 22);
   }
 
-  /** Microphone capsule + stand (13 + 2 + 1.6 = 16.6 high inside a 44 box). */
+  /** Microphone capsule + stand. */
   function mic(color) {
-    return ui.col(null, [
-      box(7, 13, { bg: color, radius: 3.5 }),
-      box(11, 1.6, { bg: color, radius: 0.8 })
-    ], { width: 44, height: 44, gap: 2, padding: { top: 13.7 }, align: 'center' });
+    return slot(44, 44, ui.icon('mic', { size: 16, color: color }), 16);
   }
 
   /** Context-usage ring (16 x 16 inside a 40 box). */
   function ring(color) {
-    return slot(40, 40, box(16, 16, { border: color, borderWidth: 2, radius: 8 }));
+    return slot(40, 40, ui.icon('circle', { size: 16, color: color }), 16);
   }
 
   /** Icon button container: one square touch target, one pre-sized icon. */
@@ -146,18 +130,9 @@
     });
   }
 
-  /** ArrowUpward: 13 x 13, accent ink on no plate (ghost mode). Composed as a
-   *  stepped triangle head over a 5 dp stem, because the IR has no rotated
-   *  quads or vector paths yet. The 42 dp slot centres it like v1's icon. */
+  /** ArrowUpward: v1's 13 x 13 accent arrow inside the 42 dp send slot. */
   function arrowUp(color) {
-    return ui.col(null, [
-      box(2.4, 1.6, { bg: color, radius: 0.8 }),
-      box(5.2, 1.6, { bg: color, radius: 0.8 }),
-      box(8.0, 1.6, { bg: color, radius: 0.8 }),
-      box(10.8, 1.6, { bg: color, radius: 0.8 }),
-      box(13.2, 1.6, { bg: color, radius: 0.8 }),
-      box(2.4, 5.0, { bg: color, radius: 1.2 })
-    ], { width: 42, height: 42, gap: 0, padding: { top: 14.5 }, align: 'center' });
+    return slot(42, 42, ui.icon('arrow-up', { size: 22.5, color: color }), 22.5);
   }
 
   /** The composer send target: 42dp hit box, no disc in ghost mode. */

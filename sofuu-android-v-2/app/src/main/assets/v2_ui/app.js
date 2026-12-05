@@ -21,8 +21,17 @@
 
   function env() {
     var e = g.__v2;
-    if (!e) return { w: 360, h: 780, top: 0, bottom: 0, dark: false };
-    return e;
+    if (!e) return { w: 360, h: 780, top: 0, bottom: 0, dark: false, keyboard: false, keyboardHeight: 0 };
+    return {
+      w: e.w,
+      h: e.h,
+      top: e.top,
+      bottom: e.bottom,
+      dark: e.dark,
+      keyboard: !!e.keyboard,
+      keyboardHeight: Number(e.keyboardHeight) || 0,
+      workspace: e.workspace
+    };
   }
 
   function tokens(e) {
@@ -57,6 +66,20 @@
   V.build = build;
   V.mount = mount;
   V.back = back;
+
+  /* The emulator strip toggles the shell theme at runtime; rebuild the app
+   * scene in the matching v2 palette instead of leaving the app light.
+   * `SofuuV2` survives watch re-evaluation, so register only once. */
+  if (ui.onThemeChange && !V._themeListener) {
+    V._themeListener = function (mode) {
+      /* `env()` returns a snapshot; the renderer reads `__v2` on every mount,
+       * so the runtime toggle must write the shared object. Mutating the copy
+       * rebuilt the tree with the old light tokens and left the screen light. */
+      if (g.__v2) g.__v2.dark = (mode === 'dark');
+      mount();
+    };
+    ui.onThemeChange(V._themeListener);
+  }
 
   mount();
   0;

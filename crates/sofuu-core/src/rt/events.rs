@@ -635,10 +635,16 @@ pub fn reconstruct(args: &Value) -> Value {
     json!({"ok": res["ok"].clone(), "turns": turns, "count": turns.len()})
 }
 
-/// T6.7: normalize the three producer usage shapes into the §7.2 payload.
-/// Accepts `{in,out}` (canonical), `{pt,ct}` (chat persisted log), and
-/// `{promptTokens,completionTokens}` (agent/ai) — plus model/provider/cost
-/// under any of their aliases. Cost defaults to 0 (local semantics).
+/// T6.7 / AGP-014: normalize the three producer usage shapes into the §7.2
+/// payload, plus the AGP-014 envelope. Accepts `{in,out}` (canonical),
+/// `{pt,ct}` (chat persisted log), and `{promptTokens,completionTokens}`
+/// (agent/ai) — plus model/provider/cost/call counters under any of their
+/// aliases. Cost defaults to 0 (local semantics).
+///
+/// `in`/`out`/`cost_usd` remain the trace-event contract (T6.3 render reads
+/// them); the camelCase fields are the public envelope every surface returns.
+/// They are aliases of the same numbers, so a caller can never observe two
+/// different values for one run.
 pub fn canonical_usage(args: &Value) -> Value {
     let pick = |names: &[&str]| -> Value {
         for n in names {
@@ -662,12 +668,31 @@ pub fn canonical_usage(args: &Value) -> Value {
         }
         "unknown".into()
     };
+    let prompt = pick(&["in", "in_tokens", "pt", "promptTokens", "prompt_tokens"]);
+    let completion = pick(&["out", "out_tokens", "ct", "completionTokens", "completion_tokens"]);
+    let total = {
+        let explicit = pick(&["totalTokens", "total_tokens", "total"]);
+        if explicit.as_u64().unwrap_or(0) == 0 {
+            json!(prompt.as_u64().unwrap_or(0) + completion.as_u64().unwrap_or(0))
+        } else {
+            explicit
+        }
+    };
+    let cost = pick(&["cost_usd", "costUsd", "cost"]);
     json!({
-        "in": pick(&["in", "in_tokens", "pt", "promptTokens", "prompt_tokens"]),
-        "out": pick(&["out", "out_tokens", "ct", "completionTokens", "completion_tokens"]),
+        "in": prompt,
+        "out": completion,
+        "promptTokens": prompt,
+        "completionTokens": completion,
+        "totalTokens": total,
         "model": str_pick(&["model"]),
         "provider": str_pick(&["provider", "served_by", "servedBy"]),
-        "cost_usd": pick(&["cost_usd", "costUsd", "cost"]),
+        "cost_usd": cost,
+        "costUsd": cost,
+        "llmCalls": pick(&["llmCalls", "llm_calls"]),
+        "toolCalls": pick(&["toolCalls", "tool_calls"]),
+        "wallMs": pick(&["wallMs", "wall_ms"]),
+        "estimated": args.get("estimated").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -857,7 +882,7 @@ unsafe extern "C" fn js_events_canonical_usage(
     } else {
         read_json_arg(ctx, argc, argv)
             .map(|a| canonical_usage(&a))
-            .unwrap_or_else(|| json!({"in": 0, "out": 0, "model": "unknown", "provider": "unknown", "cost_usd": 0}))
+            .unwrap_or_else(|| canonical_usage(&json!({})))
     };
     let cs = json_str(&serde_json::to_string(&out).unwrap_or_else(|_| "{}".into()));
     qjs::sofuu_js_new_string(ctx, cs.as_ptr())

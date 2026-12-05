@@ -5,7 +5,7 @@ Every public symbol carries exactly one tier. Do not edit by hand.
 
 **Legend:** `T1` = guaranteed: conformance-tested, semver-protected · `T2` = supported: documented, may change with a minor bump and a deprecation note · `T3` = experimental: may change or vanish; never required by a guide or an app
 
-## C ABI symbols (34 entries — T1 18, T2 16, T3 0)
+## C ABI symbols (57 entries — T1 18, T2 16, T3 23)
 
 | symbol | tier |
 |---|---|
@@ -24,6 +24,7 @@ Every public symbol carries exactly one tier. Do not edit by hand.
 | `sofuu_free` | T1 |
 | `sofuu_get_engine` | T2 |
 | `sofuu_init` | T1 |
+| `sofuu_init_micro` | T3 |
 | `sofuu_loop_close` | T2 |
 | `sofuu_loop_get` | T2 |
 | `sofuu_loop_init` | T2 |
@@ -41,6 +42,28 @@ Every public symbol carries exactly one tier. Do not edit by hand.
 | `sofuu_rt_register_host_tool` | T2 |
 | `sofuu_rt_report_pending_rejections` | T2 |
 | `sofuu_run_jobs` | T2 |
+| `sofuu_ui_a11y_json` | T3 |
+| `sofuu_ui_attach_runtime` | T3 |
+| `sofuu_ui_detach_runtime` | T3 |
+| `sofuu_ui_dispatch_input` | T3 |
+| `sofuu_ui_focused_keyboard_hint` | T3 |
+| `sofuu_ui_image_page_count` | T3 |
+| `sofuu_ui_ingest_agent_event_json` | T3 |
+| `sofuu_ui_poll_draw_list` | T3 |
+| `sofuu_ui_poll_event_json` | T3 |
+| `sofuu_ui_push_patch_json` | T3 |
+| `sofuu_ui_session_free` | T3 |
+| `sofuu_ui_session_get_atlas` | T3 |
+| `sofuu_ui_session_get_icon_atlas` | T3 |
+| `sofuu_ui_session_get_image_page` | T3 |
+| `sofuu_ui_session_new` | T3 |
+| `sofuu_ui_session_set_safe_insets` | T3 |
+| `sofuu_ui_session_set_wake_cb` | T3 |
+| `sofuu_ui_set_image_rgba` | T3 |
+| `sofuu_ui_surface_attach_egl` | T3 |
+| `sofuu_ui_surface_attach_metal` | T3 |
+| `sofuu_ui_surface_detach` | T3 |
+| `sofuu_ui_surface_render` | T3 |
 | `sofuu_voice_speak` | T1 |
 | `sofuu_voice_transcribe` | T1 |
 

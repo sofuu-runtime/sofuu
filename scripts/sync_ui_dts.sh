@@ -5,7 +5,7 @@
 # declarations. The external `sofuu-ui` package needs the same types as a
 # module (`import type { SofuuUi, UiNode } from 'sofuu-ui'`), so this extracts
 # the contiguous UI/FX section into the resolved checkout's `js/index.d.ts`
-# (`SOFUU_UI_DIR`, `deps/sofuu-ui`, or `crates/sofuu-ui`).
+# (`SOFUU_UI_DIR`, `deps/sofuu-ui`, or `sofuu-ui`).
 #
 # The extraction is marker-based, not line-number-based, so unrelated edits to
 # `sofuu.d.ts` do not churn the copy. Run with --check in CI (the JS drift gate
@@ -18,13 +18,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 # Same checkout resolution as scripts/sync_ui_js.sh: an explicit SOFUU_UI_DIR
-# wins, then the post-split submodule, then the pre-split in-tree crate.
+# wins, then the sibling standalone repo, then a `deps/sofuu-ui` checkout.
 UI_DIR="${SOFUU_UI_DIR:-}"
+if [ -z "$UI_DIR" ] && [ -d sofuu-ui/js ]; then
+    UI_DIR="sofuu-ui"
+fi
 if [ -z "$UI_DIR" ] && [ -d deps/sofuu-ui/js ]; then
     UI_DIR="deps/sofuu-ui"
-fi
-if [ -z "$UI_DIR" ] && [ -d crates/sofuu-ui/js ]; then
-    UI_DIR="crates/sofuu-ui"
 fi
 if [ -z "$UI_DIR" ]; then
     echo "sync-ui-dts: no sofuu-ui checkout found" >&2

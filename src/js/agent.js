@@ -314,9 +314,28 @@
   var LOG_SECRET_RE = /(sk-|sk_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[bpars]-|glpat-|AKIA|ASIA|AIza)[A-Za-z0-9_\-]{8,}/g;
   var LOG_BEARER_RE = /Bearer\s+[A-Za-z0-9._\-]{20,}/gi;
   var LOG_HOME_RE = /\/(?:Users|home)\/[^\s\/]+/g;
+  /* AGP-054: the trace/run-index redactor shares the guard detector table so
+   * a canary cannot be caught by one surface and missed by another. The
+   * broad phone heuristic is deliberately NOT applied to logs: a timestamp
+   * like "2026-01-02 01:00" passes its digit test and would be shredded.
+   * Every high-confidence category is applied, then the legacy log patterns
+   * stay as a second net. */
+  var LOG_GUARD_IDS = { 'private-key': 1, 'api-key': 1, 'bearer': 1, 'email': 1,
+                        'payment-card': 1, 'home-path': 1 };
   function redactLogText(s) {
     if (s === null || s === undefined) return s;
-    return String(s)
+    var text = String(s);
+    try {
+      var scan = guardScan(text, { mode: 'mask' });
+      var hits = [];
+      for (var i = 0; i < scan.found.length; i++) {
+        if (LOG_GUARD_IDS[scan.found[i].id] === 1) hits.push(scan.found[i]);
+      }
+      if (hits.length) text = guardMask(text, hits);
+    } catch (eGuard) { /* the regex table is static; a failure here must not
+       turn a log record into a thrown error. The legacy patterns below still
+       run. */ }
+    return text
       .replace(LOG_SECRET_RE, '[REDACTED]')
       .replace(LOG_BEARER_RE, 'Bearer [REDACTED]')
       .replace(LOG_HOME_RE, '~');
@@ -349,11 +368,6 @@
   function obsEmit(runId, path, kind, step, payload, durable) {
     try {
       if (!obsEnabled()) return false;
-      if (!OBS_DISK) return false;
-      var sid = obsRunId(runId);
-      var st = obsState(runId);
-      if (kind === 'turn_start') st.turn = (st.turn | 0) + 1;
-      st.seq = (st.seq | 0) + 1;
       var body = {};
       if (step !== undefined && step !== null) body.step = step;
       if (payload && typeof payload === 'object') {
@@ -363,6 +377,20 @@
           }
         }
       }
+      /* AGP-005: live fan-out is independent of trace persistence. A host
+       * that subscribes with onEvent() must receive events even when disk
+       * logging is off (the default). Only touch the sink when someone is
+       * actually listening, so no per-run sink is created for every run. */
+      if (!OBS_DISK) {
+        var key = String(runId == null ? '' : runId);
+        if (EVENT_SINKS[key]) sinkEmit(runId, kind, body);
+        else if (EVENT_SINKS['*']) sinkEmit('*', kind, body, runId);
+        return false;
+      }
+      var sid = obsRunId(runId);
+      var st = obsState(runId);
+      if (kind === 'turn_start') st.turn = (st.turn | 0) + 1;
+      st.seq = (st.seq | 0) + 1;
       sofuu.events.append(JSON.stringify({
         project: obsProject(),
         sid: sid,
@@ -377,6 +405,10 @@
           payload: body,
         }],
       }));
+      /* AGP-005: the durable write above is the file sink. Live consumers
+       * (SSE, TUI, channel bridges) go through the bounded sink; a stalled
+       * one is counted and drops low-priority events instead of growing. */
+      sinkEmit(runId, kind, body);
       return true;
     } catch (e) { return false; }
   }
@@ -450,6 +482,56 @@
     if (transient) return { code: 'E_TIMEOUT', retryable: true };
     return { code: 'E_INTERNAL', retryable: retryable };
   }
+  /* ── AGP-018: declared model routing / fallback ladder ────────────
+   * `def.models` is an ordered ladder; the def's own provider/model is the
+   * implicit first attempt when the list is absent. Only codes a DIFFERENT
+   * endpoint can plausibly fix trigger a fallback: a rate limit, a timeout, a
+   * context cap, a capability refusal. A schema error or a policy denial is
+   * the caller's fault and never walks the ladder. */
+  var ROUTE_FALLBACK_CODES = { E_RATE_LIMIT: 1, E_TIMEOUT: 1, E_CONTEXT_CAP: 1, E_CAPABILITY: 1 };
+  function buildRouteLadder(d, opts) {
+    var base = [{
+      provider: String((opts && opts.provider) || (d && d.provider) || ''),
+      model: String((opts && opts.model) || (d && d.model) || ''),
+      baseUrl: String((opts && (opts.baseUrl || opts.base_url)) || (d && d.baseUrl) || ''),
+      apiKey: String((opts && (opts.apiKey || opts.api_key)) || (d && d.apiKey) || ''),
+      effort: String((d && d.effort) || ''),
+      costUsdPer1k: 0, source: 'def', index: 0,
+    }];
+    var declared = (d && Array.isArray(d.models)) ? d.models : null;
+    if (!declared || !declared.length) return base;
+    var out = [];
+    for (var i = 0; i < declared.length; i++) {
+      var r = declared[i] || {};
+      var when = (r.when && typeof r.when === 'object') ? r.when : {};
+      if (when.capability === 'tools') {
+        var caps = modelCaps(r.model) || {};
+        if (caps.tools === false) continue;
+      }
+      if (typeof when.maxTokens === 'number' && (d.ctxWindow | 0) > 0 && when.maxTokens > d.ctxWindow) continue;
+      out.push({
+        provider: String(r.provider || ''), model: String(r.model || ''),
+        baseUrl: String(r.baseUrl || r.base_url || ''), apiKey: String(r.apiKey || r.api_key || ''),
+        effort: String(r.effort || ''),
+        costUsdPer1k: Number(r.costUsdPer1k || r.cost_usd_per_1k || 0) || 0,
+        source: 'models', index: i, when: when,
+      });
+    }
+    if (!out.length) return base;
+    if (d.routing && d.routing.order === 'cost') {
+      out.sort(function (a, b) { return a.costUsdPer1k - b.costUsdPer1k; });
+    }
+    return out;
+  }
+  function routeBustsBudget(d, own, route) {
+    var max = (d && d.routing && Number(d.routing.maxCostUsd)) || 0;
+    if (!(max > 0)) return false;
+    var rate = Number((route && route.costUsdPer1k) || 0);
+    if (!(rate > 0)) return false;
+    var tokens = ((own && own.promptTokens) | 0) + ((own && own.completionTokens) | 0);
+    return (tokens / 1000) * rate > max;
+  }
+
   function obsNoteError(runId) {
     var st = obsState(runId);
     st.errors = (st.errors | 0) + 1;
@@ -1163,8 +1245,31 @@
     var allowHostTools = !!(opts && opts.allowHostTools);
     var name = String(def.name || '').trim();
     if (!name) throw makeError('E_INVALID_ARGS', 'agent.define: name is required');
+    /* AGP-017: a `prompt` ref resolves BEFORE the def is built, so a missing
+     * registry entry fails at define time — never mid-run with a default
+     * prompt silently substituted. `system` and `prompt` are mutually
+     * exclusive: choosing one would be a guess about the caller's intent. */
+    var promptResolved = null;
+    if (def.prompt !== undefined && def.prompt !== null) {
+      if (def.system !== undefined && def.system !== null) {
+        throw makeError('E_PROMPT_INVALID',
+          'agent.define: give either system or prompt, not both');
+      }
+      var promptDir = (def.prompt && typeof def.prompt === 'object' && def.prompt.dir) || undefined;
+      promptResolved = resolvePromptSpec(def.prompt, { dir: promptDir });
+    }
     var d = {
       _sofuu_agent: true,
+      /* AGP-011: the caller's original definition, kept shallow-copied so
+       * update() can patch fields the normalizer derives (system default,
+       * tool packs) without inventing them back. */
+      raw: (function () {
+        var o = {};
+        for (var rk in def) {
+          if (Object.prototype.hasOwnProperty.call(def, rk)) o[rk] = def[rk];
+        }
+        return o;
+      })(),
       name: name,
       /* Prompt Sovereignty:
        * If def.system is provided by the developer, it is 100% sacred and used
@@ -1172,11 +1277,21 @@
        * If def.system is omitted:
        * - if def.preset === 'coding' or def.profile === 'coding', use CORE_PROMPT.
        * - otherwise, default to an unopinionated neutral assistant prompt. */
-      system: (def.system !== undefined && def.system !== null)
-        ? String(def.system)
-        : ((def.preset === 'coding' || def.profile === 'coding')
-          ? CORE_PROMPT
-          : 'You are a helpful AI assistant.'),
+      system: promptResolved
+        ? promptResolved.text
+        : ((def.system !== undefined && def.system !== null)
+          ? String(def.system)
+          : ((def.preset === 'coding' || def.profile === 'coding')
+            ? CORE_PROMPT
+            : 'You are a helpful AI assistant.')),
+      /* AGP-017: resolved prompt provenance (null when `system` was literal).
+       * `ab` holds the variants when the manifest declared an A/B split; the
+       * winner is chosen per run by sha256(runId). */
+      prompt: promptResolved
+        ? { ref: promptResolved.name, version: promptResolved.version,
+            hash: promptResolved.hash, path: promptResolved.path }
+        : null,
+      promptAb: (promptResolved && promptResolved.ab) ? promptResolved.ab : null,
       provider: def.provider || '',
       model: def.model || '',
       effort: def.effort || '',
@@ -1243,6 +1358,21 @@
       hostTools: [],
       toolTimeoutMs: (def.toolTimeoutMs | 0) || TOOL_TIMEOUT_MS,
       toolSelection: (def.toolSelection && typeof def.toolSelection === 'object') ? def.toolSelection : null,
+      /* AGP-036: opt-in guardrails per agent ('off' default). */
+      guard: (def.guard === 'mask' || def.guard === 'deny') ? def.guard : 'off',
+      /* AGP-033: opt-in durable effect journal. A durable run writes an
+       * intent before every tool call and a commit after it, so a resumed
+       * attempt can tell "never ran" from "may have applied". */
+      durable: def.durable === true,
+      /* AGP-018: a declared fallback ladder and its routing policy. Absent
+       * means the def's own provider/model — one route, today's behaviour. */
+      models: (Array.isArray(def.models) ? def.models.filter(function (m) {
+        return m && typeof m === 'object';
+      }).slice(0, 8) : null),
+      routing: (def.routing && typeof def.routing === 'object')
+        ? { order: (def.routing.order === 'cost') ? 'cost' : 'declared',
+            maxCostUsd: (typeof def.routing.maxCostUsd === 'number') ? def.routing.maxCostUsd : 0 }
+        : { order: 'declared', maxCostUsd: 0 },
     };
     var b = def.budget && typeof def.budget === 'object' ? def.budget : {};
     d.budget.maxSteps = (b.maxSteps | 0) || BUDGET_DEFAULTS.maxSteps;
@@ -2137,12 +2267,38 @@
   /* ── MCP pool (lazy, one connection per command; idle-disconnect so
    *    child processes never pin the event loop at exit) ─────────── */
 
+  var MCP_HANDLER_SEQ = 0;
+  /* AGP-035: normalize a roots answer to the MCP `{uri, name?}` shape. A
+   * path is turned into a file:// URI; an object that already carries a uri
+   * is passed through. */
+  function mcpRootsOf(value) {
+    var list = Array.isArray(value) ? value : [];
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      if (typeof r === 'string' && r) out.push({ uri: r.indexOf('://') >= 0 ? r : ('file://' + r) });
+      else if (r && typeof r === 'object' && typeof r.uri === 'string' && r.uri) {
+        out.push(r.name ? { uri: r.uri, name: String(r.name) } : { uri: r.uri });
+      }
+    }
+    return out;
+  }
   function mcpConnect(set) {
     var command = (typeof set === 'string') ? set : String((set && set.command) || '');
     var serverName = (set && typeof set === 'object' && set.name) ? String(set.name) : command;
+    /* AGP-035: only advertise a capability when a handler exists to answer
+     * it. A server that asks anyway gets a typed refusal from the transport,
+     * rather than a promise the runtime cannot keep. */
+    var wantSampling = !!(set && typeof set.sampling === 'function');
+    var wantElicitation = !!(set && typeof set.elicitation === 'function');
+    var wantRoots = !!(set && set.roots);
+    var handlerKey = (wantSampling || wantElicitation || wantRoots)
+      ? (set.__mcpHandlerKey || (set.__mcpHandlerKey = 'h' + (++MCP_HANDLER_SEQ))) : '';
     /* S6: one pool slot per (name, command) — env/cwd differ per config
-     * entry, but two entries with the same id+command are the same server. */
-    var key = serverName + '\u0001' + command;
+     * entry, but two entries with the same id+command are the same server.
+     * A custom handler is part of the identity: reusing a client connected
+     * without one would answer (or refuse) with the wrong policy. */
+    var key = serverName + '\u0001' + command + '\u0001' + handlerKey;
     if (MCP_POOL[key]) return MCP_POOL[key];
     if (!sofuu.mcp || !sofuu.mcp.connect) return Promise.reject(new Error('sofuu.mcp unavailable'));
     MCP_POOL[key] = (async function () {
@@ -2151,10 +2307,44 @@
         if (Array.isArray(set.args)) spec.args = set.args;
         if (set.env && typeof set.env === 'object') spec.env = set.env;
         if (typeof set.cwd === 'string' && set.cwd) spec.cwd = set.cwd;
+        if (wantSampling || wantElicitation || wantRoots) {
+          spec.capabilities = { sampling: wantSampling, elicitation: wantElicitation,
+                                roots: true, rootsHandler: wantRoots };
+        }
       }
       /* S6/S4: the server name rides the connect options so the policy
        * allowlist can match a configured id instead of a raw command. */
       var client = await sofuu.mcp.connect(spec, { server: serverName });
+      if (wantSampling || wantElicitation || wantRoots) {
+        /* The transport forwards the raw JSON-RPC id; the handler answers
+         * through respond()/respondError() so a slow model never blocks the
+         * client's read loop. */
+        client.onServerRequest = function (id, method, paramsJson) {
+          var params = null;
+          try { params = paramsJson ? JSON.parse(paramsJson) : null; } catch (eP) { params = null; }
+          (async function () {
+            try {
+              if (method === 'sampling/createMessage' && wantSampling) {
+                var sres = await set.sampling(params || {});
+                var body = (sres && typeof sres === 'object') ? sres
+                  : { role: 'assistant', content: { type: 'text', text: String(sres === undefined ? '' : sres) } };
+                if (!body.role) body.role = 'assistant';
+                client.respond(id, JSON.stringify(body));
+              } else if (method === 'elicitation/create' && wantElicitation) {
+                var eres = await set.elicitation(params || {});
+                client.respond(id, JSON.stringify(eres && typeof eres === 'object' ? eres : { action: 'decline' }));
+              } else if (method === 'roots/list' && wantRoots) {
+                var roots = (typeof set.roots === 'function') ? await set.roots() : set.roots;
+                client.respond(id, JSON.stringify({ roots: mcpRootsOf(roots) }));
+              } else {
+                client.respondError(id, -32601, 'Method not found');
+              }
+            } catch (eH) {
+              client.respondError(id, -32603, clip(String((eH && eH.message) || eH), 300));
+            }
+          })();
+        };
+      }
       var res = await client.listTools();
       var entry = { client: client, tools: (res && res.tools) || [], stale: false, note: '' };
       /* M1 residual (2026-10-23): a list_changed notification marks the
@@ -2329,7 +2519,12 @@
           if (names[exposed]) {
             continue;
           }
-          /* Phase 5.1: Clean namespacing — clash resolved deterministically as server__tool without confusing startup warning banner */
+          /* Phase 5.1: clean namespacing — no startup banner. The clash is
+           * still recorded as a trace `warn`: silently renaming a tool the
+           * model asked for by name is exactly the kind of quiet rewrite a
+           * trace has to explain. */
+          warn({ mcp: set.name, tool: mname,
+                 note: 'tool name clash — exposed as ' + exposed });
         }
         names[exposed] = 1;
         mcpNames.push(exposed);
@@ -2575,6 +2770,65 @@
         required: ['agent', 'task'],
       },
     };
+  }
+
+  /* ── AGP-031: handoff ─────────────────────────────────────────────
+   * `delegate` keeps the parent in control. `handoff` TRANSFERS control:
+   * the child's answer is the run's final answer and the parent does not
+   * speak again. The chain is the cycle guard; maxDepth (the same budget
+   * key delegation uses) is the depth guard. Pure so the state machine is
+   * testable without a provider. */
+  function handoffSpecFor(d, chain) {
+    var allowed = d.agents.filter(function (n) { return chain.indexOf(n) < 0; });
+    if (!allowed.length) return null;
+    var lines = [];
+    for (var i = 0; i < allowed.length && lines.length < 16; i++) {
+      var rd = REGISTRY[allowed[i]];
+      var hint = (rd && rd.when) ? String(rd.when) : '';
+      lines.push('- ' + allowed[i] + (hint ? ' — ' + hint : ''));
+    }
+    var desc = "Transfer control of this task to a specialist agent. Unlike delegate, the specialist's answer becomes the FINAL answer: you will not speak after it. Use it when the remaining work belongs entirely to that specialist.";
+    if (lines.length) {
+      desc += '\n\nSpecialists:\n' + lines.join('\n');
+      if (desc.length > 2400) desc = desc.slice(0, 2400);
+    }
+    return {
+      name: 'handoff',
+      description: desc,
+      parameters: {
+        type: 'object',
+        properties: {
+          agent: { type: 'string', enum: allowed.slice(), description: 'Which specialist takes over' },
+          summary: { type: 'string', description: 'Everything the specialist needs: the goal, what you already learned, and any constraints' },
+          reason: { type: 'string', description: 'One line on why control is being transferred' },
+        },
+        required: ['agent', 'summary'],
+      },
+    };
+  }
+
+  /* Pure state machine: {ok:true,...} or {ok:false, code, error}. */
+  function planHandoff(spec) {
+    spec = spec || {};
+    var from = String(spec.from == null ? '' : spec.from);
+    var to = String(spec.to == null ? '' : spec.to);
+    var reason = String(spec.reason == null ? '' : spec.reason);
+    var chain = Array.isArray(spec.chain) ? spec.chain.map(String) : [];
+    var maxDepth = (spec.maxDepth === undefined || spec.maxDepth === null)
+      ? 0 : Number(spec.maxDepth);
+    if (!to) {
+      return { ok: false, code: 'E_HANDOFF_INVALID', error: 'handoff needs a target agent' };
+    }
+    if (chain.indexOf(to) >= 0) {
+      return { ok: false, code: 'E_HANDOFF_CYCLE',
+               error: 'handoff cycle: "' + to + '" is already in the chain (' + chain.concat([to]).join(' → ') + ')' };
+    }
+    if (!(maxDepth > 0) || chain.length >= maxDepth) {
+      return { ok: false, code: 'E_BUDGET_DEPTH',
+               error: 'handoff depth exceeded (maxDepth=' + maxDepth + ', depth=' + chain.length + ')' };
+    }
+    return { ok: true, from: from, to: to, reason: reason,
+             chain: chain.concat([to]), depth: chain.length + 1 };
   }
 
   /* map_context tool spec (PLAN-DELEGATE-AWARENESS Move 3) — the
@@ -3176,6 +3430,45 @@
     var chain = opts.chain || [d.name];
     var started = Date.now();
     var runId = opts.resumeRunId || ('ar' + (NEXT_RUN++));
+    /* AGP-017: A/B prompt selection is deterministic per run id and lives on
+     * the RUN, never on the shared def — two concurrent runs of one agent may
+     * legitimately use two variants. */
+    var runSystem = d.system;
+    var promptChoice = d.prompt
+      ? { ref: d.prompt.ref, version: d.prompt.version, hash: d.prompt.hash, ab: false }
+      : null;
+    if (d.promptAb && d.promptAb.length) {
+      var pickedPrompt = pickPromptVariant(d.promptAb, runId);
+      if (pickedPrompt) {
+        runSystem = pickedPrompt.text;
+        promptChoice = { ref: (d.prompt && d.prompt.ref) || '', version: pickedPrompt.version,
+                         hash: pickedPrompt.hash, ab: true, variants: d.promptAb.length };
+      }
+    }
+    /* AGP-018: the declared ladder, resolved once per run. With no
+     * `def.models` it is exactly one route — the def's own endpoint — so a
+     * run that never opted in behaves identically.
+     *
+     * applyRoute replaces the model identity for THIS run only. The def is
+     * copied (never mutated: the registry holds the live object), and the
+     * caller's per-run model/provider overrides are cleared so they cannot
+     * pin every attempt to the failing endpoint. */
+    var routePlan = buildRouteLadder(d, opts);
+    var routeIndex = 0;
+    function applyRoute(i) {
+      var r = routePlan[i];
+      if (!r) return;
+      d = Object.assign({}, d, {
+        provider: r.provider || d.provider,
+        model: r.model || d.model,
+        baseUrl: r.baseUrl || '',
+        apiKey: r.apiKey || '',
+        effort: r.effort || '',
+      });
+      opts = Object.assign({}, opts);
+      delete opts.provider; delete opts.model; delete opts.baseUrl; delete opts.base_url;
+      delete opts.apiKey; delete opts.api_key;
+    }
     /* Children (delegate/map fan-out) thread the parent's state object
      * through opts._cancelState — a cancel on the parent must mark and
      * abort the children too (bench S4: cancel left the child's 4s tool
@@ -3188,6 +3481,13 @@
      * ACTIVE/SIGNALS entries keyed by runId, so lifecycle stays
      * per-run. */
     var state = opts._cancelState || { cancelled: false, aborts: [], allocRetriedKinds: {} };
+    /* AGP-033: a durable run reads its journal once, before its first tool
+     * can fire (lazily — `run` itself is synchronous setup). A journal that
+     * cannot be read is a typed failure, not a silent "durability off": the
+     * caller asked for exactly-once and would otherwise get at-least-once
+     * without knowing it. */
+    var durableRun = !!(d.durable || (opts && opts.durable));
+    if (durableRun) state.effectJournalLoaded = false;
     ACTIVE[runId] = state;
     ACTIVE_COUNT++;
     var cancelId = opts.signal || runId;
@@ -3373,6 +3673,9 @@
      * delegate (or map), and has the one-shot advisory been injected? */
     var delegatedOnce = false;
     var delegateNudged = false;
+    /* AGP-031: the child's final answer when a handoff transferred control. */
+    var handoffAnswer = null;
+    var handoffInfo = null;
     /* Turn-block context retention (2026-09-03 e): the turn's tool
      * transcript (assistant tool_calls + tool results) is returned to the
      * DRIVER so it persists into conversation history — the model can still
@@ -3643,7 +3946,7 @@
       if (typeof sofuu !== 'undefined' && sofuu.ui && typeof sofuu.ui._onAgentStep === 'function') {
         try {
           var uiProf = null;
-          try { uiProf = getModelConfig().active || null; } catch (eMc) {}
+          try { uiProf = getModelConfig().active || null; } catch (eMc) { /* no active provider profile: the step event still carries run, agent and kind. */ }
           sofuu.ui._onAgentStep({
             runId: runId,
             agentName: d.name,
@@ -3682,7 +3985,7 @@
       return null;
     }
 
-    function finish(answer) {
+    async function finish(answer) {
       if (answer && answer.length > ANSWER_CAP_CHARS) answer = answer.slice(0, ANSWER_CAP_CHARS);
       var wall = Date.now() - started;
       own.wallMs = wall;
@@ -3706,7 +4009,13 @@
       var res = {
         runId: runId, name: d.name, answer: answer || '',
         steps: stepsTotal, subRuns: subRuns,
-        usage: own, trace: trace, stopped: stopped,
+        /* AGP-014: the canonical envelope, with the legacy keys kept as
+         * aliases for one minor release. */
+        usage: canonicalUsage(own), trace: trace, stopped: stopped,
+        /* AGP-017: which prompt bytes this run used (null for a literal). */
+        prompt: promptChoice || null,
+        /* AGP-031: {from,to,reason,runId,chain} when control was handed off. */
+        handoff: handoffInfo,
         scouter: scouterStatus,
         /* Why a budget stopped us. A bare "step budget reached" is
          * unactionable: the reader cannot tell a model that genuinely
@@ -3762,6 +4071,9 @@
          * whether a schema'd child actually validated). */
         validated: respSchema ? (stopped ? undefined : validated) : undefined,
         data: (respSchema && validated) ? validatedData : undefined,
+        /* AGP-005: what the live-event fan-out did for this run. Null when
+         * nothing subscribed; counters are honest either way. */
+        sink: eventSinkStats(runId),
       };
       emit('answer', { answer: clip(answer, 200), stopped: stopped });
       /* SPEC §3: exactly one terminal event per run, durable — a budget
@@ -3835,6 +4147,41 @@
         try { if (typeof __sofuu_gc === 'function') __sofuu_gc(); }
         catch (eGc) { /* a host without GC still runs; the bound is a courtesy. */ }
       }
+      if (durableRun) {
+        try {
+          var jr = await effectsRead(String(runId));
+          var counts = { intent: 0, committed: 0, aborted: 0 };
+          for (var jri = 0; jri < jr.records.length; jri++) {
+            var jrk = String(jr.records[jri].kind || '');
+            if (counts[jrk] !== undefined) counts[jrk]++;
+          }
+          res.effects = { intent: counts.intent, committed: counts.committed,
+                          aborted: counts.aborted, unknown: jr.unknown.length,
+                          path: jr.path };
+        } catch (eJ) {
+          res.effects = { intent: 0, committed: 0, aborted: 0,
+                          error: clip(String((eJ && eJ.message) || eJ), 160) };
+        }
+      }
+      /* AGP-034: opt-in OTLP export. The span map is pure; the POST is
+       * best-effort under a ceiling, and a collector that is down can only
+       * ever add a diagnostic — never change the answer. */
+      if (otelEnabled(opts && opts.otel)) {
+        try {
+          var spanSet = otelSpans(trace, {
+            runId: runId, agent: d.name, model: String(opts.model || d.model || ''),
+            startedAt: started, status: stopped ? 'failed' : 'ok',
+          });
+          var exp = await otelExport(spanSet, Object.assign({ runId: runId },
+            (opts && opts.otel && typeof opts.otel === 'object') ? opts.otel : {}));
+          res.otel = { traceId: spanSet.traceId, spans: spanSet.spans.length,
+                       sampled: spanSet.sampled, exported: !!(exp && exp.ok),
+                       skipped: !!(exp && exp.skipped) };
+          if (exp && exp.error) res.otel.error = clip(String(exp.error), 200);
+        } catch (eOt) {
+          res.otel = { error: clip(String((eOt && eOt.message) || eOt), 200) };
+        }
+      }
       return res;
     }
 
@@ -3856,10 +4203,12 @@
         }
       }
     } catch (eStartHook) { /* same for start-hooks: the run proceeds without one. */ }
-    emit('start', { agentName: d.name, task: task, fullTask: task, depth: depth, chain: chain.slice() });
+    emit('start', { agentName: d.name, task: task, fullTask: task, depth: depth, chain: chain.slice(),
+                    prompt: promptChoice || undefined });
     /* SPEC §3: the run's first log event. budget rides along so a reader
      * can tell a run that finished from one its guardrail cut short, and
-     * on_error so the policy in force is never a guess. */
+     * on_error so the policy in force is never a guess. AGP-017: the prompt
+     * ref/version/hash travel with it, so a trace explains its own bytes. */
     obsEmit(runId, obsPath, 'run_start', stepsTotal, {
       agent: String(d.name || ''),
       task: clip(String(task == null ? '' : task), 400),
@@ -3868,6 +4217,10 @@
       budget: d.budget,
       resumed: obsResumeFrom ? true : false,
       on_error: obsMode,
+      prompt_ref: promptChoice ? promptChoice.ref : undefined,
+      prompt_version: promptChoice ? promptChoice.version : undefined,
+      prompt_hash: promptChoice ? promptChoice.hash : undefined,
+      prompt_ab: promptChoice ? !!promptChoice.ab : undefined,
     }, false);
     /* PLAN-ML-GATES §8: open this run's trajectory in the working set.
      * Sub-agents run under their own runId, so trajectories stay separate. */
@@ -4317,8 +4670,40 @@
       };
     }
 
+    function guardModeNow() {
+      var m = String((d && d.guard) || GUARD_MODE || 'off');
+      return (m === 'mask' || m === 'deny') ? m : 'off';
+    }
+    /* AGP-036 beforeModel: mask a COPY of the provider messages. The caller's
+     * array stays untouched so a retry never double-masks already-redacted
+     * text. Content parts are walked too; a non-text part is left alone. */
+    function guardMessages(msgs, mode) {
+      if (!Array.isArray(msgs)) return msgs;
+      var out = [];
+      for (var i = 0; i < msgs.length; i++) {
+        var m = msgs[i];
+        if (!m || typeof m !== 'object') { out.push(m); continue; }
+        var copy = Object.assign({}, m);
+        if (typeof copy.content === 'string') {
+          var g0 = guardApply(copy.content, { mode: mode });
+          copy.content = g0.text;
+        } else if (Array.isArray(copy.content)) {
+          copy.content = copy.content.map(function (part) {
+            if (!part || typeof part !== 'object' || part.type !== 'text' || typeof part.text !== 'string') return part;
+            var gp = guardApply(part.text, { mode: mode });
+            return Object.assign({}, part, { text: gp.text });
+          });
+        }
+        out.push(copy);
+      }
+      return out;
+    }
     async function streamWithRetry(ro, onThink, onText) {
       var attempt = 0;
+      /* AGP-036 beforeModel: opt-in, and a refusal (deny) happens before the
+       * provider sees the bytes. */
+      var gMode = guardModeNow();
+      if (gMode !== 'off') ro = Object.assign({}, ro, { messages: guardMessages(ro.messages, gMode) });
       var continued = 0;
       var msgs = ro.messages;
       var acc = ''; /* answer text accumulated across continuations */
@@ -4348,6 +4733,14 @@
             if (onText && add) onText(add);
           }
           acc += add;
+          if (gMode !== 'off') {
+            var gOut = guardApply(acc, { mode: gMode });
+            if (gOut.scan.found.length) {
+              emit('guard', { hook: 'afterModel', mode: gMode,
+                              findings: gOut.scan.found.map(function (h) { return h.id; }) });
+            }
+            acc = gOut.text;
+          }
           return { st: st, parts: [acc] };
         } catch (e) {
           if (state.cancelled) throw e;
@@ -4559,15 +4952,53 @@
       }
       if (opts.shared) ctxParts.push('Shared session notes:\n' + String(opts.shared));
       if (opts.watched) ctxParts.push('Filesystem changes since the last turn:\n' + String(opts.watched));
-      /* Multimodal (P2): opts.images (data URLs) attach to the task message
-       * — the wire builders turn them into image parts (OpenAI) or base64
-       * blocks (Anthropic). Capped in Rust; the estimate counts a flat
-       * per-image tax so fitGuard budgets for them. */
-      var taskImages = Array.isArray(opts.images) ? opts.images.filter(function (u) {
+      /* AGP-030: a caller may pass the task as content parts. Validation and
+       * the capability check happen BEFORE the provider sees anything; the
+       * wire stays the one the builders already understand (text content +
+       * an `images` data-URL list). Audio parts are refused outright: the
+       * native chat wire has no audio content-part encoding, so accepting
+       * one would silently drop it. */
+      var rawTaskParts = Array.isArray(task) ? task : (Array.isArray(opts.parts) ? opts.parts : null);
+      var partText = null;
+      var partImages = [];
+      if (rawTaskParts) {
+        var pv = validateContentParts(rawTaskParts);
+        if (!pv.ok) throw makeError(pv.code || 'E_SCHEMA', pv.error || 'invalid content parts');
+        /* The wire is the limit, not just the model: audio has no content-part
+         * encoding in the native chat layer, so refuse it before a capability
+         * check can imply a model that accepts it. */
+        for (var ai = 0; ai < rawTaskParts.length; ai++) {
+          if (rawTaskParts[ai] && rawTaskParts[ai].type === 'audio') {
+            throw makeError('E_CAP_MISSING',
+              'audio message parts are not supported by this chat wire; transcribe the audio first');
+          }
+        }
+        requirePartsCapability(pv.parts, String(opts.model || d.model || ''));
+        var texts = [];
+        for (var pi = 0; pi < rawTaskParts.length; pi++) {
+          var pr0 = rawTaskParts[pi];
+          if (pr0.type === 'text') { texts.push(String(pr0.text)); continue; }
+          if (pr0.type === 'audio') {
+            throw makeError('E_CAP_MISSING',
+              'audio message parts are not supported by this chat wire; transcribe the audio first');
+          }
+          if (pr0.type === 'image') {
+            if (typeof pr0.data === 'string' && pr0.data.length) {
+              partImages.push(pr0.data.indexOf('data:') === 0
+                ? pr0.data : ('data:' + String(pr0.mime) + ';base64,' + pr0.data));
+            } else if (pr0.path) {
+              var imgBytes = await sofuu.fs.readFileBytes(String(pr0.path));
+              partImages.push('data:' + String(pr0.mime) + ';base64,' + bytesToBase64(imgBytes));
+            }
+          }
+        }
+        partText = texts.join('\n');
+      }
+      var taskImages = partImages.concat(Array.isArray(opts.images) ? opts.images.filter(function (u) {
         return typeof u === 'string' && u.indexOf('data:image/') === 0;
-      }).slice(0, 8) : [];
+      }) : []).slice(0, 8);
       var taskMsg = { role: 'user',
-                      content: String(task == null ? '' : task) +
+                      content: (partText !== null ? partText : String(task == null ? '' : task)) +
                                (opts.context ? '\n\n--- context ---\n' + opts.context : '') };
       if (taskImages.length) taskMsg.images = taskImages;
       /* LONG-HORIZON: fitGuard's drop-oldest rung must be able to find
@@ -4579,7 +5010,7 @@
       var histClean = foldHistoricalToolResults(Array.isArray(opts.history) ? opts.history : []);
       var messages = (resumeBaseMessages && resumeBaseMessages.length)
         ? resumeBaseMessages
-        : [{ role: 'system', content: d.system + identityLine }]
+        : [{ role: 'system', content: runSystem + identityLine }]
           .concat(ctxParts.length ? [{ role: 'user', content: ctxParts.join('\n\n') }] : [])
           .concat(histClean)
           .concat([taskMsg]);
@@ -4760,6 +5191,85 @@
             return results.length ? results.join(' · ') : 'remembered';
           };
         }
+        /* AGP-019: doc_ingest = read + chunk + remember. The reader and the
+         * chunker are the tools.js implementations (ONE code path, the same
+         * jail and cap); the memory write reuses this run's brain and
+         * embedder, so chunks land in the same vector space as recall. */
+        if (d.memory !== 'off' && sofuu.tools && typeof sofuu.tools.docRead === 'function' &&
+            typeof sofuu.tools.docChunk === 'function') {
+          if (!toolset.exec['doc_ingest']) {
+            toolset.specs.push({
+              name: 'doc_ingest',
+              description: 'Read a local document (txt/md/csv/json/html/pdf), split it into deterministic chunks, and store the chunks in long-term memory for later recall. Returns a manifest of chunk ids.',
+              parameters: {
+                type: 'object',
+                properties: {
+                  path: { type: 'string', description: 'Document path (inside the project)' },
+                  size: { type: 'number', description: 'Chunk size in characters (default 1200, max 8000)' },
+                  overlap: { type: 'number', description: 'Overlap in characters (default 200)' },
+                  maxChunks: { type: 'number', description: 'Cap on chunks ingested (default 200)' },
+                  namespace: { type: 'string', description: 'Label recorded in the manifest and chunk tags' },
+                },
+                required: ['path'],
+              },
+            });
+          }
+          toolset.exec['doc_ingest'] = async function (args) {
+            args = args || {};
+            var doc = await sofuu.tools.docRead(args.path, { maxBytes: args.maxBytes });
+            var chunks = sofuu.tools.docChunk(doc.text, { size: args.size, overlap: args.overlap });
+            var maxChunks = Math.max(1, Math.min(2000, (args.maxChunks | 0) || 200));
+            var docId;
+            try {
+              docId = String(sofuu.crypto.digest('sha256', utf8Hex(doc.text))).slice(0, 16);
+            } catch (eHash) {
+              throw makeError('E_CAPABILITY', 'doc_ingest: this host has no sha256 for the document id');
+            }
+            var ns = String(args.namespace || 'default');
+            var sizeUsed = (args.size | 0) || 1200;
+            var overlapUsed = (args.overlap === undefined) ? 200 : (args.overlap | 0);
+            var manifest = {
+              schema: 1, docId: docId, path: String(args.path || doc.path), kind: doc.kind,
+              bytes: doc.bytes, namespace: ns, chunkSize: sizeUsed, overlap: overlapUsed,
+              total: chunks.length, ingested: 0, chunks: [],
+            };
+            var store = chunks.length > maxChunks ? chunks.slice(0, maxChunks) : chunks;
+            for (var ci = 0; ci < store.length; ci++) {
+              var c = store[ci];
+              var rec = { i: c.i, start: c.start, end: c.end, chars: c.text.length, id: null, stored: false };
+              if (cma && backend) {
+                try {
+                  var ev = await embedTextFor(d, backend, c.text);
+                  if (ev && ev.vec) {
+                    rec.id = cma.remember(ev.vec, clip(c.text, STORE_CAP_CHARS), 'user', 0,
+                                          'doc:' + docId + ':' + c.i);
+                    rec.stored = true;
+                    manifest.ingested++;
+                  }
+                } catch (eMem) {
+                  rec.error = String((eMem && eMem.message) || eMem);
+                }
+              }
+              manifest.chunks.push(rec);
+            }
+            if (cma && typeof cma.flush === 'function') {
+              try { cma.flush(); } catch (eF) { /* the rows are in memory; flush retries on the next open. */ }
+            }
+            var mdir = '.sofuu/docs/' + docId;
+            try {
+              await sofuu.fs.mkdir(mdir, { recursive: true });
+              await sofuu.fs.writeFile(mdir + '/manifest.json', JSON.stringify(manifest, null, 2) + '\n');
+            } catch (eW) { /* the ids are in the answer; the manifest is a convenience. */ }
+            return JSON.stringify({
+              docId: docId, kind: doc.kind, bytes: doc.bytes, namespace: ns,
+              total: chunks.length, ingested: manifest.ingested,
+              skipped: chunks.length - store.length,
+              manifest: mdir + '/manifest.json',
+              reason: manifest.ingested === 0 ? 'no memory brain is open for this run' : undefined,
+              chunks: manifest.chunks.slice(0, 20),
+            });
+          };
+        }
         if ((d.memoryTools && d.memoryTools.indexOf('memory_search') >= 0) || toolset.exec['memory_search']) {
           if (!toolset.exec['memory_search']) {
             toolset.specs.push({
@@ -4816,6 +5326,8 @@
             toolset.specs.push(ds); hasDelegate = true;
             var ms = mapContextSpecFor(d, chain);
             if (ms) toolset.specs.push(ms);
+            var hs = handoffSpecFor(d, chain);
+            if (hs) toolset.specs.push(hs);
           }
         }
       }
@@ -4996,7 +5508,7 @@
              * protocol in a clearly delimited block after it. Forwarding
              * chain: rlm.js __rlm_new `opts.system` -> js_api OptsJson ->
              * RlmOpts.system -> Episode::new_with_developer_system. */
-            ro.system = d.system;
+            ro.system = runSystem;
             var mo = (opts && opts.max_tokens) || d.maxTokensOut || 0;
             if (mo <= 0) mo = maxOutputFor(d);
             if (mo > 0) ro.max_tokens = mo;
@@ -5287,6 +5799,10 @@
            * cache — the point is to ask every time. */
           if (needAsk && !forceAsk && alwaysApproved[askKey] === 1) {
             emit('approval_resolved', { id: 'ap-' + runId + '-' + name, tool: name, allowed: true, cached: true, mode: modeLabel });
+            /* AGP-004: a cached grant still has to authorise THIS dispatch —
+             * the tool executor sees the same `ask` verdict the first call
+             * did, so the receipt is what carries the decision across. */
+            mintApprovalReceipt(name, args, runId);
           } else if (needAsk) {
             var appMsg = null;
             APPROVAL_SEQ = (APPROVAL_SEQ || 0) + 1;
@@ -5343,6 +5859,9 @@
               }
               emit('approval_resolved', { id: apId, tool: name, allowed: allow });
               if (!allow) appMsg = 'denied by user';
+              /* AGP-004: the granted decision becomes a single-use capability
+               * bound to this tool AND these exact arguments. */
+              else mintApprovalReceipt(name, args, runId);
             }
             if (appMsg) {
               emit('tool_result', { name: name, blocked: 'approval', result: clip(appMsg, 200),
@@ -5383,11 +5902,78 @@
         }
         var result;
         var errored = false;
+        var thrownCode = null;
+        /* AGP-033: intent BEFORE the side effect. The effect id is
+         * position-based (runId + tool ordinal), which is what makes a
+         * deterministic resume line up with the journal. A committed
+         * record from an earlier attempt is adopted instead of re-run. */
+        var effectId = null;
+        var adoptedFromJournal = false;
+        if (durableRun) {
+          if (!state.effectJournalLoaded) {
+            state.effectJournalLoaded = true;
+            try {
+              state.effectJournal = await effectsRead(String(runId));
+            } catch (eJ0) {
+              throw makeError('E_EFFECT_IO',
+                'durable run could not read its effect journal: ' + String((eJ0 && eJ0.message) || eJ0));
+            }
+          }
+          own.effectSeq = (own.effectSeq || 0) + 1;
+          effectId = String(runId) + ':tool:' + own.effectSeq;
+          var argsHash = effectsHash(name, args);
+          var priorEff = state.effectJournal && state.effectJournal.byEffect
+            ? state.effectJournal.byEffect[effectId] : null;
+          if (priorEff && priorEff.commit && priorEff.commit.argsHash &&
+              priorEff.commit.argsHash !== argsHash) {
+            /* The ordinal was reused with different bytes: this is not the
+             * call the journal recorded, so adopting its result would
+             * attach one effect's output to another call. Fail closed. */
+            throw makeError('E_EFFECT_UNKNOWN',
+              'effect ' + effectId + ' was committed with different arguments; ' +
+              'the resumed run is not deterministic');
+          }
+          if (priorEff && priorEff.commit) {
+            if (priorEff.commit.resultInline !== undefined) {
+              result = priorEff.commit.resultInline;
+            } else {
+              result = { ok: true, applied: true, resultRef: priorEff.commit.resultRef || '',
+                         note: 'effect was already committed in a previous attempt' };
+            }
+            effectId = null;   /* nothing new to journal */
+            adoptedFromJournal = true;
+          } else {
+            await effectsAppend(String(runId), 'intent', {
+              effectId: effectId, tool: name, argsHash: argsHash,
+              stepId: String(stepsTotal),
+            });
+          }
+        }
         try {
-          if (name === 'delegate' && hasDelegate) {
+          /* AGP-036: opt-in guardrail. Off by default — masking tool output by
+           * default would corrupt file reads and edits. A def sets
+           * `guard: 'mask' | 'deny'` (or the host sets it globally) and the
+           * args a tool is about to receive are scanned before any side
+           * effect. deny throws a typed E_GUARD_DENIED into the tool result. */
+          var guardMode = String((d && d.guard) || GUARD_MODE);
+          if (guardMode && guardMode !== 'off') {
+            var gRes = guardApply(JSON.stringify(args || {}), { mode: guardMode });
+            if (gRes.scan && gRes.scan.found && gRes.scan.found.length) {
+              var gCount = guardObjectStrings(args || {}, { mode: guardMode });
+              emit('guard', { tool: name, mode: guardMode, masked: gCount,
+                              findings: gRes.scan.found.map(function (h) { return h.id; }) });
+            }
+          }
+          if (adoptedFromJournal) {
+            /* AGP-033: the journal already holds this effect's result (and
+             * the argument digest matched), so re-running the tool would
+             * duplicate the side effect the journal exists to prevent. */
+          } else if (name === 'delegate' && hasDelegate) {
             result = await execDelegate(args);
           } else if (name === 'map_context' && hasDelegate) {
             result = await execMapContext(args);
+          } else if (name === 'handoff' && hasDelegate) {
+            result = await execHandoff(args);
           } else {
             var fn = toolset.exec[name];
             if (!fn) throw makeError('E_UNKNOWN_TOOL', 'no such tool: ' + name);
@@ -5476,39 +6062,64 @@
         } catch (e) {
           result = 'tool error: ' + String((e && e.message) || e);
           errored = true;
+          /* Keep the typed code: a timeout is E_TIMEOUT, a policy refusal is
+           * E_POLICY_*, a bad argument is E_INVALID_ARGS. Collapsing every
+           * one to E_TOOL made the event useless to a supervisor or a UI. */
+          thrownCode = String((e && e.code) || 'E_TOOL');
           emit('tool_result', { name: name, error: clip(String((e && e.message) || e), 160),
-                                ok: false, source: toolSource, error_code: 'E_TOOL',
+                                ok: false, source: toolSource, error_code: thrownCode,
                                 duration_ms: Date.now() - toolStartedAt });
         }
         if (result !== undefined && (typeof result.then === 'function')) {
           result = await result;
         }
-        /* T1 (2026-10-23): one result contract for every adapter. A tool may
-         * return a string (legacy) or { ok, text, error } (the MCP adapter,
-         * host tools, future inline tools). Both reach the model as text,
-         * but the event and the gates get a typed outcome; a typed failure
-         * counts as errored for the reuse ledger and the supervisor. */
-        var toolOk = !errored;
-        var toolErrorCode = errored ? 'E_TOOL' : null;
-        var toolData = null, toolMeta = null;
-        if (result && typeof result === 'object' && typeof result.ok === 'boolean' &&
-            typeof result.text === 'string') {
-          toolOk = result.ok;
-          if (result.meta && typeof result.meta === 'object') toolMeta = result.meta;
-          if (result.data !== undefined) toolData = result.data;
-          if (!toolOk) {
-            toolErrorCode = (result.error && result.error.code) || 'E_TOOL';
-            result = (String(result.text).indexOf('tool error') === 0)
-              ? result.text : ('tool error: ' + result.text);
-            errored = true;
-          } else {
-            result = result.text;
-          }
+        /* T1 (2026-10-23) / AGP-015: one result contract for every adapter.
+         * The normalizer lives in sofuu.tools.envelope so the loop, the HTTP
+         * surface and host bindings share ONE implementation. A tool may
+         * return a string (legacy), { ok, text, error } (MCP/host) or a raw
+         * MCP payload; all of them reach the model as text, while the event
+         * and the gates get a typed outcome. */
+        var toolEnv = sofuu.tools.envelope(result, {
+          tool: name, durationMs: Date.now() - toolStartedAt, failed: errored,
+        });
+        var toolOk = errored ? false : toolEnv.ok;
+        var toolErrorCode = toolOk ? null : (thrownCode || (toolEnv.error && toolEnv.error.code) || 'E_TOOL');
+        var toolData = (toolEnv.data === undefined) ? null : toolEnv.data;
+        var toolMeta = toolEnv.meta || null;
+        result = toolEnv.text;
+        if (!toolOk) {
+          errored = true;
+          result = (String(result).indexOf('tool error') === 0)
+            ? result : ('tool error: ' + result);
         }
         /* P3: uniform cap at the boundary (delegate answers included — the
          * child already capped its own answer; no double truncation). */
         var cappedR = capToolResult(allocToolCap(), result);
         var toolTruncated = cappedR.text.length !== cappedR.chars;
+        /* AGP-036 afterTool: the same opt-in mode the args went through. The
+         * journal (when durable) records the masked bytes, so a receipt on
+         * disk cannot leak what the policy just redacted. */
+        if (guardMode !== 'off' && typeof cappedR.text === 'string') {
+          var gTool = guardApply(cappedR.text, { mode: guardMode });
+          if (gTool.scan.found.length) {
+            emit('guard', { hook: 'afterTool', tool: name, mode: guardMode,
+                            findings: gTool.scan.found.map(function (h) { return h.id; }) });
+          }
+          cappedR.text = gTool.text;
+        }
+        if (effectId) {
+          try {
+            var effText = String(cappedR.text === undefined || cappedR.text === null ? '' : cappedR.text);
+            await effectsAppend(String(runId), toolOk ? 'committed' : 'aborted', {
+              effectId: effectId, tool: name, argsHash: effectsHash(name, args),
+              resultRef: effectsHash(name, effText),
+              resultInline: toolOk ? clip(effText, 8000) : undefined,
+              error: toolOk ? undefined : clip(String(toolErrorCode || 'E_TOOL'), 80),
+            });
+          } catch (eEff) {
+            emit('warn', { effect: 'journal', note: clip(String((eEff && eEff.message) || eEff), 140) });
+          }
+        }
         /* T4 (2026-10-23): a truncated result is RECOVERABLE — the full text
          * is spilled to $TMPDIR/sofuu-tool-results/<run>/<n>.txt (0600) and
          * the path rides both the marker the model reads and the event, so a
@@ -5951,6 +6562,77 @@
           (childSchema ? (childRes.validated === true ? ' · schema-valid' : ' · schema: unvalidated') : '') + ']';
       }
 
+      /* AGP-031 executor. Mirrors execDelegate's budget/chain threading,
+       * but the child's answer is adopted as the run's final answer and the
+       * parent loop stops. A child that failed to finish returns a tool
+       * error instead — control is NOT transferred on a failed handoff. */
+      async function execHandoff(args) {
+        var plan = planHandoff({
+          from: String(d.name || ''),
+          to: (args && args.agent),
+          reason: (args && args.reason),
+          chain: chain,
+          maxDepth: d.budget.maxDepth,
+        });
+        if (!plan.ok) {
+          emit('handoff', { from: String(d.name || ''), to: String((args && args.agent) || ''),
+                            reason: clip(String((args && args.reason) || ''), 160),
+                            ok: false, code: plan.code });
+          return 'tool error: ' + plan.error;
+        }
+        var childName = plan.to;
+        if (d.agents.indexOf(childName) < 0) {
+          return 'tool error: unknown sub-agent \'' + childName + '\' (allowed: ' + d.agents.join(', ') + ')';
+        }
+        var childDef = REGISTRY[childName];
+        if (!childDef) return 'tool error: sub-agent \'' + childName + '\' is not defined';
+        delegatedOnce = true;
+        emit('handoff', { from: plan.from, to: childName,
+                          reason: clip(plan.reason, 200), ok: true,
+                          chain: plan.chain });
+        var childRes;
+        try {
+          childRes = await run(childDef, String((args && args.summary) || ''), {
+            depth: depth + 1,
+            chain: chain.concat([childName]),
+            _treeUsage: tree,
+            _cancelState: state,
+            onStep: opts.onStep,
+            onApproval: opts.onApproval,
+            toolTimeoutMs: opts.toolTimeoutMs,
+            budget: {
+              maxSteps: Math.max(1, d.budget.maxSteps - steps),
+              maxTokens: Math.max(20000, Math.floor((d.budget.maxTokens -
+                (tree.promptTokens + tree.completionTokens)) / 2)),
+              maxWallMs: Math.max(30000, d.budget.maxWallMs - (Date.now() - started)),
+              maxDepth: d.budget.maxDepth,
+            },
+          });
+        } catch (e) {
+          if (e && e._sofuuApprovalPark) throw e;
+          var emsg = String((e && e.message) || e);
+          subRuns.push({ runId: '', name: childName, answer: '', steps: 0, subRuns: [],
+                         usage: { promptTokens: 0, completionTokens: 0, cacheReadTokens: 0,
+                                  cacheWriteTokens: 0, llmCalls: 0, toolCalls: 0 },
+                         trace: [], stopped: 'error', error: emsg });
+          emit('handoff', { from: plan.from, to: childName, ok: false, error: clip(emsg, 160) });
+          return 'tool error: handoff to \'' + childName + '\' failed: ' + emsg;
+        }
+        subRuns.push(childRes);
+        own.llmCalls += childRes.usage.llmCalls;
+        own.toolCalls += childRes.usage.toolCalls;
+        if (childRes.stopped) {
+          emit('handoff', { from: plan.from, to: childName, ok: false,
+                            stopped: String(childRes.stopped) });
+          return 'tool error: handoff to \'' + childName + '\' stopped before finishing (' +
+            childRes.stopped + ' — answer yourself or delegate a smaller subtask)';
+        }
+        handoffAnswer = String(childRes.answer == null ? '' : childRes.answer);
+        handoffInfo = { from: plan.from, to: childName, reason: plan.reason,
+                        runId: childRes.runId, chain: plan.chain };
+        return handoffAnswer;
+      }
+
       /* map_context executor (PLAN-DELEGATE-AWARENESS Move 3). The
        * module-level agent.mapContext runs fresh depth-0 runs with
        * independent budgets — fine for host callers, but a MODEL-triggered
@@ -6260,6 +6942,40 @@
             refreshPlan();
             continue;
           }
+          /* AGP-018: declared fallback ladder. The local retry ladder above
+           * handles a transient blip on the SAME endpoint; this handles "this
+           * endpoint cannot serve this run" — a rate limit that outlived the
+           * backoff, a context cap, a missing capability. One advance per
+           * failure, recorded as a `route` event with the reason and the
+           * attempt index, and the run continues on the next declared route.
+           * Exhaustion is E_ROUTE_EXHAUSTED, never the last provider's raw
+           * error dressed as success. */
+          var routeErr = classifyError(eS);
+          if (routePlan.length > 1 && ROUTE_FALLBACK_CODES[routeErr.code]) {
+            var nextIdx = routeIndex + 1;
+            if (nextIdx >= routePlan.length) {
+              throw makeError('E_ROUTE_EXHAUSTED',
+                'every declared model route failed (' + routePlan.length + ' tried); last error ' +
+                routeErr.code + ': ' + clip(String((eS && eS.message) || eS), 200));
+            }
+            if (routeBustsBudget(d, own, routePlan[nextIdx])) {
+              throw makeError('E_ROUTE_BUDGET',
+                'fallback to route ' + nextIdx + ' would exceed routing.maxCostUsd (' +
+                d.routing.maxCostUsd + ' USD)');
+            }
+            var fromRoute = routePlan[routeIndex];
+            routeIndex = nextIdx;
+            applyRoute(routeIndex);
+            emit('route', { from: { provider: fromRoute.provider, model: fromRoute.model },
+                            to: { provider: routePlan[routeIndex].provider, model: routePlan[routeIndex].model },
+                            reason: routeErr.code, attempt: routeIndex });
+            obsEmit(runId, obsPath, 'route', stepsTotal,
+                    { attempt: routeIndex, reason: routeErr.code,
+                      from: String(fromRoute.model || ''), to: String(routePlan[routeIndex].model || '') }, false);
+            continue;
+          }
+          /* No route left (or the code never walks a ladder) — the
+           * provider-outage salvage below still applies. */
           /* LONG-HORIZON graceful degradation: a TRANSIENT provider
            * failure that outlived the backoff ladder (or was refused by
            * the wall budget) must not kill a run with real work in it —
@@ -6683,6 +7399,12 @@
                                nudge: clip(loopNotice, 160) });
             }
           } catch (eMlL) { /* telemetry again: the loop decision has already been made. */ }
+        }
+        if (handoffAnswer !== null) {
+          /* AGP-031: control transferred — the child's answer is final and
+           * a normal completion (not a truncated run). */
+          answer = handoffAnswer;
+          break;
         }
         if (stopped) break;
       }
@@ -7913,6 +8635,2000 @@
     return lastResult;
   }
 
+  /* ═══════════════════════════════════════════════════════════════════
+   * AGP-004 … AGP-012 — platform additions (PLAN-AGENT-PLATFORM-
+   * COMPLETENESS-AND-RELIABILITY, 2026-11-30).
+   *
+   * Everything below is domain-neutral: no vendor names, no tool names from
+   * a particular application, no defaults that assume one workload.
+   * ═══════════════════════════════════════════════════════════════════ */
+
+  /* ── AGP-004: approval receipts ────────────────────────────────────
+   * An `allow` from a human used to be a boolean that lived only inside the
+   * approval block. The tool executor never saw it, so `approval.mode:
+   * "always"` asked the human, got "allow", and then refused the dispatch
+   * with E_POLICY_APPROVAL_REQUIRED anyway (README documented the gap).
+   *
+   * A receipt is now minted on every granted dispatch and consumed by the
+   * tool executor through sofuu.agent._approvalAllows(tool, args). It binds
+   * the exact tool AND a hash of the exact arguments, is single use, and
+   * expires in 60 s. The table is module-private, so a tool cannot forge one
+   * by adding a field to its arguments.
+   *
+   * The receipt carries no secret: the binding that matters is the in-process
+   * table entry, which no wire message can reach. */
+  var APPROVAL_RECEIPT_TTL_MS = 60000;
+  var APPROVAL_RECEIPTS = [];
+  var APPROVAL_RECEIPT_SEQ = 0;
+  var APPROVAL_RECEIPT_STATS = { minted: 0, consumed: 0, expired: 0, mismatched: 0, refused: 0 };
+
+  /* Deterministic JSON: key order is the ONLY thing that differs between two
+   * otherwise identical arg objects, and a hash that changes with key order
+   * would refuse a legitimate retry. */
+  function canonicalJson(v) {
+    if (v === null || v === undefined) return 'null';
+    if (typeof v !== 'object') return JSON.stringify(v);
+    if (Array.isArray(v)) {
+      var items = [];
+      for (var i = 0; i < v.length; i++) items.push(canonicalJson(v[i]));
+      return '[' + items.join(',') + ']';
+    }
+    var keys = Object.keys(v).sort();
+    var parts = [];
+    for (var k = 0; k < keys.length; k++) {
+      parts.push(JSON.stringify(keys[k]) + ':' + canonicalJson(v[keys[k]]));
+    }
+    return '{' + parts.join(',') + '}';
+  }
+  function utf8Hex(s) {
+    var bytes;
+    if (typeof TextEncoder !== 'undefined') {
+      bytes = new TextEncoder().encode(String(s));
+    } else {
+      var enc = unescape(encodeURIComponent(String(s)));
+      bytes = new Uint8Array(enc.length);
+      for (var i = 0; i < enc.length; i++) bytes[i] = enc.charCodeAt(i);
+    }
+    var hex = '';
+    for (var j = 0; j < bytes.length; j++) {
+      var h = bytes[j].toString(16);
+      hex += (h.length < 2 ? '0' : '') + h;
+    }
+    return hex;
+  }
+  function argsDigest(args) {
+    try {
+      if (typeof sofuu === 'undefined' || !sofuu.crypto ||
+          typeof sofuu.crypto.digest !== 'function') return '';
+      return String(sofuu.crypto.digest('sha256', utf8Hex(canonicalJson(args || {}))) || '');
+    } catch (e) { return ''; }
+  }
+  function pruneApprovalReceipts(now) {
+    var keep = [];
+    for (var i = 0; i < APPROVAL_RECEIPTS.length; i++) {
+      var r = APPROVAL_RECEIPTS[i];
+      if (r.consumed) continue;
+      if (now > r.expiresAt) { APPROVAL_RECEIPT_STATS.expired++; continue; }
+      keep.push(r);
+    }
+    APPROVAL_RECEIPTS = keep;
+  }
+  function mintApprovalReceipt(tool, args, runId) {
+    var now = Date.now();
+    pruneApprovalReceipts(now);
+    APPROVAL_RECEIPT_SEQ++;
+    var rec = {
+      v: 1,
+      runId: String(runId == null ? '' : runId),
+      tool: String(tool == null ? '' : tool),
+      argsHash: argsDigest(args),
+      issuedAt: now,
+      expiresAt: now + APPROVAL_RECEIPT_TTL_MS,
+      nonce: 'ar-' + obsRunId(runId) + '-' + APPROVAL_RECEIPT_SEQ + '-' + approvalRand(),
+    };
+    APPROVAL_RECEIPTS.push(rec);
+    APPROVAL_RECEIPT_STATS.minted++;
+    return { v: 1, runId: rec.runId, tool: rec.tool, argsHash: rec.argsHash,
+             issuedAt: rec.issuedAt, expiresAt: rec.expiresAt, nonce: rec.nonce };
+  }
+  /* Consume the receipt that authorises THIS exact dispatch. Returns true
+   * only for an unconsumed, unexpired entry whose tool and argument hash
+   * match. Called from src/js/tools.js at every `ask` verdict. */
+  function approvalAllows(tool, args) {
+    var now = Date.now();
+    pruneApprovalReceipts(now);
+    var t = String(tool == null ? '' : tool);
+    var h = argsDigest(args);
+    for (var i = 0; i < APPROVAL_RECEIPTS.length; i++) {
+      var r = APPROVAL_RECEIPTS[i];
+      if (r.consumed) continue;
+      if (r.tool !== t) continue;
+      /* An empty digest means the host has no sha256 (a stripped embedding).
+       * Fail closed: an unverifiable receipt authorises nothing. */
+      if (!r.argsHash || !h) { APPROVAL_RECEIPT_STATS.refused++; return false; }
+      if (r.argsHash !== h) { APPROVAL_RECEIPT_STATS.mismatched++; continue; }
+      r.consumed = true;
+      APPROVAL_RECEIPT_STATS.consumed++;
+      return true;
+    }
+    APPROVAL_RECEIPT_STATS.refused++;
+    return false;
+  }
+  function approvalReceiptStats() {
+    pruneApprovalReceipts(Date.now());
+    var out = { pending: APPROVAL_RECEIPTS.length };
+    for (var k in APPROVAL_RECEIPT_STATS) {
+      if (Object.prototype.hasOwnProperty.call(APPROVAL_RECEIPT_STATS, k)) {
+        out[k] = APPROVAL_RECEIPT_STATS[k];
+      }
+    }
+    return out;
+  }
+
+  /* ── AGP-005: bounded event sink ───────────────────────────────────
+   * obsEmit writes the JSONL trace synchronously: that is the durable sink
+   * and it must not change. What had no bound was the FAN-OUT to live
+   * consumers (SSE, TUI, channel bridges). A stalled consumer could grow an
+   * unbounded queue, and a failing one was silently swallowed.
+   *
+   * One sink per run, 256 events. High-priority kinds are never dropped
+   * (they are the run's skeleton). Low-priority kinds coalesce: token deltas
+   * merge into one pending delta per run, tool output merges per tool. A
+   * consumer that stays full is counted, not allowed to grow memory, and the
+   * run summary reports the counters so a host can see it happened. */
+  var EVENT_SINK_CAP = 256;
+  var EVENT_SINKS = {};
+  var EVENTSINK_NEVER_DROP = {
+    run_start: 1, run_end: 1, run_complete: 1, halted: 1,
+    tool_call: 1, tool_result: 1, approval_request: 1, approval_resolved: 1,
+    error: 1, fatal_error: 1, checkpoint: 1, handoff: 1,
+  };
+  function eventSinkFor(runId) {
+    var key = String(runId == null ? '' : runId);
+    var s = EVENT_SINKS[key];
+    if (s) return s;
+    s = {
+      runId: key,
+      cap: EVENT_SINK_CAP,
+      q: [],
+      observers: [],
+      closed: false,
+      counters: { emitted: 0, delivered: 0, coalesced: 0, dropped: 0, full: 0, observer_errors: 0 },
+      pendingDelta: null,
+      pendingTool: {},
+    };
+    EVENT_SINKS[key] = s;
+    return s;
+  }
+  function sinkDeliver(s, ev) {
+    if (!s.observers.length) return true;
+    for (var i = 0; i < s.observers.length; i++) {
+      try {
+        var r = s.observers[i](ev);
+        if (r === false) {
+          s.counters.dropped++;
+          return false;
+        }
+      } catch (eObs) {
+        s.counters.observer_errors++;
+      }
+    }
+    s.counters.delivered++;
+    return true;
+  }
+  function sinkEmit(runId, kind, payload, origin) {
+    var s = eventSinkFor(runId);
+    if (s.closed) return false;
+    s.counters.emitted++;
+    var ev = { kind: kind, runId: String(origin || s.runId), ts: Date.now(), payload: payload || {} };
+    /* onEvent('*', fn) is the fleet-level listener: it sees every run's
+     * events through its own bounded sink, never by touching the run's. */
+    if (s.runId !== '*' && EVENT_SINKS['*']) sinkEmit('*', kind, payload, s.runId);
+    if (!s.observers.length) return true;
+    var priority = EVENTSINK_NEVER_DROP[kind] === 1;
+    /* Coalesce the two high-volume low-value kinds before they queue. */
+    if (kind === 'token' || kind === 'delta') {
+      s.counters.coalesced++;
+      s.pendingDelta = { kind: kind, runId: s.runId, ts: ev.ts,
+                         payload: { text: String((payload && payload.text) || '') } };
+      return true;
+    }
+    if (s.q.length >= s.cap) {
+      if (priority) {
+        /* Make room by evicting the oldest low-priority event; if every
+         * queued event is priority, the sink is genuinely stuck and the
+         * counter records that (the terminal event is still attempted). */
+        var evicted = false;
+        for (var i = 0; i < s.q.length; i++) {
+          if (EVENTSINK_NEVER_DROP[s.q[i].kind] !== 1) { s.q.splice(i, 1); evicted = true; break; }
+        }
+        if (!evicted) {
+          s.counters.full++;
+          if (kind !== 'run_end' && kind !== 'run_complete' && kind !== 'halted') return false;
+        }
+      } else {
+        s.counters.full++;
+        s.counters.dropped++;
+        return false;
+      }
+    }
+    s.q.push(ev);
+    /* A drained observer gets the queue immediately; a full one keeps it
+     * bounded and reports the drop above. */
+    if (s.observers.length) sinkDrain(s.runId, s.cap);
+    return true;
+  }
+  function sinkDrain(runId, max) {
+    var s = EVENT_SINKS[String(runId == null ? '' : runId)];
+    if (!s) return 0;
+    var n = 0;
+    var cap = (typeof max === 'number' && max > 0) ? max : s.cap;
+    while (s.q.length && n < cap) {
+      var ev = s.q.shift();
+      if (!sinkDeliver(s, ev)) { s.q.unshift(ev); break; }
+      n++;
+    }
+    if (s.pendingDelta && n < cap) {
+      var d = s.pendingDelta;
+      s.pendingDelta = null;
+      sinkDeliver(s, d);
+    }
+    return n;
+  }
+  function eventSinkStats(runId) {
+    var s = EVENT_SINKS[String(runId == null ? '' : runId)];
+    if (!s) return null;
+    var out = { cap: s.cap, queued: s.q.length, observers: s.observers.length };
+    for (var k in s.counters) {
+      if (Object.prototype.hasOwnProperty.call(s.counters, k)) out[k] = s.counters[k];
+    }
+    return out;
+  }
+  function onAgentEvent(target, fn) {
+    var runId = (target === '*' || target === undefined || target === null) ? '*' : String(target);
+    if (typeof fn !== 'function') {
+      throw makeError('E_INVALID_ARGS', 'agent.onEvent: a listener function is required');
+    }
+    var s = eventSinkFor(runId);
+    s.observers.push(fn);
+    return function off() {
+      var at = s.observers.indexOf(fn);
+      if (at >= 0) s.observers.splice(at, 1);
+    };
+  }
+
+  /* ── AGP-010: sub-agent result synthesis ───────────────────────────
+   * delegate/map_context returned a bag of child results and left "what do
+   * these mean together" to the model. synthesize() is a deterministic
+   * combiner: no model call in the default mode, stable ordering, provenance
+   * headers, and a typed refusal when nothing usable came back. */
+  function synthProvenance(r, i) {
+    return '[' + (r && r.name ? r.name : 'agent') + ' #' + (i + 1) +
+           (r && r.runId ? ' run:' + String(r.runId).slice(0, 12) : '') + ']';
+  }
+  function synthOk(r) {
+    if (!r) return false;
+    if (r.error) return false;
+    var stopped = String(r.stopped || '');
+    if (stopped === 'error' || stopped === 'fail_stop' || stopped === 'cancelled') return false;
+    return String(r.answer == null ? '' : r.answer).trim().length > 0;
+  }
+  function synthScore(r) {
+    var s = 0;
+    if (r && r.validated === true) s += 100;
+    if (synthOk(r)) s += 50;
+    var u = (r && r.usage) || {};
+    var calls = (u.toolCalls || 0);
+    var fails = (r && r.toolErrors) || 0;
+    s += Math.max(0, 10 - Math.min(10, calls > 0 ? Math.round((fails / calls) * 10) : 0));
+    s -= Math.min(20, Math.round(((r && r.steps) || 0) / 5));
+    return s;
+  }
+  function synthesize(results, opts) {
+    opts = opts || {};
+    var mode = String(opts.mode || 'auto');
+    var maxChars = (typeof opts.maxChars === 'number' && opts.maxChars > 0) ? opts.maxChars : 12000;
+    var arr = Array.isArray(results) ? results.slice() : [];
+    if (!arr.length) throw makeError('E_SYNTHESIS_EMPTY', 'synthesize: no results');
+    var dropped = [];
+    var usable = [];
+    for (var i = 0; i < arr.length; i++) {
+      if (synthOk(arr[i])) usable.push({ r: arr[i], i: i });
+      else dropped.push({ index: i, reason: arr[i] && arr[i].error ? 'error' : 'no-answer' });
+    }
+    /* "unless all failed" — an all-failed batch is a real signal the caller
+     * must see, not an empty string. */
+    if (!usable.length) {
+      throw makeError('E_SYNTHESIS_EMPTY', 'synthesize: every child failed, so there is nothing to combine');
+    }
+    if (mode === 'llm' || mode === 'merge-llm') {
+      if (typeof opts.merge !== 'function') {
+        throw makeError('E_SYNTHESIS_LLM_UNAVAILABLE',
+          'synthesize: mode "llm" needs opts.merge(results, prompt) — this layer never picks a model on its own');
+      }
+      var prompt = 'Combine the child answers below into one answer. Keep every fact; drop repetition.\n\n' +
+        usable.map(function (u) { return synthProvenance(u.r, u.i) + '\n' + String(u.r.answer); }).join('\n\n');
+      var merged = opts.merge(usable.map(function (u) { return u.r; }), prompt);
+      if (merged && typeof merged.then === 'function') {
+        throw makeError('E_INVALID_ARGS',
+          'synthesize: opts.merge must be synchronous (await it yourself, then pass the text)');
+      }
+      return { text: String(merged == null ? '' : merged).slice(0, maxChars),
+               mode: 'llm', used: usable.length, dropped: dropped, confidence: 1 };
+    }
+    var chosen;
+    if (mode === 'concat') {
+      chosen = usable.slice();
+    } else if (mode === 'rank') {
+      chosen = usable.slice().sort(function (a, b) {
+        var d = synthScore(b.r) - synthScore(a.r);
+        return d !== 0 ? d : a.i - b.i;   /* stable tie-break: input order */
+      });
+      chosen = [chosen[0]];
+    } else {
+      /* auto / merge: rank, then dedupe identical answers, keep provenance. */
+      chosen = usable.slice().sort(function (a, b) {
+        var d = synthScore(b.r) - synthScore(a.r);
+        return d !== 0 ? d : a.i - b.i;
+      });
+      var seen = {};
+      var deduped = [];
+      for (var j = 0; j < chosen.length; j++) {
+        var key = String(chosen[j].r.answer).replace(/\s+/g, ' ').trim();
+        if (seen[key]) { dropped.push({ index: chosen[j].i, reason: 'duplicate' }); continue; }
+        seen[key] = 1;
+        deduped.push(chosen[j]);
+      }
+      chosen = deduped;
+    }
+    var blocks = [];
+    for (var k = 0; k < chosen.length; k++) {
+      blocks.push(synthProvenance(chosen[k].r, chosen[k].i) + ' ' + String(chosen[k].r.answer).trim());
+    }
+    var text = blocks.join('\n\n');
+    var overflow = text.length > maxChars;
+    if (overflow) {
+      if (opts.truncate === true) {
+        text = text.slice(0, maxChars);
+      } else {
+        throw makeError('E_SYNTHESIS_OVERFLOW',
+          'synthesize: ' + text.length + ' chars exceeds maxChars ' + maxChars +
+          ' (raise maxChars, pass {truncate:true}, or use mode "rank")');
+      }
+    }
+    if (opts.schema && typeof opts.schema === 'object') {
+      var data = null;
+      try { data = JSON.parse(text); } catch (eJ) { data = null; }
+      var vSyn = null;
+      if (data !== null && sofuu.tools && typeof sofuu.tools.validateArgs === 'function') {
+        vSyn = sofuu.tools.validateArgs(opts.schema, data);
+      }
+      if (data === null || !vSyn || vSyn.ok !== true) {
+        throw makeError('E_SYNTHESIS_SCHEMA',
+          'synthesize: merged answer violates the schema at ' +
+          ((vSyn && vSyn.path) || '$') + ': ' + ((vSyn && vSyn.error) || 'not JSON'));
+      }
+    }
+    var top = synthScore(chosen[0].r);
+    var confidence = Math.max(0, Math.min(1, top / 160));
+    return { text: text, mode: mode, used: chosen.length, dropped: dropped, confidence: confidence };
+  }
+
+  /* ── AGP-036: content guardrails ───────────────────────────────────
+   * Regex redaction existed for logs. Nothing checked what the model sees or
+   * what a tool is about to do. guard.scan is the ONE detector table (so the
+   * trace redactor can share it), with three modes: off, mask (default),
+   * deny. A detector that cannot run (no crypto for Luhn is not a thing, but
+   * a missing binding for a future check) fails CLOSED to deny. */
+  var GUARD_MODE = 'off';  /* opt-in: masking by default would rewrite tool output */
+  var GUARD_DETECTORS = [
+    { id: 'private-key', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z ]*PRIVATE KEY-----/g },
+    { id: 'email', re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g },
+    { id: 'api-key', re: /\b(?:sk|pk|rk|ghp|gho|github_pat|xoxb|xoxp|AKIA)[-_A-Za-z0-9]{16,}\b/g },
+    { id: 'bearer', re: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/g },
+    { id: 'home-path', re: /(?:\/Users\/|\/home\/|\/root\/)[A-Za-z0-9._-]+/g },
+    { id: 'phone', re: /\b\+?[0-9][0-9 ().-]{8,}[0-9]\b/g },
+  ];
+  function luhnOk(digits) {
+    var sum = 0, alt = false;
+    for (var i = digits.length - 1; i >= 0; i--) {
+      var n = digits.charCodeAt(i) - 48;
+      if (n < 0 || n > 9) return false;
+      if (alt) { n *= 2; if (n > 9) n -= 9; }
+      sum += n;
+      alt = !alt;
+    }
+    return sum > 0 && sum % 10 === 0;
+  }
+  function guardScan(text, opts) {
+    opts = opts || {};
+    var mode = String(opts.mode || GUARD_MODE);
+    var s = String(text == null ? '' : text);
+    var found = [];
+    for (var i = 0; i < GUARD_DETECTORS.length; i++) {
+      var det = GUARD_DETECTORS[i];
+      det.re.lastIndex = 0;
+      var m;
+      while ((m = det.re.exec(s)) !== null) {
+        var hit = m[0];
+        if (det.id === 'phone') {
+          var digits = hit.replace(/[^0-9]/g, '');
+          if (digits.length < 10 || digits.length > 19) continue;
+        }
+        if (det.id === 'api-key' && hit.length < 20) continue;
+        found.push({ id: det.id, index: m.index, length: hit.length });
+        if (m.index === det.re.lastIndex) det.re.lastIndex++;  /* zero-width guard */
+      }
+    }
+    /* Card numbers: digits + Luhn, checked separately so a 16-digit order
+     * id is not mistaken for a card unless it actually validates. */
+    var cardRe = /\b(?:[0-9][ -]?){12,18}[0-9]\b/g;
+    var cm;
+    while ((cm = cardRe.exec(s)) !== null) {
+      var d = cm[0].replace(/[^0-9]/g, '');
+      if (d.length >= 13 && d.length <= 19 && luhnOk(d)) {
+        found.push({ id: 'payment-card', index: cm.index, length: cm[0].length });
+      }
+    }
+    found.sort(function (a, b) { return a.index - b.index || b.length - a.length; });
+    return { mode: mode, found: found, clean: found.length === 0 };
+  }
+  function guardMask(text, hits) {
+    var s = String(text == null ? '' : text);
+    var list = hits || guardScan(s).found;
+    var out = '';
+    var at = 0;
+    for (var i = 0; i < list.length; i++) {
+      var h = list[i];
+      if (h.index < at) continue;
+      out += s.slice(at, h.index) + '[' + h.id.toUpperCase() + '_REDACTED]';
+      at = h.index + h.length;
+    }
+    out += s.slice(at);
+    return out;
+  }
+  function guardApply(text, opts) {
+    var scan = guardScan(text, opts);
+    var mode = scan.mode;
+    if (mode === 'off' || scan.clean) return { text: String(text == null ? '' : text), scan: scan };
+    if (mode === 'deny') {
+      var err = makeError('E_GUARD_DENIED',
+        'guard: content refused (' + scan.found.map(function (h) { return h.id; }).join(', ') + ')');
+      err.findings = scan.found.map(function (h) { return h.id; });
+      throw err;
+    }
+    return { text: guardMask(text, scan.found), scan: scan };
+  }
+  /* Walk a tool's argument object and mask string leaves. Returns the number
+   * of masked values. Never replaces non-strings, so a typed argument stays
+   * typed. */
+  function guardObjectStrings(obj, opts) {
+    if (!obj || typeof obj !== 'object') return 0;
+    var n = 0;
+    for (var k in obj) {
+      if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+      var v = obj[k];
+      if (typeof v === 'string') {
+        var g = guardApply(v, opts);
+        if (g.text !== v) { obj[k] = g.text; n++; }
+      } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+        n += guardObjectStrings(v, opts);
+      }
+    }
+    return n;
+  }
+
+  /* ── AGP-030: multimodal part validation ───────────────────────────
+   * The loop accepts text. A caller may now pass content parts; they are
+   * validated here and REFUSED with a typed error unless the target model
+   * advertises the capability. No silent text downgrade: dropping an image
+   * and answering anyway is the failure mode this refuses. */
+  var PART_TYPES = { text: 1, image: 1, audio: 1 };
+  function validateContentParts(content) {
+    if (typeof content === 'string') return { ok: true, parts: [{ type: 'text', text: content }] };
+    if (!Array.isArray(content)) {
+      return { ok: false, code: 'E_SCHEMA', error: 'content must be a string or an array of parts' };
+    }
+    var parts = [];
+    for (var i = 0; i < content.length; i++) {
+      var p = content[i];
+      if (!p || typeof p !== 'object') {
+        return { ok: false, code: 'E_SCHEMA', error: 'part ' + i + ' is not an object' };
+      }
+      var t = String(p.type || '');
+      if (!PART_TYPES[t]) {
+        return { ok: false, code: 'E_SCHEMA', error: 'part ' + i + ' has unknown type "' + t + '"' };
+      }
+      if (t === 'text') {
+        if (typeof p.text !== 'string') {
+          return { ok: false, code: 'E_SCHEMA', error: 'text part ' + i + ' needs a string .text' };
+        }
+        parts.push({ type: 'text', text: p.text });
+        continue;
+      }
+      var mime = String(p.mime || '');
+      if (!/^[a-z]+\/[a-z0-9.+-]+$/i.test(mime)) {
+        return { ok: false, code: 'E_SCHEMA', error: t + ' part ' + i + ' needs a valid .mime' };
+      }
+      var hasData = (typeof p.data === 'string' && p.data.length > 0) ||
+                    (p.data && typeof p.data.byteLength === 'number' && p.data.byteLength > 0);
+      var hasPath = typeof p.path === 'string' && p.path.length > 0;
+      if (!hasData && !hasPath) {
+        return { ok: false, code: 'E_SCHEMA', error: t + ' part ' + i + ' needs .data or .path' };
+      }
+      parts.push({ type: t, mime: mime, bytes: hasData ? (p.data.byteLength || p.data.length) : -1,
+                   path: hasPath ? p.path : undefined });
+    }
+    return { ok: true, parts: parts };
+  }
+  function requirePartsCapability(parts, model) {
+    var needs = {};
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i].type !== 'text') needs[parts[i].type] = 1;
+    }
+    var keys = Object.keys(needs);
+    if (!keys.length) return true;
+    var caps = modelCaps(model) || {};
+    var vision = caps.vision === true || caps.image === true || caps.multimodal === true;
+    var audio = caps.audio === true || caps.speech === true;
+    for (var k = 0; k < keys.length; k++) {
+      if (keys[k] === 'image' && !vision) {
+        throw makeError('E_CAPABILITY', 'model "' + String(model) + '" does not accept image parts');
+      }
+      if (keys[k] === 'audio' && !audio) {
+        throw makeError('E_CAPABILITY', 'model "' + String(model) + '" does not accept audio parts');
+      }
+    }
+    return true;
+  }
+  /* Small, dependency-free base64 for image bytes read from a path. */
+  function bytesToBase64(bytes) {
+    var abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var out = '';
+    var n = bytes && bytes.length ? bytes.length : 0;
+    for (var i = 0; i < n; i += 3) {
+      var b0 = bytes[i] & 255;
+      var b1 = (i + 1 < n) ? (bytes[i + 1] & 255) : 0;
+      var b2 = (i + 2 < n) ? (bytes[i + 2] & 255) : 0;
+      out += abc.charAt(b0 >> 2);
+      out += abc.charAt(((b0 & 3) << 4) | (b1 >> 4));
+      out += (i + 1 < n) ? abc.charAt(((b1 & 15) << 2) | (b2 >> 6)) : '=';
+      out += (i + 2 < n) ? abc.charAt(b2 & 63) : '=';
+    }
+    return out;
+  }
+
+  /* ── AGP-033: durable execution ────────────────────────────────────
+   * Checkpoints already survive a restart; tool EFFECTS did not. The
+   * journal is append-only JSONL per run: an `intent` before a
+   * side-effecting tool, a `committed` (or `aborted`) after. A resumed run
+   * that finds an intent with no commit must reconcile — exactly-once is
+   * only promised when the tool can be queried or takes an idempotency
+   * key; otherwise the honest answer is E_EFFECT_UNKNOWN, never a retry. */
+  function effectsDir(opts) {
+    return obsProject().replace(/\/+$/, '') + '/.sofuu/effects';
+  }
+  function effectsPath(runId, opts) {
+    var safe = String(runId || 'run').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120);
+    return effectsDir(opts) + '/' + safe + '.jsonl';
+  }
+  function effectsHash(tool, args) {
+    var h = argsDigest({ tool: String(tool || ''), args: args || {} });
+    return h || '';
+  }
+  function effectsRecord(kind, rec) {
+    var o = { t: new Date().toISOString(), kind: kind };
+    rec = rec || {};
+    var keys = ['runId', 'stepId', 'effectId', 'tool', 'argsHash', 'resultRef', 'error', 'idempotencyKey'];
+    for (var i = 0; i < keys.length; i++) {
+      if (rec[keys[i]] !== undefined && rec[keys[i]] !== null) o[keys[i]] = rec[keys[i]];
+    }
+    return o;
+  }
+  async function effectsAppend(runId, kind, rec) {
+    var path = effectsPath(runId);
+    var line = JSON.stringify(effectsRecord(kind, Object.assign({ runId: String(runId) }, rec))) + '\n';
+    try {
+      await sofuu.fs.mkdir(effectsDir(), { recursive: true });
+      await sofuu.fs.appendFile(path, line);
+      return { ok: true, path: path };
+    } catch (e) {
+      throw makeError('E_EFFECT_IO', 'effect journal write failed: ' + String((e && e.message) || e));
+    }
+  }
+  async function effectsRead(runId) {
+    var path = effectsPath(runId);
+    var text = '';
+    try { text = await sofuu.fs.readFile(path, 'utf8'); }
+    catch (e) {
+      if (String((e && e.message) || e).indexOf('no such file') >= 0) {
+        return { runId: String(runId), path: path, records: [], byEffect: {}, intents: [], unknown: [] };
+      }
+      throw makeError('E_EFFECT_IO', 'effect journal read failed: ' + String((e && e.message) || e));
+    }
+    var records = [];
+    var bad = 0;
+    var lines = String(text).split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      if (!lines[i].trim()) continue;
+      try {
+        var r = JSON.parse(lines[i]);
+        if (r && typeof r === 'object' && r.kind) records.push(r);
+        else bad++;
+      } catch (eP) { bad++; }   /* a torn final line is expected after a crash */
+    }
+    var byEffect = {};
+    for (var j = 0; j < records.length; j++) {
+      var r2 = records[j];
+      var id = String(r2.effectId || '');
+      if (!id) continue;
+      if (r2.kind === 'intent') {
+        if (!byEffect[id]) byEffect[id] = { intent: r2, commit: null, abort: null };
+        else byEffect[id].intent = r2;
+      } else if (r2.kind === 'committed') {
+        if (!byEffect[id]) byEffect[id] = { intent: null, commit: null, abort: null };
+        byEffect[id].commit = r2;
+      } else if (r2.kind === 'aborted') {
+        if (!byEffect[id]) byEffect[id] = { intent: null, commit: null, abort: null };
+        byEffect[id].abort = r2;
+      }
+    }
+    var intents = [];
+    var unknown = [];
+    for (var eid in byEffect) {
+      if (!Object.prototype.hasOwnProperty.call(byEffect, eid)) continue;
+      var ent = byEffect[eid];
+      if (ent.intent) intents.push(ent.intent);
+      if (ent.intent && !ent.commit && !ent.abort) unknown.push(ent.intent);
+    }
+    return { runId: String(runId), path: path, records: records, byEffect: byEffect,
+             intents: intents, unknown: unknown, corruptLines: bad };
+  }
+  /* Resolve every intent without a commit. `resolvers` is
+   * {effectId: fn(intent) -> {status:'committed', resultRef}|{status:'aborted'}|null}.
+   * An unresolved intent FAILS CLOSED with E_EFFECT_UNKNOWN. */
+  async function effectsReconcile(runId, resolvers) {
+    var j = await effectsRead(runId);
+    var resolved = [];
+    var unknown = [];
+    for (var i = 0; i < j.unknown.length; i++) {
+      var intent = j.unknown[i];
+      var eid = String(intent.effectId);
+      var fn = resolvers && resolvers[eid];
+      var verdict = null;
+      if (typeof fn === 'function') {
+        try { verdict = await fn(intent); } catch (e) { verdict = null; }
+      }
+      if (verdict && verdict.status === 'committed') {
+        await effectsAppend(runId, 'committed', { effectId: eid, tool: intent.tool,
+          resultRef: verdict.resultRef, reconciled: true });
+        resolved.push({ effectId: eid, status: 'committed', resultRef: verdict.resultRef });
+      } else if (verdict && verdict.status === 'aborted') {
+        await effectsAppend(runId, 'aborted', { effectId: eid, tool: intent.tool,
+          error: String(verdict.error || 'reconciled as not applied') });
+        resolved.push({ effectId: eid, status: 'aborted' });
+      } else {
+        unknown.push(intent);
+      }
+    }
+    if (unknown.length) {
+      var err = makeError('E_EFFECT_UNKNOWN',
+        unknown.length + ' effect(s) were started but never confirmed: ' +
+        unknown.map(function (u) { return String(u.tool || '?') + '/' + String(u.effectId || '?'); }).join(', ') +
+        ' — query the tool or refuse to retry');
+      err.effects = unknown;
+      throw err;
+    }
+    return { runId: String(runId), resolved: resolved, unknown: [] };
+  }
+  /* Rebuild the deterministic step list from the journal. With `execute`,
+   * committed effects are replayed through it in order; the journal is the
+   * source of truth, not the transcript. */
+  async function effectsReplay(runId, opts) {
+    opts = opts || {};
+    var j = await effectsRead(runId);
+    var from = opts.fromStep === undefined || opts.fromStep === null ? null : String(opts.fromStep);
+    var started = false;
+    var steps = [];
+    for (var i = 0; i < j.records.length; i++) {
+      var r = j.records[i];
+      if (!r.effectId) continue;
+      if (!started) {
+        if (from === null || String(r.stepId || '') === from) started = true;
+        else continue;
+      }
+      if (r.kind === 'committed') {
+        var step = { effectId: r.effectId, stepId: r.stepId, tool: r.tool,
+                     argsHash: r.argsHash, resultRef: r.resultRef };
+        if (typeof opts.execute === 'function') {
+          step.replayed = await opts.execute(step);
+        }
+        steps.push(step);
+      }
+    }
+    return { runId: String(runId), steps: steps, unknown: j.unknown };
+  }
+
+  /* ── AGP-033: durable timers ──────────────────────────────────────
+   * A timer is a deadline + a JSON action in sofuu.state, so a restart
+   * can still answer "what was due while we were down". */
+  function timerStore() {
+    if (typeof sofuu === 'undefined' || !sofuu.state ||
+        typeof sofuu.state.open !== 'function') {
+      throw makeError('E_CAP_MISSING', 'durable timers need sofuu.state (unavailable in this build)');
+    }
+    return sofuu.state.open('durable-timers');
+  }
+  function timerSet(name, atMs, action, opts) {
+    var n = String(name || '');
+    if (!n) throw makeError('E_INVALID_ARGS', 'timer.set: name is required');
+    var at = Number(atMs);
+    if (!Number.isFinite(at) || at <= 0) {
+      throw makeError('E_INVALID_ARGS', 'timer.set: at must be a positive epoch-ms value');
+    }
+    var rec = { name: n, at: Math.floor(at), action: action === undefined ? null : action,
+                createdAt: Date.now(), idempotencyKey: (opts && opts.idempotencyKey) || undefined };
+    timerStore().set('timer:' + n, rec);
+    return rec;
+  }
+  function timerList() {
+    var st = timerStore();
+    var keys = st.keys('timer:');
+    var out = [];
+    for (var i = 0; i < keys.length; i++) {
+      var v = st.get(keys[i]);
+      if (v && typeof v === 'object') out.push(v);
+    }
+    out.sort(function (a, b) { return a.at - b.at || String(a.name).localeCompare(String(b.name)); });
+    return out;
+  }
+  function timerDue(nowMs) {
+    var now = Number(nowMs) || Date.now();
+    return timerList().filter(function (t) { return t.at <= now; });
+  }
+  function timerFire(name, nowMs) {
+    var n = String(name || '');
+    var st = timerStore();
+    var rec = st.get('timer:' + n);
+    if (!rec) return null;
+    var now = Number(nowMs) || Date.now();
+    if (rec.at > now) return null;
+    st.delete('timer:' + n);
+    return rec;
+  }
+  function timerCancel(name) {
+    return timerStore().delete('timer:' + String(name || ''));
+  }
+
+  /* ── AGP-034: OpenTelemetry export ────────────────────────────────
+   * OTLP/HTTP JSON over the runtime's existing fetch, opt-in. The span
+   * map is a pure function of the run trace; attributes are an explicit
+   * allowlist (no prompt, no task, no key, no tool arguments). Export is
+   * best-effort: a collector that is down must never fail the run. */
+  function otelEnv(name) {
+    try { return process.env && process.env[name] ? String(process.env[name]) : ''; }
+    catch (e) { return ''; }
+  }
+  function otelEnabled(opts) {
+    if (opts && opts.endpoint) return true;
+    return !!otelEnv('SOFUU_OTEL_ENDPOINT');
+  }
+  function otelHex32(s) {
+    /* FNV-1a, twice with different seeds → 32 hex chars. Deterministic per
+     * run so a re-export lands on the same trace id. */
+    function fnv(str, seed) {
+      var h = seed >>> 0;
+      for (var i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+      }
+      return ('00000000' + h.toString(16)).slice(-8);
+    }
+    return fnv(s, 2166136261) + fnv(s, 2246822519) + fnv(s, 3266489917) + fnv(s, 668265263);
+  }
+  function otelHex16(s) { return otelHex32(s).slice(0, 16); }
+  function otelSampleRate() {
+    var raw = otelEnv('SOFUU_OTEL_SAMPLE');
+    if (!raw) return 1;
+    var v = Number(raw);
+    return Number.isFinite(v) && v >= 0 && v <= 1 ? v : 1;
+  }
+  function otelSampled(runId, rate) {
+    if (rate >= 1) return true;
+    if (rate <= 0) return false;
+    var h = otelHex32(String(runId)).slice(0, 8);
+    return (parseInt(h, 16) / 0x100000000) < rate;
+  }
+  function otelAttr(key, value) {
+    if (value === undefined || value === null || value === '') return null;
+    if (typeof value === 'number' && isFinite(value)) {
+      return { key: key, value: { intValue: String(Math.trunc(value)) } };
+    }
+    if (typeof value === 'boolean') return { key: key, value: { boolValue: value } };
+    var s = String(value);
+    if (s.length > 200) s = s.slice(0, 200);
+    return { key: key, value: { stringValue: s } };
+  }
+  function otelSpans(traceEvents, meta) {
+    meta = meta || {};
+    var evs = Array.isArray(traceEvents) ? traceEvents : [];
+    var runId = String(meta.runId || 'run');
+    var traceId = otelHex32(runId);
+    var base = null;
+    var endT = 0;
+    for (var i = 0; i < evs.length; i++) {
+      var e0 = evs[i];
+      var t0 = Number(e0.t) || 0;
+      if (base === null || t0 < base) base = t0;
+      if (t0 > endT) endT = t0;
+    }
+    if (base === null) base = 0;
+    var wallStart = Number(meta.startedAt) || (Date.now() - Math.max(0, endT - base));
+    /* Nanoseconds since the epoch do not fit a double exactly (1.7e18 is far
+     * past 2^53). Keep the milliseconds exact and append the six zeroes as
+     * text, so two spans' difference is the true duration rather than the
+     * rounding error of a 1.7e18 multiply. */
+    function ns(offsetMs) { return String(Math.round(wallStart + Number(offsetMs || 0))) + '000000'; }
+    var spans = [];
+    var rootId = otelHex16(runId + ':root');
+    var model = String(meta.model || '');
+    var agent = String(meta.agent || '');
+    var rootAttrs = [otelAttr('agent.name', agent), otelAttr('run.id', runId),
+                     otelAttr('gen_ai.request.model', model),
+                     otelAttr('service.name', 'sofuu')].filter(Boolean);
+    spans.push({ traceId: traceId, spanId: rootId, name: 'agent.run', kind: 1,
+                 startTimeUnixNano: ns(base), endTimeUnixNano: ns(endT || base),
+                 attributes: rootAttrs, status: { code: meta.status === 'failed' ? 2 : 1 } });
+    /* One `llm` event marks the COMPLETION of a model call (agent.js emits
+     * it with that call's usage). The span runs from the previous settled
+     * event to this one: turn latency is the gap, and a gap is all the
+     * trace can honestly claim without a per-request start stamp. */
+    var last = base;
+    var turnN = 0;
+    var openTool = null;
+    for (var m = 0; m < evs.length; m++) {
+      var em = evs[m];
+      var tm = Number(em.t) || 0;
+      if (em.kind === 'llm') {
+        turnN++;
+        var p = em.payload || {};
+        var u = p.usage || {};
+        var s0 = (tm >= last) ? last : tm;
+        spans.push({ traceId: traceId, spanId: otelHex16(runId + ':turn:' + turnN),
+                     parentSpanId: rootId, name: 'agent.turn', kind: 1,
+                     startTimeUnixNano: ns(s0), endTimeUnixNano: ns(tm),
+                     attributes: [otelAttr('gen_ai.usage.prompt_tokens', u.promptTokens),
+                                  otelAttr('gen_ai.usage.completion_tokens', u.completionTokens),
+                                  otelAttr('gen_ai.usage.cached_tokens', u.cacheReadTokens),
+                                  otelAttr('agent.turn.round', p.round),
+                                  otelAttr('gen_ai.request.model', model)].filter(Boolean),
+                     status: { code: 1 } });
+        last = tm;
+      } else if (em.kind === 'tool') {
+        openTool = { t: tm, name: String((em.payload && em.payload.name) || 'tool'), n: m };
+      } else if (em.kind === 'tool_result') {
+        var pr = em.payload || {};
+        var op = openTool || { t: tm, name: String(pr.name || 'tool'), n: m };
+        var dur = Number(pr.duration_ms);
+        var startT = Number.isFinite(dur) && dur >= 0 ? Math.max(op.t, tm - dur) : op.t;
+        spans.push({ traceId: traceId, spanId: otelHex16(runId + ':tool:' + op.n),
+                     parentSpanId: rootId, name: 'tool.call', kind: 3,
+                     startTimeUnixNano: ns(startT), endTimeUnixNano: ns(tm),
+                     attributes: [otelAttr('tool.name', op.name || pr.name),
+                                  otelAttr('tool.ok', pr.ok !== false),
+                                  otelAttr('tool.blocked', pr.blocked),
+                                  otelAttr('tool.source', pr.source),
+                                  otelAttr('tool.error_code', pr.error_code)].filter(Boolean),
+                     status: { code: pr.ok === false ? 2 : 1 } });
+        openTool = null;
+        last = tm;
+      }
+    }
+    if (openTool) {
+      spans.push({ traceId: traceId, spanId: otelHex16(runId + ':tool:' + openTool.n),
+                   parentSpanId: rootId, name: 'tool.call', kind: 3,
+                   startTimeUnixNano: ns(openTool.t), endTimeUnixNano: ns(endT || openTool.t),
+                   attributes: [otelAttr('tool.name', openTool.name), otelAttr('tool.ok', false)].filter(Boolean),
+                   status: { code: 2 } });
+    }
+    return { traceId: traceId, spans: spans, sampled: otelSampled(runId, otelSampleRate()) };
+  }
+  function otelPayload(spans, meta) {
+    return {
+      resourceSpans: [{
+        resource: { attributes: [{ key: 'service.name', value: { stringValue: 'sofuu' } }] },
+        scopeSpans: [{
+          scope: { name: 'sofuu.agent', version: VERSION },
+          spans: (spans || []).map(function (s) {
+            return {
+              traceId: s.traceId, spanId: s.spanId,
+              parentSpanId: s.parentSpanId || undefined,
+              name: s.name, kind: s.kind,
+              startTimeUnixNano: s.startTimeUnixNano,
+              endTimeUnixNano: s.endTimeUnixNano,
+              attributes: s.attributes || [],
+              status: s.status || { code: 1 },
+            };
+          }),
+        }],
+      }],
+    };
+  }
+  function otelHeaders() {
+    var out = { 'content-type': 'application/json' };
+    var raw = otelEnv('SOFUU_OTEL_HEADERS');
+    if (raw) {
+      try {
+        var o = JSON.parse(raw);
+        if (o && typeof o === 'object') {
+          for (var k in o) {
+            if (Object.prototype.hasOwnProperty.call(o, k) && typeof o[k] === 'string' &&
+                !/[\r\n]/.test(o[k])) out[k] = o[k];
+          }
+        }
+      } catch (e) { /* malformed headers are ignored, never echoed */ }
+    }
+    return out;
+  }
+  async function otelExport(spans, opts) {
+    opts = opts || {};
+    var endpoint = String(opts.endpoint || otelEnv('SOFUU_OTEL_ENDPOINT'));
+    if (!endpoint) return { ok: false, code: 'E_CAP_MISSING', error: 'SOFUU_OTEL_ENDPOINT is not set' };
+    if (!spans || !spans.spans || !spans.spans.length) return { ok: true, skipped: true, spans: 0 };
+    if (!spans.sampled) return { ok: true, skipped: true, sampled: false, spans: spans.spans.length };
+    var body = JSON.stringify(otelPayload(spans.spans, opts));
+    var ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+    var timer = null;
+    var timeoutMs = Number(opts.timeoutMs) || 5000;
+    var race = null;
+    if (ctrl) {
+      timer = setTimeout(function () { try { ctrl.abort(); } catch (e) { /* already settled */ } }, timeoutMs);
+    } else {
+      race = new Promise(function (_, rej) { setTimeout(function () { rej(new Error('timeout')); }, timeoutMs); });
+    }
+    try {
+      var req = fetch(endpoint, { method: 'POST', headers: otelHeaders(), body: body,
+                                  signal: ctrl ? ctrl.signal : undefined });
+      var res = await (race ? Promise.race([req, race]) : req);
+      return { ok: !!(res && res.ok), status: res && res.status, spans: spans.spans.length };
+    } catch (e) {
+      /* A collector that is down is a coverage gap, never a run failure. */
+      return { ok: false, error: String((e && e.message) || e), spans: spans.spans.length };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /* ── AGP-032: workflow / DAG engine ────────────────────────────────
+   * `triggers` are event loops; this is an explicit graph. One validator
+   * and one deterministic scheduler live here; steps are either a tool or
+   * an agent, references are `{from:'stepId.path'}`, and state (including
+   * finished step outputs) is persisted after every step so a failed run
+   * can resume without repeating completed work.
+   *
+   * Determinism: a level is the set of steps whose dependencies are all
+   * done; steps execute concurrently within a level but are recorded in
+   * declaration order, and the output map is keyed by id. Retry policy is
+   * part of the step, never ambient. */
+  var WORKFLOW_MAX_STEPS = 256;
+  var WORKFLOW_DEFAULT_TIMEOUT = 30000;
+
+  function workflowRefs(node, out) {
+    out = out || [];
+    if (!node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) {
+      for (var i = 0; i < node.length; i++) workflowRefs(node[i], out);
+      return out;
+    }
+    var keys = Object.keys(node);
+    for (var k = 0; k < keys.length; k++) {
+      var v = node[keys[k]];
+      if (keys[k] === 'from' && typeof v === 'string' && v) {
+        out.push(v);
+      } else if (v && typeof v === 'object') {
+        workflowRefs(v, out);
+      }
+    }
+    return out;
+  }
+
+  /* Validate structure, ids, references and cycles. Pure; never runs a
+   * step. {ok:true, plan:{levels:[[id...]], deps}} or {ok:false, errors}. */
+  function workflowValidate(spec) {
+    var errors = [];
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+      return { ok: false, errors: ['workflow spec must be an object'] };
+    }
+    var name = String(spec.name || '');
+    if (!name) errors.push('workflow needs a name');
+    var steps = Array.isArray(spec.steps) ? spec.steps : null;
+    if (!steps || !steps.length) {
+      return { ok: false, errors: errors.concat(['workflow needs a non-empty steps array']) };
+    }
+    if (steps.length > WORKFLOW_MAX_STEPS) {
+      errors.push('workflow has ' + steps.length + ' steps (cap ' + WORKFLOW_MAX_STEPS + ')');
+    }
+    var byId = {};
+    var deps = {};
+    for (var i = 0; i < steps.length; i++) {
+      var st = steps[i];
+      var id = String((st && st.id) || '');
+      if (!id) { errors.push('step ' + i + ' needs an id'); continue; }
+      if (byId[id]) { errors.push('duplicate step id "' + id + '"'); continue; }
+      byId[id] = st;
+      var hasTool = !!(typeof st.tool === 'string' && st.tool);
+      var hasAgent = !!(typeof st.agent === 'string' && st.agent);
+      if (hasTool === hasAgent) {
+        errors.push('step "' + id + '" needs exactly one of tool|agent');
+      }
+      if (st.input !== undefined && (st.input === null || typeof st.input !== 'object')) {
+        errors.push('step "' + id + '" input must be an object');
+      }
+      if (st.retry !== undefined) {
+        if (typeof st.retry !== 'object' || st.retry === null ||
+            !Number.isFinite(Number(st.retry.max)) || Number(st.retry.max) < 0 ||
+            Number(st.retry.max) > 10) {
+          errors.push('step "' + id + '" retry.max must be 0..10');
+        }
+      }
+      if (st.timeoutMs !== undefined &&
+          (!Number.isFinite(Number(st.timeoutMs)) || Number(st.timeoutMs) <= 0)) {
+        errors.push('step "' + id + '" timeoutMs must be > 0');
+      }
+      if (st.when !== undefined && (!st.when || typeof st.when !== 'object' ||
+          typeof st.when.step !== 'string' || !st.when.step)) {
+        errors.push('step "' + id + '" when needs {step, ok|equals}');
+      }
+      var d = [];
+      var refs = workflowRefs(st.input || {});
+      if (st.when && typeof st.when.step === 'string') refs.push(st.when.step);
+      for (var r = 0; r < refs.length; r++) {
+        var target = refs[r].split('.')[0];
+        if (!byId[target] && !(target in byId)) {
+          /* forward references are legal; resolved after the pass */
+          if (target === id) errors.push('step "' + id + '" references itself');
+          d.push(target);
+        } else if (target === id) {
+          errors.push('step "' + id + '" references itself');
+        } else {
+          d.push(target);
+        }
+      }
+      deps[id] = d.filter(function (x, ix) { return d.indexOf(x) === ix; });
+    }
+    for (var id2 in deps) {
+      for (var j = 0; j < deps[id2].length; j++) {
+        if (!byId[deps[id2][j]]) {
+          errors.push('step "' + id2 + '" references unknown step "' + deps[id2][j] + '"');
+        }
+      }
+    }
+    if (errors.length) return { ok: false, errors: errors };
+    /* Kahn: a cycle leaves steps unplaced. */
+    var levels = [];
+    var done = {};
+    var remaining = Object.keys(byId);
+    while (remaining.length) {
+      var level = [];
+      for (var q = 0; q < remaining.length; q++) {
+        var cand = remaining[q];
+        var ok = true;
+        for (var dd = 0; dd < deps[cand].length; dd++) {
+          if (!done[deps[cand][dd]]) { ok = false; break; }
+        }
+        if (ok) level.push(cand);
+      }
+      if (!level.length) {
+        return { ok: false, errors: ['workflow has a cycle among: ' + remaining.join(', ')] };
+      }
+      for (var l = 0; l < level.length; l++) done[level[l]] = 1;
+      levels.push(level);
+      remaining = remaining.filter(function (x) { return !done[x]; });
+    }
+    return { ok: true, plan: { levels: levels, deps: deps, byId: byId }, errors: [] };
+  }
+
+  function workflowResolvePath(record, path) {
+    var cur = record;
+    var parts = String(path || '').split('.');
+    for (var i = 0; i < parts.length; i++) {
+      if (cur === null || cur === undefined) return undefined;
+      cur = cur[parts[i]];
+    }
+    return cur;
+  }
+  /* Deep-copy the input, replacing every {from:'stepId.path'} with the
+   * referenced step's output (or its `output.path`). An unresolved
+   * reference is a typed refusal, never `undefined` sent to a tool. */
+  function workflowResolveInput(node, steps, stepId) {
+    if (Array.isArray(node)) {
+      return node.map(function (v) { return workflowResolveInput(v, steps, stepId); });
+    }
+    if (node && typeof node === 'object') {
+      var keys = Object.keys(node);
+      if (keys.length === 1 && keys[0] === 'from') {
+        var ref = String(node.from || '');
+        var dot = ref.indexOf('.');
+        var target = dot < 0 ? ref : ref.slice(0, dot);
+        var trail = dot < 0 ? '' : ref.slice(dot + 1);
+        var rec = steps[target];
+        if (!rec || rec.ok !== true || rec.skipped) {
+          throw makeError('E_WORKFLOW_REF',
+            'step "' + stepId + '" references "' + ref + '", which did not produce an output');
+        }
+        if (!trail) return rec.output;
+        /* Paths are relative to the step's OUTPUT; `output.x` is accepted
+         * as an explicit spelling of the same thing. */
+        var v2 = trail.indexOf('output.') === 0
+          ? workflowResolvePath(rec, trail)
+          : workflowResolvePath(rec.output, trail);
+        if (v2 === undefined) {
+          throw makeError('E_WORKFLOW_REF',
+            'step "' + stepId + '" references "' + ref + '", which has no such field');
+        }
+        return v2;
+      }
+      var out = {};
+      for (var k = 0; k < keys.length; k++) {
+        out[keys[k]] = workflowResolveInput(node[keys[k]], steps, stepId);
+      }
+      return out;
+    }
+    return node;
+  }
+  function workflowWhen(when, steps) {
+    if (!when) return true;
+    var rec = steps[String(when.step || '')];
+    if (!rec) return false;
+    if ('ok' in when) return !!rec.ok === !!when.ok;
+    if ('equals' in when) return rec.output === when.equals;
+    return !!rec.ok;
+  }
+  function workflowTimeout(promise, ms, id) {
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        reject(makeError('E_WORKFLOW_TIMEOUT', 'workflow step "' + id + '" timed out after ' + ms + 'ms'));
+      }, ms);
+      Promise.resolve(promise).then(function (v) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(v);
+      }, function (e) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(e);
+      });
+    });
+  }
+  function workflowStateStore() {
+    if (typeof sofuu === 'undefined' || !sofuu.state ||
+        typeof sofuu.state.open !== 'function') {
+      return null;
+    }
+    return sofuu.state.open('workflows');
+  }
+
+  /* Run (or resume) a workflow. Returns {runId, status, steps, output,
+   * trace}. Invalid graphs throw; step failures are recorded and the run
+   * returns status:'failed' so a caller can inspect which step broke. */
+  async function workflowRun(spec, opts) {
+    opts = opts || {};
+    var store = opts.store || workflowStateStore();
+    var runId = String(opts.runId || ('wf-' + Date.now().toString(36) + '-' +
+      Math.floor(Math.random() * 1e6).toString(36)));
+    var saved = null;
+    if (opts.resume && store) {
+      try { saved = store.get('run:' + runId); } catch (eS) { saved = null; }
+      if (saved && saved.spec && !spec) spec = saved.spec;
+      if (saved && !saved.spec && !spec) {
+        throw makeError('E_WORKFLOW_REF', 'workflow resume: no saved spec for run ' + runId);
+      }
+    }
+    var v = workflowValidate(spec);
+    if (!v.ok) {
+      var err = makeError('E_WORKFLOW_INVALID', 'invalid workflow: ' + v.errors.join('; '));
+      err.errors = v.errors;
+      throw err;
+    }
+    var steps = {};
+    var trace = [];
+    if (saved && saved.steps) {
+      for (var sid in saved.steps) {
+        if (Object.prototype.hasOwnProperty.call(saved.steps, sid)) steps[sid] = saved.steps[sid];
+      }
+    }
+    function emitStep(rec) {
+      trace.push(rec);
+      if (typeof opts.onEvent === 'function') {
+        try { opts.onEvent(rec); } catch (eEv) { /* a host hook never breaks the graph */ }
+      }
+    }
+    function persist(status) {
+      if (!store) return;
+      var snap = { spec: spec, runId: runId, status: status, steps: {}, updatedAt: Date.now() };
+      for (var k in steps) {
+        if (!Object.prototype.hasOwnProperty.call(steps, k)) continue;
+        var r = steps[k];
+        snap.steps[k] = { ok: !!r.ok, skipped: !!r.skipped, output: r.output,
+                          error: r.error, attempts: r.attempts, stepId: r.stepId };
+      }
+      try { store.set('run:' + runId, snap); } catch (eP) { /* a failed checkpoint loses resume, not the run */ }
+    }
+    var defs = v.plan.byId;
+    var failed = false;
+    var failure = null;
+    for (var li = 0; li < v.plan.levels.length; li++) {
+      var level = v.plan.levels[li];
+      var runnable = [];
+      for (var ri = 0; ri < level.length; ri++) {
+        var id = level[ri];
+        var rec = steps[id];
+        if (rec && (rec.ok || rec.skipped)) continue;       /* resumed: already done */
+        if (!workflowWhen(defs[id].when, steps)) {
+          var skip = { stepId: id, ok: true, skipped: true, output: undefined,
+                       attempts: 0, reason: 'when' };
+          steps[id] = skip;
+          emitStep({ kind: 'workflow_step', workflow: runId, id: id, status: 'skipped',
+                     step: 'when' });
+          continue;
+        }
+        var blocked = false;
+        var deps = v.plan.deps[id] || [];
+        for (var di = 0; di < deps.length; di++) {
+          var dr = steps[deps[di]];
+          if (!dr || (!dr.ok && !dr.skipped)) { blocked = true; break; }
+        }
+        if (blocked) {
+          steps[id] = { stepId: id, ok: false, skipped: true, blocked: true,
+                        attempts: 0, error: 'dependency failed' };
+          emitStep({ kind: 'workflow_step', workflow: runId, id: id, status: 'blocked' });
+          continue;
+        }
+        runnable.push(id);
+      }
+      if (failed && !runnable.length) continue;
+      var results = await Promise.all(runnable.map(async function (id) {
+        var def = defs[id];
+        var attempts = 0;
+        var maxRetry = (def.retry && Number(def.retry.max)) || 0;
+        var lastErr = null;
+        var startedAt = Date.now();
+        for (;;) {
+          attempts++;
+          try {
+            var input;
+            try {
+              input = workflowResolveInput(def.input || {}, steps, id);
+            } catch (eRef) {
+              throw eRef;
+            }
+            var out;
+            var timeoutMs = Number(def.timeoutMs) || WORKFLOW_DEFAULT_TIMEOUT;
+            if (typeof def.tool === 'string') {
+              var toolFn = (opts.tools && opts.tools[def.tool]) ||
+                (sofuu.tools && typeof sofuu.tools.execute === 'function'
+                  ? function (args) { return sofuu.tools.execute(def.tool, args, { workflow: runId }); }
+                  : null);
+              if (!toolFn) {
+                throw makeError('E_CAP_MISSING', 'workflow tool executor unavailable: ' + def.tool);
+              }
+              out = await workflowTimeout(Promise.resolve(toolFn(input)), timeoutMs, id);
+            } else {
+              var agentDef = (opts.agents && opts.agents[def.agent]) || REGISTRY[def.agent];
+              if (!agentDef) {
+                throw makeError('E_WORKFLOW_REF', 'workflow step "' + id + '" names unknown agent "' + def.agent + '"');
+              }
+              var agentTask = (input && (input.task || input.prompt || input.text)) ||
+                String(opts.task || ('workflow ' + spec.name + ': ' + id));
+              out = await workflowTimeout(Promise.resolve(
+                (opts.executors && opts.executors.agent
+                  ? opts.executors.agent(def.agent, agentTask, input)
+                  : run(agentDef, agentTask, { budget: opts.budget || undefined }))
+              ), timeoutMs, id);
+            }
+            var recOk = { stepId: id, ok: true, output: out, attempts: attempts,
+                          ms: Date.now() - startedAt };
+            steps[id] = recOk;
+            emitStep({ kind: 'workflow_step', workflow: runId, id: id, status: 'ok',
+                       attempts: attempts, ms: recOk.ms,
+                       tool: def.tool || undefined, agent: def.agent || undefined });
+            return recOk;
+          } catch (e) {
+            lastErr = e;
+            if (attempts <= maxRetry && !(e && e.code === 'E_WORKFLOW_REF')) {
+              var delay = Number(def.retry && def.retry.delayMs) || 0;
+              if (delay > 0) {
+                await new Promise(function (res) { setTimeout(res, Math.min(delay, 60000)); });
+              }
+              continue;
+            }
+            break;
+          }
+        }
+        var recErr = { stepId: id, ok: false, error: String((lastErr && lastErr.message) || lastErr),
+                       code: (lastErr && lastErr.code) || 'E_WORKFLOW_STEP', attempts: attempts,
+                       ms: Date.now() - startedAt };
+        steps[id] = recErr;
+        emitStep({ kind: 'workflow_step', workflow: runId, id: id, status: 'failed',
+                   attempts: attempts, code: recErr.code, error: clip(recErr.error, 300) });
+        return recErr;
+      }));
+      for (var rj = 0; rj < results.length; rj++) {
+        if (!results[rj].ok) { failed = true; failure = results[rj]; }
+      }
+      persist(failed ? 'failed' : 'running');
+      if (failed) {
+        /* A failed level ends the run, but every remaining step must still
+         * be accounted for: an undefined record reads as "the engine forgot
+         * it", while `blocked` says exactly why it never ran. */
+        var leftover = Object.keys(defs);
+        for (var lx = 0; lx < leftover.length; lx++) {
+          var lid = leftover[lx];
+          if (steps[lid]) continue;
+          steps[lid] = { stepId: lid, ok: false, skipped: true, blocked: true,
+                         attempts: 0, error: 'not run: an earlier step failed' };
+          emitStep({ kind: 'workflow_step', workflow: runId, id: lid, status: 'blocked' });
+        }
+        break;
+      }
+    }
+    /* Output: the last step in declaration order that produced one. */
+    var order = Object.keys(defs);
+    var output = undefined;
+    for (var oi = order.length - 1; oi >= 0; oi--) {
+      var orec = steps[order[oi]];
+      if (orec && orec.ok && !orec.skipped && orec.output !== undefined) {
+        output = orec.output;
+        break;
+      }
+    }
+    var status = failed ? 'failed' : 'ok';
+    persist(status);
+    var result = { runId: runId, name: String(spec.name), status: status, steps: steps,
+                   output: output, trace: trace, plan: v.plan.levels };
+    if (failed) result.error = failure;
+    return result;
+  }
+
+  /* ── AGP-012: run index ────────────────────────────────────────────
+   * Runs were only JSONL traces under .sofuu/logs; `sofuu logs` scanned them
+   * and nothing could answer "what ran, did it finish, and where is it".
+   * The index reads the SAME traces (no second write path to keep in sync)
+   * and derives a stable summary. A corrupt or partial trace is reported as
+   * `unknown`, never guessed. */
+  function runIndexDir(opts) {
+    return ((opts && opts.logDir) ? String(opts.logDir) : (obsProject() + '/.sofuu/logs')).replace(/\/+$/, '');
+  }
+  function parseTraceSummary(runId, text) {
+    var lines = String(text || '').split('\n');
+    var summary = { runId: runId, agent: '', status: 'unknown', startedAt: null, endedAt: null,
+                    steps: 0, events: 0, usage: null, tracePath: null,
+                    promptRef: null, promptVersion: null, promptHash: null };
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (!line) continue;
+      var ev;
+      try { ev = JSON.parse(line); } catch (e) { continue; }
+      summary.events++;
+      if (!summary.startedAt && ev.ts) summary.startedAt = ev.ts;
+      if (ev.ts) summary.endedAt = ev.ts;
+      var kind = String(ev.kind || '');
+      var p = ev.payload || {};
+      if (kind === 'run_start') {
+        summary.agent = String(p.agent || p.name || summary.agent || '');
+        /* AGP-017: the prompt provenance rides run_start, so the index can
+         * report which prompt bytes produced a run without opening the def. */
+        if (p.prompt_ref) summary.promptRef = String(p.prompt_ref);
+        if (p.prompt_version) summary.promptVersion = String(p.prompt_version);
+        if (p.prompt_hash) summary.promptHash = String(p.prompt_hash);
+      }
+      if (kind === 'run_complete') summary.status = 'complete';
+      if (kind === 'halted') summary.status = String(p.status || 'halted');
+      if (kind === 'fatal_error') summary.status = 'error';
+      if (kind === 'llm' && typeof p.round === 'number') summary.steps = Math.max(summary.steps, p.round);
+      if (kind === 'model_complete' && p.tokens) summary.usage = p.tokens;
+    }
+    return summary;
+  }
+  async function runs(opts) {
+    opts = opts || {};
+    var dir = runIndexDir(opts);
+    if (!sofuu.fs || typeof sofuu.fs.readdir !== 'function') {
+      throw makeError('E_CAPABILITY', 'agent.runs: this host has no filesystem');
+    }
+    var names = [];
+    try { names = await sofuu.fs.readdir(dir); } catch (eNo) { return []; }
+    names = names.filter(function (n) { return /^agent-.*\.jsonl$/.test(String(n)); }).sort();
+    var out = [];
+    var limit = (typeof opts.limit === 'number' && opts.limit > 0) ? opts.limit : 50;
+    for (var i = names.length - 1; i >= 0 && out.length < limit * 4; i--) {
+      var name = String(names[i]);
+      var id = name.replace(/^agent-/, '').replace(/\.jsonl$/, '');
+      var text = '';
+      try { text = await sofuu.fs.readFile(dir + '/' + name); } catch (eRd) { continue; }
+      var s = parseTraceSummary(id, text);
+      s.tracePath = dir + '/' + name;
+      if (opts.status && String(opts.status) !== s.status) continue;
+      if (opts.agent && String(opts.agent) !== s.agent) continue;
+      if (opts.since && s.startedAt && String(s.startedAt) < String(opts.since)) continue;
+      out.push(s);
+    }
+    out.sort(function (a, b) { return String(b.startedAt || '').localeCompare(String(a.startedAt || '')); });
+    return out.slice(0, limit);
+  }
+  async function runInfo(runId, opts) {
+    var id = String(runId == null ? '' : runId).replace(/[^A-Za-z0-9_.-]/g, '_');
+    if (!id) throw makeError('E_INVALID_ARGS', 'agent.runInfo: runId required');
+    var dir = runIndexDir(opts);
+    if (!sofuu.fs || typeof sofuu.fs.readFile !== 'function') {
+      throw makeError('E_CAPABILITY', 'agent.runInfo: this host has no filesystem');
+    }
+    var path = dir + '/agent-' + id + '.jsonl';
+    var text;
+    try { text = await sofuu.fs.readFile(path); }
+    catch (eMiss) { throw makeError('E_RUN_NOT_FOUND', "agent.runInfo: no trace for run '" + id + "'"); }
+    var s = parseTraceSummary(id, text);
+    s.tracePath = path;
+    return s;
+  }
+  /* AGP-037: paginated trace events. The trace is the source of truth; the
+   * viewer and the HTTP surface page the SAME JSONL rather than building a
+   * second event store. A corrupt line is surfaced as an entry, never
+   * silently skipped, so a damaged trace cannot look shorter than it is. */
+  async function runEvents(runId, opts) {
+    opts = opts || {};
+    var id = String(runId == null ? '' : runId).replace(/[^A-Za-z0-9_.-]/g, '_');
+    if (!id) throw makeError('E_INVALID_ARGS', 'agent.runEvents: runId required');
+    var offset = Number(opts.offset);
+    if (!isFinite(offset) || offset < 0) offset = 0;
+    offset = Math.floor(offset);
+    var limit = Number(opts.limit);
+    if (!isFinite(limit) || limit <= 0) limit = 100;
+    limit = Math.min(Math.floor(limit), 1000);
+    var dir = runIndexDir(opts);
+    if (!sofuu.fs || typeof sofuu.fs.readFile !== 'function') {
+      throw makeError('E_CAPABILITY', 'agent.runEvents: this host has no filesystem');
+    }
+    var path = dir + '/agent-' + id + '.jsonl';
+    var text;
+    try { text = await sofuu.fs.readFile(path); }
+    catch (eMiss) { throw makeError('E_RUN_NOT_FOUND', "agent.runEvents: no trace for run '" + id + "'"); }
+    var lines = String(text || '').split('\n');
+    var all = [];
+    for (var i = 0; i < lines.length; i++) {
+      if (!lines[i]) continue;
+      try { all.push(JSON.parse(lines[i])); }
+      catch (eLine) {
+        all.push({ invalid: true, line: i + 1,
+                   error: clip(String((eLine && eLine.message) || eLine), 200) });
+      }
+    }
+    var page = all.slice(offset, offset + limit);
+    var next = offset + page.length;
+    return {
+      runId: id, tracePath: path, total: all.length, offset: offset, limit: limit,
+      hasMore: next < all.length, nextOffset: next < all.length ? next : null,
+      data: page,
+    };
+  }
+  async function pruneRuns(opts) {
+    opts = opts || {};
+    var keepFailed = opts.keepFailed !== false;
+    var olderThanMs = 30 * 24 * 3600 * 1000;
+    if (typeof opts.olderThanMs === 'number') olderThanMs = opts.olderThanMs;
+    var all = await runs({ logDir: opts.logDir, limit: 100000 });
+    var cutoff = Date.now() - olderThanMs;
+    var removed = [];
+    for (var i = 0; i < all.length; i++) {
+      var r = all[i];
+      if (keepFailed && (r.status === 'error' || r.status === 'halted')) continue;
+      var when = r.endedAt ? Date.parse(r.endedAt) : (r.startedAt ? Date.parse(r.startedAt) : 0);
+      if (!when || when > cutoff) continue;
+      var removeFn = (sofuu.fs && typeof sofuu.fs.unlink === 'function') ? sofuu.fs.unlink
+                   : (sofuu.fs && typeof sofuu.fs.rm === 'function') ? sofuu.fs.rm : null;
+      if (removeFn) {
+        try { await removeFn(r.tracePath); removed.push(r.runId); } catch (eRm) { /* a locked trace survives; the next gc reports it again. */ }
+      }
+    }
+    return { removed: removed, count: removed.length };
+  }
+
+  /* ── AGP-011: agent lifecycle ─────────────────────────────────────
+   * define/list/loadDir could create and read, never update or remove, and
+   * nothing carried a version. register/update/remove/describe close that:
+   * the registry stays the single source of truth, and a persisted agent
+   * gets a manifest beside its source so a directory load can tell which
+   * version it is looking at.
+   *
+   * Source text is NOT synthesised from a live def (the def holds functions
+   * that do not round-trip). A persisted write therefore requires the
+   * caller's source; without it the agent is registered in memory and the
+   * result says persisted:false with the reason. */
+  function agentsDir(opts) {
+    return String((opts && opts.dir) || (sofuuDir() + '/agents')).replace(/\/+$/, '');
+  }
+  function agentFiles(dir, name) {
+    var safe = String(name).replace(/[^A-Za-z0-9_.-]/g, '_');
+    /* Two suffixes exist in the wild: `sofuu agent init` writes <name>.js and
+     * agent.register({source}) writes <name>.agent.js. Both load; remove and
+     * update must treat them as the same definition or a file is left behind
+     * that resurrects the agent on the next load. */
+    return { safe: safe, js: dir + '/' + safe + '.agent.js',
+             legacy: dir + '/' + safe + '.js',
+             manifest: dir + '/' + safe + '.manifest.json' };
+  }
+  function systemHash(d) {
+    /* AGP-017: a prompt-backed def is versioned by the prompt BYTES, not by
+     * the placeholder text the manifest's `current` happened to resolve to. */
+    return argsDigest({ system: String((d && d.system) || ''), name: String((d && d.name) || ''),
+                        prompt: (d && d.prompt) ? String(d.prompt.hash || '') : '' }).slice(0, 16);
+  }
+  async function writeManifest(dir, d) {
+    if (!sofuu.fs || typeof sofuu.fs.writeFile !== 'function') return false;
+    var f = agentFiles(dir, d.name);
+    var man = {
+      schema: 1, name: d.name, version: systemHash(d), updatedAt: new Date().toISOString(),
+      provider: d.provider || null, model: d.model || null, memory: d.memory,
+      tools: (d.inlineTools || []).length + (d.webTools || []).length + (d.codeTools || []).length,
+      systemBytes: String(d.system || '').length,
+    };
+    try {
+      if (sofuu.fs.mkdir) { try { await sofuu.fs.mkdir(dir, { recursive: true }); } catch (eMk) { /* an existing dir is the normal case. */ } }
+      await sofuu.fs.writeFile(f.manifest, JSON.stringify(man, null, 2) + '\n');
+      return true;
+    } catch (eW) { return false; }
+  }
+  async function register(def, opts) {
+    opts = opts || {};
+    var handle = define(def, opts);
+    var d = handle._def;
+    var dir = agentsDir(opts);
+    var persisted = false;
+    if (opts.source) {
+      if (!sofuu.fs || typeof sofuu.fs.writeFile !== 'function') {
+        throw makeError('E_CAPABILITY', 'agent.register: this host cannot write agent files');
+      }
+      var f = agentFiles(dir, d.name);
+      if (sofuu.fs.mkdir) { try { await sofuu.fs.mkdir(dir, { recursive: true }); } catch (eMk2) { /* existing dir */ } }
+      /* The fs binding has no rename(), so the write goes straight to the
+       * final path. A torn write is possible in theory; the manifest version
+       * is written afterwards, so a half-file never claims to be current. */
+      await sofuu.fs.writeFile(f.js, String(opts.source));
+      persisted = true;
+    }
+    await writeManifest(dir, d);
+    return { name: d.name, version: systemHash(d), persisted: persisted, dir: dir,
+             reason: persisted ? '' : 'no source supplied: registered in memory only' };
+  }
+  async function updateAgent(name, patch, opts) {
+    opts = opts || {};
+    var d = REGISTRY[String(name)];
+    if (!d) throw makeError('E_AGENT_NOT_FOUND', "agent.update: unknown agent '" + String(name) + "'");
+    if (!patch || typeof patch !== 'object') {
+      throw makeError('E_INVALID_ARGS', 'agent.update: a patch object is required');
+    }
+    if (patch.name && String(patch.name) !== d.name) {
+      throw makeError('E_AGENT_INVALID', 'agent.update: renaming is not supported (remove + register instead)');
+    }
+    var merged = {};
+    for (var k in d.raw) { if (Object.prototype.hasOwnProperty.call(d.raw, k)) merged[k] = d.raw[k]; }
+    for (var pk in patch) {
+      if (Object.prototype.hasOwnProperty.call(patch, pk) && pk !== 'name') merged[pk] = patch[pk];
+    }
+    /* AGP-017: system and prompt are mutually exclusive. A patch that sets
+     * one intentionally replaces the other; keeping both would make
+     * normalizeDef refuse a legitimate update. */
+    if (Object.prototype.hasOwnProperty.call(patch, 'prompt')) delete merged.system;
+    if (Object.prototype.hasOwnProperty.call(patch, 'system')) delete merged.prompt;
+    var next = normalizeDef(merged, opts);
+    REGISTRY[d.name] = next;
+    var dir = agentsDir(opts);
+    if (opts.source) {
+      var f = agentFiles(dir, d.name);
+      if (sofuu.fs && typeof sofuu.fs.writeFile === 'function') {
+        if (sofuu.fs.mkdir) { try { await sofuu.fs.mkdir(dir, { recursive: true }); } catch (eMk3) { /* existing dir */ } }
+        await sofuu.fs.writeFile(f.js, String(opts.source));
+      }
+    }
+    await writeManifest(dir, next);
+    return { name: next.name, version: systemHash(next), updated: true };
+  }
+  async function removeAgent(name, opts) {
+    opts = opts || {};
+    var key = String(name || '');
+    if (!REGISTRY[key]) throw makeError('E_AGENT_NOT_FOUND', "agent.remove: unknown agent '" + key + "'");
+    delete REGISTRY[key];
+    var dir = agentsDir(opts);
+    var f = agentFiles(dir, key);
+    var trashed = false;
+    if (opts.trash !== false && sofuu.fs && typeof sofuu.fs.writeFile === 'function' &&
+        typeof sofuu.fs.rm === 'function') {
+      var sources = [f.js, f.legacy];
+      for (var si = 0; si < sources.length; si++) {
+        try {
+          var src = await sofuu.fs.readFile(sources[si]);
+          if (sofuu.fs.mkdir) { try { await sofuu.fs.mkdir(dir + '/.trash', { recursive: true }); } catch (eMk4) { /* existing */ } }
+          /* No rename(): copy the bytes to .trash, then remove the original. */
+          await sofuu.fs.writeFile(dir + '/.trash/' + f.safe + '.' + Date.now() + '-' + si + '.js', src);
+          await sofuu.fs.rm(sources[si]);
+          trashed = true;
+        } catch (eTr) { /* this suffix has no persisted file */ }
+      }
+    }
+    var rmManifest = (sofuu.fs && typeof sofuu.fs.unlink === 'function') ? sofuu.fs.unlink
+                   : (sofuu.fs && typeof sofuu.fs.rm === 'function') ? sofuu.fs.rm : null;
+    if (rmManifest) {
+      try { await rmManifest(f.manifest); } catch (eUn) { /* no manifest */ }
+      /* Derived AOT snapshots are never a source of truth, but a stale one
+       * next to a deleted definition is just litter. */
+      try { await rmManifest(dir + '/' + f.safe + '.bc'); } catch (eBc1) { /* none */ }
+      try { await rmManifest(dir + '/' + f.safe + '.agent.bc'); } catch (eBc2) { /* none */ }
+    }
+    return { name: key, removed: true, trashed: trashed };
+  }
+  function describeAgent(name) {
+    var d = REGISTRY[String(name)];
+    if (!d) throw makeError('E_AGENT_NOT_FOUND', "agent.describe: unknown agent '" + String(name) + "'");
+    return {
+      name: d.name, version: systemHash(d),
+      prompt: d.prompt || null,
+      provider: d.provider || null, model: d.model || null,
+      memory: d.memory, approve: d.approve || 'none', guard: d.guard || 'off',
+      models: (d.models || []).map(function (m) { return { provider: m.provider || '', model: m.model || '' }; }),
+      routing: d.routing || { order: 'declared', maxCostUsd: 0 },
+      systemBytes: String(d.system || '').length,
+      systemHash: argsDigest({ system: String(d.system || '') }).slice(0, 32),
+      tools: { inline: (d.inlineTools || []).length, web: (d.webTools || []).length,
+               code: (d.codeTools || []).length, plugin: (d.pluginTools || []).length,
+               memory: (d.memoryTools || []).length },
+      agents: d.agents.slice(),
+      budget: d.budget,
+    };
+  }
+
+  /* ── AGP-016: evaluation harness ──────────────────────────────────
+   * Benchmarks measured orchestration overhead. Nothing measured whether
+   * the agent actually did the task. evalSuite scores real runs against
+   * declared expectations: exact, contains, bounded regex, JSON schema, and
+   * a tool-sequence check read from the run's own trace. A case with no
+   * usable expectation is INVALID (counted, never passed). */
+  function scoreCase(res, expect) {
+    var answer = String((res && res.answer) || '');
+    var e = expect || {};
+    if (typeof e.exact === 'string') {
+      return answer.trim() === e.exact.trim() ? null : 'answer is not the expected text';
+    }
+    if (typeof e.contains === 'string') {
+      return answer.indexOf(e.contains) >= 0 ? null : 'answer does not contain ' + JSON.stringify(e.contains);
+    }
+    if (typeof e.regex === 'string') {
+      /* The bounded pattern compiler lives in tools.js and is reached through
+       * the schema validator — one regex guard for the whole runtime. */
+      var rv = sofuu.tools.validateArgs({ type: 'string', pattern: e.regex }, answer);
+      return rv.ok ? null : 'answer does not match /' + e.regex + '/';
+    }
+    if (e.schema && typeof e.schema === 'object') {
+      var data = null;
+      try { data = JSON.parse(answer); } catch (eJ) { return 'answer is not JSON'; }
+      var v = sofuu.tools.validateArgs(e.schema, data);
+      return v.ok ? null : 'answer violates the schema at ' + (v.path || '$') + ': ' + v.error;
+    }
+    if (Array.isArray(e.tools)) {
+      var used = [];
+      var tr = (res && res.trace) || [];
+      for (var i = 0; i < tr.length; i++) {
+        var t = tr[i];
+        if (t && (t.type === 'tool' || t.kind === 'tool_call') && t.name) used.push(String(t.name));
+      }
+      for (var k = 0; k < e.tools.length; k++) {
+        if (used.indexOf(e.tools[k]) < 0) return 'tool ' + e.tools[k] + ' never ran';
+      }
+      return null;
+    }
+    return 'INVALID: the case declares no usable expectation';
+  }
+  async function evalSuite(cases, opts) {
+    opts = opts || {};
+    var list = Array.isArray(cases) ? cases : [];
+    if (!list.length) throw makeError('E_INVALID_ARGS', 'agent.evalSuite: at least one case is required');
+    var out = { total: list.length, passed: 0, failed: 0, invalid: 0, results: [], model: String(opts.model || '') };
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i] || {};
+      var id = String(c.id || ('case-' + (i + 1)));
+      var r = { id: id, status: 'failed', reason: '', answer: '', steps: 0 };
+      try {
+        var res = await run(c.agent || opts.agent, c.task, Object.assign({}, opts.runOpts || {}, {
+          budget: c.budget || (opts.runOpts && opts.runOpts.budget) || undefined,
+        }));
+        r.answer = String((res && res.answer) || '');
+        r.steps = (res && res.steps) || 0;
+        var why = scoreCase(res, c.expect);
+        if (why && why.indexOf('INVALID:') === 0) { r.status = 'invalid'; out.invalid++; r.reason = why; }
+        else if (why) { r.status = 'failed'; out.failed++; r.reason = why; }
+        else { r.status = 'passed'; out.passed++; }
+      } catch (e) {
+        r.status = 'failed';
+        r.reason = String((e && e.code) || '') + ': ' + String((e && e.message) || e);
+        out.failed++;
+      }
+      if (r.answer.length > 400) r.answer = r.answer.slice(0, 400) + '…';
+      out.results.push(r);
+    }
+    out.ok = out.failed === 0 && out.invalid === 0;
+    return out;
+  }
+
+  /* ── AGP-017: prompt registry and versioning ─────────────────────
+   * Agent system prompts were literals inside definitions: no version, no
+   * hash, no way to tell two runs apart. A prompt now resolves from
+   *
+   *   <root>/prompts/<name>/manifest.json
+   *   <root>/prompts/<name>/<version>.md        (root defaults to ~/.sofuu)
+   *
+   * and `define({ prompt: { ref, version } })` is REFUSED, never silently
+   * defaulted, when the ref or the version is missing. The resolved hash is
+   * written to the def, the trace and the run result so a regression can be
+   * tied to the exact bytes that produced it.
+   *
+   * A/B is opt-in: a manifest may declare `ab: [{version, weight}, ...]` and
+   * the def `prompt: { ref, ab: true }`. The split is sha256(runId) % 100,
+   * recorded on the run — deterministic for a run id, never random. */
+  var PROMPT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+  var PROMPT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+  function promptsRoot(opts) {
+    return String((opts && opts.dir) || (sofuuDir() + '/prompts')).replace(/\/+$/, '');
+  }
+  function promptKey(name) {
+    return String(name).replace(/[^A-Za-z0-9_.-]/g, '_');
+  }
+  function promptPaths(name, opts) {
+    var key = promptKey(name);
+    var dir = promptsRoot(opts) + '/' + key;
+    return { key: key, dir: dir, manifest: dir + '/manifest.json' };
+  }
+  function semverCmp(a, b) {
+    var pa = String(a).split('-')[0].split('.');
+    var pb = String(b).split('-')[0].split('.');
+    for (var i = 0; i < 3; i++) {
+      var na = parseInt(pa[i] || '0', 10) || 0;
+      var nb = parseInt(pb[i] || '0', 10) || 0;
+      if (na !== nb) return na - nb;
+    }
+    /* A pre-release sorts before its release: 1.0.0-rc < 1.0.0. */
+    var ra = String(a).indexOf('-') >= 0, rb = String(b).indexOf('-') >= 0;
+    if (ra !== rb) return ra ? -1 : 1;
+    return String(a) < String(b) ? -1 : (String(a) > String(b) ? 1 : 0);
+  }
+  function promptHash(text) {
+    if (typeof sofuu === 'undefined' || !sofuu.crypto ||
+        typeof sofuu.crypto.digest !== 'function') {
+      throw makeError('E_CAPABILITY', 'prompt registry: this host has no sha256');
+    }
+    return String(sofuu.crypto.digest('sha256', utf8Hex(String(text))));
+  }
+  function readPromptManifest(name, opts) {
+    var p = promptPaths(name, opts);
+    if (!sofuu.fs || typeof sofuu.fs.readFileSync !== 'function' ||
+        typeof sofuu.fs.existsSync !== 'function') {
+      throw makeError('E_CAPABILITY', 'prompt registry: this host cannot read files');
+    }
+    if (!sofuu.fs.existsSync(p.manifest)) {
+      throw makeError('E_PROMPT_NOT_FOUND',
+        "prompt '" + String(name) + "' is not registered (no " + p.manifest + ')');
+    }
+    var raw = null;
+    try { raw = JSON.parse(String(sofuu.fs.readFileSync(p.manifest, 'utf8'))); }
+    catch (e) { throw makeError('E_PROMPT_INVALID', "prompt '" + String(name) + "': manifest is not valid JSON"); }
+    if (!raw || typeof raw !== 'object' || !raw.versions || typeof raw.versions !== 'object' ||
+        Array.isArray(raw.versions)) {
+      throw makeError('E_PROMPT_INVALID', "prompt '" + String(name) + "': manifest has no versions map");
+    }
+    return { manifest: raw, paths: p };
+  }
+  function readPromptVersion(name, version, opts) {
+    var got = readPromptManifest(name, opts);
+    var man = got.manifest;
+    var e = man.versions[String(version)];
+    if (!e || typeof e !== 'object') {
+      var avail = Object.keys(man.versions).sort(semverCmp).join(', ') || '(none)';
+      throw makeError('E_PROMPT_VERSION',
+        "prompt '" + String(name) + "' has no version '" + String(version) +
+        "' (available: " + avail + ')');
+    }
+    var file = String(e.file || (String(version) + '.md'));
+    var path = got.paths.dir + '/' + file;
+    var text;
+    try { text = String(sofuu.fs.readFileSync(path, 'utf8')); }
+    catch (eR) {
+      throw makeError('E_PROMPT_INVALID',
+        "prompt '" + String(name) + "' version '" + String(version) + "': file missing (" + path + ')');
+    }
+    var hash = promptHash(text);
+    if (e.sha256 && String(e.sha256) !== hash) {
+      throw makeError('E_PROMPT_INVALID',
+        "prompt '" + String(name) + "' version '" + String(version) +
+        "': content hash does not match the manifest (edited on disk?)");
+    }
+    return { name: String(name), version: String(version), text: text, hash: hash, path: path };
+  }
+  /* Resolve the `prompt` field of a definition into text + provenance. A
+   * string shorthand ('researcher@1.2.0') is accepted; an object is the
+   * documented form. Both require the version. */
+  function resolvePromptSpec(spec, opts) {
+    var ref = '', version = '', ab = false, dir = opts && opts.dir;
+    if (typeof spec === 'string') {
+      var at = spec.lastIndexOf('@');
+      ref = at > 0 ? spec.slice(0, at) : spec;
+      version = at > 0 ? spec.slice(at + 1) : '';
+    } else if (spec && typeof spec === 'object') {
+      ref = String(spec.ref || spec.name || '');
+      version = (spec.version === undefined || spec.version === null) ? '' : String(spec.version);
+      ab = spec.ab === true;
+      if (spec.dir) dir = spec.dir;
+    } else {
+      throw makeError('E_PROMPT_INVALID', 'agent.define: prompt must be a ref string or { ref, version }');
+    }
+    ref = String(ref).trim();
+    if (!PROMPT_NAME_RE.test(ref)) {
+      throw makeError('E_PROMPT_NOT_FOUND',
+        "agent.define: prompt ref '" + ref + "' is missing or invalid (expected [A-Za-z0-9][A-Za-z0-9_.-]*)");
+    }
+    if (ab) {
+      var got = readPromptManifest(ref, { dir: dir });
+      var list = Array.isArray(got.manifest.ab) ? got.manifest.ab : null;
+      if (!list || !list.length) {
+        throw makeError('E_PROMPT_NOT_FOUND',
+          "prompt '" + ref + "': the manifest declares no ab variants");
+      }
+      var variants = [];
+      for (var i = 0; i < list.length; i++) {
+        var vv = list[i] && list[i].version;
+        if (!vv) throw makeError('E_PROMPT_INVALID', "prompt '" + ref + "': an ab entry has no version");
+        var one = readPromptVersion(ref, vv, { dir: dir });
+        variants.push({ version: one.version, text: one.text, hash: one.hash,
+                        weight: Math.max(0, parseInt((list[i].weight | 0) || 0, 10)) });
+      }
+      var cur = String(got.manifest.current || variants[0].version);
+      var chosen = null;
+      for (var c2 = 0; c2 < variants.length; c2++) {
+        if (variants[c2].version === cur) { chosen = variants[c2]; break; }
+      }
+      if (!chosen) chosen = variants[0];
+      return { name: ref, version: chosen.version, text: chosen.text, hash: chosen.hash,
+               path: got.paths.dir, ab: variants };
+    }
+    if (!version) {
+      throw makeError('E_PROMPT_VERSION',
+        "agent.define: prompt '" + ref + "' needs an explicit version (or ab:true) — " +
+        'an unpinned prompt makes a run irreproducible');
+    }
+    if (version === 'current' || version === 'latest') {
+      var gm = readPromptManifest(ref, { dir: dir });
+      version = String(gm.manifest.current || '');
+      if (!version) {
+        throw makeError('E_PROMPT_VERSION', "prompt '" + ref + "': the manifest declares no current version");
+      }
+    }
+    if (!PROMPT_SEMVER_RE.test(version)) {
+      throw makeError('E_PROMPT_VERSION',
+        "prompt '" + ref + "': version '" + version + "' is not semver");
+    }
+    return readPromptVersion(ref, version, { dir: dir });
+  }
+  /* Deterministic A/B split: sha256(runId) % 100 against cumulative weights.
+   * The same run id always selects the same variant. */
+  function pickPromptVariant(variants, runId) {
+    if (!variants || !variants.length) return null;
+    var total = 0, i;
+    for (i = 0; i < variants.length; i++) total += variants[i].weight;
+    if (total <= 0) return variants[0];
+    var bucket = parseInt(promptHash(String(runId)).slice(0, 8), 16) % total;
+    var acc = 0;
+    for (i = 0; i < variants.length; i++) {
+      acc += variants[i].weight;
+      if (bucket < acc) return variants[i];
+    }
+    return variants[variants.length - 1];
+  }
+  /* Write one version and refresh the manifest. Used by `sofuu prompts put`
+   * and by tests; the registry is a directory, not a database. */
+  function putPrompt(name, version, text, opts) {
+    opts = opts || {};
+    var ref = String(name || '').trim();
+    if (!PROMPT_NAME_RE.test(ref)) throw makeError('E_PROMPT_INVALID', 'prompts.put: invalid name');
+    if (!PROMPT_SEMVER_RE.test(String(version || ''))) {
+      throw makeError('E_PROMPT_VERSION', 'prompts.put: version must be semver');
+    }
+    if (typeof text !== 'string' || !text) throw makeError('E_PROMPT_INVALID', 'prompts.put: text is required');
+    if (!sofuu.fs || typeof sofuu.fs.writeFileSync !== 'function') {
+      throw makeError('E_CAPABILITY', 'prompts.put: this host cannot write files');
+    }
+    var p = promptPaths(ref, { dir: opts.dir });
+    try { sofuu.fs.mkdirSync(p.dir, { recursive: true }); } catch (eMk) { /* existing */ }
+    var file = String(version) + '.md';
+    sofuu.fs.writeFileSync(p.dir + '/' + file, text, 'utf8');
+    var man = { schema: 1, name: ref, versions: {}, current: String(version) };
+    if (sofuu.fs.existsSync(p.manifest)) {
+      try { man = JSON.parse(String(sofuu.fs.readFileSync(p.manifest, 'utf8'))); }
+      catch (eOld) { throw makeError('E_PROMPT_INVALID', "prompts.put: existing manifest is corrupt (" + p.manifest + ')'); }
+      if (!man.versions || typeof man.versions !== 'object') {
+        throw makeError('E_PROMPT_INVALID', "prompts.put: existing manifest has no versions map");
+      }
+    }
+    man.schema = 1;
+    man.name = ref;
+    man.versions[String(version)] = { file: file, sha256: promptHash(text), createdAt: new Date().toISOString() };
+    man.current = String(version);
+    if (opts.ab && Array.isArray(opts.ab)) man.ab = opts.ab;
+    sofuu.fs.writeFileSync(p.manifest, JSON.stringify(man, null, 2) + '\n', 'utf8');
+    return { name: ref, version: String(version), hash: promptHash(text), path: p.dir + '/' + file };
+  }
+  function listPrompts(opts) {
+    var root = promptsRoot(opts);
+    var out = [];
+    if (!sofuu.fs || typeof sofuu.fs.readdirSync !== 'function' ||
+        typeof sofuu.fs.existsSync !== 'function' || !sofuu.fs.existsSync(root)) return out;
+    var names;
+    try { names = sofuu.fs.readdirSync(root); } catch (eRe) { return out; }
+    for (var i = 0; i < names.length; i++) {
+      var p = promptPaths(names[i], opts);
+      if (!sofuu.fs.existsSync(p.manifest)) continue;
+      try {
+        var man = JSON.parse(String(sofuu.fs.readFileSync(p.manifest, 'utf8')));
+        out.push({ name: String(man.name || names[i]), current: String(man.current || ''),
+                   versions: Object.keys(man.versions || {}).sort(semverCmp) });
+      } catch (eBad) {
+        out.push({ name: String(names[i]), current: '', versions: [], invalid: true });
+      }
+    }
+    out.sort(function (a, b) { return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0); });
+    return out;
+  }
+
+  /* ── AGP-014: one usage envelope ──────────────────────────────────
+   * Three producers reported usage three ways (chat log: {in,out}; agent:
+   * {promptTokens,completionTokens}; ai.complete: provider raw). The
+   * canonicalizer lives in Rust (sofuu.events.canonicalUsage) and is shared
+   * with the trace event contract; this wrapper only re-exposes it on the run
+   * result and keeps the counters the trace payload does not carry.
+   *
+   * The local mirror below runs only when a host ships no events module —
+   * never as a preferred path — so there cannot be two live behaviours. */
+  function canonicalUsage(u) {
+    u = u || {};
+    var base = null;
+    try {
+      if (typeof sofuu !== 'undefined' && sofuu.events &&
+          typeof sofuu.events.canonicalUsage === 'function') {
+        base = JSON.parse(sofuu.events.canonicalUsage(JSON.stringify(u)));
+      }
+    } catch (eCU) { base = null; }
+    if (!base) {
+      var p = u.promptTokens | 0, c = u.completionTokens | 0;
+      var cost = (typeof u.costUsd === 'number' && isFinite(u.costUsd)) ? u.costUsd : 0;
+      base = {
+        in: p, out: c, promptTokens: p, completionTokens: c,
+        totalTokens: (typeof u.totalTokens === 'number') ? u.totalTokens : p + c,
+        model: String(u.model || 'unknown'), provider: String(u.provider || 'unknown'),
+        cost_usd: cost, costUsd: cost,
+        llmCalls: u.llmCalls | 0, toolCalls: u.toolCalls | 0, wallMs: u.wallMs | 0,
+        estimated: u.estimated === true,
+      };
+    }
+    base.cacheReadTokens = u.cacheReadTokens | 0;
+    base.cacheWriteTokens = u.cacheWriteTokens | 0;
+    if (u.finishReason) base.finishReason = u.finishReason;
+    if (u.model && (base.model === 'unknown' || !base.model)) base.model = String(u.model);
+    if (u.provider && (base.provider === 'unknown' || !base.provider)) base.provider = String(u.provider);
+    if (u.estimated === true) base.estimated = true;
+    return base;
+  }
+
   /* ── Export (merge into the live sofuu.agent object) ───────────── */
 
   A._agents_loaded = true;
@@ -8070,5 +10786,244 @@
       out.push({ id: k, tool: AGENT_PENDING_APPROVALS[k].tool });
     }
     return out;
+  };
+
+  /* ── AGP-004: approval receipts ───────────────────────────────────
+   * _approvalAllows is the executor-facing check (src/js/tools.js calls it
+   * at every `ask` verdict). The other two are for hosts and tests. */
+  A._approvalAllows = approvalAllows;
+  A.approvalStats = approvalReceiptStats;
+  A.mintApproval = function (tool, args, runId) {
+    return mintApprovalReceipt(tool, args, runId);
+  };
+
+  /* ── AGP-005: bounded live-event sink ─────────────────────────────
+   * onEvent(runId|'*', fn) returns an unsubscribe function. The listener
+   * receives {kind, runId, ts, payload}; return false to signal "not ready"
+   * and the event stays queued (bounded, never unbounded). */
+  A.onEvent = onAgentEvent;
+  A.drainEvents = sinkDrain;
+  A.sinkStats = eventSinkStats;
+  /* Test/host hook: drive the sink directly (the loop reaches it through
+   * obsEmit, which is private). */
+  A._sinkEmit = sinkEmit;
+
+  /* ── AGP-010: deterministic sub-agent synthesis ───────────────────
+   * {text, mode, used, dropped, confidence}. No model call unless the caller
+   * supplies opts.merge. */
+  A.synthesize = synthesize;
+
+  /* ── AGP-012: run index (derived from the real traces) ────────────
+   * runs({status, agent, since, limit}) / runInfo(id) / pruneRuns({...}) */
+  A.runs = runs;
+  A.runInfo = runInfo;
+  A.runEvents = runEvents;
+  A.pruneRuns = pruneRuns;
+  /* ── AGP-014: usage ─────────────────────────────────────────────
+   * The same canonicalizer sofuu.events.canonicalUsage exposes, applied to a
+   * run-shaped usage object. */
+  A.canonicalUsage = canonicalUsage;
+
+  /* ── AGP-018: routing ──────────────────────────────────────────
+   * routePlan(def, opts) is the pure planner the run uses; exposing it makes
+   * the ladder reviewable without spending a provider call. */
+  A.routePlan = buildRouteLadder;
+  A.routeBustsBudget = routeBustsBudget;
+  A.routeFallbackCodes = function () { return Object.keys(ROUTE_FALLBACK_CODES); };
+
+  /* ── AGP-017: prompt registry ───────────────────────────────────
+   * resolve(ref, version) reads a version without defining an agent;
+   * put() writes one (used by `sofuu prompts`); list() enumerates. */
+  A.prompts = {
+    resolve: function (ref, version, opts) {
+      return readPromptVersion(String(ref), String(version), opts || {});
+    },
+    resolveSpec: function (spec, opts) { return resolvePromptSpec(spec, opts || {}); },
+    put: putPrompt,
+    list: listPrompts,
+    dir: function (opts) { return promptsRoot(opts); },
+  };
+
+  /* ── AGP-011: lifecycle ──────────────────────────────────────────
+   * register(def,{source}) / update(name,patch) / remove(name) /
+   * describe(name). define/list/loadDir keep their exact behaviour. */
+  A.register = register;
+  A.update = updateAgent;
+  A.remove = removeAgent;
+  A.describe = describeAgent;
+
+  /* ── AGP-016: evaluation harness ────────────────────────────────
+   * evalSuite(cases, opts) scores real runs against declared expectations.
+   * No scripted backend is accepted: every case goes through run(). */
+  A.evalSuite = evalSuite;
+  A.scoreCase = scoreCase;
+
+  /* ── AGP-033: durable execution API ────────────────────────────
+   * effects.* is the journal; timers.* is the durable deadline store;
+   * replay(runId,{fromStep,execute}) walks committed effects in order. */
+  A.effects = {
+    journalPath: effectsPath,
+    intent: function (runId, rec) { return effectsAppend(runId, 'intent', rec); },
+    commit: function (runId, rec) { return effectsAppend(runId, 'committed', rec); },
+    abort: function (runId, rec) { return effectsAppend(runId, 'aborted', rec); },
+    read: effectsRead,
+    reconcile: effectsReconcile,
+    replay: effectsReplay,
+    hash: effectsHash,
+  };
+  A.timers = {
+    set: timerSet,
+    list: timerList,
+    due: timerDue,
+    fire: timerFire,
+    cancel: timerCancel,
+  };
+
+  /* ── AGP-034: OpenTelemetry API ────────────────────────────────
+   * spans(trace, meta) is pure; export(spans, opts) posts OTLP/HTTP JSON
+   * and never throws. */
+  A.otel = {
+    enabled: otelEnabled,
+    spans: otelSpans,
+    payload: otelPayload,
+    export: otelExport,
+    sampleRate: otelSampleRate,
+    sampled: otelSampled,
+  };
+
+  /* ── AGP-032: workflow API ──────────────────────────────────────
+   * define() validates and returns a frozen spec; run() executes it;
+   * validate() is the pure graph check the CLI and tests can call. */
+  A.workflow = {
+    define: function (spec) {
+      var v = workflowValidate(spec);
+      if (!v.ok) {
+        var err = makeError('E_WORKFLOW_INVALID', 'invalid workflow: ' + v.errors.join('; '));
+        err.errors = v.errors;
+        throw err;
+      }
+      var copy = JSON.parse(JSON.stringify(spec));
+      return { spec: copy, plan: v.plan, validate: function () { return workflowValidate(copy); } };
+    },
+    validate: workflowValidate,
+    run: function (specOrDef, opts) {
+      var spec = (specOrDef && specOrDef.spec) ? specOrDef.spec : specOrDef;
+      return workflowRun(spec, opts || {});
+    },
+    resume: function (runId, opts) {
+      return workflowRun(null, Object.assign({}, opts || {}, { resume: true, runId: runId }));
+    },
+  };
+
+  /* ── AGP-031: handoff state machine ─────────────────────────────
+   * Exposed so a host can validate a transfer without a provider call. */
+  A.handoffPlan = planHandoff;
+  A.handoff = planHandoff;
+
+  /* ── AGP-030: multimodal content parts ───────────────────────────
+   * validateParts(content) -> {ok, parts}|{ok:false, code, error};
+   * requireParts(parts, model) throws E_CAPABILITY when the model cannot
+   * accept the modality (never a silent text downgrade). */
+  A.validateParts = validateContentParts;
+  A.requireParts = function (content, model) {
+    var v = validateContentParts(content);
+    if (!v.ok) {
+      throw makeError(v.code || 'E_SCHEMA', v.error || 'invalid content parts');
+    }
+    requirePartsCapability(v.parts, model);
+    return v.parts;
+  };
+
+  /* ── AGP-036: guardrails ──────────────────────────────────────────
+   * Off by default; a def opts in with `guard: 'mask'|'deny'`. */
+  /* AGP-054: one canonical text redactor for logs, traces, the run index and
+   * hosts that want the same net. */
+  A.redact = redactLogText;
+
+  A.guard = {
+    scan: guardScan,
+    mask: guardMask,
+    apply: guardApply,
+    redactObject: guardObjectStrings,
+    /* AGP-036 hook surface. A caller can run the same detector table at the
+     * four boundaries without reimplementing the modes; the agent loop uses
+     * the same functions internally. */
+    beforeModel: function (text, opts) {
+      return guardApply(text, opts || {}).text;
+    },
+    afterModel: function (text, opts) {
+      return guardApply(text, opts || {}).text;
+    },
+    beforeTool: function (args, opts) {
+      var copy = args;
+      if (args && typeof args === 'object' && !Array.isArray(args)) {
+        try { copy = JSON.parse(JSON.stringify(args)); } catch (eC) { copy = args; }
+      }
+      var masked = guardObjectStrings(copy, opts || {});
+      return { args: copy, masked: masked,
+               scan: guardScan(JSON.stringify(copy), opts || {}) };
+    },
+    afterTool: function (result, opts) {
+      if (typeof result === 'string') return guardApply(result, opts || {}).text;
+      if (result && typeof result === 'object') {
+        var copy = result;
+        try { copy = JSON.parse(JSON.stringify(result)); } catch (eC2) { copy = result; }
+        guardObjectStrings(copy, opts || {});
+        return copy;
+      }
+      return result;
+    },
+    /* Provider moderation is explicitly configured and never inferred: a
+     * missing endpoint is E_CAP_MISSING, not a silent "clean". The request
+     * shape is the OpenAI-compatible moderation protocol, but the endpoint
+     * is the caller's; no vendor URL is baked in. */
+    moderate: async function (text, opts) {
+      opts = opts || {};
+      var endpoint = String(opts.endpoint || '');
+      if (!endpoint) {
+        throw makeError('E_CAP_MISSING',
+          'guard.moderate: configure a moderation endpoint (opts.endpoint); no moderation capability is assumed');
+      }
+      var headers = { 'content-type': 'application/json' };
+      if (opts.apiKey) headers.authorization = 'Bearer ' + String(opts.apiKey);
+      var body = { input: String(text == null ? '' : text) };
+      if (opts.model) body.model = String(opts.model);
+      var res;
+      try {
+        res = await fetch(endpoint, { method: 'POST', headers: headers, body: JSON.stringify(body) });
+      } catch (eF) {
+        throw makeError('E_PROVIDER', 'guard.moderate: endpoint unreachable: ' + clip(String((eF && eF.message) || eF), 160));
+      }
+      if (!res || !res.ok) {
+        throw makeError('E_PROVIDER', 'guard.moderate: endpoint answered ' + String(res && res.status));
+      }
+      var j = null;
+      try { j = await res.json(); } catch (eJ) {
+        throw makeError('E_PROVIDER', 'guard.moderate: endpoint did not return JSON');
+      }
+      var results = (j && Array.isArray(j.results)) ? j.results : [];
+      if (!results.length) {
+        throw makeError('E_PROVIDER', 'guard.moderate: endpoint returned no results');
+      }
+      var cats = {};
+      for (var i = 0; i < results.length; i++) {
+        var c = (results[i] && results[i].categories) || {};
+        Object.keys(c).forEach(function (k) { if (c[k]) cats[k] = true; });
+      }
+      return { flagged: results.some(function (r) { return !!(r && r.flagged); }),
+               categories: Object.keys(cats), results: results };
+    },
+    setMode: function (mode) {
+      var m = String(mode || '');
+      if (m !== 'off' && m !== 'mask' && m !== 'deny') {
+        throw makeError('E_INVALID_ARGS', "guard.setMode: expected 'off', 'mask' or 'deny'");
+      }
+      GUARD_MODE = m;
+      return { ok: true, mode: m };
+    },
+    getMode: function () { return GUARD_MODE; },
+    detectors: function () {
+      return GUARD_DETECTORS.map(function (d) { return d.id; });
+    },
   };
 })();

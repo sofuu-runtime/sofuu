@@ -11,6 +11,15 @@ top bar and composer, rebuilt with current `sofuu.ui` primitives on the real
 engine. `sofuu-android/` is not modified by this project (the repo may carry
 unrelated in-flight changes from other sessions).
 
+## Current status (2026-12-01)
+
+Icons come from the shared `ui.icon` SDF atlas and text from the seven-face
+SFD3 atlas (Geist Sans 400/500/600/700, Geist Mono 400/700, Roboto Medium 500).
+The emulator capture matrix is at **4.50 / 3.58** full-frame MAE vs the v1
+goldens and **2.04 / 1.72** vs the same-app real-device v2 captures; the status
+band is **1.95 / 1.64** and the home band **1.06 / 0.83**. Release builds are
+fail-closed — see [Release signing](#release-signing).
+
 ## What is here
 
 ```
@@ -25,7 +34,7 @@ app/src/main/
     include/sofuu_embed.h        # stable C ABI header (copied from v1)
   assets/v2_ui/
     theme.js                     # v1 Color.kt tokens, packed RGBA8 + 1.15 sp scale
-    icons.js                     # quad-composed app-bar icons (ASCII SDF atlas)
+    icons.js                     # canonical ui.icon names + app-bar sizing
     bridge.js                    # typed JS -> Android channel (not wired yet)
     screens/home.js              # the v1 home/top-bar/composer scene
     app.js                       # mount/remount + back hook
@@ -48,6 +57,33 @@ The engine payload is **not duplicated**. `app/build.gradle.kts` reads
 `libsofuu.so`. Pass `-PsofuuPrebuiltJniDir=<dir>` to build against a
 v2-specific staging directory instead.
 
+## Release signing
+
+Release builds are **fail-closed**: `assembleRelease` fails with
+`keystore.properties is required for release builds` when the file is absent,
+so an APK can never silently ship with the debug key. `assembleDebug` still
+works on a fresh clone.
+
+1. Create or obtain the production keystore outside the repository (for
+   example `~/.sofuu/android-release.keystore`). Keep it out of git.
+2. Copy `keystore.properties.example` to `keystore.properties` (gitignored)
+   and fill in `storeFile`, `storePassword`, `keyAlias` and `keyPassword`.
+3. Rebuild the engine payload for release and assemble:
+   ```bash
+   SOFUU_ANDROID_PROFILE=release bash ../scripts/mobile/build_engine_android.sh arm64 x86_64
+   ./gradlew :app:assembleRelease
+   ```
+4. Verify every split with the SDK's `apksigner`:
+   ```bash
+   "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs \
+     app/build/outputs/apk/release/app-*.apk
+   ```
+
+The built APKs are test builds only (the output directory is gitignored). The
+fail-closed path and the positive signing path were verified with a throwaway
+key; the final APKs must be rebuilt and `apksigner`-verified with the production
+certificate.
+
 ## How it runs
 
 1. `MainActivity` pins `$HOME` to `filesDir` and creates one `SofuuRuntime`.
@@ -62,6 +98,22 @@ v2-specific staging directory instead.
    `sofuu_ui_session_set_safe_insets` is deliberately left at 0 because the
    engine paints its own `Theme::bg` behind the root; letting it reserve the
    top inset would show a bluish status-bar strip above the cream root.
+
+## Optional design export (D4)
+
+The emulator can export designed overrides as a self-installing `design.js`
+module:
+
+```sh
+sofuu ui emu app.js --design-doc app.design.json --design-export build/design.js
+```
+
+Ship it at `assets/v2_ui/design.js` and evaluate it after `bridge.js`/screens
+and before `app.js` — the same order `build/v2_ui_bundle.js --design` uses for
+emulator bundles. The module patches runtime ids before
+`sofuu.ui.surface(...).mount`, so no app source is rewritten; an export with no
+document is an inert zero-override install. Add the asset to
+`MainActivity.loadUiScripts()` when shipping a designed build.
 
 ## Fidelity notes
 
@@ -100,12 +152,11 @@ v2-specific staging directory instead.
 
 - The text area is the v1 placeholder as static text; focus/IME editing needs
   the host input phase. The composer buttons are visual only.
-- App-bar icons are quad compositions because the embedded SDF atlas is ASCII
-  Geist Mono only; the icon atlas / sprite node lands with the UI-library
-  phase. The paperclip/layers stand-ins match v1's ink boxes, but the atlas'
-  single regular weight is lighter than v1's Medium/SemiBold faces and its
-  glyph advances differ by a few percent (the heading is retuned to 18.5 dp
-  to match v1's captured 253 dp ink width).
+- App-bar and composer icons come from the shared `ui.icon` SDF atlas
+  (`paperclip`, `layers`, `sparkles`, `caret-down`, `arrow-up`, …), sized to
+  v1's captured ink boxes. Text uses the Geist Sans and Geist Mono faces
+  plus a Roboto status face for the Android chrome; the heading remains
+  retuned to 18.5 dp to match v1's captured ink width.
 - Tappable cards and press springs need `ui.card` (the `Surface` node). The
   shared `src/js/ui.js` currently has no builder for it, and that file is being
   edited by the UI-library work; v2 does not fork it.

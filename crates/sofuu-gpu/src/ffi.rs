@@ -6,6 +6,7 @@
 //! or load the exact same library directly.
 
 use std::ffi::{c_void, CStr};
+use std::os::raw::c_char;
 use std::ptr;
 use std::slice;
 use std::sync::mpsc;
@@ -20,6 +21,46 @@ use crate::{run_window, UiPatchSender, WindowConfig};
 
 /// Incremented only on breaking C ABI changes.
 pub const SOFUU_UI_ABI_VERSION: u32 = 2;
+
+/// Semantic-event sender owned by the live session. Native chrome (the macOS
+/// control strip) pushes an `EmuAction` through it, which wakes the worker's
+/// blocking event wait instead of making it poll. Cleared when the window
+/// closes.
+static HOST_EVENT_TX: Mutex<Option<mpsc::Sender<UIEvent>>> = Mutex::new(None);
+
+/// Serialized event that did not fit the caller's buffer on a previous
+/// `sofuu_ui_wait_event_json` call. Preserved so a large payload is retried
+/// instead of being silently dropped.
+static PENDING_EVENT_JSON: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// Copy one serialized event into the caller's buffer, or stash it when the
+/// buffer is too small. Returns the byte count or `-needed`.
+unsafe fn copy_event_json(json: &[u8], out_buf: *mut u8, out_cap: usize) -> i64 {
+    if out_buf.is_null() || json.len() > out_cap {
+        if let Ok(mut slot) = PENDING_EVENT_JSON.lock() {
+            *slot = Some(json.to_vec());
+        }
+        return -(json.len() as i64);
+    }
+    ptr::copy_nonoverlapping(json.as_ptr(), out_buf, json.len());
+    json.len() as i64
+}
+
+/// Push a control-strip action onto the session's event stream. Returns false
+/// when no live session is attached, so the caller can keep the legacy queue.
+pub(crate) fn forward_strip_action(action: &str) -> bool {
+    let Ok(guard) = HOST_EVENT_TX.lock() else {
+        return false;
+    };
+    match guard.as_ref() {
+        Some(tx) => tx
+            .send(UIEvent::EmuAction {
+                action: action.to_string(),
+            })
+            .is_ok(),
+        None => false,
+    }
+}
 
 /// Auto-Composer state owned by the native session (ABI v2).
 ///
@@ -86,6 +127,9 @@ pub unsafe extern "C" fn sofuu_ui_run_json(
     let mut worker_join: Option<std::thread::JoinHandle<()>> = None;
     let res = run_window(cfg, scene, |handle| {
         if let Some(cb) = worker_cb {
+            if let Ok(mut slot) = HOST_EVENT_TX.lock() {
+                *slot = Some(handle.event_sender());
+            }
             let (sender, events) = handle.split();
             worker_join = Some(std::thread::spawn(move || {
                 let mut session = SofuuUiSession {
@@ -98,6 +142,11 @@ pub unsafe extern "C" fn sofuu_ui_run_json(
         }
     });
 
+    if let Ok(mut slot) = HOST_EVENT_TX.lock() {
+        if let Some(tx) = slot.take() {
+            let _ = tx.send(UIEvent::WindowClosed);
+        }
+    }
     if let Some(jh) = worker_join {
         let _ = jh.join();
     }
@@ -108,12 +157,9 @@ pub unsafe extern "C" fn sofuu_ui_run_json(
     }
 }
 
-/// Extended launcher (E6): the config JSON carries the screen-exact window
-/// contract (`decorations`, `resizable`, `scale`, `corner_radius`, `strip`,
-/// platform/device/profiles) so the live emulator window is exactly the
-/// simulated screen. Additive ABI; `sofuu_ui_run_json` keeps working.
-#[no_mangle]
-pub unsafe extern "C" fn sofuu_ui_run_json_ex(
+/// Shared body of the live/headless extended launchers (E6/E9).
+unsafe fn launch_ex(
+    headless: bool,
     config_json: *const u8,
     config_len: usize,
     initial_scene_json: *const u8,
@@ -158,12 +204,19 @@ pub unsafe extern "C" fn sofuu_ui_run_json_ex(
         strip: b("strip", false),
         reticle: b("reticle", false),
         emulator,
+        design: cfg
+            .get("design")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok()),
     };
 
     let user_ctx_addr = user_ctx as usize;
     let mut worker_join: Option<std::thread::JoinHandle<()>> = None;
-    let res = run_window(window, scene, |handle| {
+    let on_ready = |handle: crate::UiHandle| {
         if let Some(cb) = worker_cb {
+            if let Ok(mut slot) = HOST_EVENT_TX.lock() {
+                *slot = Some(handle.event_sender());
+            }
             let (sender, events) = handle.split();
             worker_join = Some(std::thread::spawn(move || {
                 let mut session = SofuuUiSession {
@@ -174,13 +227,73 @@ pub unsafe extern "C" fn sofuu_ui_run_json_ex(
                 cb(&mut session, user_ctx_addr as *mut c_void);
             }));
         }
-    });
+    };
+    let res = if headless {
+        crate::run_headless(window, scene, on_ready)
+    } else {
+        run_window(window, scene, on_ready)
+    };
+    if let Ok(mut slot) = HOST_EVENT_TX.lock() {
+        if let Some(tx) = slot.take() {
+            let _ = tx.send(UIEvent::WindowClosed);
+        }
+    }
     if let Some(jh) = worker_join {
         let _ = jh.join();
     }
     match res {
         Ok(()) => 0,
         Err(_) => -3,
+    }
+}
+
+/// Extended launcher (E6): the config JSON carries the screen-exact window
+/// contract (`decorations`, `resizable`, `scale`, `corner_radius`, `strip`,
+/// platform/device/profiles) so the live emulator window is exactly the
+/// simulated screen. Additive ABI; `sofuu_ui_run_json` keeps working.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_ui_run_json_ex(
+    config_json: *const u8,
+    config_len: usize,
+    initial_scene_json: *const u8,
+    initial_scene_len: usize,
+    worker_cb: Option<SofuuUiWorkerFn>,
+    user_ctx: *mut c_void,
+) -> i32 {
+    unsafe {
+        launch_ex(
+            false,
+            config_json,
+            config_len,
+            initial_scene_json,
+            initial_scene_len,
+            worker_cb,
+            user_ctx,
+        )
+    }
+}
+
+/// Windowless extended launcher (E9 headless journeys): same config/worker
+/// contract, but no native window or surface is created.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_ui_run_headless_json_ex(
+    config_json: *const u8,
+    config_len: usize,
+    initial_scene_json: *const u8,
+    initial_scene_len: usize,
+    worker_cb: Option<SofuuUiWorkerFn>,
+    user_ctx: *mut c_void,
+) -> i32 {
+    unsafe {
+        launch_ex(
+            true,
+            config_json,
+            config_len,
+            initial_scene_json,
+            initial_scene_len,
+            worker_cb,
+            user_ctx,
+        )
     }
 }
 
@@ -253,6 +366,213 @@ pub unsafe extern "C" fn sofuu_ui_send_input_json(
     }
 }
 
+/// Execute one frame-serialised host command (E9.1) and return its JSON reply.
+///
+/// Request shapes:
+/// `{"cmd":"state"}`, `{"cmd":"window"}`, `{"cmd":"anchor","id":"..."}`,
+/// `{"cmd":"capture","path":"...","mode":"clean|annotated","audit_path":"...","rules":{...}}`,
+/// `{"cmd":"gesture","events":[...],"step_ms":16}`, `{"cmd":"input","event":{...}}`,
+/// `{"cmd":"shutdown"}`.
+///
+/// Returns bytes written, `0` for a command with no reply, `-needed` when the
+/// caller's buffer is too small, `-1` invalid JSON, `-2` no live session and
+/// `-3` when the engine did not reply in time.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_ui_command_json(
+    session: *mut SofuuUiSession,
+    cmd_json: *const u8,
+    cmd_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    if session.is_null() || cmd_json.is_null() || cmd_len == 0 {
+        return -1;
+    }
+    let sess = &*session;
+    let bytes = slice::from_raw_parts(cmd_json, cmd_len);
+    let cmd: serde_json::Value = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    };
+    let name = cmd.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+    let reply = match name {
+        "state" => {
+            let (tx, rx) = mpsc::channel();
+            if !sess.sender.command(crate::HostCommand::GetState { reply: tx }) {
+                return -2;
+            }
+            Some(rx.recv_timeout(std::time::Duration::from_secs(5)))
+        }
+        "window" => {
+            let (tx, rx) = mpsc::channel();
+            if !sess.sender.command(crate::HostCommand::GetWindow { reply: tx }) {
+                return -2;
+            }
+            Some(rx.recv_timeout(std::time::Duration::from_secs(5)))
+        }
+        "wait" => {
+            let settled = cmd.get("settled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let spec = if settled {
+                crate::WaitSpec::Settled
+            } else {
+                crate::WaitSpec::Ms(cmd.get("ms").and_then(|v| v.as_f64()).unwrap_or(16.0))
+            };
+            let timeout_ms = cmd.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5_000);
+            let (tx, rx) = mpsc::channel();
+            if !sess.sender.command(crate::HostCommand::Wait {
+                spec,
+                timeout_ms,
+                reply: tx,
+            }) {
+                return -2;
+            }
+            Some(
+                rx.recv_timeout(std::time::Duration::from_millis(timeout_ms.saturating_add(2_000))),
+            )
+        }
+        "anchor" => {
+            let Some(id) = cmd.get("id").and_then(|v| v.as_str()) else {
+                return -1;
+            };
+            let (tx, rx) = mpsc::channel();
+            if !sess.sender.command(crate::HostCommand::GetAnchor {
+                id: id.to_string(),
+                reply: tx,
+            }) {
+                return -2;
+            }
+            Some(rx.recv_timeout(std::time::Duration::from_secs(5)))
+        }
+        "gesture" | "input" => {
+            let events = if name == "gesture" {
+                match cmd.get("events").cloned() {
+                    Some(v) => match serde_json::from_value::<Vec<InputEvent>>(v) {
+                        Ok(e) => e,
+                        Err(_) => return -1,
+                    },
+                    None => return -1,
+                }
+            } else {
+                match cmd
+                    .get("event")
+                    .cloned()
+                    .map(serde_json::from_value::<InputEvent>)
+                {
+                    Some(Ok(e)) => vec![e],
+                    _ => return -1,
+                }
+            };
+            let step_ms = cmd.get("step_ms").and_then(|v| v.as_f64()).unwrap_or(16.0);
+            if !sess.sender.command(crate::HostCommand::Gesture { events, step_ms }) {
+                return -2;
+            }
+            None
+        }
+        "capture" => {
+            let Some(path) = cmd.get("path").and_then(|v| v.as_str()) else {
+                return -1;
+            };
+            let mode = match cmd.get("mode").and_then(|v| v.as_str()) {
+                Some("annotated") => crate::CaptureMode::Annotated,
+                _ => crate::CaptureMode::Clean,
+            };
+            let rules = match cmd.get("rules") {
+                Some(v) => match serde_json::from_value::<sofuu_ui::audit::AuditRules>(v.clone()) {
+                    Ok(r) => r,
+                    Err(_) => return -1,
+                },
+                None => match serde_json::from_value(serde_json::json!({})) {
+                    Ok(r) => r,
+                    Err(_) => return -1,
+                },
+            };
+            let (tx, rx) = mpsc::channel();
+            let request = crate::CaptureRequest {
+                path: path.to_string(),
+                mode,
+                audit_path: cmd
+                    .get("audit_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                rules,
+                overlay: cmd.get("overlay").and_then(|v| v.as_bool()).unwrap_or(false),
+            };
+            if !sess.sender.command(crate::HostCommand::Capture {
+                request,
+                reply: tx,
+            }) {
+                return -2;
+            }
+            Some(rx.recv_timeout(std::time::Duration::from_secs(30)))
+        }
+        "design" => {
+            let action = cmd
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("state")
+                .to_string();
+            let args = cmd.clone();
+            let (tx, rx) = mpsc::channel();
+            if !sess.sender.command(crate::HostCommand::Design {
+                action,
+                args,
+                reply: tx,
+            }) {
+                return -2;
+            }
+            Some(rx.recv_timeout(std::time::Duration::from_secs(10)))
+        }
+        "strip_action" => {
+            let Some(action) = cmd.get("action").and_then(|v| v.as_str()) else {
+                return -1;
+            };
+            if !sess.sender.command(crate::HostCommand::Event(
+                UIEvent::EmuAction {
+                    action: action.to_string(),
+                },
+            )) {
+                return -2;
+            }
+            None
+        }
+        "event" => {
+            let Some(event) = cmd.get("event").cloned() else {
+                return -1;
+            };
+            let event = match serde_json::from_value::<UIEvent>(event) {
+                Ok(e) => e,
+                Err(_) => return -1,
+            };
+            if !sess.sender.command(crate::HostCommand::Event(event)) {
+                return -2;
+            }
+            None
+        }
+        "activate" => {
+            let _ = sess.sender.command(crate::HostCommand::Activate);
+            None
+        }
+        "shutdown" => {
+            let _ = sess.sender.command(crate::HostCommand::Shutdown);
+            None
+        }
+        _ => return -1,
+    };
+
+    let Some(reply) = reply else {
+        return 0;
+    };
+    let Ok(json) = reply else {
+        return -3;
+    };
+    let bytes = json.as_bytes();
+    if out_buf.is_null() || bytes.len() > out_cap {
+        return -(bytes.len() as i64);
+    }
+    ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+    bytes.len() as i64
+}
+
 /// Non-blocking poll for the next semantic [`UIEvent`] serialized as UTF-8 JSON.
 ///
 /// Returns bytes written (`> 0`) if an event was copied into `out_buf`, `0` if queue empty,
@@ -278,6 +598,43 @@ pub unsafe extern "C" fn sofuu_ui_poll_event_json(
     }
     ptr::copy_nonoverlapping(json.as_ptr(), out_buf, json.len());
     json.len() as i64
+}
+
+/// Blocking poll used by the live pump. Waits up to `timeout_ms` for the next
+/// semantic event (`< 0` = wait forever), returning `0` on timeout. This lets
+/// an idle emulator sleep until a real input/strip event instead of waking at
+/// 60 Hz. Additive ABI; callers fall back to `poll_event_json` when missing.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_ui_wait_event_json(
+    session: *mut SofuuUiSession,
+    timeout_ms: i64,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    if session.is_null() {
+        return -1;
+    }
+    if let Ok(mut slot) = PENDING_EVENT_JSON.lock() {
+        if let Some(json) = slot.take() {
+            drop(slot);
+            return copy_event_json(&json, out_buf, out_cap);
+        }
+    }
+    let sess = &*session;
+    let ev = if timeout_ms < 0 {
+        sess.events.recv().ok()
+    } else {
+        sess.events
+            .recv_timeout(std::time::Duration::from_millis(timeout_ms as u64))
+            .ok()
+    };
+    let Some(ev) = ev else {
+        return 0;
+    };
+    let Ok(json) = serde_json::to_vec(&ev) else {
+        return -1;
+    };
+    copy_event_json(&json, out_buf, out_cap)
 }
 
 /// Poll a native control-strip action (`{"type":"emu_action","action":"rotate"}`).
@@ -487,10 +844,125 @@ pub unsafe extern "C" fn sofuu_ui_auto_scene_json(
     json.len() as i64
 }
 
+/// Build one pure-Rust `sofuu.uiKit` widget and return its `KitOutput` JSON.
+///
+/// Buffer contract matches [`sofuu_ui_poll_event_json`]: the caller passes a
+/// buffer; a too-small buffer returns `-needed` and the caller retries.
+///
+/// # Safety
+/// `widget`/`theme` must be NUL-terminated UTF-8; `props_json` must point to
+/// `props_len` readable bytes (or be null with `props_len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_ui_kit_build_json(
+    widget: *const c_char,
+    props_json: *const u8,
+    props_len: usize,
+    theme: *const c_char,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    if widget.is_null() {
+        return -1;
+    }
+    let widget = match CStr::from_ptr(widget).to_str() {
+        Ok(s) => s,
+        Err(_) => return -1,
+    };
+    let theme = if theme.is_null() {
+        ThemeMode::Light
+    } else {
+        match CStr::from_ptr(theme).to_str().unwrap_or("light") {
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::Light,
+        }
+    };
+    let props: serde_json::Value = if props_json.is_null() || props_len == 0 {
+        serde_json::json!({})
+    } else {
+        let bytes = slice::from_raw_parts(props_json, props_len);
+        match serde_json::from_slice(bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = serde_json::json!({
+                    "error": { "code": "E_KIT_PROPS", "message": e.to_string() }
+                });
+                return write_kit_json(&err, out_buf, out_cap);
+            }
+        }
+    };
+    let payload = match sofuu_ui::kit::build(widget, &props, theme) {
+        Ok(out) => serde_json::to_value(out).unwrap_or_else(|e| {
+            serde_json::json!({
+                "error": { "code": "E_KIT_PROPS", "message": e.to_string() }
+            })
+        }),
+        Err(e) => serde_json::json!({
+            "error": { "code": e.code, "message": e.message }
+        }),
+    };
+    write_kit_json(&payload, out_buf, out_cap)
+}
+
+unsafe fn write_kit_json(value: &serde_json::Value, out_buf: *mut u8, out_cap: usize) -> i64 {
+    let Ok(json) = serde_json::to_vec(value) else {
+        return -1;
+    };
+    if out_buf.is_null() || json.len() > out_cap {
+        return -(json.len() as i64);
+    }
+    ptr::copy_nonoverlapping(json.as_ptr(), out_buf, json.len());
+    json.len() as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sofuu_ui::{Align, Axis, Node, NodeKind, ThemeMode};
+    use std::ffi::CString;
+
+    #[test]
+    fn kit_build_json_returns_a_node_and_handles() {
+        let widget = CString::new("checkbox").unwrap();
+        let theme = CString::new("light").unwrap();
+        let props = br#"{"id":"cb","label":"Agree","checked":true}"#;
+        let mut buf = vec![0u8; 4096];
+        let n = unsafe {
+            sofuu_ui_kit_build_json(
+                widget.as_ptr(),
+                props.as_ptr(),
+                props.len(),
+                theme.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert!(n > 0, "kit build returned {n}");
+        let v: serde_json::Value = serde_json::from_slice(&buf[..n as usize]).unwrap();
+        assert_eq!(v["node"]["id"], "cb");
+        assert_eq!(v["node"]["kind"]["type"], "checkbox");
+        assert_eq!(v["handles"][0]["event"], "change");
+    }
+
+    #[test]
+    fn kit_build_json_reports_typed_errors() {
+        let widget = CString::new("nope").unwrap();
+        let theme = CString::new("light").unwrap();
+        let props = br#"{"id":"x"}"#;
+        let mut buf = vec![0u8; 1024];
+        let n = unsafe {
+            sofuu_ui_kit_build_json(
+                widget.as_ptr(),
+                props.as_ptr(),
+                props.len(),
+                theme.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert!(n > 0);
+        let v: serde_json::Value = serde_json::from_slice(&buf[..n as usize]).unwrap();
+        assert_eq!(v["error"]["code"], "E_KIT_UNKNOWN");
+    }
 
     #[test]
     fn abi_version_and_json_patch_schema_roundtrip() {
@@ -506,6 +978,7 @@ mod tests {
                     gap: 8.0,
                     fold_width: None,
                     scrollable: false,
+                    interactive: false,
                     style: None,
                     children: vec![],
                 },

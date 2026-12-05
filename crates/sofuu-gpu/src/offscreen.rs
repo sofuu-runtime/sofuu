@@ -4,9 +4,12 @@
 //! RGBA8. No window, layer or drawable is created, so captures are identical
 //! whether or not a live emulator window is open.
 //!
-//! macOS uses Metal (`MTLTexture` + shared-storage readback). Other platforms
-//! return [`OFFSCREEN_UNSUPPORTED`] and the emulator keeps its software
-//! rasterizer, reporting `renderer: "software"` honestly.
+//! macOS uses Metal (`MTLTexture` + shared-storage readback); Linux/BSD use a
+//! surfaceless EGL context (ES 3.0 or desktop GL 3.3 Core) and Windows uses a
+//! hidden WGL OpenGL 3.3 Core context, both rendering into the shared
+//! `GlesRenderer` FBO helpers. Any other platform returns
+//! [`OFFSCREEN_UNSUPPORTED`] and the emulator keeps its software rasterizer,
+//! reporting `renderer: "software"` honestly.
 
 use sofuu_ui::{DrawList, FrameUniforms, GlyphAtlas};
 
@@ -15,11 +18,248 @@ pub const OFFSCREEN_UNSUPPORTED: &str = "E_UI_OFFSCREEN_UNSUPPORTED";
 
 /// A reusable offscreen GPU renderer. Creation is expensive (shader compile);
 /// keep one per capture session and render many frames.
-pub struct OffscreenRenderer {
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "windows"
+))]
+mod gl {
+    //! Shared EGL/WGL offscreen backend built on [`GlesRenderer`].
+    //!
+    //! The native shim owns the surfaceless EGL context (Linux/BSD) or the
+    //! hidden WGL context (Windows). This module owns the FBO and the
+    //! bottom-up → top-down RGBA flip so callers always receive the same
+    //! row-major layout as the Metal backend.
+
+    use super::*;
+    use crate::backend::gles::{GlesRenderer, GlslFlavor};
+    use std::ffi::{c_void, CString};
+    use std::os::raw::c_char;
+
+    pub struct Sys {
+        pub name: &'static str,
+        pub create: unsafe extern "C" fn() -> *mut c_void,
+        pub destroy: unsafe extern "C" fn(*mut c_void),
+        pub make_current: unsafe extern "C" fn(*mut c_void) -> i32,
+        pub is_gles: unsafe extern "C" fn(*mut c_void) -> i32,
+        pub get_proc: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    }
+
+    struct Target {
+        width: u32,
+        height: u32,
+        fbo: u32,
+        tex: u32,
+    }
+
+    pub struct Renderer {
+        sys: Sys,
+        ctx: *mut c_void,
+        gles: Option<GlesRenderer>,
+        target: Option<Target>,
+    }
+
+    // The context is created and used through `&mut self`; the C shim's
+    // make-current call moves it between threads when the capture mutex
+    // hands the renderer to another caller.
+    unsafe impl Send for Renderer {}
+
+    impl Renderer {
+        pub fn new(sys: Sys, atlas: &GlyphAtlas) -> Result<Self, String> {
+            let ctx = unsafe { (sys.create)() };
+            if ctx.is_null() {
+                return Err(format!(
+                    "{OFFSCREEN_UNSUPPORTED}: failed to create the {} context",
+                    sys.name
+                ));
+            }
+            if unsafe { (sys.make_current)(ctx) } == 0 {
+                unsafe { (sys.destroy)(ctx) };
+                return Err(format!(
+                    "E_UI_NO_GPU: {} context could not be made current",
+                    sys.name
+                ));
+            }
+            let flavor = if unsafe { (sys.is_gles)(ctx) } != 0 {
+                GlslFlavor::Es300
+            } else {
+                GlslFlavor::Desktop330
+            };
+            let loader = |name: &str| -> *const c_void {
+                let Ok(cname) = CString::new(name) else {
+                    return std::ptr::null();
+                };
+                unsafe { (sys.get_proc)(ctx, cname.as_ptr()) }
+            };
+            match GlesRenderer::new(loader, atlas, flavor) {
+                Ok(gles) => Ok(Self {
+                    sys,
+                    ctx,
+                    gles: Some(gles),
+                    target: None,
+                }),
+                Err(err) => {
+                    unsafe { (sys.destroy)(ctx) };
+                    Err(err)
+                }
+            }
+        }
+
+        pub fn backend_name(&self) -> &'static str {
+            self.sys.name
+        }
+
+        fn make_current(&self) -> Result<(), String> {
+            if unsafe { (self.sys.make_current)(self.ctx) } != 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "E_UI_NO_GPU: {} context is no longer current",
+                    self.sys.name
+                ))
+            }
+        }
+
+        pub fn render(
+            &mut self,
+            uniforms: &FrameUniforms,
+            dl: &DrawList,
+            width: u32,
+            height: u32,
+        ) -> Result<Vec<u8>, String> {
+            self.make_current()?;
+            let width = width.max(1);
+            let height = height.max(1);
+
+            let needs_target = self
+                .target
+                .as_ref()
+                .map(|t| t.width != width || t.height != height)
+                .unwrap_or(true);
+            if needs_target {
+                if let (Some(gles), Some(old)) = (self.gles.as_ref(), self.target.take()) {
+                    gles.destroy_offscreen_target(old.fbo, old.tex);
+                }
+                let (fbo, tex) = self
+                    .gles
+                    .as_ref()
+                    .ok_or_else(|| "E_UI_GL_INIT: renderer was dropped".to_string())?
+                    .create_offscreen_target(width, height)?;
+                self.target = Some(Target {
+                    width,
+                    height,
+                    fbo,
+                    tex,
+                });
+            }
+
+            let target = self.target.as_ref().expect("target created above");
+            let gles = self
+                .gles
+                .as_mut()
+                .ok_or_else(|| "E_UI_GL_INIT: renderer was dropped".to_string())?;
+            gles.bind_offscreen_target(target.fbo);
+            gles.render(uniforms, dl)?;
+            let mut bottom_up = vec![0u8; width as usize * height as usize * 4];
+            gles.read_offscreen(width, height, &mut bottom_up)?;
+            gles.bind_offscreen_target(0);
+
+            // GL reads bottom-up; PNG and the Metal backend are top-down.
+            let stride = width as usize * 4;
+            let mut top_down = vec![0u8; bottom_up.len()];
+            for y in 0..height as usize {
+                let src = (height as usize - 1 - y) * stride;
+                let dst = y * stride;
+                top_down[dst..dst + stride].copy_from_slice(&bottom_up[src..src + stride]);
+            }
+            Ok(top_down)
+        }
+    }
+
+    impl Drop for Renderer {
+        fn drop(&mut self) {
+            let _ = self.make_current();
+            if let (Some(gles), Some(target)) = (self.gles.as_ref(), self.target.take()) {
+                gles.destroy_offscreen_target(target.fbo, target.tex);
+            }
+            // Drop the GL objects while the context is still current, then
+            // release the context itself.
+            drop(self.gles.take());
+            unsafe { (self.sys.destroy)(self.ctx) };
+            self.ctx = std::ptr::null_mut();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    pub fn platform_sys() -> Sys {
+        extern "C" {
+            fn sofuu_egl_offscreen_create() -> *mut c_void;
+            fn sofuu_egl_offscreen_destroy(ctx: *mut c_void);
+            fn sofuu_egl_offscreen_make_current(ctx: *mut c_void) -> i32;
+            fn sofuu_egl_offscreen_is_gles(ctx: *mut c_void) -> i32;
+            fn sofuu_egl_offscreen_proc(ctx: *mut c_void, name: *const c_char) -> *mut c_void;
+        }
+        Sys {
+            name: "egl",
+            create: sofuu_egl_offscreen_create,
+            destroy: sofuu_egl_offscreen_destroy,
+            make_current: sofuu_egl_offscreen_make_current,
+            is_gles: sofuu_egl_offscreen_is_gles,
+            get_proc: sofuu_egl_offscreen_proc,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn platform_sys() -> Sys {
+        extern "C" {
+            fn sofuu_wgl_offscreen_create() -> *mut c_void;
+            fn sofuu_wgl_offscreen_destroy(ctx: *mut c_void);
+            fn sofuu_wgl_offscreen_make_current(ctx: *mut c_void) -> i32;
+            fn sofuu_wgl_offscreen_is_gles(ctx: *mut c_void) -> i32;
+            fn sofuu_wgl_offscreen_proc(ctx: *mut c_void, name: *const c_char) -> *mut c_void;
+        }
+        Sys {
+            name: "wgl",
+            create: sofuu_wgl_offscreen_create,
+            destroy: sofuu_wgl_offscreen_destroy,
+            make_current: sofuu_wgl_offscreen_make_current,
+            is_gles: sofuu_wgl_offscreen_is_gles,
+            get_proc: sofuu_wgl_offscreen_proc,
+        }
+    }
+}
+
+enum Inner {
     #[cfg(target_os = "macos")]
-    inner: macos::Renderer,
-    #[cfg(not(target_os = "macos"))]
-    _private: (),
+    Metal(macos::Renderer),
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "windows"
+    ))]
+    Gl(gl::Renderer),
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "windows"
+    ))]
+    Vulkan(crate::backend::vulkan::VulkanRenderer),
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "windows"
+    )))]
+    Unsupported,
+}
+
+pub struct OffscreenRenderer {
+    inner: Inner,
 }
 
 impl OffscreenRenderer {
@@ -29,10 +269,27 @@ impl OffscreenRenderer {
         #[cfg(target_os = "macos")]
         {
             Ok(Self {
-                inner: macos::Renderer::new(atlas)?,
+                inner: Inner::Metal(macos::Renderer::new(atlas)?),
             })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "windows"
+        ))]
+        {
+            Ok(Self {
+                inner: Inner::Gl(gl::Renderer::new(gl::platform_sys(), atlas)?),
+            })
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "windows"
+        )))]
         {
             let _ = atlas;
             Err(format!(
@@ -41,15 +298,72 @@ impl OffscreenRenderer {
         }
     }
 
-    /// Backend name reported in capture metadata (`metal`, `egl`, `vulkan`).
-    pub fn backend_name(&self) -> &'static str {
-        #[cfg(target_os = "macos")]
-        {
-            "metal"
+    /// Create a renderer for an explicit backend request (R7).
+    ///
+    /// `auto` keeps the platform default. An explicit name must match a
+    /// backend compiled into this build; anything else is a structured
+    /// `E_UI_OFFSCREEN_UNSUPPORTED` error rather than a silent fallback.
+    pub fn new_for(atlas: &GlyphAtlas, requested: &str) -> Result<Self, String> {
+        match requested {
+            "auto" => Self::new(atlas),
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            ))]
+            "vulkan" => Ok(Self {
+                inner: Inner::Vulkan(
+                    unsafe { crate::backend::vulkan::VulkanRenderer::new_offscreen(atlas) }?,
+                ),
+            }),
+            #[cfg(target_os = "macos")]
+            "metal" => Ok(Self {
+                inner: Inner::Metal(macos::Renderer::new(atlas)?),
+            }),
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+            "egl" => Ok(Self {
+                inner: Inner::Gl(gl::Renderer::new(gl::platform_sys(), atlas)?),
+            }),
+            #[cfg(target_os = "windows")]
+            "wgl" => Ok(Self {
+                inner: Inner::Gl(gl::Renderer::new(gl::platform_sys(), atlas)?),
+            }),
+            _ => Err(format!(
+                "{OFFSCREEN_UNSUPPORTED}: requested renderer '{requested}' is not compiled into this build"
+            )),
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            "software"
+    }
+
+    /// Backend name reported in capture metadata (`metal`, `egl`, `wgl`, `vulkan`).
+    pub fn backend_name(&self) -> &'static str {
+        match &self.inner {
+            #[cfg(target_os = "macos")]
+            Inner::Metal(_) => "metal",
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            ))]
+            Inner::Gl(gl) => gl.backend_name(),
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            ))]
+            Inner::Vulkan(_) => "vulkan",
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            )))]
+            Inner::Unsupported => "software",
         }
     }
 
@@ -61,16 +375,34 @@ impl OffscreenRenderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, String> {
-        #[cfg(target_os = "macos")]
-        {
-            self.inner.render(uniforms, dl, width, height)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (uniforms, dl, width, height);
-            Err(format!(
+        match &mut self.inner {
+            #[cfg(target_os = "macos")]
+            Inner::Metal(r) => r.render(uniforms, dl, width, height),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            ))]
+            Inner::Gl(r) => r.render(uniforms, dl, width, height),
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            ))]
+            Inner::Vulkan(r) => r.render_offscreen(uniforms, dl, width, height),
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            )))]
+            Inner::Unsupported => Err(format!(
                 "{OFFSCREEN_UNSUPPORTED}: no offscreen GPU backend on this platform"
-            ))
+            )),
         }
     }
 }
@@ -89,6 +421,9 @@ mod macos {
             atlas_pixels: *const u8,
             atlas_w: u32,
             atlas_h: u32,
+            icon_pixels: *const u8,
+            icon_w: u32,
+            icon_h: u32,
         ) -> Handle;
         fn sofuu_macos_render_offscreen(
             handle: Handle,
@@ -105,6 +440,8 @@ mod macos {
             strokes_count: u32,
             glyphs: *const c_void,
             glyphs_count: u32,
+            icons: *const c_void,
+            icons_count: u32,
             effects: *const c_void,
             effects_count: u32,
             particles: *const c_void,
@@ -128,12 +465,16 @@ mod macos {
 
     impl Renderer {
         pub fn new(atlas: &GlyphAtlas) -> Result<Self, String> {
+            let icons = sofuu_ui::icons::IconAtlas::builtin();
             let handle = unsafe {
                 sofuu_macos_create_offscreen(
                     crate::backend::macos_metal::MSL_SOURCE.as_ptr() as *const c_char,
                     atlas.pixels.as_ptr(),
                     atlas.width,
                     atlas.height,
+                    icons.pixels.as_ptr(),
+                    icons.width,
+                    icons.height,
                 )
             };
             if handle.is_null() {
@@ -152,6 +493,7 @@ mod macos {
             height: u32,
         ) -> Result<Vec<u8>, String> {
             let mut out = vec![0u8; width as usize * height as usize * 4];
+            let icons = crate::backend::sdf_icon_instances(dl);
             let rc = unsafe {
                 sofuu_macos_render_offscreen(
                     self.handle,
@@ -168,6 +510,8 @@ mod macos {
                     dl.strokes.len() as u32,
                     dl.glyphs.as_ptr().cast(),
                     dl.glyphs.len() as u32,
+                    icons.as_ptr().cast(),
+                    icons.len() as u32,
                     dl.effects.as_ptr().cast(),
                     dl.effects.len() as u32,
                     dl.particles.as_ptr().cast(),
@@ -203,13 +547,60 @@ mod macos {
 // these symbols are the whole contract. The atlas is the built-in UI atlas,
 // matching `UiEngine::new`.
 
-/// Create a headless Metal renderer. Returns null when Metal is unavailable.
+/// Create a headless renderer with the platform default backend. Returns
+/// null when that backend is unavailable.
 #[no_mangle]
 pub extern "C" fn sofuu_gpu_offscreen_create() -> *mut std::ffi::c_void {
     let atlas = GlyphAtlas::builtin();
     match OffscreenRenderer::new(&atlas) {
         Ok(r) => Box::into_raw(Box::new(r)).cast(),
         Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Create a headless renderer for an explicit backend request (R7).
+///
+/// `backend` is `auto`, `metal`, `egl`, `wgl` or `vulkan`. Returns null when
+/// the requested backend is unavailable or not compiled into this build.
+///
+/// # Safety
+/// `backend` must be a NUL-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_gpu_offscreen_create_with(
+    backend: *const std::os::raw::c_char,
+) -> *mut std::ffi::c_void {
+    let requested = if backend.is_null() {
+        "auto".to_string()
+    } else {
+        std::ffi::CStr::from_ptr(backend)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let atlas = GlyphAtlas::builtin();
+    match OffscreenRenderer::new_for(&atlas, requested.trim()) {
+        Ok(r) => Box::into_raw(Box::new(r)).cast(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Actual backend name for a renderer created above (`metal`/`egl`/`wgl`).
+///
+/// # Safety
+/// `handle` must come from `sofuu_gpu_offscreen_create*` and stay live.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_gpu_offscreen_backend(
+    handle: *mut std::ffi::c_void,
+) -> *const std::os::raw::c_char {
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    let renderer = &*(handle as *mut OffscreenRenderer);
+    match renderer.backend_name() {
+        "metal" => c"metal".as_ptr(),
+        "egl" => c"egl".as_ptr(),
+        "wgl" => c"wgl".as_ptr(),
+        "vulkan" => c"vulkan".as_ptr(),
+        _ => c"gpu".as_ptr(),
     }
 }
 
@@ -234,6 +625,8 @@ pub unsafe extern "C" fn sofuu_gpu_offscreen_render(
     strokes_count: u32,
     glyphs: *const std::ffi::c_void,
     glyphs_count: u32,
+    sprites: *const std::ffi::c_void,
+    sprites_count: u32,
     effects: *const std::ffi::c_void,
     effects_count: u32,
     particles: *const std::ffi::c_void,
@@ -265,6 +658,7 @@ pub unsafe extern "C" fn sofuu_gpu_offscreen_render(
     dl.ribbons = slice_or_empty(ribbons, ribbons_count).to_vec();
     dl.strokes = slice_or_empty(strokes, strokes_count).to_vec();
     dl.glyphs = slice_or_empty(glyphs, glyphs_count).to_vec();
+    dl.sprites = slice_or_empty(sprites, sprites_count).to_vec();
     dl.effects = slice_or_empty(effects, effects_count).to_vec();
     dl.particles = slice_or_empty(particles, particles_count).to_vec();
     dl.backdrops = slice_or_empty(backdrops, backdrops_count).to_vec();
@@ -322,5 +716,37 @@ mod tests {
         assert!(px[i] > 200, "red channel = {}", px[i]);
         assert!(px[i + 1] < 60, "green channel = {}", px[i + 1]);
         assert_eq!(px[i + 3], 255, "alpha");
+    }
+
+    #[test]
+    fn offscreen_draws_sdf_icon_sprites() {
+        use sofuu_ui::draw::{SpriteInstance, SPRITE_FLAG_SDF};
+        use sofuu_ui::icons::IconAtlas;
+
+        let atlas = GlyphAtlas::builtin();
+        let mut renderer = match OffscreenRenderer::new(&atlas) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let icons = IconAtlas::builtin();
+        let uv = icons.uv("menu").expect("menu icon");
+        let mut dl = DrawList::new();
+        dl.reset([64.0, 64.0]);
+        dl.push_sprite(
+            SpriteInstance::new([8.0, 8.0, 48.0, 48.0], uv)
+                .with_tint(0xFF0000FF)
+                .with_tex(sofuu_ui::images::ICON_TEX_ID)
+                .with_flags(SPRITE_FLAG_SDF),
+        );
+        let uniforms = FrameUniforms {
+            viewport_size: [64.0, 64.0],
+            atlas_size: [atlas.width as f32, atlas.height as f32],
+            scale_factor: 1.0,
+            time_sec: 0.0,
+            _pad: [0.0; 2],
+        };
+        let px = renderer.render(&uniforms, &dl, 64, 64).expect("offscreen render");
+        let ink = px.chunks_exact(4).filter(|p| p[3] > 32).count();
+        assert!(ink > 40, "icon sprite emitted only {ink} covered pixels");
     }
 }

@@ -1,0 +1,8 @@
+{
+  "name": "design-export",
+  "description": "D4: emit an id-addressed design module, then run the designed document and the module-applied bundle through the same state probe. scripts/run_design_journeys.sh compares the two reports.",
+  "steps": [
+    { "do": "wait", "wait": "settled" },
+    { "do": "state" }
+  ]
+}

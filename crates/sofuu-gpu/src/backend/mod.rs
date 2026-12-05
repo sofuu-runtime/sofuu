@@ -22,9 +22,139 @@ pub mod android;
 
 pub mod gles;
 
-// The Vulkan module is pure Rust (libvulkan is resolved at runtime), so unit tests can build it
-// on any host even though only Linux/Windows/Android select it as a window backend.
+/// Convert SDF icon sprites into glyph instances 1:1 so draw-command sprite
+/// ranges keep their indices. The glyph shader is the same analytic-coverage
+/// SDF path, so icons stay crisp; non-icon sprites become zero-sized glyph
+/// instances until an image-atlas pass exists.
+pub(crate) fn sdf_icon_instances(dl: &sofuu_ui::DrawList) -> Vec<sofuu_ui::GlyphInstance> {
+    use sofuu_ui::draw::{SPRITE_FLAG_PREMULTIPLIED, SPRITE_FLAG_SDF};
+    dl.sprites
+        .iter()
+        .map(|s| {
+            let is_sdf_icon = s.tex_id == sofuu_ui::images::ICON_TEX_ID
+                && s.flags & SPRITE_FLAG_SDF != 0
+                && s.flags & SPRITE_FLAG_PREMULTIPLIED == 0;
+            sofuu_ui::GlyphInstance {
+                pos: [s.rect[0], s.rect[1]],
+                size: if is_sdf_icon {
+                    [s.rect[2], s.rect[3]]
+                } else {
+                    [0.0, 0.0]
+                },
+                uv: s.uv,
+                color: s.tint,
+                px_range: sofuu_ui::icons::ICON_PX_RANGE,
+                clip_id: s.clip_id,
+                _pad: 0,
+            }
+        })
+        .collect()
+}
+
+/// Rectangle in logical points, `(x, y, w, h)`. Window geometry stays in
+/// points so it can be compared with the resolved device preset directly;
+/// captures multiply by the backing scale.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl WindowRect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Whether `self` is fully inside `outer` with a small point tolerance.
+    pub fn inside(&self, outer: &Self) -> bool {
+        const TOL: f32 = 0.5;
+        self.x + TOL >= outer.x
+            && self.y + TOL >= outer.y
+            && self.x + self.w <= outer.x + outer.w + TOL
+            && self.y + self.h <= outer.y + outer.h + TOL
+    }
+}
+
+/// Engine-owned one-window geometry (E6/R3).
+///
+/// `window` is the content rect in host-screen points, `screen`/`strip` are
+/// subview frames in content coordinates, `visible` is the host work area in
+/// screen points, and `device` is the configured device size (an independent
+/// expectation for the screen subview). Backends that only have a plain
+/// app window return `strip` as zero-sized.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowGeometry {
+    pub window: WindowRect,
+    pub screen: WindowRect,
+    pub strip: WindowRect,
+    pub visible: WindowRect,
+    pub device: WindowRect,
+    pub collapsed: bool,
+}
+
+impl WindowGeometry {
+    pub fn inside_visible(&self) -> bool {
+        self.window.inside(&self.visible)
+    }
+
+    /// The window's top edge is inside the work area. A device taller than the
+    /// display can still be top-aligned so the app bar and menu bar never
+    /// overlap; only its bottom edge runs past the dock.
+    pub fn top_visible(&self) -> bool {
+        const TOL: f32 = 0.5;
+        self.window.y + self.window.h <= self.visible.y + self.visible.h + TOL
+    }
+
+    /// The window is fully inside the work area horizontally.
+    pub fn horizontally_visible(&self) -> bool {
+        const TOL: f32 = 0.5;
+        self.window.x + TOL >= self.visible.x
+            && self.window.x + self.window.w <= self.visible.x + self.visible.w + TOL
+    }
+
+    /// `screen + gap + strip` equals the content rect on the strip axis.
+    pub fn strip_fits(&self, gap: f32) -> bool {
+        const TOL: f32 = 1.0;
+        if self.strip.w <= 0.0 || self.strip.h <= 0.0 {
+            return true;
+        }
+        // Side strip: it starts to the right of the screen and shares height.
+        if self.strip.x >= self.screen.x + self.screen.w - TOL {
+            return (self.window.w - (self.screen.w + gap + self.strip.w)).abs() <= TOL
+                && (self.window.h - self.screen.h.max(self.strip.h)).abs() <= TOL;
+        }
+        // Top strip: it sits above the screen and shares width.
+        (self.window.h - (self.screen.h + gap + self.strip.h)).abs() <= TOL
+            && (self.window.w - self.screen.w.max(self.strip.w)).abs() <= TOL
+    }
+
+    pub fn to_json(&self, gap: f32) -> serde_json::Value {
+        let rect = |r: &WindowRect| {
+            serde_json::json!({ "x": r.x, "y": r.y, "w": r.w, "h": r.h })
+        };
+        serde_json::json!({
+            "window": rect(&self.window),
+            "screen": rect(&self.screen),
+            "strip": rect(&self.strip),
+            "visible": rect(&self.visible),
+            "device": rect(&self.device),
+            "collapsed": self.collapsed,
+            "inside_visible": self.inside_visible(),
+            "top_visible": self.top_visible(),
+            "horizontally_visible": self.horizontally_visible(),
+            "strip_fits": self.strip_fits(gap),
+            "gap": gap,
+        })
+    }
+}
+
+// The Vulkan module is pure Rust (libvulkan is resolved at runtime), so it builds on any
+// host. Linux/Windows/Android select it as a window backend; macOS uses it for the
+// headless MoltenVK offscreen path (R6) while windows stay on Metal.
 #[cfg(any(
+    target_os = "macos",
     target_os = "linux",
     target_os = "windows",
     target_os = "android",
@@ -36,10 +166,12 @@ pub mod vulkan;
 
 /// Attached emulator control strip (E6).
 ///
-/// The strip is host chrome: it lives in its own non-activating OS window and
-/// is never part of the app `Scene`/`DrawList`, so headless captures cannot
-/// contain it. Backends that cannot create a separate non-activating window
-/// report `supported() == false` and the caller keeps the hotkey-only path.
+/// The strip is host chrome, but it lives inside the same OS window as the
+/// simulated screen. The screen region keeps the exact device size; the window
+/// grows by the strip region plus a gap. Nothing from the strip enters the app
+/// `Scene`/`DrawList`, so headless captures cannot contain it. Backends that
+/// cannot embed a native strip report `supported() == false` and the caller
+/// keeps the hotkey-only path.
 pub trait StripHost {
     /// Whether this backend can attach a native strip.
     fn supported(&self) -> bool {
@@ -48,6 +180,10 @@ pub trait StripHost {
 
     /// Collapse/expand the strip (`⌘.` / `Ctrl+.`).
     fn set_collapsed(&mut self, _collapsed: bool) {}
+
+    /// Push compact design-session state (the `state_json.design` object) to
+    /// the native design panel. Non-macOS strip hosts ignore it until E6.
+    fn set_design_json(&mut self, _json: &str) {}
 }
 
 /// Window + swapchain plus input-event pumping contract implemented by every OS/GPU backend.
@@ -75,6 +211,12 @@ pub trait NativeWindowBackend {
         0.0
     }
 
+    /// Engine-owned window/strip geometry (R3). `None` for headless or
+    /// backends that cannot report it.
+    fn window_geometry(&self) -> Option<WindowGeometry> {
+        None
+    }
+
     /// Whether the window currently owns keyboard focus. Ambient effects pause when it does
     /// not so a backgrounded app does not keep waking the GPU.
     fn focused(&self) -> bool {
@@ -90,6 +232,30 @@ pub trait NativeWindowBackend {
     /// Synchronize the native title bar / chrome with the active [`sofuu_ui::ThemeMode`].
     fn set_theme_dark(&mut self, _dark: bool) {}
 
+    /// Whether this backend can embed the native emulator strip.
+    fn strip_supported(&self) -> bool {
+        false
+    }
+
+    /// Collapse/expand the embedded strip (`collapse`/`expand` host actions).
+    fn set_strip_collapsed(&mut self, _collapsed: bool) {}
+
+    /// Push compact design-session state to the embedded design panel.
+    fn set_strip_design(&mut self, _json: &str) {}
+
+    /// D5: logical size of the GPU design panel surface, or `None` when the
+    /// panel is hidden or the backend has no strip.
+    fn strip_panel_size(&self) -> Option<[f32; 2]> {
+        None
+    }
+
+    /// D5: present the panel `DrawList` into the strip surface. The list is
+    /// separate from the app list, so audits and captures never include it.
+    fn render_strip_panel(&mut self, _uniforms: &FrameUniforms, _dl: &DrawList) {}
+
+    /// Bring this window to the front and activate the app (library pick/raise).
+    fn activate_window(&mut self) {}
+
     /// Human-readable backend name (`"metal"`, `"gles"`, `"gl"`, `"vulkan"`).
     fn backend_name(&self) -> &'static str;
 
@@ -100,6 +266,68 @@ pub trait NativeWindowBackend {
 
     /// Rebuild swapchain/surface resources after [`Self::context_lost`].
     fn recover_context(&mut self) {}
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    fn sample() -> WindowGeometry {
+        WindowGeometry {
+            window: WindowRect::new(100.0, 100.0, 589.43, 914.29),
+            screen: WindowRect::new(0.0, 0.0, 411.43, 914.29),
+            strip: WindowRect::new(413.43, 0.0, 176.0, 914.29),
+            visible: WindowRect::new(0.0, 0.0, 1512.0, 1200.0),
+            device: WindowRect::new(0.0, 0.0, 411.43, 914.29),
+            collapsed: false,
+        }
+    }
+
+    #[test]
+    fn side_strip_fits_screen_plus_gap() {
+        assert!(sample().strip_fits(2.0));
+        assert!(sample().inside_visible());
+    }
+
+    #[test]
+    fn geometry_detects_a_strip_that_steals_screen_width() {
+        let mut g = sample();
+        g.window.w = 411.43 + 176.0;
+        assert!(!g.strip_fits(2.0));
+    }
+
+    #[test]
+    fn collapsed_tab_keeps_the_screen_exact() {
+        let mut g = sample();
+        g.collapsed = true;
+        g.window.w = 411.43 + 2.0 + 28.0;
+        g.window.h = 914.29;
+        g.strip = WindowRect::new(413.43, 0.0, 28.0, 28.0);
+        assert!(g.strip_fits(2.0));
+    }
+
+    #[test]
+    fn geometry_outside_the_work_area_is_reported() {
+        let mut g = sample();
+        g.window.x = 1000.0;
+        assert!(!g.inside_visible());
+        assert!(!g.horizontally_visible());
+        assert!(g.top_visible());
+    }
+
+    #[test]
+    fn a_device_taller_than_the_work_area_can_stay_top_aligned() {
+        let mut g = sample();
+        g.visible = WindowRect::new(0.0, 60.0, 1512.0, 884.0);
+        g.window = WindowRect::new(461.0, 29.0, 590.0, 915.0);
+        assert!(!g.inside_visible());
+        assert!(g.top_visible());
+        assert!(g.horizontally_visible());
+        // Pushed down to the work-area floor, the top is hidden: that is the
+        // placement bug this probe exists to catch.
+        g.window.y = 60.0;
+        assert!(!g.top_visible());
+    }
 }
 
 /// Normalize the small platform key-code enum emitted by the Linux/Windows/Android shims into

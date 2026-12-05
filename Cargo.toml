@@ -4,12 +4,15 @@ members = [
     "crates/sofuu-core",
     "crates/sofuu-ffi",
     "crates/sofuu-capi",
-    "crates/sofuu-ui",
     "crates/sofuu-gpu",
     "crates/sofuu-emu",
     "sofuu-desktop/src-tauri",
     "crates/ml-train",
 ]
+# The standalone `sofuu-ui` repository is a sibling checkout (gitignored by
+# this repo) and is consumed as a path dependency. It has its own `[workspace]`
+# table; `exclude` keeps cargo from trying to fold it into this workspace.
+exclude = ["sofuu-ui"]
 # PLAN-ML-GATES §9: ml-train is a DEV-ONLY trainer — `make` / `cargo build`
 # never touch it, the shipped binary is untouched. Reproduce weights with
 # `cargo run -p ml-train --release -- freshness`.
@@ -18,7 +21,7 @@ members = [
 # used to compile the whole Tauri desktop stack + its system deps on CLI
 # runners. Build the desktop app explicitly with -p or from sofuu-desktop/.
 # Default workspace builds keep CLI/agent binaries strictly separate from the standalone GPU UI library.
-# Build/test the UI library separately with: `cargo build -p sofuu-gpu --release` / `cargo test -p sofuu-ui -p sofuu-gpu`.
+# Build/test the UI library separately with: `cargo build -p sofuu-gpu --release` / `(cd sofuu-ui && cargo test)`.
 default-members = [
     "crates/sofuu-core",
     "crates/sofuu-ffi",
@@ -28,13 +31,13 @@ default-members = [
     "crates/sofuu-emu",
 ]
 
-# The UI + effects crate is consumed through one workspace entry so the
-# repo-boundary cutover (PLAN-SPLIT-UI-EFFECTS-EXTERNAL-REPO §3.2) is two
-# lines: the `members` entry above and this path.
-#   members:            "crates/sofuu-ui" -> "deps/sofuu-ui"
-#   workspace.dependencies: path -> "deps/sofuu-ui"
+# The UI + effects crate lives in the standalone `sofuu-ui` repository
+# (PLAN-SPLIT-UI-EFFECTS-EXTERNAL-REPO). The sibling checkout is the source of
+# truth; `src/js/` is generated from `sofuu-ui/bindings/js/` by
+# `make sync-ui-js`. A fresh clone needs the sibling repo at `./sofuu-ui`
+# (or `SOFUU_UI_DIR` pointing at a checkout).
 [workspace.dependencies]
-sofuu-ui = { path = "crates/sofuu-ui" }
+sofuu-ui = { path = "sofuu-ui" }
 
 [workspace.package]
 version = "0.3.0-beta"

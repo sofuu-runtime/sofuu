@@ -18,6 +18,15 @@ hard link-time dependency on Wayland, X11, EGL, GLES, GL, Vulkan or Win32 window
 | Windows | Win32 `HWND`; WGL | desktop GL 3.3 Core | Vulkan 1.1 via `SOFUU_UI_BACKEND=vulkan` |
 | Android | host-attached `ANativeWindow`; EGL | GLES 3.0 | Vulkan 1.1 via `SOFUU_UI_BACKEND=vulkan` |
 
+The same renderer also has headless paths: Metal, GL 3.3 (CGL on macOS),
+Vulkan/MoltenVK and the software rasterizer render into an offscreen target and
+read back RGBA8. `SOFUU_EMU_RENDERER` selects the emulator's backend (`auto`
+resolves to Metal on macOS; `vulkan` and `software` are explicit), and
+`SOFUU_GPU_GL_OFFSCREEN=1` runs the GL 3.3 CGL parity gate. On MoltenVK the
+Vulkan offscreen captures are byte-identical to Metal, and the dark capture is
+clean under `VK_LAYER_KHRONOS_validation`; native Linux/Windows Vulkan
+validation is still pending.
+
 On Wayland, `wp_fractional_scale_v1` plus `wp_viewporter` keep `buffer_scale=1` and declare the
 logical size through the viewport destination, as the protocol requires; the buffer is rendered
 at `logical * scale`. Without fractional-scale support, integer scales use
@@ -31,8 +40,10 @@ Scenes with more clips are split into ordered clip windows automatically.
 
 Vulkan (`src/backend/vulkan.rs`) is a raw dynamic `libvulkan` / `vulkan-1.dll` loader. Instances
 and clips are `std430` storage buffers; per-draw `base_instance` travels in a 32-byte push
-constant, so no `shaderDrawParameters` feature is required. Precompiled SPIR-V modules are
-committed under `src/shaders/spirv/`; builds never invoke `glslc`/`shaderc`.
+constant, so no `shaderDrawParameters` feature is required. The swapchain prefers MAILBOX when
+the surface advertises it, falls back to FIFO otherwise, and retries FIFO if a MAILBOX
+swapchain cannot be created. Precompiled SPIR-V modules are committed under
+`src/shaders/spirv/`; builds never invoke `glslc`/`shaderc`.
 
 If Vulkan initialization fails (missing loader or ICD, unsupported surface, no suitable queue),
 the backend logs the reason and falls back to GL/GLES without aborting.
@@ -71,8 +82,10 @@ under a Wayland/X11 kiosk compositor for robotics/edge dashboards.
   IDs are not implemented (the engine itself is single-pointer).
 - **Android touch scrolling:** drags arrive as `PointerDown`/`PointerMove`/`PointerUp`; scroll
   containers consume the host's explicit `sofuu_ui_android_push_scroll` deltas.
-- **Vulkan** is opt-in (`SOFUU_UI_BACKEND=vulkan`) and has not been exercised against a real ICD
-  on this development host. Any initialization failure falls back to GL/GLES.
+- **Vulkan** is opt-in (`SOFUU_UI_BACKEND=vulkan`) for windowed hosts and has not been
+  exercised against a real window-system ICD on this development host. The offscreen Vulkan
+  path is runtime-verified on MoltenVK (see above); windowed Vulkan on Linux/Windows/Android
+  still falls back to GL/GLES on any initialization failure.
 - **Vulkan backdrop blur:** effect quads and particle bursts render on Vulkan, but
   `BackdropBlur` still needs an offscreen color snapshot plus a half-res Kawase pipeline, so the
   backdrop marker is skipped on that backend. Metal and GL/GLES run the full frosted pass.
@@ -110,6 +123,20 @@ sudo apt install libwayland-client0 libwayland-egl1 libegl1 libgles2 libgl1 \
 
 No `-dev` packages are needed to build or run; the C shim declares the ABI it uses.
 
+`cargo build -p sofuu-gpu` also builds **`sofuu-library`**, the separate Design Mode
+catalog window. The emulator launches it with `--stdio` and speaks private JSON lines;
+`--probe` prints the catalog without opening a window and `--auto-pick <entry>` is the
+engine-native CI smoke. `make` copies it next to `sofuu`/`sofuu-emu`, and
+`SOFUU_LIBRARY_BIN` overrides discovery.
+
+macOS windowed Design Mode (D5) hosts the GPU panel in a second `CAMetalLayer`
+inside the strip: `sofuu_macos_strip_panel_size` reports the viewport and
+`sofuu_macos_strip_render_panel` renders the panel `DrawList` through the same
+Metal pipelines. The panel is a `sofuu-ui` scene compiled by `UiEngine`, never
+merged into the app draw list or captures; clicks arrive as
+`panel:click:<x>:<y>` strip actions. The native strip design controls are gone.
+Windows/Linux get the same panel when their E6 strip hosts land.
+
 ## Android host integration
 
 Android cannot create an Activity on its own. The host attaches an `ANativeWindow` before
@@ -141,12 +168,12 @@ are rebuilt. With Vulkan selected, the `VkSurfaceKHR` is recreated against the n
 The Metal sources are the reference. GL/GLES and Vulkan keep the same geometry, SDF and
 premultiplied-alpha math:
 
-- `sofuu_ui::shaders::METAL_SRC` (`crates/sofuu-ui/shaders/msl/ui_shaders.metal`) — Metal reference kernels (quad, ribbon, stroke, glyph,
+- `sofuu_ui::shaders::METAL_SRC` (`sofuu-ui/shaders/msl/ui_shaders.metal`) — Metal reference kernels (quad, ribbon, stroke, glyph,
   effect, particle, backdrop, Kawase blur).
-- `sofuu_ui::shaders::GLSL_330_SRC` (`crates/sofuu-ui/shaders/glsl/ui_shaders_330.glsl`) — desktop OpenGL 3.3 Core (one source compiled eight
+- `sofuu_ui::shaders::GLSL_330_SRC` (`sofuu-ui/shaders/glsl/ui_shaders_330.glsl`) — desktop OpenGL 3.3 Core (one source compiled eight
   times with `SOFUU_PIPELINE_*` / `SOFUU_VERTEX|FRAGMENT` defines).
-- `sofuu_ui::shaders::GLSL_ES3_SRC` (`crates/sofuu-ui/shaders/glsl/ui_shaders_es3.glsl`) — OpenGL ES 3.0 (same eight pipelines as 330).
-- `sofuu_ui::shaders::GLSL_450_SRC` (`crates/sofuu-ui/shaders/glsl/ui_shaders_450.glsl`) + `src/shaders/spirv/*.spv` — Vulkan 1.1 (quad, ribbon,
+- `sofuu_ui::shaders::GLSL_ES3_SRC` (`sofuu-ui/shaders/glsl/ui_shaders_es3.glsl`) — OpenGL ES 3.0 (same eight pipelines as 330).
+- `sofuu_ui::shaders::GLSL_450_SRC` (`sofuu-ui/shaders/glsl/ui_shaders_450.glsl`) + `src/shaders/spirv/*.spv` — Vulkan 1.1 (quad, ribbon,
   stroke, glyph, effect and particle; backdrop/blur stay on the GL/GLES backends).
 - `src/shaders/generate_spirv.sh` — regenerate the committed SPIR-V modules (requires
   `glslangValidator`; not used by normal builds).
@@ -173,13 +200,19 @@ window partitioning/remapping.
 `tests/gl330_offscreen.rs` is a real GPU execution test: it creates a macOS CGL Core Profile
 context, compiles all eight GLSL 330 pipelines on the driver, renders into an `RGBA8` FBO and
 checks solid fill, clipping, >256-clip window rebasing, premultiplied blending, effect/particle
-emission and a frosted backdrop pane by reading pixels back. macOS implements OpenGL on top of
+emission and a frosted backdrop pane by reading pixels back. `tests/metal_gl_parity.rs` renders
+the same deterministic `DrawList` scenes through Metal and GL 3.3 and compares every RGBA8 byte
+at 1x, 1.5x and 2x scale, enforcing the ≤1 LSB G2 gate. It also renders a real `UiEngine`
+component scene: quads and strokes are byte-identical and glyph coverage masks match, while
+minified SDF text edges differ by at most 75/255 on under 0.05% of pixels (Metal/GL rasterizer
+subpixel snapping on a 64 px atlas cell drawn at ~20 px). macOS implements OpenGL on top of
 Metal and needs the `MTLCompiler` XPC service; sandboxed/background agent sessions cannot reach
-it and the driver aborts the process, so the test is opt-in and must be run from a normal GUI
+it and the driver aborts the process, so the tests are opt-in and must be run from a normal GUI
 login session:
 
 ```sh
 SOFUU_GPU_GL_OFFSCREEN=1 cargo test -p sofuu-gpu --test gl330_offscreen -- --nocapture
+SOFUU_GPU_GL_OFFSCREEN=1 cargo test -p sofuu-gpu --test metal_gl_parity -- --nocapture
 ```
 
 `examples/fx_showcase.rs` exercises the whole `sofuu.fx` decorator set in a live window, and its
@@ -198,19 +231,21 @@ cargo check -p sofuu-gpu --target x86_64-pc-windows-gnu      # MinGW
 cargo check -p sofuu-gpu --target aarch64-linux-android      # NDK autodetect
 ```
 
-### Verification matrix (2026-11-27)
+### Verification matrix (2026-11-30)
 
 | Area | Status |
 | :--- | :--- |
-| macOS Metal `cargo check` / `cargo test` | Verified on the development host (15 unit tests + 1 opt-in offscreen test). |
+| macOS Metal `cargo check` / `cargo test` | Verified on the development host (30 unit tests + 3 opt-in GPU tests). |
 | GLSL 330 / ES3 syntax | Validated with `glslangValidator`; 330/ES3 compile all eight pipeline pairs, Vulkan GLSL compiles its six. |
 | SPIR-V modules | All 12 committed modules re-generated byte-identically and validated for magic, stage and bindings. |
 | Linux Wayland/X11 + EGL runtime | **Unverified** — cross-compiled and syntax-checked only; no Linux display/GPU on the development host. |
 | Windows Win32/WGL runtime | **Unverified** — cross-compiled and syntax-checked only. |
 | Android EGL/GLES runtime | **Unverified** — cross-compiled and syntax-checked only; no device/emulator run. |
-| Vulkan runtime (all platforms) | **Unverified** — loader/WSI/SPIR-V paths compile and are unit-tested statically; no Vulkan ICD exercised on the development host. |
-| GL 3.3 renderer runtime (offscreen) | **Harness added, not executed here** — `tests/gl330_offscreen.rs` compiles the pipelines and checks geometry/clips/blending via CGL on macOS. This sandbox has no WindowServer/`MTLCompiler` access, so the driver aborts when asked to compile GLSL; run with `SOFUU_GPU_GL_OFFSCREEN=1` from a GUI session. |
-| Metal ↔ GL/GLES offscreen pixel diff < 1 LSB | **Not run** — the GL side now has a CGL harness, but a Metal offscreen reference is still required; the Metal window shim is owned by another in-flight refactor. |
+| Vulkan offscreen (MoltenVK) | **Passed on macOS** — 3 `vulkan_` tests cover context creation, opaque-layer replacement and RGBA/icon rendering; 1080×2400 v2 captures are byte-identical to Metal; the dark capture is clean under `VK_LAYER_KHRONOS_validation`. |
+| Vulkan windowed (Linux/Windows/Android) | **Unverified** — loader/WSI/SPIR-V paths compile and are unit-tested statically; no window-system Vulkan ICD exercised on the development host. |
+| GL 3.3 renderer runtime (offscreen) | **Passed on macOS** — `tests/gl330_offscreen.rs` compiles all eight GLSL 330 pipelines through CGL and checks geometry, clipping, >256-clip windowing, premultiplied blending, effects, particles and backdrop readback. Run with `SOFUU_GPU_GL_OFFSCREEN=1` from a GUI session. |
+| Metal ↔ GL 3.3 offscreen pixel diff ≤ 1 LSB | **Passed on macOS** — `tests/metal_gl_parity.rs` renders 11 deterministic scenes through Metal and GL 3.3 at 1x, 1.5x and 2x, covering quads, clipping, ribbons, strokes, glyphs, SDF icon sprites, premultiplied blending, effects, particles, backdrop and a composite frame. Max channel delta is 0 at 1x/2x; one ribbon boundary pixel at 1.5x differs by 1 LSB. |
+| Metal ↔ GL 3.3 component scene | **Passed with a text-AA bound** — `tests/metal_gl_parity.rs` renders a real `UiEngine` scene in Light/Dark at 1x/2x. Quads and strokes are byte-identical; glyph coverage masks are identical; full-frame text edges differ by at most 75/255 on under 0.05% of pixels. This is a documented residual, not a claim of strict 1 LSB parity for minified SDF text. |
 | 0% idle CPU / < 50 ms first frame / 100–200% DPI | **Unverified at runtime** — design and code paths are in place, but require physical Linux/Windows/Android hardware. |
 
 No runtime result in this table should be read as validated on hardware that was not available.

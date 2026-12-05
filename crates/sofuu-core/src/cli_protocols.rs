@@ -768,7 +768,7 @@ pub fn policy(_rt: &SofuuRuntime, args: &[String]) -> i32 {
             let path = match args.get(3) {
                 Some(p) if !p.starts_with("--") => p.clone(),
                 _ => {
-                    eprintln!("Usage: sofuu policy check <policy.json | script.ts> [--policy <file>]");
+                    eprintln!("Usage: sofuu policy check <policy.json | script.ts> [--policy <file>] [--explain]");
                     return 1;
                 }
             };
@@ -811,6 +811,7 @@ pub fn policy(_rt: &SofuuRuntime, args: &[String]) -> i32 {
             println!("\x1b[1msofuu policy check\x1b[0m — {path}");
             let total = probes.len();
             let mut denied = 0usize;
+            let want_explain = args.iter().any(|a| a == "--explain");
             for (label, req) in probes {
                 let d = sofuu_core::rt::policy::evaluate(&req, &policy);
                 let dec = d.get("decision").and_then(|v| v.as_str()).unwrap_or("?");
@@ -823,7 +824,15 @@ pub fn policy(_rt: &SofuuRuntime, args: &[String]) -> i32 {
                     "ask" => "\x1b[33mask\x1b[0m",
                     _ => "allow",
                 };
-                println!("  {:<38} {:<16} {}", label, colored, rule);
+                let why = if want_explain {
+                    match d.get("reason").and_then(|v| v.as_str()) {
+                        Some(r) if !r.is_empty() => format!(" — {r}"),
+                        _ => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
+                println!("  {:<38} {:<16} {}{}", label, colored, rule, why);
             }
             println!("\x1b[90m  {denied} of {total} probes denied\x1b[0m");
             0
@@ -889,7 +898,7 @@ pub fn policy(_rt: &SofuuRuntime, args: &[String]) -> i32 {
         _ => {
             eprintln!("Usage: sofuu policy <init|check|dry-run|why>");
             eprintln!("  sofuu policy init [--profile default|strict|offline] [--force] [--global] [--print]");
-            eprintln!("  sofuu policy check <policy.json | script.ts> [--policy <file>] [--json]");
+            eprintln!("  sofuu policy check <policy.json | script.ts> [--policy <file>] [--json] [--explain]");
             eprintln!("  sofuu policy dry-run <script.ts> [--policy <file>]");
             eprintln!("  sofuu policy why <op> [key=value …] [--policy <file>]");
             1
@@ -1388,6 +1397,7 @@ fn policy_audit(args: &[String], path: &str, raw: &str, dry_run: bool) -> i32 {
     };
     let findings = scan_source(raw);
     let want_json = args.iter().any(|a| a == "--json");
+    let want_explain = args.iter().any(|a| a == "--explain");
 
     let mut rows: Vec<(String, String, String, String, String)> = Vec::new();
     let mut denied = 0usize;
@@ -1435,13 +1445,20 @@ fn policy_audit(args: &[String], path: &str, raw: &str, dry_run: bool) -> i32 {
     }
 
     println!("\x1b[1msofuu policy check\x1b[0m — {path} (static audit)");
-    for (op, target, dec, rule, _reason) in &rows {
+    for (op, target, dec, rule, reason) in &rows {
         let colored = match dec.as_str() {
             "deny" => "\x1b[31mdeny\x1b[0m",
             "ask" => "\x1b[33mask\x1b[0m",
             _ => "allow",
         };
-        println!("  {:<12} {:<32} {:<16} {}", op, target, colored, rule);
+        /* --explain: a rule id alone does not tell an operator WHY the
+         * decision fell that way; the evaluator already carries the reason. */
+        let why = if want_explain && !reason.is_empty() {
+            format!(" — {reason}")
+        } else {
+            String::new()
+        };
+        println!("  {:<12} {:<32} {:<16} {}{}", op, target, colored, rule, why);
     }
     let source = if policy_arg(args).is_some() {
         policy_arg(args).unwrap_or_default()

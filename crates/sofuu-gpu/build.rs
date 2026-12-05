@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ANDROID_HOME");
     println!("cargo:rerun-if-changed=native/macos_metal.m");
     println!("cargo:rerun-if-changed=native/linux_wayland_egl.c");
+    println!("cargo:rerun-if-changed=native/egl_offscreen.c");
     println!("cargo:rerun-if-changed=native/windows_win32_gl.c");
     println!("cargo:rerun-if-changed=native/android_egl.c");
     // Canonical shader sources live in `sofuu-ui` and are compiled into that
@@ -72,6 +73,7 @@ fn build_macos() {
 fn build_linux(target_os: &str) {
     base_build()
         .file("native/linux_wayland_egl.c")
+        .file("native/egl_offscreen.c")
         .compile("sofuu_gpu_linux");
 
     // `dlopen` lives in libc on the BSDs.

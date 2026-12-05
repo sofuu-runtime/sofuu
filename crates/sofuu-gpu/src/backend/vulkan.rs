@@ -16,7 +16,7 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 
-use sofuu_ui::{ClipRect, DrawList, FrameUniforms, GlyphAtlas};
+use sofuu_ui::{ClipRect, DrawList, FrameUniforms, GlyphAtlas, GlyphInstance};
 
 // ── Handles ────────────────────────────────────────────────────────────────────────────────
 // Dispatchable Vulkan handles are pointers; non-dispatchable handles are pointer-sized values.
@@ -93,34 +93,40 @@ const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: u32 = 1000001001;
 const VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR: u32 = 1000004000;
 const VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: u32 = 1000006000;
 const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1000009000;
-const VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR: u32 = 1000014000;
+const VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR: u32 = 1000008000;
 
 const VK_QUEUE_GRAPHICS_BIT: u32 = 1;
 const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 const VK_FORMAT_R8_UNORM: u32 = 9;
 const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: u32 = 0;
+const VK_PRESENT_MODE_MAILBOX_KHR: u32 = 1;
 const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
 const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 1;
-const VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR: u32 = 0x4;
-const VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR: u32 = 2;
+const VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR: u32 = 0x2;
+const VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR: u32 = 0x8;
+const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
 const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
 const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x4;
+const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 0x10;
 const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
+const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
 const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x20;
 const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
 const VK_IMAGE_TILING_OPTIMAL: u32 = 0;
-const VK_IMAGE_TYPE_2D: u32 = 0;
+const VK_IMAGE_TYPE_2D: u32 = 1;
 const VK_IMAGE_VIEW_TYPE_2D: u32 = 1;
 const VK_SAMPLE_COUNT_1_BIT: u32 = 1;
 const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
 const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
-const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 6;
+const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
+const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
 const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1000001002;
 const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 1;
+const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x800;
 const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000;
 const VK_ACCESS_SHADER_READ_BIT: u32 = 0x20;
-const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 0x400;
+const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 0x100;
 const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x1000;
 const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 0x400;
 const VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT: u32 = 0x80;
@@ -139,15 +145,15 @@ const VK_POLYGON_MODE_FILL: u32 = 0;
 const VK_CULL_MODE_NONE: u32 = 0;
 const VK_FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
 const VK_BLEND_FACTOR_ONE: u32 = 1;
-const VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: u32 = 6;
+const VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: u32 = 7;
 const VK_BLEND_OP_ADD: u32 = 0;
 const VK_COLOR_COMPONENT_RGBA_BIT: u32 = 0xF;
-const VK_DYNAMIC_STATE_VIEWPORT: u32 = 1;
-const VK_DYNAMIC_STATE_SCISSOR: u32 = 2;
+const VK_DYNAMIC_STATE_VIEWPORT: u32 = 0;
+const VK_DYNAMIC_STATE_SCISSOR: u32 = 1;
 const VK_FILTER_LINEAR: u32 = 1;
 const VK_SAMPLER_MIPMAP_MODE_NEAREST: u32 = 0;
 const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u32 = 2;
-const VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK: u32 = 1;
+const VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK: u32 = 2;
 const VK_COMPARE_OP_NEVER: u32 = 0;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 1;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 2;
@@ -165,6 +171,12 @@ const VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME: &CStr = c"VK_KHR_wayland_surface";
 const VK_KHR_XLIB_SURFACE_EXTENSION_NAME: &CStr = c"VK_KHR_xlib_surface";
 const VK_KHR_WIN32_SURFACE_EXTENSION_NAME: &CStr = c"VK_KHR_win32_surface";
 const VK_KHR_ANDROID_SURFACE_EXTENSION_NAME: &CStr = c"VK_KHR_android_surface";
+#[cfg(target_os = "macos")]
+const VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME: &CStr = c"VK_KHR_portability_enumeration";
+#[cfg(target_os = "macos")]
+const VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR: u32 = 0x1;
+#[cfg(target_os = "macos")]
+const VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME: &CStr = c"VK_KHR_portability_subset";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceKind {
@@ -1012,6 +1024,7 @@ vk_struct!(VkDeviceFns {
     fn vkCmdSetScissor(cmd: VkCommandBuffer, first: u32, count: u32, scissors: *const VkRect2D) -> ();
     fn vkCmdDraw(cmd: VkCommandBuffer, vertexCount: u32, instanceCount: u32, firstVertex: u32, firstInstance: u32) -> ();
     fn vkCmdCopyBufferToImage(cmd: VkCommandBuffer, buffer: VkBuffer, image: VkImage, layout: u32, count: u32, regions: *const VkBufferImageCopy) -> ();
+    fn vkCmdCopyImageToBuffer(cmd: VkCommandBuffer, image: VkImage, layout: u32, buffer: VkBuffer, count: u32, regions: *const VkBufferImageCopy) -> ();
     fn vkCmdPipelineBarrier(cmd: VkCommandBuffer, srcStage: u32, dstStage: u32, flags: u32, memoryBarrierCount: u32, memoryBarriers: *const c_void, bufferBarrierCount: u32, bufferBarriers: *const c_void, imageBarrierCount: u32, imageBarriers: *const VkImageMemoryBarrier) -> ();
     fn vkQueueSubmit(queue: VkQueue, count: u32, submits: *const VkSubmitInfo, fence: VkFence) -> VkResult;
     fn vkQueueWaitIdle(queue: VkQueue) -> VkResult;
@@ -1138,11 +1151,23 @@ struct Swapchain {
     format: u32,
 }
 
+/// Surface-free render target used by the headless emulator path.
+struct OffscreenTarget {
+    image: VkImage,
+    memory: VkDeviceMemory,
+    view: VkImageView,
+    framebuffer: VkFramebuffer,
+    extent: VkExtent2D,
+    format: u32,
+    readback: HostBuffer,
+}
+
 struct FrameResources {
     quads: HostBuffer,
     ribbons: HostBuffer,
     strokes: HostBuffer,
     glyphs: HostBuffer,
+    icons: HostBuffer,
     effects: HostBuffer,
     particles: HostBuffer,
     clips: HostBuffer,
@@ -1155,6 +1180,7 @@ impl FrameResources {
             ribbons: HostBuffer::empty(),
             strokes: HostBuffer::empty(),
             glyphs: HostBuffer::empty(),
+            icons: HostBuffer::empty(),
             effects: HostBuffer::empty(),
             particles: HostBuffer::empty(),
             clips: HostBuffer::empty(),
@@ -1281,6 +1307,16 @@ fn upload_host_buffer(b: &HostBuffer, bytes: &[u8]) -> Result<(), String> {
 }
 
 // ── Vulkan renderer ────────────────────────────────────────────────────────────────────────
+/// Prefer MAILBOX for the lowest-latency presentation, but FIFO is the only
+/// mode every Vulkan surface is guaranteed to support.
+fn choose_present_mode(supported: &[u32]) -> u32 {
+    if supported.contains(&VK_PRESENT_MODE_MAILBOX_KHR) {
+        VK_PRESENT_MODE_MAILBOX_KHR
+    } else {
+        VK_PRESENT_MODE_FIFO_KHR
+    }
+}
+
 pub struct VulkanRenderer {
     /// Kept alive for the lifetime of the renderer; dropping it unloads libvulkan.
     _lib: DynLib,
@@ -1297,12 +1333,16 @@ pub struct VulkanRenderer {
     queue_family: u32,
 
     swapchain: Option<Swapchain>,
+    offscreen: Option<OffscreenTarget>,
     render_pass: VkRenderPass,
     descriptor_layout: VkDescriptorSetLayout,
     descriptor_pool: VkDescriptorPool,
     pipeline_layout: VkPipelineLayout,
     pipelines: [VkPipeline; 6],
-    descriptor_sets: [[VkDescriptorSet; 6]; FRAMES_IN_FLIGHT],
+    /// Six instance/atlas sets per frame plus one extra set for the icon atlas. The
+    /// sprite kind reuses the glyph pipeline with a glyph instance buffer, exactly like
+    /// the GL/GLES backend, so no extra SPIR-V shaders are required.
+    descriptor_sets: [[VkDescriptorSet; 7]; FRAMES_IN_FLIGHT],
     command_pool: VkCommandPool,
     command_buffers: [VkCommandBuffer; FRAMES_IN_FLIGHT],
     fences: [VkFence; FRAMES_IN_FLIGHT],
@@ -1312,6 +1352,7 @@ pub struct VulkanRenderer {
     present_semaphores: Vec<VkSemaphore>,
     frames: [FrameResources; FRAMES_IN_FLIGHT],
     atlas: Option<Atlas>,
+    icon_atlas: Option<Atlas>,
     frame: usize,
     extent: VkExtent2D,
     context_lost: bool,
@@ -1326,10 +1367,36 @@ impl VulkanRenderer {
     /// `surface_info` must hold a live native window handle of the matching `SurfaceKind` that
     /// stays valid for the lifetime of the returned renderer.
     pub unsafe fn new(surface_info: NativeSurface, atlas: &GlyphAtlas) -> Result<Self, String> {
-        let lib =
-            DynLib::open(&["libvulkan.so.1", "libvulkan.so", "vulkan-1.dll"]).ok_or_else(|| {
-                "E_UI_VULKAN: no libvulkan.so.1 / vulkan-1.dll on this system".to_string()
-            })?;
+        Self::new_internal(Some(surface_info), atlas, None)
+    }
+
+    /// Create a surface-free renderer for headless captures (R6).
+    ///
+    /// Uses the same instance/device, buffers, pipelines and atlas upload as the windowed
+    /// backend, but renders into a `TRANSFER_SRC` image and reads it back through a
+    /// host-visible buffer. No window, surface, swapchain or WSI extension is created.
+    pub unsafe fn new_offscreen(atlas: &GlyphAtlas) -> Result<Self, String> {
+        Self::new_internal(None, atlas, Some((1, 1)))
+    }
+
+    unsafe fn new_internal(
+        surface_info: Option<NativeSurface>,
+        atlas: &GlyphAtlas,
+        offscreen_size: Option<(u32, u32)>,
+    ) -> Result<Self, String> {
+        let lib = DynLib::open(&[
+            "libvulkan.so.1",
+            "libvulkan.so",
+            "vulkan-1.dll",
+            "libvulkan.1.dylib",
+            "libvulkan.dylib",
+            "/opt/homebrew/lib/libvulkan.1.dylib",
+            "/usr/local/lib/libvulkan.1.dylib",
+        ])
+        .ok_or_else(|| {
+            "E_UI_VULKAN: no libvulkan.so.1 / vulkan-1.dll / libvulkan.dylib on this system"
+                .to_string()
+        })?;
         let get_instance_proc_ptr = lib.sym("vkGetInstanceProcAddr");
         if get_instance_proc_ptr.is_null() {
             return Err("E_UI_VULKAN: vkGetInstanceProcAddr is missing".to_string());
@@ -1339,25 +1406,33 @@ impl VulkanRenderer {
 
         let global = VkGlobalFns::load(&|name| get_instance_proc(ptr::null_mut(), name.as_ptr()))?;
 
-        let required: &[&CStr] = match surface_info.kind {
-            SurfaceKind::Wayland => &[
+        let mut required: Vec<&CStr> = match surface_info.as_ref().map(|s| s.kind) {
+            Some(SurfaceKind::Wayland) => vec![
                 VK_KHR_SURFACE_EXTENSION_NAME,
                 VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
             ],
-            SurfaceKind::Xlib => &[
+            Some(SurfaceKind::Xlib) => vec![
                 VK_KHR_SURFACE_EXTENSION_NAME,
                 VK_KHR_XLIB_SURFACE_EXTENSION_NAME,
             ],
-            SurfaceKind::Win32 => &[
+            Some(SurfaceKind::Win32) => vec![
                 VK_KHR_SURFACE_EXTENSION_NAME,
                 VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
             ],
-            SurfaceKind::Android => &[
+            Some(SurfaceKind::Android) => vec![
                 VK_KHR_SURFACE_EXTENSION_NAME,
                 VK_KHR_ANDROID_SURFACE_EXTENSION_NAME,
             ],
+            // `VkInstanceFns` resolves the four surface query entry points at load time.
+            // VK_KHR_surface is a loader-wide WSI extension (no window/surface object is
+            // created), so enable it for the offscreen path as well.
+            None => vec![VK_KHR_SURFACE_EXTENSION_NAME],
         };
-        Self::verify_instance_extensions(&global, required)?;
+        // MoltenVK is a portability implementation; the loader hides it unless the
+        // portability-enumeration extension is enabled at instance creation.
+        #[cfg(target_os = "macos")]
+        required.push(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+        Self::verify_instance_extensions(&global, &required)?;
 
         let app_name = CString::new("Sofuu UI").unwrap();
         let engine_name = CString::new("sofuu-gpu").unwrap();
@@ -1371,10 +1446,14 @@ impl VulkanRenderer {
             apiVersion: 0x0040_1000, // Vulkan 1.1
         };
         let ext_ptrs: Vec<*const c_char> = required.iter().map(|s| s.as_ptr()).collect();
+        #[cfg(target_os = "macos")]
+        let instance_flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        #[cfg(not(target_os = "macos"))]
+        let instance_flags = 0;
         let instance_info = VkInstanceCreateInfo {
             sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             pNext: ptr::null(),
-            flags: 0,
+            flags: instance_flags,
             pApplicationInfo: &app,
             enabledLayerCount: 0,
             ppEnabledLayerNames: ptr::null(),
@@ -1391,23 +1470,33 @@ impl VulkanRenderer {
 
         // Platform surface creation entry points are only returned by vkGetInstanceProcAddr when
         // that platform's surface extension is enabled; resolve just the one we requested.
-        let surface = match Self::create_surface(get_instance_proc, instance, surface_info) {
-            Ok(s) => s,
+        let surface = match surface_info {
+            Some(info) => match Self::create_surface(get_instance_proc, instance, info) {
+                Ok(s) => s,
+                Err(err) => {
+                    (instance_fns.vkDestroyInstance)(instance, ptr::null());
+                    return Err(err);
+                }
+            },
+            None => VK_NULL_HANDLE,
+        };
+        let has_surface = surface != VK_NULL_HANDLE;
+
+        let picked = if has_surface {
+            Self::pick_physical_device(&instance_fns, instance, surface)
+        } else {
+            Self::pick_physical_device_offscreen(&instance_fns, instance)
+        };
+        let (physical, queue_family) = match picked {
+            Ok(v) => v,
             Err(err) => {
+                if has_surface {
+                    (instance_fns.vkDestroySurfaceKHR)(instance, surface, ptr::null());
+                }
                 (instance_fns.vkDestroyInstance)(instance, ptr::null());
                 return Err(err);
             }
         };
-
-        let (physical, queue_family) =
-            match Self::pick_physical_device(&instance_fns, instance, surface) {
-                Ok(v) => v,
-                Err(err) => {
-                    (instance_fns.vkDestroySurfaceKHR)(instance, surface, ptr::null());
-                    (instance_fns.vkDestroyInstance)(instance, ptr::null());
-                    return Err(err);
-                }
-            };
         let mut memory_props: VkPhysicalDeviceMemoryProperties = std::mem::zeroed();
         (instance_fns.vkGetPhysicalDeviceMemoryProperties)(physical, &mut memory_props);
 
@@ -1420,7 +1509,13 @@ impl VulkanRenderer {
             queueCount: 1,
             pQueuePriorities: &priority,
         };
-        let device_ext = VK_KHR_SWAPCHAIN_EXTENSION_NAME.as_ptr();
+        let mut device_exts: Vec<*const c_char> = Vec::new();
+        if has_surface {
+            device_exts.push(VK_KHR_SWAPCHAIN_EXTENSION_NAME.as_ptr());
+        }
+        // Portability implementations (MoltenVK) require the subset extension to be enabled.
+        #[cfg(target_os = "macos")]
+        device_exts.push(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME.as_ptr());
         let device_info = VkDeviceCreateInfo {
             sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             pNext: ptr::null(),
@@ -1429,8 +1524,8 @@ impl VulkanRenderer {
             pQueueCreateInfos: &queue_info,
             enabledLayerCount: 0,
             ppEnabledLayerNames: ptr::null(),
-            enabledExtensionCount: 1,
-            ppEnabledExtensionNames: &device_ext,
+            enabledExtensionCount: device_exts.len() as u32,
+            ppEnabledExtensionNames: device_exts.as_ptr(),
             pEnabledFeatures: ptr::null(),
         };
         let mut device: VkDevice = ptr::null_mut();
@@ -1438,7 +1533,9 @@ impl VulkanRenderer {
             (instance_fns.vkCreateDevice)(physical, &device_info, ptr::null(), &mut device),
             "vkCreateDevice",
         ) {
-            (instance_fns.vkDestroySurfaceKHR)(instance, surface, ptr::null());
+            if has_surface {
+                (instance_fns.vkDestroySurfaceKHR)(instance, surface, ptr::null());
+            }
             (instance_fns.vkDestroyInstance)(instance, ptr::null());
             return Err(err);
         }
@@ -1448,7 +1545,9 @@ impl VulkanRenderer {
         let get_device_proc: PFN_vkGetDeviceProcAddr = if get_device_proc_ptr.is_null() {
             let p = get_instance_proc(instance, c"vkGetDeviceProcAddr".as_ptr());
             if p.is_null() {
-                (instance_fns.vkDestroySurfaceKHR)(instance, surface, ptr::null());
+                if has_surface {
+                    (instance_fns.vkDestroySurfaceKHR)(instance, surface, ptr::null());
+                }
                 (instance_fns.vkDestroyInstance)(instance, ptr::null());
                 return Err("E_UI_VULKAN: vkGetDeviceProcAddr is unavailable".to_string());
             }
@@ -1478,7 +1577,9 @@ impl VulkanRenderer {
         }) {
             Ok(f) => f,
             Err(err) => {
-                (instance_fns.vkDestroySurfaceKHR)(instance, surface, ptr::null());
+                if has_surface {
+                    (instance_fns.vkDestroySurfaceKHR)(instance, surface, ptr::null());
+                }
                 (instance_fns.vkDestroyInstance)(instance, ptr::null());
                 return Err(err);
             }
@@ -1499,12 +1600,13 @@ impl VulkanRenderer {
             queue,
             queue_family,
             swapchain: None,
+            offscreen: None,
             render_pass: VK_NULL_HANDLE,
             descriptor_layout: VK_NULL_HANDLE,
             descriptor_pool: VK_NULL_HANDLE,
             pipeline_layout: VK_NULL_HANDLE,
             pipelines: [VK_NULL_HANDLE; 6],
-            descriptor_sets: [[VK_NULL_HANDLE; 6]; FRAMES_IN_FLIGHT],
+            descriptor_sets: [[VK_NULL_HANDLE; 7]; FRAMES_IN_FLIGHT],
             command_pool: VK_NULL_HANDLE,
             command_buffers: [ptr::null_mut(); FRAMES_IN_FLIGHT],
             fences: [VK_NULL_HANDLE; FRAMES_IN_FLIGHT],
@@ -1535,6 +1637,12 @@ impl VulkanRenderer {
                     mapped: ptr::null_mut(),
                     capacity: 0,
                 },
+                icons: HostBuffer {
+                    handle: 0,
+                    memory: 0,
+                    mapped: ptr::null_mut(),
+                    capacity: 0,
+                },
                 effects: HostBuffer {
                     handle: 0,
                     memory: 0,
@@ -1555,6 +1663,7 @@ impl VulkanRenderer {
                 },
             }),
             atlas: None,
+            icon_atlas: None,
             frame: 0,
             extent: VkExtent2D {
                 width: 1,
@@ -1564,7 +1673,7 @@ impl VulkanRenderer {
             initialized: false,
         };
 
-        renderer.initialize_objects(atlas)?;
+        renderer.initialize_objects(atlas, offscreen_size)?;
         renderer.initialized = true;
         Ok(renderer)
     }
@@ -1641,6 +1750,41 @@ impl VulkanRenderer {
             }
         }
         Err("E_UI_VULKAN: no graphics queue family supports this surface".to_string())
+    }
+
+    /// Pick the first device with a graphics queue. Surface-free variant used by R6.
+    unsafe fn pick_physical_device_offscreen(
+        f: &VkInstanceFns,
+        instance: VkInstance,
+    ) -> Result<(VkPhysicalDevice, u32), String> {
+        let mut count = 0u32;
+        vk_check(
+            (f.vkEnumeratePhysicalDevices)(instance, &mut count, ptr::null_mut()),
+            "vkEnumeratePhysicalDevices",
+        )?;
+        if count == 0 {
+            return Err("E_UI_VULKAN: no Vulkan physical devices".to_string());
+        }
+        let mut devices = vec![ptr::null_mut(); count as usize];
+        vk_check(
+            (f.vkEnumeratePhysicalDevices)(instance, &mut count, devices.as_mut_ptr()),
+            "vkEnumeratePhysicalDevices",
+        )?;
+        for device in devices.into_iter().take(count as usize) {
+            let mut families = 0u32;
+            (f.vkGetPhysicalDeviceQueueFamilyProperties)(device, &mut families, ptr::null_mut());
+            if families == 0 {
+                continue;
+            }
+            let mut props = vec![std::mem::zeroed::<VkQueueFamilyProperties>(); families as usize];
+            (f.vkGetPhysicalDeviceQueueFamilyProperties)(device, &mut families, props.as_mut_ptr());
+            for (idx, p) in props.iter().take(families as usize).enumerate() {
+                if p.queueFlags & VK_QUEUE_GRAPHICS_BIT != 0 && p.queueCount != 0 {
+                    return Ok((device, idx as u32));
+                }
+            }
+        }
+        Err("E_UI_VULKAN: no graphics queue family for offscreen rendering".to_string())
     }
 
     unsafe fn create_surface(
@@ -1721,7 +1865,11 @@ impl VulkanRenderer {
         Ok(surface)
     }
 
-    unsafe fn initialize_objects(&mut self, atlas: &GlyphAtlas) -> Result<(), String> {
+    unsafe fn initialize_objects(
+        &mut self,
+        atlas: &GlyphAtlas,
+        offscreen_size: Option<(u32, u32)>,
+    ) -> Result<(), String> {
         let f = self.device_fns;
         let dev = self.device;
         let pool_info = VkCommandPoolCreateInfo {
@@ -1758,6 +1906,7 @@ impl VulkanRenderer {
             frame.ribbons = create_host_buffer(&f, dev, &self.memory_props, storage, 128 * 1024)?;
             frame.strokes = create_host_buffer(&f, dev, &self.memory_props, storage, 128 * 1024)?;
             frame.glyphs = create_host_buffer(&f, dev, &self.memory_props, storage, 256 * 1024)?;
+            frame.icons = create_host_buffer(&f, dev, &self.memory_props, storage, 64 * 1024)?;
             frame.effects = create_host_buffer(&f, dev, &self.memory_props, storage, 128 * 1024)?;
             frame.particles = create_host_buffer(&f, dev, &self.memory_props, storage, 64 * 1024)?;
             frame.clips = create_host_buffer(&f, dev, &self.memory_props, storage, 64 * 1024)?;
@@ -1765,11 +1914,17 @@ impl VulkanRenderer {
         self.frames = frames;
 
         self.create_descriptor_layout()?;
-        self.create_swapchain(1024, 680)?;
+        if let Some((width, height)) = offscreen_size {
+            self.create_offscreen_target(width, height)?;
+        } else {
+            self.create_swapchain(1024, 680)?;
+        }
         self.create_render_pass()?;
         self.create_framebuffers()?;
         self.create_pipelines()?;
-        self.atlas = Some(self.create_atlas(atlas)?);
+        self.atlas = Some(self.create_atlas(atlas.width, atlas.height, &atlas.pixels)?);
+        let icons = sofuu_ui::icons::IconAtlas::builtin();
+        self.icon_atlas = Some(self.create_atlas(icons.width, icons.height, &icons.pixels)?);
         self.allocate_descriptor_sets()?;
         self.write_descriptors();
         Ok(())
@@ -1820,18 +1975,18 @@ impl VulkanRenderer {
         let pool_sizes = [
             VkDescriptorPoolSize {
                 ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptorCount: (FRAMES_IN_FLIGHT * 6 * 2) as u32,
+                descriptorCount: (FRAMES_IN_FLIGHT * 7 * 2) as u32,
             },
             VkDescriptorPoolSize {
                 ty: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                descriptorCount: (FRAMES_IN_FLIGHT * 6) as u32,
+                descriptorCount: (FRAMES_IN_FLIGHT * 7) as u32,
             },
         ];
         let pool_info = VkDescriptorPoolCreateInfo {
             sType: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             pNext: ptr::null(),
             flags: 0,
-            maxSets: (FRAMES_IN_FLIGHT * 6) as u32,
+            maxSets: (FRAMES_IN_FLIGHT * 7) as u32,
             poolSizeCount: pool_sizes.len() as u32,
             pPoolSizes: pool_sizes.as_ptr(),
         };
@@ -1847,7 +2002,7 @@ impl VulkanRenderer {
     }
 
     unsafe fn allocate_descriptor_sets(&mut self) -> Result<(), String> {
-        let layouts = [self.descriptor_layout; FRAMES_IN_FLIGHT * 6];
+        let layouts = [self.descriptor_layout; FRAMES_IN_FLIGHT * 7];
         let info = VkDescriptorSetAllocateInfo {
             sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             pNext: ptr::null(),
@@ -1855,74 +2010,67 @@ impl VulkanRenderer {
             descriptorSetCount: layouts.len() as u32,
             pSetLayouts: layouts.as_ptr(),
         };
-        let mut sets = [VK_NULL_HANDLE; FRAMES_IN_FLIGHT * 6];
+        let mut sets = [VK_NULL_HANDLE; FRAMES_IN_FLIGHT * 7];
         vk_check(
             (self.device_fns.vkAllocateDescriptorSets)(self.device, &info, sets.as_mut_ptr()),
             "vkAllocateDescriptorSets",
         )?;
         for f in 0..FRAMES_IN_FLIGHT {
-            for k in 0..6 {
-                self.descriptor_sets[f][k] = sets[f * 6 + k];
+            for k in 0..7 {
+                self.descriptor_sets[f][k] = sets[f * 7 + k];
             }
         }
         Ok(())
     }
 
     unsafe fn write_descriptors(&mut self) {
-        let atlas = match &self.atlas {
-            Some(a) => a,
-            None => return,
+        let (atlas, icon_atlas) = match (&self.atlas, &self.icon_atlas) {
+            (Some(a), Some(i)) => (a, i),
+            _ => return,
         };
         let mut buffer_infos: Vec<VkDescriptorBufferInfo> =
-            Vec::with_capacity(FRAMES_IN_FLIGHT * 7 * 2);
+            Vec::with_capacity(FRAMES_IN_FLIGHT * 8);
         for frame in 0..FRAMES_IN_FLIGHT {
             let f = &self.frames[frame];
-            buffer_infos.push(VkDescriptorBufferInfo {
-                buffer: f.quads.handle,
-                offset: 0,
-                range: VK_WHOLE_SIZE,
-            });
-            buffer_infos.push(VkDescriptorBufferInfo {
-                buffer: f.ribbons.handle,
-                offset: 0,
-                range: VK_WHOLE_SIZE,
-            });
-            buffer_infos.push(VkDescriptorBufferInfo {
-                buffer: f.strokes.handle,
-                offset: 0,
-                range: VK_WHOLE_SIZE,
-            });
-            buffer_infos.push(VkDescriptorBufferInfo {
-                buffer: f.glyphs.handle,
-                offset: 0,
-                range: VK_WHOLE_SIZE,
-            });
-            buffer_infos.push(VkDescriptorBufferInfo {
-                buffer: f.effects.handle,
-                offset: 0,
-                range: VK_WHOLE_SIZE,
-            });
-            buffer_infos.push(VkDescriptorBufferInfo {
-                buffer: f.particles.handle,
-                offset: 0,
-                range: VK_WHOLE_SIZE,
-            });
-            buffer_infos.push(VkDescriptorBufferInfo {
-                buffer: f.clips.handle,
-                offset: 0,
-                range: VK_WHOLE_SIZE,
-            });
+            for buffer in [
+                f.quads.handle,
+                f.ribbons.handle,
+                f.strokes.handle,
+                f.glyphs.handle,
+                f.icons.handle,
+                f.effects.handle,
+                f.particles.handle,
+                f.clips.handle,
+            ] {
+                buffer_infos.push(VkDescriptorBufferInfo {
+                    buffer,
+                    offset: 0,
+                    range: VK_WHOLE_SIZE,
+                });
+            }
         }
         let image_info = VkDescriptorImageInfo {
             sampler: atlas.sampler,
             imageView: atlas.view,
             imageLayout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
-        let mut writes: Vec<VkWriteDescriptorSet> = Vec::with_capacity(FRAMES_IN_FLIGHT * 6 * 3);
+        let icon_image_info = VkDescriptorImageInfo {
+            sampler: icon_atlas.sampler,
+            imageView: icon_atlas.view,
+            imageLayout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let mut writes: Vec<VkWriteDescriptorSet> = Vec::with_capacity(FRAMES_IN_FLIGHT * 7 * 3);
         for frame in 0..FRAMES_IN_FLIGHT {
-            let instance_infos = &buffer_infos[frame * 7..frame * 7 + 6];
-            for (kind, instance_info) in instance_infos.iter().enumerate() {
-                let set = self.descriptor_sets[frame][kind];
+            // Sets 0..=5 mirror the six pipelines (quads, ribbons, strokes, glyphs, effects,
+            // particles). Set 6 is the sprite variant: glyph instances sampling the icon atlas.
+            for set_index in 0..7 {
+                let set = self.descriptor_sets[frame][set_index];
+                let instance_index = if set_index == 6 { 4 } else { set_index };
+                let sampler_info = if set_index == 6 {
+                    &icon_image_info
+                } else {
+                    &image_info
+                };
                 writes.push(VkWriteDescriptorSet {
                     sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                     pNext: ptr::null(),
@@ -1932,7 +2080,7 @@ impl VulkanRenderer {
                     descriptorCount: 1,
                     descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     pImageInfo: ptr::null(),
-                    pBufferInfo: instance_info,
+                    pBufferInfo: &buffer_infos[frame * 8 + instance_index],
                     pTexelBufferView: ptr::null(),
                 });
                 writes.push(VkWriteDescriptorSet {
@@ -1944,7 +2092,7 @@ impl VulkanRenderer {
                     descriptorCount: 1,
                     descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     pImageInfo: ptr::null(),
-                    pBufferInfo: &buffer_infos[frame * 7 + 6],
+                    pBufferInfo: &buffer_infos[frame * 8 + 7],
                     pTexelBufferView: ptr::null(),
                 });
                 writes.push(VkWriteDescriptorSet {
@@ -1955,7 +2103,7 @@ impl VulkanRenderer {
                     dstArrayElement: 0,
                     descriptorCount: 1,
                     descriptorType: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                    pImageInfo: &image_info,
+                    pImageInfo: sampler_info,
                     pBufferInfo: ptr::null(),
                     pTexelBufferView: ptr::null(),
                 });
@@ -1968,6 +2116,142 @@ impl VulkanRenderer {
             0,
             ptr::null(),
         );
+    }
+
+    /// Create the `TRANSFER_SRC` color image and its readback buffer. The framebuffer is
+    /// created later by [`Self::create_framebuffers`] once the render pass exists.
+    unsafe fn create_offscreen_target(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let f = self.device_fns;
+        let dev = self.device;
+        let width = width.max(1);
+        let height = height.max(1);
+        let format = VK_FORMAT_R8G8B8A8_UNORM;
+        let image_info = VkImageCreateInfo {
+            sType: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            imageType: VK_IMAGE_TYPE_2D,
+            format,
+            extent: VkExtent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            mipLevels: 1,
+            arrayLayers: 1,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+            tiling: VK_IMAGE_TILING_OPTIMAL,
+            usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            sharingMode: VK_SHARING_MODE_EXCLUSIVE,
+            queueFamilyIndexCount: 0,
+            pQueueFamilyIndices: ptr::null(),
+            initialLayout: VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        let mut image: VkImage = VK_NULL_HANDLE;
+        vk_check(
+            (f.vkCreateImage)(dev, &image_info, ptr::null(), &mut image),
+            "vkCreateImage(offscreen)",
+        )?;
+        let mut req: VkMemoryRequirements = std::mem::zeroed();
+        (f.vkGetImageMemoryRequirements)(dev, image, &mut req);
+        let ty = find_memory_type(
+            &self.memory_props,
+            req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        )
+        .ok_or_else(|| {
+            "E_UI_VULKAN: no device-local memory type for the offscreen target".to_string()
+        })?;
+        let alloc = VkMemoryAllocateInfo {
+            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            pNext: ptr::null(),
+            allocationSize: req.size,
+            memoryTypeIndex: ty,
+        };
+        let mut memory: VkDeviceMemory = VK_NULL_HANDLE;
+        if let Err(err) = vk_check(
+            (f.vkAllocateMemory)(dev, &alloc, ptr::null(), &mut memory),
+            "vkAllocateMemory(offscreen)",
+        ) {
+            (f.vkDestroyImage)(dev, image, ptr::null());
+            return Err(err);
+        }
+        if let Err(err) = vk_check(
+            (f.vkBindImageMemory)(dev, image, memory, 0),
+            "vkBindImageMemory(offscreen)",
+        ) {
+            (f.vkFreeMemory)(dev, memory, ptr::null());
+            (f.vkDestroyImage)(dev, image, ptr::null());
+            return Err(err);
+        }
+        let view_info = VkImageViewCreateInfo {
+            sType: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            image,
+            viewType: VK_IMAGE_VIEW_TYPE_2D,
+            format,
+            components: [0, 0, 0, 0],
+            subresourceRange: VkImageSubresourceRange {
+                aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+                baseMipLevel: 0,
+                levelCount: 1,
+                baseArrayLayer: 0,
+                layerCount: 1,
+            },
+        };
+        let mut view: VkImageView = VK_NULL_HANDLE;
+        if let Err(err) = vk_check(
+            (f.vkCreateImageView)(dev, &view_info, ptr::null(), &mut view),
+            "vkCreateImageView(offscreen)",
+        ) {
+            (f.vkFreeMemory)(dev, memory, ptr::null());
+            (f.vkDestroyImage)(dev, image, ptr::null());
+            return Err(err);
+        }
+        let bytes = width as usize * height as usize * 4;
+        let readback = match create_host_buffer(
+            &f,
+            dev,
+            &self.memory_props,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            bytes.max(16),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                (f.vkDestroyImageView)(dev, view, ptr::null());
+                (f.vkFreeMemory)(dev, memory, ptr::null());
+                (f.vkDestroyImage)(dev, image, ptr::null());
+                return Err(err);
+            }
+        };
+        self.offscreen = Some(OffscreenTarget {
+            image,
+            memory,
+            view,
+            framebuffer: VK_NULL_HANDLE,
+            extent: VkExtent2D { width, height },
+            format,
+            readback,
+        });
+        self.extent = VkExtent2D { width, height };
+        Ok(())
+    }
+
+    unsafe fn destroy_offscreen_target(&mut self) {
+        let Some(mut target) = self.offscreen.take() else {
+            return;
+        };
+        let f = self.device_fns;
+        let dev = self.device;
+        if target.framebuffer != VK_NULL_HANDLE {
+            (f.vkDestroyFramebuffer)(dev, target.framebuffer, ptr::null());
+            target.framebuffer = VK_NULL_HANDLE;
+        }
+        destroy_host_buffer(&f, dev, &mut target.readback);
+        (f.vkDestroyImageView)(dev, target.view, ptr::null());
+        (f.vkDestroyImage)(dev, target.image, ptr::null());
+        (f.vkFreeMemory)(dev, target.memory, ptr::null());
     }
 
     unsafe fn create_swapchain(&mut self, width: u32, height: u32) -> Result<(), String> {
@@ -2014,6 +2298,23 @@ impl VulkanRenderer {
             .or_else(|| formats.iter().take(format_count as usize).next())
             .copied()
             .ok_or_else(|| "E_UI_VULKAN: the surface reports no formats".to_string())?;
+        let mut present_mode_count = 0u32;
+        let present_query = (self.instance_fns.vkGetPhysicalDeviceSurfacePresentModesKHR)(
+            self.physical,
+            self.surface,
+            &mut present_mode_count,
+            ptr::null_mut(),
+        );
+        let mut present_modes = vec![0u32; present_mode_count as usize];
+        if present_query == VK_SUCCESS && present_mode_count > 0 {
+            (self.instance_fns.vkGetPhysicalDeviceSurfacePresentModesKHR)(
+                self.physical,
+                self.surface,
+                &mut present_mode_count,
+                present_modes.as_mut_ptr(),
+            );
+        }
+        let present_mode = choose_present_mode(&present_modes);
         let extent = if caps.currentExtent.width != u32::MAX {
             caps.currentExtent
         } else {
@@ -2036,7 +2337,7 @@ impl VulkanRenderer {
             } else {
                 VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
             };
-        let info = VkSwapchainCreateInfoKHR {
+        let mut info = VkSwapchainCreateInfoKHR {
             sType: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
             pNext: ptr::null(),
             flags: 0,
@@ -2052,15 +2353,19 @@ impl VulkanRenderer {
             pQueueFamilyIndices: ptr::null(),
             preTransform: caps.currentTransform,
             compositeAlpha: composite,
-            presentMode: VK_PRESENT_MODE_FIFO_KHR,
+            presentMode: present_mode,
             clipped: 1,
             oldSwapchain: VK_NULL_HANDLE,
         };
         let mut handle: VkSwapchainKHR = VK_NULL_HANDLE;
-        vk_check(
-            (f.vkCreateSwapchainKHR)(dev, &info, ptr::null(), &mut handle),
-            "vkCreateSwapchainKHR",
-        )?;
+        let mut created = (f.vkCreateSwapchainKHR)(dev, &info, ptr::null(), &mut handle);
+        if created != VK_SUCCESS && present_mode != VK_PRESENT_MODE_FIFO_KHR {
+            // MAILBOX is advertised by the surface but not always accepted by the WSI
+            // implementation; FIFO is mandatory, so retry before giving up on Vulkan.
+            info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+            created = (f.vkCreateSwapchainKHR)(dev, &info, ptr::null(), &mut handle);
+        }
+        vk_check(created, "vkCreateSwapchainKHR")?;
         let mut count = 0u32;
         (f.vkGetSwapchainImagesKHR)(dev, handle, &mut count, ptr::null_mut());
         let mut images = vec![VK_NULL_HANDLE; count as usize];
@@ -2077,7 +2382,7 @@ impl VulkanRenderer {
                 image: *image,
                 viewType: VK_IMAGE_VIEW_TYPE_2D,
                 format: format.format,
-                components: [0, 1, 2, 3],
+                components: [0, 0, 0, 0],
                 subresourceRange: VkImageSubresourceRange {
                     aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
                     baseMipLevel: 0,
@@ -2176,7 +2481,14 @@ impl VulkanRenderer {
     }
 
     unsafe fn create_render_pass(&mut self) -> Result<(), String> {
-        let format = self.swapchain.as_ref().unwrap().format;
+        let (format, final_layout) = if let Some(target) = &self.offscreen {
+            (target.format, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        } else {
+            (
+                self.swapchain.as_ref().unwrap().format,
+                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            )
+        };
         let attachment = VkAttachmentDescription {
             flags: 0,
             format,
@@ -2186,7 +2498,7 @@ impl VulkanRenderer {
             stencilLoadOp: VK_ATTACHMENT_LOAD_OP_CLEAR,
             stencilStoreOp: VK_ATTACHMENT_STORE_OP_DONT_CARE,
             initialLayout: VK_IMAGE_LAYOUT_UNDEFINED,
-            finalLayout: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            finalLayout: final_layout,
         };
         let color_ref = VkAttachmentReference {
             attachment: 0,
@@ -2237,6 +2549,28 @@ impl VulkanRenderer {
 
     unsafe fn create_framebuffers(&mut self) -> Result<(), String> {
         let f = self.device_fns;
+        if self.offscreen.is_some() {
+            let target = self.offscreen.as_ref().unwrap();
+            let (view, extent) = (target.view, target.extent);
+            let info = VkFramebufferCreateInfo {
+                sType: VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                renderPass: self.render_pass,
+                attachmentCount: 1,
+                pAttachments: &view,
+                width: extent.width,
+                height: extent.height,
+                layers: 1,
+            };
+            let mut fb = VK_NULL_HANDLE;
+            vk_check(
+                (f.vkCreateFramebuffer)(self.device, &info, ptr::null(), &mut fb),
+                "vkCreateFramebuffer(offscreen)",
+            )?;
+            self.offscreen.as_mut().unwrap().framebuffer = fb;
+            return Ok(());
+        }
         let sc = self.swapchain.as_mut().unwrap();
         sc.framebuffers.clear();
         for view in &sc.views {
@@ -2453,9 +2787,16 @@ impl VulkanRenderer {
         Ok(module)
     }
 
-    unsafe fn create_atlas(&self, atlas: &GlyphAtlas) -> Result<Atlas, String> {
+    unsafe fn create_atlas(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<Atlas, String> {
         let f = self.device_fns;
         let dev = self.device;
+        let width = width.max(1);
+        let height = height.max(1);
         let image_info = VkImageCreateInfo {
             sType: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             pNext: ptr::null(),
@@ -2463,8 +2804,8 @@ impl VulkanRenderer {
             imageType: VK_IMAGE_TYPE_2D,
             format: VK_FORMAT_R8_UNORM,
             extent: VkExtent3D {
-                width: atlas.width.max(1),
-                height: atlas.height.max(1),
+                width,
+                height,
                 depth: 1,
             },
             mipLevels: 1,
@@ -2513,9 +2854,9 @@ impl VulkanRenderer {
             dev,
             &self.memory_props,
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            atlas.pixels.len().max(16),
+            pixels.len().max(16),
         )?;
-        upload_host_buffer(&staging, &atlas.pixels)?;
+        upload_host_buffer(&staging, pixels)?;
 
         let cb_info = VkCommandBufferAllocateInfo {
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -2580,8 +2921,8 @@ impl VulkanRenderer {
             },
             imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
             imageExtent: VkExtent3D {
-                width: atlas.width.max(1),
-                height: atlas.height.max(1),
+                width,
+                height,
                 depth: 1,
             },
         };
@@ -2644,7 +2985,7 @@ impl VulkanRenderer {
             image,
             viewType: VK_IMAGE_VIEW_TYPE_2D,
             format: VK_FORMAT_R8_UNORM,
-            components: [0, 1, 2, 3],
+            components: [0, 0, 0, 0],
             subresourceRange: range,
         };
         let mut view: VkImageView = VK_NULL_HANDLE;
@@ -2682,8 +3023,8 @@ impl VulkanRenderer {
             memory,
             view,
             sampler,
-            width: atlas.width.max(1),
-            height: atlas.height.max(1),
+            width,
+            height,
         })
     }
 
@@ -2782,9 +3123,202 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    /// Grow and upload every per-frame instance buffer, including the 1:1 SDF icon
+    /// glyph stream. Returns once the persistently mapped memory is ready for recording.
+    unsafe fn upload_frame(
+        &mut self,
+        dl: &DrawList,
+        icon_glyphs: &[GlyphInstance],
+        frame: usize,
+        viewport: [f32; 2],
+    ) -> Result<(), String> {
+        let f = self.device_fns;
+        let dev = self.device;
+        let mem = self.memory_props;
+        let needed = [
+            dl.quads.len() * 80,
+            dl.ribbons.len() * 48,
+            dl.strokes.len() * 48,
+            dl.glyphs.len() * 48,
+            icon_glyphs.len() * 48,
+            dl.effects.len() * 80,
+            dl.particles.len() * 32,
+            dl.clips.len().max(1) * std::mem::size_of::<ClipRect>(),
+        ];
+        let capacities = [
+            self.frames[frame].quads.capacity,
+            self.frames[frame].ribbons.capacity,
+            self.frames[frame].strokes.capacity,
+            self.frames[frame].glyphs.capacity,
+            self.frames[frame].icons.capacity,
+            self.frames[frame].effects.capacity,
+            self.frames[frame].particles.capacity,
+            self.frames[frame].clips.capacity,
+        ];
+        if needed
+            .iter()
+            .zip(capacities.iter())
+            .any(|(need, cap)| need > cap)
+        {
+            // Reallocating a buffer that an in-flight frame may still be reading requires idle.
+            vk_check((f.vkDeviceWaitIdle)(dev), "vkDeviceWaitIdle(buffer growth)")?;
+        }
+        let mut changed = false;
+        changed |= grow_host_buffer(&f, dev, &mem, &mut self.frames[frame].quads, needed[0])?;
+        changed |= grow_host_buffer(&f, dev, &mem, &mut self.frames[frame].ribbons, needed[1])?;
+        changed |= grow_host_buffer(&f, dev, &mem, &mut self.frames[frame].strokes, needed[2])?;
+        changed |= grow_host_buffer(&f, dev, &mem, &mut self.frames[frame].glyphs, needed[3])?;
+        changed |= grow_host_buffer(&f, dev, &mem, &mut self.frames[frame].icons, needed[4])?;
+        changed |= grow_host_buffer(&f, dev, &mem, &mut self.frames[frame].effects, needed[5])?;
+        changed |= grow_host_buffer(&f, dev, &mem, &mut self.frames[frame].particles, needed[6])?;
+        changed |= grow_host_buffer(&f, dev, &mem, &mut self.frames[frame].clips, needed[7])?;
+        if changed {
+            self.write_descriptors();
+        }
+        upload_host_buffer(&self.frames[frame].quads, bytes_of(&dl.quads))?;
+        upload_host_buffer(&self.frames[frame].ribbons, bytes_of(&dl.ribbons))?;
+        upload_host_buffer(&self.frames[frame].strokes, bytes_of(&dl.strokes))?;
+        upload_host_buffer(&self.frames[frame].glyphs, bytes_of(&dl.glyphs))?;
+        upload_host_buffer(&self.frames[frame].icons, bytes_of(icon_glyphs))?;
+        upload_host_buffer(&self.frames[frame].effects, bytes_of(&dl.effects))?;
+        upload_host_buffer(&self.frames[frame].particles, bytes_of(&dl.particles))?;
+        let mut clip_floats: Vec<f32> = Vec::with_capacity(dl.clips.len().max(1) * 4);
+        for c in &dl.clips {
+            clip_floats.extend_from_slice(&[c.x, c.y, c.w, c.h]);
+        }
+        if clip_floats.is_empty() {
+            // No clip stack: a clip at the origin would discard the whole frame.
+            clip_floats.extend_from_slice(&[
+                0.0,
+                0.0,
+                viewport[0].max(1.0),
+                viewport[1].max(1.0),
+            ]);
+        }
+        upload_host_buffer(&self.frames[frame].clips, bytes_of(&clip_floats))?;
+        Ok(())
+    }
+
+    unsafe fn record_draws(
+        &self,
+        cb: VkCommandBuffer,
+        extent: VkExtent2D,
+        framebuffer: VkFramebuffer,
+        frame: usize,
+        uniforms: &FrameUniforms,
+        dl: &DrawList,
+        icon_count: usize,
+    ) {
+        let f = self.device_fns;
+        let clear = VkClearValue {
+            color: [0.0, 0.0, 0.0, 0.0],
+        };
+        let pass = VkRenderPassBeginInfo {
+            sType: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            pNext: ptr::null(),
+            renderPass: self.render_pass,
+            framebuffer,
+            renderArea: VkRect2D {
+                offset: VkOffset2D { x: 0, y: 0 },
+                extent,
+            },
+            clearValueCount: 1,
+            pClearValues: &clear,
+        };
+        (f.vkCmdBeginRenderPass)(cb, &pass, 0);
+        let viewport = VkViewport {
+            x: 0.0,
+            y: 0.0,
+            width: extent.width as f32,
+            height: extent.height as f32,
+            minDepth: 0.0,
+            maxDepth: 1.0,
+        };
+        let scissor = VkRect2D {
+            offset: VkOffset2D { x: 0, y: 0 },
+            extent,
+        };
+        (f.vkCmdSetViewport)(cb, 0, 1, &viewport);
+        (f.vkCmdSetScissor)(cb, 0, 1, &scissor);
+
+        let (glyph_w, glyph_h) = (
+            self.atlas.as_ref().map(|a| a.width as f32).unwrap_or(1.0),
+            self.atlas.as_ref().map(|a| a.height as f32).unwrap_or(1.0),
+        );
+        let (icon_w, icon_h) = (
+            self.icon_atlas
+                .as_ref()
+                .map(|a| a.width as f32)
+                .unwrap_or(1.0),
+            self.icon_atlas
+                .as_ref()
+                .map(|a| a.height as f32)
+                .unwrap_or(1.0),
+        );
+        let mut push = PushConstants {
+            viewport: uniforms.viewport_size,
+            atlas: [glyph_w, glyph_h],
+            scale: uniforms.scale_factor,
+            time: uniforms.time_sec,
+            clip_count: dl.clips.len().max(1) as u32,
+            base_instance: 0,
+        };
+        for cmd in &dl.cmds {
+            let kind = cmd.kind as usize;
+            // Backdrop compositing (kind 7) is still owned by Metal/GLES. Sprites (kind 4)
+            // reuse the glyph pipeline and the icon atlas descriptor set.
+            if (kind > 6) || cmd.count == 0 {
+                continue;
+            }
+            let (slot, set_index, max_len) = match kind {
+                0 => (0, 0, dl.quads.len()),
+                1 => (1, 1, dl.ribbons.len()),
+                2 => (2, 2, dl.strokes.len()),
+                3 => (3, 3, dl.glyphs.len()),
+                4 => (3, 6, icon_count),
+                5 => (4, 4, dl.effects.len()),
+                _ => (5, 5, dl.particles.len()),
+            };
+            let start = cmd.start as usize;
+            if start >= max_len || start + cmd.count as usize > max_len {
+                continue;
+            }
+            push.base_instance = cmd.start;
+            push.atlas = if kind == 4 {
+                [icon_w, icon_h]
+            } else {
+                [glyph_w, glyph_h]
+            };
+            (f.vkCmdPushConstants)(
+                cb,
+                self.pipeline_layout,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                std::mem::size_of::<PushConstants>() as u32,
+                &push as *const PushConstants as *const c_void,
+            );
+            (f.vkCmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, self.pipelines[slot]);
+            (f.vkCmdBindDescriptorSets)(
+                cb,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                self.pipeline_layout,
+                0,
+                1,
+                &self.descriptor_sets[frame][set_index],
+                0,
+                ptr::null(),
+            );
+            (f.vkCmdDraw)(cb, 4, cmd.count, 0, 0);
+        }
+        (f.vkCmdEndRenderPass)(cb);
+    }
+
     pub fn render(&mut self, uniforms: &FrameUniforms, dl: &DrawList) -> Result<(), String> {
         if !self.initialized {
             return Err("E_UI_VULKAN: renderer is not initialized".to_string());
+        }
+        if self.offscreen.is_some() {
+            return Err("E_UI_VULKAN: offscreen renderer cannot present to a window".to_string());
         }
         let scale = uniforms.scale_factor.max(1.0);
         let width = (uniforms.viewport_size[0] * scale).round().max(1.0) as u32;
@@ -2803,7 +3337,6 @@ impl VulkanRenderer {
         unsafe {
             let f = self.device_fns;
             let dev = self.device;
-            let mem = self.memory_props;
             let frame = self.frame;
 
             // Provisional: any failure from here until a successful present must force a
@@ -2818,99 +3351,8 @@ impl VulkanRenderer {
                 "vkWaitForFences",
             )?;
 
-            let needed = [
-                dl.quads.len() * 80,
-                dl.ribbons.len() * 48,
-                dl.strokes.len() * 48,
-                dl.glyphs.len() * 48,
-                dl.effects.len() * 80,
-                dl.particles.len() * 32,
-                dl.clips.len().max(1) * std::mem::size_of::<ClipRect>(),
-            ];
-            let capacities = [
-                self.frames[frame].quads.capacity,
-                self.frames[frame].ribbons.capacity,
-                self.frames[frame].strokes.capacity,
-                self.frames[frame].glyphs.capacity,
-                self.frames[frame].effects.capacity,
-                self.frames[frame].particles.capacity,
-                self.frames[frame].clips.capacity,
-            ];
-            if needed
-                .iter()
-                .zip(capacities.iter())
-                .any(|(need, cap)| need > cap)
-            {
-                // Reallocating a buffer that an in-flight frame may still be reading requires idle.
-                vk_check((f.vkDeviceWaitIdle)(dev), "vkDeviceWaitIdle(buffer growth)")?;
-            }
-            let mut changed = false;
-            changed |= grow_host_buffer(
-                &f,
-                dev,
-                &mem,
-                &mut self.frames[frame].quads,
-                dl.quads.len() * 80,
-            )?;
-            changed |= grow_host_buffer(
-                &f,
-                dev,
-                &mem,
-                &mut self.frames[frame].ribbons,
-                dl.ribbons.len() * 48,
-            )?;
-            changed |= grow_host_buffer(
-                &f,
-                dev,
-                &mem,
-                &mut self.frames[frame].strokes,
-                dl.strokes.len() * 48,
-            )?;
-            changed |= grow_host_buffer(
-                &f,
-                dev,
-                &mem,
-                &mut self.frames[frame].glyphs,
-                dl.glyphs.len() * 48,
-            )?;
-            changed |= grow_host_buffer(
-                &f,
-                dev,
-                &mem,
-                &mut self.frames[frame].effects,
-                dl.effects.len() * 80,
-            )?;
-            changed |= grow_host_buffer(
-                &f,
-                dev,
-                &mem,
-                &mut self.frames[frame].particles,
-                dl.particles.len() * 32,
-            )?;
-            changed |= grow_host_buffer(
-                &f,
-                dev,
-                &mem,
-                &mut self.frames[frame].clips,
-                (dl.clips.len().max(1)) * std::mem::size_of::<ClipRect>(),
-            )?;
-            if changed {
-                self.write_descriptors();
-            }
-            upload_host_buffer(&self.frames[frame].quads, bytes_of(&dl.quads))?;
-            upload_host_buffer(&self.frames[frame].ribbons, bytes_of(&dl.ribbons))?;
-            upload_host_buffer(&self.frames[frame].strokes, bytes_of(&dl.strokes))?;
-            upload_host_buffer(&self.frames[frame].glyphs, bytes_of(&dl.glyphs))?;
-            upload_host_buffer(&self.frames[frame].effects, bytes_of(&dl.effects))?;
-            upload_host_buffer(&self.frames[frame].particles, bytes_of(&dl.particles))?;
-            let mut clip_floats: Vec<f32> = Vec::with_capacity(dl.clips.len().max(1) * 4);
-            for c in &dl.clips {
-                clip_floats.extend_from_slice(&[c.x, c.y, c.w, c.h]);
-            }
-            if clip_floats.is_empty() {
-                clip_floats.extend_from_slice(&[0.0, 0.0, 1.0, 1.0]);
-            }
-            upload_host_buffer(&self.frames[frame].clips, bytes_of(&clip_floats))?;
+            let icon_glyphs = crate::backend::sdf_icon_instances(dl);
+            self.upload_frame(dl, &icon_glyphs, frame, uniforms.viewport_size)?;
 
             let mut image_index = 0u32;
             let acquire = (f.vkAcquireNextImageKHR)(
@@ -2947,96 +3389,15 @@ impl VulkanRenderer {
             let cb = self.command_buffers[frame];
             vk_check((f.vkBeginCommandBuffer)(cb, &begin), "vkBeginCommandBuffer")?;
             let sc = self.swapchain.as_ref().unwrap();
-            let clear = VkClearValue {
-                color: [0.0, 0.0, 0.0, 0.0],
-            };
-            let pass = VkRenderPassBeginInfo {
-                sType: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-                pNext: ptr::null(),
-                renderPass: self.render_pass,
-                framebuffer: sc.framebuffers[image_index as usize],
-                renderArea: VkRect2D {
-                    offset: VkOffset2D { x: 0, y: 0 },
-                    extent: sc.extent,
-                },
-                clearValueCount: 1,
-                pClearValues: &clear,
-            };
-            (f.vkCmdBeginRenderPass)(cb, &pass, 0);
-            let viewport = VkViewport {
-                x: 0.0,
-                y: 0.0,
-                width: sc.extent.width as f32,
-                height: sc.extent.height as f32,
-                minDepth: 0.0,
-                maxDepth: 1.0,
-            };
-            let scissor = VkRect2D {
-                offset: VkOffset2D { x: 0, y: 0 },
-                extent: sc.extent,
-            };
-            (f.vkCmdSetViewport)(cb, 0, 1, &viewport);
-            (f.vkCmdSetScissor)(cb, 0, 1, &scissor);
-
-            let mut push = PushConstants {
-                viewport: uniforms.viewport_size,
-                atlas: [atlas_width(&self.atlas), atlas_height(&self.atlas)],
-                scale: uniforms.scale_factor,
-                time: uniforms.time_sec,
-                clip_count: dl.clips.len().max(1) as u32,
-                base_instance: 0,
-            };
-            (f.vkCmdPushConstants)(
+            self.record_draws(
                 cb,
-                self.pipeline_layout,
-                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                0,
-                std::mem::size_of::<PushConstants>() as u32,
-                &push as *const PushConstants as *const c_void,
+                sc.extent,
+                sc.framebuffers[image_index as usize],
+                frame,
+                uniforms,
+                dl,
+                icon_glyphs.len(),
             );
-            for cmd in &dl.cmds {
-                let kind = cmd.kind as usize;
-                // Backdrop compositing is not implemented on the Vulkan backend yet; the
-                // Metal and GLES backends own true half-res Kawase frosted glass.
-                if (kind > 3 && kind != 5 && kind != 6) || cmd.count == 0 {
-                    continue;
-                }
-                let slot = if kind >= 5 { kind - 1 } else { kind };
-                let start = cmd.start as usize;
-                let max_len = match kind {
-                    0 => dl.quads.len(),
-                    1 => dl.ribbons.len(),
-                    2 => dl.strokes.len(),
-                    3 => dl.glyphs.len(),
-                    5 => dl.effects.len(),
-                    _ => dl.particles.len(),
-                };
-                if start >= max_len || start + cmd.count as usize > max_len {
-                    continue;
-                }
-                push.base_instance = cmd.start;
-                (f.vkCmdPushConstants)(
-                    cb,
-                    self.pipeline_layout,
-                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                    0,
-                    std::mem::size_of::<PushConstants>() as u32,
-                    &push as *const PushConstants as *const c_void,
-                );
-                (f.vkCmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, self.pipelines[slot]);
-                (f.vkCmdBindDescriptorSets)(
-                    cb,
-                    VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    self.pipeline_layout,
-                    0,
-                    1,
-                    &self.descriptor_sets[frame][slot],
-                    0,
-                    ptr::null(),
-                );
-                (f.vkCmdDraw)(cb, 4, cmd.count, 0, 0);
-            }
-            (f.vkCmdEndRenderPass)(cb);
             vk_check((f.vkEndCommandBuffer)(cb), "vkEndCommandBuffer")?;
 
             // Reset the fence only once the command buffer is complete, so a recording error
@@ -3087,13 +3448,171 @@ impl VulkanRenderer {
         }
         Ok(())
     }
-}
 
-fn atlas_width(atlas: &Option<Atlas>) -> f32 {
-    atlas.as_ref().map(|a| a.width as f32).unwrap_or(1.0)
-}
-fn atlas_height(atlas: &Option<Atlas>) -> f32 {
-    atlas.as_ref().map(|a| a.height as f32).unwrap_or(1.0)
+    /// Render one frame into a surface-free target and return tightly packed top-down RGBA8.
+    ///
+    /// This is the R6 headless path. It is synchronous (submit + `vkQueueWaitIdle`) because
+    /// callers capture one frame at a time; no swapchain, acquire or present is involved.
+    pub fn render_offscreen(
+        &mut self,
+        uniforms: &FrameUniforms,
+        dl: &DrawList,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        if !self.initialized {
+            return Err("E_UI_VULKAN: renderer is not initialized".to_string());
+        }
+        if self.offscreen.is_none() {
+            return Err("E_UI_VULKAN: renderer has no offscreen target".to_string());
+        }
+        let width = width.max(1);
+        let height = height.max(1);
+        unsafe {
+            let f = self.device_fns;
+            let dev = self.device;
+            let resized = self
+                .offscreen
+                .as_ref()
+                .map(|t| t.extent.width != width || t.extent.height != height)
+                .unwrap_or(true);
+            if resized {
+                vk_check(
+                    (f.vkDeviceWaitIdle)(dev),
+                    "vkDeviceWaitIdle(offscreen resize)",
+                )?;
+                self.destroy_offscreen_target();
+                self.create_offscreen_target(width, height)?;
+                self.create_framebuffers()?;
+            }
+            vk_check(
+                (f.vkDeviceWaitIdle)(dev),
+                "vkDeviceWaitIdle(offscreen frame)",
+            )?;
+
+            let frame = self.frame;
+            let icon_glyphs = crate::backend::sdf_icon_instances(dl);
+            self.upload_frame(dl, &icon_glyphs, frame, uniforms.viewport_size)?;
+
+            let cb = self.command_buffers[frame];
+            vk_check(
+                (f.vkResetCommandBuffer)(cb, 0),
+                "vkResetCommandBuffer(offscreen)",
+            )?;
+            let begin = VkCommandBufferBeginInfo {
+                sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                pNext: ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                pInheritanceInfo: ptr::null(),
+            };
+            vk_check(
+                (f.vkBeginCommandBuffer)(cb, &begin),
+                "vkBeginCommandBuffer(offscreen)",
+            )?;
+            let target = self.offscreen.as_ref().unwrap();
+            let (image, framebuffer, extent, readback) =
+                (target.image, target.framebuffer, target.extent, target.readback.handle);
+            self.record_draws(
+                cb,
+                extent,
+                framebuffer,
+                frame,
+                uniforms,
+                dl,
+                icon_glyphs.len(),
+            );
+
+            let range = VkImageSubresourceRange {
+                aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+                baseMipLevel: 0,
+                levelCount: 1,
+                baseArrayLayer: 0,
+                layerCount: 1,
+            };
+            let to_transfer = VkImageMemoryBarrier {
+                sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                pNext: ptr::null(),
+                srcAccessMask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                dstAccessMask: VK_ACCESS_TRANSFER_READ_BIT,
+                oldLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                newLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                srcQueueFamilyIndex: u32::MAX,
+                dstQueueFamilyIndex: u32::MAX,
+                image,
+                subresourceRange: range,
+            };
+            (f.vkCmdPipelineBarrier)(
+                cb,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                1,
+                &to_transfer,
+            );
+            let region = VkBufferImageCopy {
+                bufferOffset: 0,
+                bufferRowLength: 0,
+                bufferImageHeight: 0,
+                imageSubresource: VkImageSubresourceLayers {
+                    aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    mipLevel: 0,
+                    baseArrayLayer: 0,
+                    layerCount: 1,
+                },
+                imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
+                imageExtent: VkExtent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                },
+            };
+            (f.vkCmdCopyImageToBuffer)(
+                cb,
+                image,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                readback,
+                1,
+                &region,
+            );
+            vk_check(
+                (f.vkEndCommandBuffer)(cb),
+                "vkEndCommandBuffer(offscreen)",
+            )?;
+            let submit = VkSubmitInfo {
+                sType: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                pNext: ptr::null(),
+                waitSemaphoreCount: 0,
+                pWaitSemaphores: ptr::null(),
+                pWaitDstStageMask: ptr::null(),
+                commandBufferCount: 1,
+                pCommandBuffers: &cb,
+                signalSemaphoreCount: 0,
+                pSignalSemaphores: ptr::null(),
+            };
+            vk_check(
+                (f.vkQueueSubmit)(self.queue, 1, &submit, VK_NULL_HANDLE),
+                "vkQueueSubmit(offscreen)",
+            )?;
+            vk_check(
+                (f.vkQueueWaitIdle)(self.queue),
+                "vkQueueWaitIdle(offscreen)",
+            )?;
+
+            let target = self.offscreen.as_ref().unwrap();
+            let bytes = width as usize * height as usize * 4;
+            if target.readback.mapped.is_null() || target.readback.capacity < bytes {
+                return Err("E_UI_VULKAN: offscreen readback buffer is too small".to_string());
+            }
+            let mut out = vec![0u8; bytes];
+            ptr::copy_nonoverlapping(target.readback.mapped, out.as_mut_ptr(), bytes);
+            self.frame = (self.frame + 1) % FRAMES_IN_FLIGHT;
+            Ok(out)
+        }
+    }
 }
 
 impl Drop for VulkanRenderer {
@@ -3104,6 +3623,7 @@ impl Drop for VulkanRenderer {
             }
             let _ = (self.device_fns.vkDeviceWaitIdle)(self.device);
             self.destroy_swapchain();
+            self.destroy_offscreen_target();
             if self.render_pass != VK_NULL_HANDLE {
                 (self.device_fns.vkDestroyRenderPass)(self.device, self.render_pass, ptr::null());
             }
@@ -3119,7 +3639,10 @@ impl Drop for VulkanRenderer {
                     ptr::null(),
                 );
             }
-            if let Some(atlas) = self.atlas.take() {
+            for atlas in [self.atlas.take(), self.icon_atlas.take()]
+                .into_iter()
+                .flatten()
+            {
                 (self.device_fns.vkDestroySampler)(self.device, atlas.sampler, ptr::null());
                 (self.device_fns.vkDestroyImageView)(self.device, atlas.view, ptr::null());
                 (self.device_fns.vkDestroyImage)(self.device, atlas.image, ptr::null());
@@ -3132,6 +3655,7 @@ impl Drop for VulkanRenderer {
                 destroy_host_buffer(&f, dev, &mut frame.ribbons);
                 destroy_host_buffer(&f, dev, &mut frame.strokes);
                 destroy_host_buffer(&f, dev, &mut frame.glyphs);
+                destroy_host_buffer(&f, dev, &mut frame.icons);
                 destroy_host_buffer(&f, dev, &mut frame.effects);
                 destroy_host_buffer(&f, dev, &mut frame.particles);
                 destroy_host_buffer(&f, dev, &mut frame.clips);
@@ -3166,7 +3690,9 @@ impl Drop for VulkanRenderer {
                 (self.device_fns.vkDestroyCommandPool)(self.device, self.command_pool, ptr::null());
             }
             (self.device_fns.vkDestroyDevice)(self.device, ptr::null());
-            (self.instance_fns.vkDestroySurfaceKHR)(self.instance, self.surface, ptr::null());
+            if self.surface != VK_NULL_HANDLE {
+                (self.instance_fns.vkDestroySurfaceKHR)(self.instance, self.surface, ptr::null());
+            }
             (self.instance_fns.vkDestroyInstance)(self.instance, ptr::null());
         }
     }
@@ -3234,6 +3760,119 @@ mod tests {
         }
         assert_eq!(pc, module.len());
         out
+    }
+
+    #[test]
+    fn vulkan_offscreen_context_smoke() {
+        let atlas = GlyphAtlas::builtin();
+        let renderer = unsafe { VulkanRenderer::new_offscreen(&atlas) };
+        assert!(
+            renderer.is_ok(),
+            "vulkan offscreen context: {:?}",
+            renderer.err()
+        );
+    }
+
+    #[test]
+    fn vulkan_offscreen_replaces_opaque_layers() {
+        use sofuu_ui::draw::{rgba8, QuadInstance, DRAW_KIND_QUAD};
+
+        let atlas = GlyphAtlas::builtin();
+        let mut renderer = unsafe { VulkanRenderer::new_offscreen(&atlas) }
+            .expect("vulkan offscreen context");
+        let mut dl = DrawList::new();
+        dl.reset([64.0, 64.0]);
+        let quad = |color: u32| QuadInstance {
+            rect: [0.0, 0.0, 64.0, 64.0],
+            color_top: color,
+            color_bottom: color,
+            ..Default::default()
+        };
+        dl.quads.push(quad(rgba8(255, 0, 0, 255)));
+        dl.quads.push(quad(rgba8(255, 251, 240, 255)));
+        dl.cmds.push(sofuu_ui::draw::DrawCmd {
+            kind: DRAW_KIND_QUAD,
+            start: 0,
+            count: 2,
+            _pad: 0,
+        });
+        let uniforms = FrameUniforms {
+            viewport_size: [64.0, 64.0],
+            atlas_size: [atlas.width as f32, atlas.height as f32],
+            scale_factor: 1.0,
+            time_sec: 0.0,
+            _pad: [0.0; 2],
+        };
+        let px = renderer
+            .render_offscreen(&uniforms, &dl, 64, 64)
+            .expect("vulkan offscreen render");
+        let i = (32 * 64 + 32) * 4;
+        // The second opaque quad must replace the first. Additive blending
+        // (dst factor SRC_ALPHA instead of ONE_MINUS_SRC_ALPHA) would saturate
+        // this pixel to white.
+        assert_eq!(&px[i..i + 4], &[255, 251, 240, 255]);
+    }
+
+    #[test]
+    fn vulkan_offscreen_renders_rgba_and_icons() {
+        use sofuu_ui::draw::{QuadInstance, SpriteInstance, SPRITE_FLAG_SDF};
+        use sofuu_ui::icons::IconAtlas;
+
+        let atlas = GlyphAtlas::builtin();
+        let mut renderer = unsafe { VulkanRenderer::new_offscreen(&atlas) }
+            .expect("vulkan offscreen context");
+        let icons = IconAtlas::builtin();
+        let uv = icons.uv("menu").expect("menu icon");
+        let mut dl = DrawList::new();
+        dl.reset([64.0, 64.0]);
+        dl.push_quad(QuadInstance {
+            rect: [0.0, 0.0, 64.0, 64.0],
+            color_top: 0xFF0000FF,
+            color_bottom: 0xFF0000FF,
+            ..Default::default()
+        });
+        dl.push_sprite(
+            SpriteInstance::new([8.0, 8.0, 48.0, 48.0], uv)
+                .with_tint(0xFFFFFFFF)
+                .with_tex(sofuu_ui::images::ICON_TEX_ID)
+                .with_flags(SPRITE_FLAG_SDF),
+        );
+        let uniforms = FrameUniforms {
+            viewport_size: [64.0, 64.0],
+            atlas_size: [atlas.width as f32, atlas.height as f32],
+            scale_factor: 1.0,
+            time_sec: 0.0,
+            _pad: [0.0; 2],
+        };
+        let px = renderer
+            .render_offscreen(&uniforms, &dl, 64, 64)
+            .expect("vulkan offscreen render");
+        assert_eq!(px.len(), 64 * 64 * 4);
+        // Sample a quad corner outside the icon's 8..56 bounds.
+        let i = (4 * 64 + 4) * 4;
+        assert!(px[i] > 200, "red channel = {}", px[i]);
+        assert!(px[i + 1] < 60, "green channel = {}", px[i + 1]);
+        assert_eq!(px[i + 3], 255, "alpha");
+        // The menu glyph is white; the background quad is pure red. A missing sprite pass
+        // therefore leaves every pixel with green == 0.
+        let icon_pixels = px.chunks_exact(4).filter(|p| p[1] > 100).count();
+        assert!(
+            icon_pixels > 40,
+            "icon sprite did not reach the framebuffer ({icon_pixels} pixels)"
+        );
+    }
+
+    #[test]
+    fn present_mode_prefers_mailbox_and_falls_back_to_fifo() {
+        assert_eq!(
+            choose_present_mode(&[VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR]),
+            VK_PRESENT_MODE_MAILBOX_KHR
+        );
+        assert_eq!(
+            choose_present_mode(&[VK_PRESENT_MODE_FIFO_KHR]),
+            VK_PRESENT_MODE_FIFO_KHR
+        );
+        assert_eq!(choose_present_mode(&[]), VK_PRESENT_MODE_FIFO_KHR);
     }
 
     #[test]

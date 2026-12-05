@@ -11,6 +11,7 @@ reports two numbers instead:
 
 It also prints the bounding box of pixels whose largest RGB delta exceeds
 ``--threshold`` so remaining atlas/spacing deltas are visible, not hidden.
+``--bands`` adds separate ``status`` and ``home`` band MAE numbers.
 
 Usage:
   scripts/compare_v2_goldens.py v1.png v2.png [--ignore-top 63] [--ignore-bottom 63]
@@ -90,7 +91,14 @@ def read_png(path: str) -> tuple[int, int, int, bytes]:
     return width, height, channels, bytes(out)
 
 
-def compare(a_path: str, b_path: str, ignore_top: int, ignore_bottom: int, threshold: int) -> int:
+def compare(
+    a_path: str,
+    b_path: str,
+    ignore_top: int,
+    ignore_bottom: int,
+    threshold: int,
+    bands: bool = False,
+) -> int:
     aw, ah, ac, ap = read_png(a_path)
     bw, bh, bc, bp = read_png(b_path)
     if (aw, ah) != (bw, bh):
@@ -141,6 +149,18 @@ def compare(a_path: str, b_path: str, ignore_top: int, ignore_bottom: int, thres
         f"app:  mae={app_mae:.2f} over_threshold={app_over} bbox={app_bbox} "
         f"(rows {app_y0}..{app_y1})"
     )
+    if bands:
+        for label, y0, y1 in (
+            ("status", 0, app_y0),
+            ("home", app_y1, ah),
+        ):
+            if y1 <= y0:
+                continue
+            mae, over, bbox = stats(y0, y1)
+            print(
+                f"{label:5s}: mae={mae:.2f} over_threshold={over} bbox={bbox} "
+                f"(rows {y0}..{y1})"
+            )
     return 0
 
 
@@ -151,9 +171,19 @@ def main() -> int:
     parser.add_argument("--ignore-top", type=int, default=63)
     parser.add_argument("--ignore-bottom", type=int, default=63)
     parser.add_argument("--threshold", type=int, default=24)
+    parser.add_argument(
+        "--bands",
+        action="store_true",
+        help="also report status-bar and home-indicator band MAE",
+    )
     args = parser.parse_args()
     return compare(
-        args.golden, args.capture, args.ignore_top, args.ignore_bottom, args.threshold
+        args.golden,
+        args.capture,
+        args.ignore_top,
+        args.ignore_bottom,
+        args.threshold,
+        args.bands,
     )
 
 

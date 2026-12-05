@@ -74,3 +74,29 @@ T7.6|R7|R7.6|js|SOFUU_NO_SHELL=1|sofuu.tools.GROUP.indexOf('bash')|-1|pure: the 
 T7.7|R7|R7.1|cli|-|./sofuu run scripts/contract/harness/t77_net_policy.js|exit:0|pure: net policy evaluation; the denied fetch is refused before any name is resolved
 T7.8|R7|R7.5|cli|-|./sofuu run scripts/contract/harness/t78_secrets_never_emitted.js|exit:0|real: SOFUU_CONTRACT_MODEL served by the real `sofuu serve`; blocks when unset (the provider-echo sub-scenario is unverified and ends the case blocked)
 T7.9|R7|R7.7|cli|-|./sofuu run scripts/contract/harness/t79_mcp_allowlist.js|exit:0|real: the local MCP file server (the allowlist gate is evaluated in process)
+# ── T8: agent platform (AGP-001.., 2026-11-30) ────────────────────────
+T8.1|R1|AGP-011|cli|-|./sofuu run scripts/contract/harness/t81_agent_lifecycle.js|exit:0|pure: in-process registry plus a scratch agents directory
+T8.2|R2|AGP-002|cli|-|./sofuu run scripts/contract/harness/t82_agent_budget.js|exit:0|pure: scripted stream fixture; budget arithmetic only
+T8.3|R7|AGP-004|cli|-|./sofuu run scripts/contract/harness/t83_approval_receipt.js|exit:0|pure: receipt minting and consumption
+T8.4|R2|AGP-010|cli|-|./sofuu run scripts/contract/harness/t84_synthesis.js|exit:0|pure: deterministic result combination
+T8.5|R2|AGP-012|cli|-|./sofuu run scripts/contract/harness/t85_run_index.js|exit:0|pure: local trace files in a scratch directory
+T8.6|R2|AGP-032|cli|-|./sofuu run scripts/contract/harness/t86_workflow.js|exit:0|pure: in-process tools and an in-memory store
+T8.7|R2|AGP-033|cli|-|./sofuu run scripts/contract/harness/t87_durable.js|exit:0|real: child process + local files; timers BLOCKED without state
+T8.8|R2|AGP-005|cli|-|SOFUU_ALLOW_LOOPBACK=1 ./sofuu run scripts/contract/harness/t88_agent_backpressure.js|exit:0|real: real-weight GGUF run plus a 10,000-event sink burst; blocks without SOFUU_CONTRACT_MODEL
+T8.9|R7|AGP-036|cli|-|./sofuu run scripts/contract/harness/t89_guard.js|exit:0|pure: detector evaluation over text
+T8.10|R7|AGP-013|cli|-|./sofuu run scripts/contract/harness/t810_parity.js|exit:0|real: the built binary on JS/CLI/HTTP plus libsofuu through python3 ctypes; one trace and one policy object
+T8.11|R2|AGP-030|cli|-|./sofuu run scripts/contract/harness/t811_content_parts.js|exit:0|pure: content-part validation
+T8.12|R1|AGP-017|cli|-|./sofuu run scripts/contract/harness/t812_prompt_registry.js|exit:0|pure: local prompt files in a scratch directory
+T8.13|R2|AGP-018|cli|-|./sofuu run scripts/contract/harness/t819_routing.js|exit:0|pure: routing arithmetic; the live fallback is BLOCKED, never PASS
+T8.14|R2|AGP-016|cli|-|./sofuu run scripts/contract/harness/t814_eval_score.js|exit:0|pure: scorer arithmetic
+T8.15|R2|AGP-006|cli|-|SOFUU_ALLOW_LOOPBACK=1 SOFUU_LOOP_MODEL="${SOFUU_CONTRACT_MODEL:-}" SOFUU_LOOP_CONCURRENCY=2 SOFUU_LOOP_MAX_TOKENS=8 SOFUU_LOOP_TIMEOUT_MS=300000 ./sofuu run scripts/bench/event_loop_latency.js|exit:0|real: real-weight GGUF from SOFUU_CONTRACT_MODEL over loopback HTTP; blocks when unset
+T8.16|R2|AGP-014|cli|-|./sofuu run scripts/contract/harness/t816_usage_envelope.js|exit:0|pure: usage arithmetic
+T8.17|R2|AGP-015|cli|-|./sofuu run scripts/contract/harness/t817_tool_envelope.js|exit:0|pure: local files and in-process values
+T8.18|R1|AGP-019|cli|-|./sofuu run scripts/contract/harness/t818_docs.js|exit:0|pure: local document fixtures; a missing pdftotext is BLOCKED, never PASS
+T8.19|R2|AGP-005|cli|-|./sofuu run scripts/contract/harness/t819_sink.js|exit:0|pure: bounded in-process queue
+T8.20|R2|AGP-020|cli|-|./sofuu run scripts/contract/harness/t820_schema_subset.js|exit:0|pure: schema evaluation
+T8.21|R2|AGP-034|cli|-|SOFUU_ALLOW_LOOPBACK=1 ./sofuu run scripts/contract/harness/t821_otel.js|exit:0|real: loopback collector via createServer
+T8.22|R7|AGP-035|cli|-|./sofuu run scripts/contract/harness/t822_mcp_sampling.js|exit:0|real: a python3 subprocess speaking MCP over stdio
+T8.23|R2|AGP-031|cli|-|./sofuu run scripts/contract/harness/t823_handoff.js|exit:0|pure: in-process handoff planning
+T8.24|R2|AGP-016|cli|-|SOFUU_ALLOW_LOOPBACK=1 ./sofuu run scripts/contract/harness/t824_eval_suite.js|exit:0|real: real-weight GGUF from SOFUU_CONTRACT_MODEL served over loopback HTTP; three real inferences are scored and blocks when unset
+T8.25|R2|AGP-007|cli|-|./sofuu run scripts/contract/harness/t825_corrupt_weights.js|exit:0|real: an existing GGUF truncated into a scratch file; the real loader refuses with E_AI_BACKEND and blocks when unset

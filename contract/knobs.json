@@ -1,38 +1,70 @@
 {
   "schema": 1,
   "generated_from": "scan of src/, crates/*/src/, bindings/ (getenv | env::var | process.env)",
-  "count": 178,
+  "count": 215,
   "counts_by_class": {
-    "tuning": 111,
-    "debug": 13,
+    "tuning": 146,
+    "debug": 16,
     "test": 33,
-    "public": 20,
+    "public": 19,
     "build": 1
   },
   "unclassified_numeric_effect": [
     "SOFUU_ACTQ_CACHE",
     "SOFUU_ACTQ_STAT",
     "SOFUU_ACTQ_VERIFY",
+    "SOFUU_AI_BASE_URL",
+    "SOFUU_AI_MODEL",
+    "SOFUU_AI_PROVIDER",
     "SOFUU_BARRIER_EVERY",
     "SOFUU_BARRIER_MODE",
+    "SOFUU_BRAIN_DUP_GATE",
     "SOFUU_CHAIN_ATTN",
     "SOFUU_CHAIN_CHUNK",
+    "SOFUU_CHANNELS_CONFIG",
+    "SOFUU_CUDA",
+    "SOFUU_CUDA_CTX",
+    "SOFUU_CUDA_DEVICE",
+    "SOFUU_CUDA_LIB",
+    "SOFUU_DAEMON_INTERVAL_MS",
+    "SOFUU_DIAGNOSTICS",
+    "SOFUU_EMU_BIN",
+    "SOFUU_EMU_RENDERER",
     "SOFUU_FEAT_HEADS_CPU",
     "SOFUU_GPU_DECODE",
     "SOFUU_GPU_F16W",
     "SOFUU_GPU_F16W_MAX_MB",
+    "SOFUU_GPU_LIB",
+    "SOFUU_HNSW_PRUNE",
+    "SOFUU_HOST_APPROVAL_MS",
+    "SOFUU_HOST_MODE",
+    "SOFUU_HOST_NAME",
+    "SOFUU_HOST_PAIR_PIN",
+    "SOFUU_HOST_STATE_ROOT",
+    "SOFUU_HOST_WORKSPACE",
     "SOFUU_INBOUND_CAP",
+    "SOFUU_KV4_KERNEL",
+    "SOFUU_KV4_SPLITS",
     "SOFUU_KV_RING",
+    "SOFUU_LOCALSTORAGE_PATH",
+    "SOFUU_LOG",
+    "SOFUU_MODELS_CONFIG",
     "SOFUU_NTK_ALPHA",
     "SOFUU_PREFIX_CACHE",
     "SOFUU_PREW_MAXPOS",
     "SOFUU_PRE_ATTN",
+    "SOFUU_REGEX_BUDGET_MS",
+    "SOFUU_SLICE9_DURABLE_STORE",
+    "SOFUU_SLICE9_STORAGE_CHILD",
     "SOFUU_SPEC",
     "SOFUU_SPLIT",
     "SOFUU_SPLIT_AXIS",
     "SOFUU_SPLIT_GPU_FRAC",
     "SOFUU_SPLIT_GPU_ROWS",
-    "SOFUU_SPLIT_GROUP"
+    "SOFUU_SPLIT_GROUP",
+    "SOFUU_TUI_FONT",
+    "SOFUU_UI_BACKEND",
+    "SOFUU_UI_LIB"
   ],
   "unsure_determinism_tier": [
     "SOFUU_ATTN_CHUNK_MIN",
@@ -46,6 +78,9 @@
     "SOFUU_ATTN_W32",
     "SOFUU_ATTN_W4",
     "SOFUU_ATTN_WARPS",
+    "SOFUU_CUDA_ATTN_SPLITS",
+    "SOFUU_CUDA_PREFILL_Q8",
+    "SOFUU_CUDA_PREFILL_TILE",
     "SOFUU_DECODE_MMQ",
     "SOFUU_DECODE_MMQ_OPS",
     "SOFUU_FA2",
@@ -122,7 +157,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/simd/infer_kernels.cpp:1404"
+        "src/simd/infer_kernels.cpp:1416"
       ]
     },
     {
@@ -132,7 +167,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/simd/infer_kernels.cpp:1278"
+        "src/simd/infer_kernels.cpp:1290"
       ]
     },
     {
@@ -142,7 +177,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/simd/infer_kernels.cpp:1411"
+        "src/simd/infer_kernels.cpp:1423"
       ]
     },
     {
@@ -156,13 +191,43 @@
       ]
     },
     {
+      "name": "SOFUU_AI_BASE_URL",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/compiler.rs:2790"
+      ]
+    },
+    {
+      "name": "SOFUU_AI_MODEL",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/compiler.rs:2789"
+      ]
+    },
+    {
+      "name": "SOFUU_AI_PROVIDER",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/compiler.rs:2788"
+      ]
+    },
+    {
       "name": "SOFUU_ATTN_CHUNK_MIN",
       "class": "tuning",
       "numeric_effect": "yes",
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3439"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3509"
       ]
     },
     {
@@ -172,7 +237,8 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/metal/metal_engine.mm:4750"
+        "src/metal/metal_engine.mm:4328",
+        "src/metal/metal_engine.mm:5102"
       ]
     },
     {
@@ -182,7 +248,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3452"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3522"
       ]
     },
     {
@@ -192,7 +258,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/metal/metal_engine.mm:969"
+        "src/metal/metal_engine.mm:1073"
       ]
     },
     {
@@ -202,7 +268,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/metal/metal_engine.mm:895"
+        "src/metal/metal_engine.mm:999"
       ]
     },
     {
@@ -212,7 +278,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/metal/metal_engine.mm:902"
+        "src/metal/metal_engine.mm:1006"
       ]
     },
     {
@@ -222,7 +288,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/metal/metal_engine.mm:4674"
+        "src/metal/metal_engine.mm:5026"
       ]
     },
     {
@@ -232,7 +298,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/metal/metal_engine.mm:1221"
+        "src/metal/metal_engine.mm:1325"
       ]
     },
     {
@@ -242,7 +308,7 @@
       "stability_tier": "T3",
       "determinism_tier": "exact",
       "evidence": [
-        "src/simd/infer_kernels.cpp:6457"
+        "src/simd/infer_kernels.cpp:6469"
       ]
     },
     {
@@ -252,7 +318,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/metal/metal_engine.mm:4701"
+        "src/metal/metal_engine.mm:5053"
       ]
     },
     {
@@ -262,7 +328,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/metal/metal_engine.mm:545"
+        "src/metal/metal_engine.mm:596"
       ]
     },
     {
@@ -272,7 +338,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3447"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3517"
       ]
     },
     {
@@ -282,7 +348,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3427"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3497"
       ]
     },
     {
@@ -292,7 +358,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/metal/metal_engine.mm:460"
+        "src/metal/metal_engine.mm:476"
       ]
     },
     {
@@ -302,7 +368,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/metal/metal_engine.mm:450"
+        "src/metal/metal_engine.mm:466"
       ]
     },
     {
@@ -312,7 +378,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/main.rs:1558"
+        "crates/sofuu-core/src/main.rs:4578"
       ]
     },
     {
@@ -332,7 +398,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/main.rs:1575"
+        "crates/sofuu-core/src/main.rs:4595"
       ]
     },
     {
@@ -342,7 +408,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/main.rs:1543"
+        "crates/sofuu-core/src/main.rs:4563"
       ]
     },
     {
@@ -356,23 +422,23 @@
       ]
     },
     {
+      "name": "SOFUU_BRAIN_DUP_GATE",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/domains/memory/cma.rs:819"
+      ]
+    },
+    {
       "name": "SOFUU_BRAIN_EF_SEARCH",
       "class": "public",
       "numeric_effect": "no",
       "stability_tier": "T2",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/memory/cma.rs:134"
-      ]
-    },
-    {
-      "name": "SOFUU_BRAIN_KEY",
-      "class": "public",
-      "numeric_effect": "no",
-      "stability_tier": "T2",
-      "determinism_tier": null,
-      "evidence": [
-        "crates/sofuu-core/src/doctor.rs:272"
+        "crates/sofuu-core/src/domains/memory/cma.rs:416"
       ]
     },
     {
@@ -382,9 +448,9 @@
       "stability_tier": "T2",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/chat.rs:4178",
-        "crates/sofuu-core/src/doctor.rs:526",
-        "crates/sofuu-core/src/rt/memory.rs:709"
+        "src/js/chat_tui.js:999",
+        "crates/sofuu-core/src/doctor.rs:722",
+        "crates/sofuu-core/src/rt/memory.rs:931"
       ]
     },
     {
@@ -394,7 +460,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3710"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3875"
       ]
     },
     {
@@ -404,7 +470,38 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:2625"
+        "crates/sofuu-core/src/domains/infer/model.rs:2789"
+      ]
+    },
+    {
+      "name": "SOFUU_CHANNELS_CONFIG",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/channel_config.rs:221",
+        "crates/sofuu-core/src/channel_config.rs:274"
+      ]
+    },
+    {
+      "name": "SOFUU_CMA_TRACE",
+      "class": "debug",
+      "numeric_effect": "no",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/domains/memory/cma.rs:655"
+      ]
+    },
+    {
+      "name": "SOFUU_CMA_TRACE_WINDOW",
+      "class": "debug",
+      "numeric_effect": "no",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/domains/memory/cma.rs:664"
       ]
     },
     {
@@ -414,7 +511,100 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/metal/metal_engine.mm:1338"
+        "src/metal/metal_engine.mm:1442"
+      ]
+    },
+    {
+      "name": "SOFUU_CUDA",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/domains/infer/cuda.rs:507",
+        "crates/sofuu-core/src/domains/infer/cuda.rs:3038"
+      ]
+    },
+    {
+      "name": "SOFUU_CUDA_ATTN_SPLITS",
+      "class": "tuning",
+      "numeric_effect": "yes",
+      "stability_tier": "T3",
+      "determinism_tier": "unsure",
+      "evidence": [
+        "crates/sofuu-core/src/domains/infer/cuda_model.rs:1499"
+      ]
+    },
+    {
+      "name": "SOFUU_CUDA_CTX",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/domains/infer/cuda_model.rs:1479"
+      ]
+    },
+    {
+      "name": "SOFUU_CUDA_DEBUG",
+      "class": "debug",
+      "numeric_effect": "no",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "src/cuda/cuda_loader.c:227"
+      ]
+    },
+    {
+      "name": "SOFUU_CUDA_DEVICE",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/domains/infer/cuda.rs:718"
+      ]
+    },
+    {
+      "name": "SOFUU_CUDA_LIB",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "src/cuda/cuda_loader.c:309",
+        "src/cuda/cuda_loader.c:347"
+      ]
+    },
+    {
+      "name": "SOFUU_CUDA_PREFILL_Q8",
+      "class": "tuning",
+      "numeric_effect": "yes",
+      "stability_tier": "T3",
+      "determinism_tier": "unsure",
+      "evidence": [
+        "crates/sofuu-core/src/domains/infer/cuda_model.rs:708"
+      ]
+    },
+    {
+      "name": "SOFUU_CUDA_PREFILL_TILE",
+      "class": "tuning",
+      "numeric_effect": "yes",
+      "stability_tier": "T3",
+      "determinism_tier": "unsure",
+      "evidence": [
+        "crates/sofuu-core/src/domains/infer/cuda_model.rs:719"
+      ]
+    },
+    {
+      "name": "SOFUU_DAEMON_INTERVAL_MS",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "src/js/triggers.js:326",
+        "src/js/triggers.js:327"
       ]
     },
     {
@@ -424,7 +614,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:3649"
+        "crates/sofuu-core/src/domains/infer/model.rs:3813"
       ]
     },
     {
@@ -434,7 +624,17 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:3955"
+        "crates/sofuu-core/src/domains/infer/model.rs:4119"
+      ]
+    },
+    {
+      "name": "SOFUU_DIAGNOSTICS",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/rt/diag_contract.rs:445"
       ]
     },
     {
@@ -444,7 +644,7 @@
       "stability_tier": "T2",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/dynamic_ffn.rs:40"
+        "crates/sofuu-core/src/domains/infer/dynamic_ffn.rs:40"
       ]
     },
     {
@@ -676,13 +876,33 @@
       ]
     },
     {
+      "name": "SOFUU_EMU_BIN",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/emu_cli.rs:1777"
+      ]
+    },
+    {
+      "name": "SOFUU_EMU_RENDERER",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-emu/src/gpu.rs:101"
+      ]
+    },
+    {
       "name": "SOFUU_ENTROPY_PENALTY",
       "class": "tuning",
       "numeric_effect": "yes",
       "stability_tier": "T3",
       "determinism_tier": "best-effort",
       "evidence": [
-        "crates/sofuu-core/src/infer/sampler.rs:248"
+        "crates/sofuu-core/src/domains/infer/sampler.rs:248"
       ]
     },
     {
@@ -692,7 +912,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:5931"
+        "src/simd/infer_kernels.cpp:5943"
       ]
     },
     {
@@ -702,7 +922,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:5149"
+        "crates/sofuu-core/src/domains/infer/model.rs:5339"
       ]
     },
     {
@@ -712,7 +932,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:7628"
+        "crates/sofuu-core/src/domains/infer/model.rs:7865"
       ]
     },
     {
@@ -722,7 +942,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:6382"
+        "crates/sofuu-core/src/domains/infer/model.rs:6589"
       ]
     },
     {
@@ -732,8 +952,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3394",
-        "crates/sofuu-core/src/infer/model.rs:3632"
+        "crates/sofuu-core/src/domains/infer/model.rs:3796"
       ]
     },
     {
@@ -743,8 +962,8 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:3638",
-        "crates/sofuu-core/src/infer/model.rs:7409"
+        "crates/sofuu-core/src/domains/infer/model.rs:3802",
+        "crates/sofuu-core/src/domains/infer/model.rs:7646"
       ]
     },
     {
@@ -754,7 +973,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:7264"
+        "crates/sofuu-core/src/domains/infer/model.rs:7501"
       ]
     },
     {
@@ -764,7 +983,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:747"
+        "src/simd/infer_kernels.cpp:759"
       ]
     },
     {
@@ -774,7 +993,7 @@
       "stability_tier": "T3",
       "determinism_tier": "exact",
       "evidence": [
-        "src/simd/infer_kernels.cpp:678"
+        "src/simd/infer_kernels.cpp:690"
       ]
     },
     {
@@ -784,7 +1003,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:685"
+        "src/simd/infer_kernels.cpp:697"
       ]
     },
     {
@@ -794,7 +1013,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:1934"
+        "crates/sofuu-core/src/domains/infer/metal.rs:2007"
       ]
     },
     {
@@ -804,7 +1023,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/metal/metal_engine.mm:1149"
+        "src/metal/metal_engine.mm:1253"
       ]
     },
     {
@@ -814,7 +1033,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:7198"
+        "crates/sofuu-core/src/domains/infer/model.rs:7435"
       ]
     },
     {
@@ -824,7 +1043,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/metal/metal_engine.mm:525"
+        "src/metal/metal_engine.mm:576"
       ]
     },
     {
@@ -834,8 +1053,8 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:9086",
-        "crates/sofuu-core/src/infer/model.rs:9096"
+        "crates/sofuu-core/src/domains/infer/model.rs:9349",
+        "crates/sofuu-core/src/domains/infer/model.rs:9359"
       ]
     },
     {
@@ -845,7 +1064,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:9178"
+        "crates/sofuu-core/src/domains/infer/model.rs:9441"
       ]
     },
     {
@@ -855,7 +1074,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:9181"
+        "crates/sofuu-core/src/domains/infer/model.rs:9444"
       ]
     },
     {
@@ -865,7 +1084,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:9089"
+        "crates/sofuu-core/src/domains/infer/model.rs:9352"
       ]
     },
     {
@@ -875,7 +1094,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3418"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3488"
       ]
     },
     {
@@ -885,7 +1104,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3464"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3534"
       ]
     },
     {
@@ -895,7 +1114,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3458"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3528"
       ]
     },
     {
@@ -905,7 +1124,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3516"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3586"
       ]
     },
     {
@@ -915,7 +1134,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3495"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3565"
       ]
     },
     {
@@ -925,7 +1144,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3475"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3545"
       ]
     },
     {
@@ -935,7 +1154,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:4022"
+        "crates/sofuu-core/src/domains/infer/model.rs:4186"
       ]
     },
     {
@@ -945,7 +1164,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3863"
+        "crates/sofuu-core/src/domains/infer/metal.rs:4028"
       ]
     },
     {
@@ -955,9 +1174,9 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:691",
-        "crates/sofuu-core/src/infer/model.rs:1168",
-        "crates/sofuu-core/src/infer/model.rs:1230"
+        "crates/sofuu-core/src/domains/infer/model.rs:698",
+        "crates/sofuu-core/src/domains/infer/model.rs:1175",
+        "crates/sofuu-core/src/domains/infer/model.rs:1237"
       ]
     },
     {
@@ -967,7 +1186,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:2095"
+        "crates/sofuu-core/src/domains/infer/metal.rs:2168"
       ]
     },
     {
@@ -977,7 +1196,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:2132"
+        "crates/sofuu-core/src/domains/infer/metal.rs:2205"
       ]
     },
     {
@@ -987,8 +1206,8 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:4871",
-        "crates/sofuu-core/src/infer/model.rs:6936"
+        "crates/sofuu-core/src/domains/infer/model.rs:5061",
+        "crates/sofuu-core/src/domains/infer/model.rs:7173"
       ]
     },
     {
@@ -998,7 +1217,7 @@
       "stability_tier": "T3",
       "determinism_tier": "tolerant",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3542"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3612"
       ]
     },
     {
@@ -1008,7 +1227,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:2411"
+        "crates/sofuu-core/src/domains/infer/metal.rs:2484"
       ]
     },
     {
@@ -1018,7 +1237,17 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/metal.rs:3287"
+        "crates/sofuu-core/src/domains/infer/metal.rs:3360"
+      ]
+    },
+    {
+      "name": "SOFUU_GPU_LIB",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-emu/src/gpu.rs:143"
       ]
     },
     {
@@ -1028,7 +1257,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:4468"
+        "crates/sofuu-core/src/domains/infer/model.rs:4658"
       ]
     },
     {
@@ -1038,8 +1267,8 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:2603",
-        "crates/sofuu-core/src/infer/model.rs:9227"
+        "crates/sofuu-core/src/domains/infer/model.rs:2767",
+        "crates/sofuu-core/src/domains/infer/model.rs:9490"
       ]
     },
     {
@@ -1049,7 +1278,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:1132"
+        "crates/sofuu-core/src/domains/infer/model.rs:1139"
       ]
     },
     {
@@ -1059,7 +1288,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:9384"
+        "crates/sofuu-core/src/domains/infer/model.rs:9647"
       ]
     },
     {
@@ -1069,8 +1298,8 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:4412",
-        "crates/sofuu-core/src/infer/model.rs:8906"
+        "crates/sofuu-core/src/domains/infer/model.rs:4602",
+        "crates/sofuu-core/src/domains/infer/model.rs:9169"
       ]
     },
     {
@@ -1080,7 +1309,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:7210"
+        "crates/sofuu-core/src/domains/infer/model.rs:7447"
       ]
     },
     {
@@ -1090,9 +1319,9 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/metal/metal_engine.mm:1347",
-        "crates/sofuu-core/src/infer/metal.rs:211",
-        "crates/sofuu-core/src/infer/model.rs:6984"
+        "src/metal/metal_engine.mm:1451",
+        "crates/sofuu-core/src/domains/infer/metal.rs:211",
+        "crates/sofuu-core/src/domains/infer/model.rs:7221"
       ]
     },
     {
@@ -1102,7 +1331,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:6060"
+        "src/simd/infer_kernels.cpp:6072"
       ]
     },
     {
@@ -1112,7 +1341,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:5913"
+        "src/simd/infer_kernels.cpp:5925"
       ]
     },
     {
@@ -1122,7 +1351,77 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/metal/metal_engine.mm:1222"
+        "src/metal/metal_engine.mm:1326"
+      ]
+    },
+    {
+      "name": "SOFUU_HNSW_PRUNE",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/domains/memory/hnsw.rs:98"
+      ]
+    },
+    {
+      "name": "SOFUU_HOST_APPROVAL_MS",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/main.rs:3623"
+      ]
+    },
+    {
+      "name": "SOFUU_HOST_MODE",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/main.rs:3362"
+      ]
+    },
+    {
+      "name": "SOFUU_HOST_NAME",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/main.rs:3619"
+      ]
+    },
+    {
+      "name": "SOFUU_HOST_PAIR_PIN",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/main.rs:3622"
+      ]
+    },
+    {
+      "name": "SOFUU_HOST_STATE_ROOT",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/main.rs:3621"
+      ]
+    },
+    {
+      "name": "SOFUU_HOST_WORKSPACE",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/main.rs:3620"
       ]
     },
     {
@@ -1132,7 +1431,7 @@
       "stability_tier": "T2",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/rt/http_server.rs:937"
+        "crates/sofuu-core/src/rt/http_server.rs:1382"
       ]
     },
     {
@@ -1142,7 +1441,7 @@
       "stability_tier": "T2",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/rt/http_server.rs:942"
+        "crates/sofuu-core/src/rt/http_server.rs:1387"
       ]
     },
     {
@@ -1183,7 +1482,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/continuous.rs:240"
+        "crates/sofuu-core/src/domains/infer/continuous.rs:240"
       ]
     },
     {
@@ -1193,7 +1492,7 @@
       "stability_tier": "T2",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/kivi.rs:54"
+        "crates/sofuu-core/src/domains/infer/kivi.rs:54"
       ]
     },
     {
@@ -1203,7 +1502,7 @@
       "stability_tier": "T2",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/kivi.rs:57"
+        "crates/sofuu-core/src/domains/infer/kivi.rs:57"
       ]
     },
     {
@@ -1213,7 +1512,27 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/main.rs:1799"
+        "crates/sofuu-core/src/main.rs:4831"
+      ]
+    },
+    {
+      "name": "SOFUU_KV4_KERNEL",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/domains/infer/kv4.rs:86"
+      ]
+    },
+    {
+      "name": "SOFUU_KV4_SPLITS",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "src/metal/metal_engine.mm:4309"
       ]
     },
     {
@@ -1223,8 +1542,8 @@
       "stability_tier": "T2",
       "determinism_tier": "tolerant",
       "evidence": [
-        "crates/sofuu-core/src/infer/kv4.rs:132",
-        "crates/sofuu-core/src/main.rs:1715"
+        "crates/sofuu-core/src/domains/infer/kv4.rs:151",
+        "crates/sofuu-core/src/main.rs:4744"
       ]
     },
     {
@@ -1234,7 +1553,7 @@
       "stability_tier": "T2",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:1254"
+        "crates/sofuu-core/src/domains/infer/model.rs:1261"
       ]
     },
     {
@@ -1244,7 +1563,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/main.rs:1832"
+        "crates/sofuu-core/src/main.rs:4882"
       ]
     },
     {
@@ -1254,8 +1573,28 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/lfm2.rs:2014",
-        "crates/sofuu-core/src/infer/lfm2.rs:2100"
+        "crates/sofuu-core/src/domains/infer/lfm2.rs:2023",
+        "crates/sofuu-core/src/domains/infer/lfm2.rs:2109"
+      ]
+    },
+    {
+      "name": "SOFUU_LOCALSTORAGE_PATH",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "src/js/compat.js:2076"
+      ]
+    },
+    {
+      "name": "SOFUU_LOG",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "src/js/agent.js:305"
       ]
     },
     {
@@ -1265,7 +1604,7 @@
       "stability_tier": "T2",
       "determinism_tier": null,
       "evidence": [
-        "src/js/tools.js:1317",
+        "src/js/tools.js:1804",
         "crates/sofuu-core/src/cli_protocols.rs:15"
       ]
     },
@@ -1276,7 +1615,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/metal/metal_engine.mm:5615"
+        "src/metal/metal_engine.mm:5967"
       ]
     },
     {
@@ -1286,7 +1625,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/metal/metal_engine.mm:5617"
+        "src/metal/metal_engine.mm:5969"
       ]
     },
     {
@@ -1296,7 +1635,18 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/metal/metal_engine.mm:5616"
+        "src/metal/metal_engine.mm:5968"
+      ]
+    },
+    {
+      "name": "SOFUU_MODELS_CONFIG",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/model_config.rs:180",
+        "crates/sofuu-core/src/model_config.rs:218"
       ]
     },
     {
@@ -1306,7 +1656,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:545"
+        "src/simd/infer_kernels.cpp:557"
       ]
     },
     {
@@ -1316,7 +1666,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:552"
+        "src/simd/infer_kernels.cpp:564"
       ]
     },
     {
@@ -1326,7 +1676,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/metal/metal_engine.mm:1220"
+        "src/metal/metal_engine.mm:1324"
       ]
     },
     {
@@ -1346,7 +1696,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:4628"
+        "src/simd/infer_kernels.cpp:4640"
       ]
     },
     {
@@ -1356,8 +1706,8 @@
       "stability_tier": "T2",
       "determinism_tier": null,
       "evidence": [
-        "src/js/tools.js:71",
-        "src/js/tools.js:896"
+        "src/js/tools.js:100",
+        "src/js/tools.js:1228"
       ]
     },
     {
@@ -1367,7 +1717,7 @@
       "stability_tier": "T2",
       "determinism_tier": "exact",
       "evidence": [
-        "src/simd/infer_kernels.cpp:915"
+        "src/simd/infer_kernels.cpp:927"
       ]
     },
     {
@@ -1377,7 +1727,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/chat.rs:3769"
+        "src/js/chat_tui.js:551"
       ]
     },
     {
@@ -1387,7 +1737,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:623"
+        "crates/sofuu-core/src/domains/infer/model.rs:630"
       ]
     },
     {
@@ -1397,7 +1747,7 @@
       "stability_tier": "T2",
       "determinism_tier": null,
       "evidence": [
-        "src/simd/infer_kernels.cpp:100"
+        "src/simd/infer_kernels.cpp:102"
       ]
     },
     {
@@ -1407,7 +1757,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/continuous.rs:89"
+        "crates/sofuu-core/src/domains/infer/continuous.rs:89"
       ]
     },
     {
@@ -1417,7 +1767,8 @@
       "stability_tier": "T2",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/cli_protocols.rs:319"
+        "crates/sofuu-core/src/cli_protocols.rs:751",
+        "crates/sofuu-core/src/main.rs:933"
       ]
     },
     {
@@ -1427,9 +1778,9 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/lfm2.rs:2336",
-        "crates/sofuu-core/src/infer/lfm2.rs:3859",
-        "crates/sofuu-core/src/infer/lfm2.rs:3861"
+        "crates/sofuu-core/src/domains/infer/lfm2.rs:2345",
+        "crates/sofuu-core/src/domains/infer/lfm2.rs:3873",
+        "crates/sofuu-core/src/domains/infer/lfm2.rs:3875"
       ]
     },
     {
@@ -1439,7 +1790,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:68"
+        "crates/sofuu-core/src/domains/infer/model.rs:68"
       ]
     },
     {
@@ -1449,7 +1800,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/lfm2.rs:2482"
+        "crates/sofuu-core/src/domains/infer/lfm2.rs:2491"
       ]
     },
     {
@@ -1459,7 +1810,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:9231"
+        "crates/sofuu-core/src/domains/infer/model.rs:9494"
       ]
     },
     {
@@ -1469,7 +1820,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:1264"
+        "crates/sofuu-core/src/domains/infer/model.rs:1271"
       ]
     },
     {
@@ -1479,7 +1830,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/prefill_sched.rs:184"
+        "crates/sofuu-core/src/domains/infer/prefill_sched.rs:184"
       ]
     },
     {
@@ -1489,8 +1840,8 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/mod.rs:1467",
-        "crates/sofuu-core/src/infer/prefill_sched.rs:75"
+        "crates/sofuu-core/src/domains/infer/mod.rs:1470",
+        "crates/sofuu-core/src/domains/infer/prefill_sched.rs:75"
       ]
     },
     {
@@ -1500,7 +1851,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/prefix_cache.rs:116"
+        "crates/sofuu-core/src/domains/infer/prefix_cache.rs:116"
       ]
     },
     {
@@ -1510,7 +1861,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/metal/metal_engine.mm:582"
+        "src/metal/metal_engine.mm:633"
       ]
     },
     {
@@ -1520,7 +1871,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/metal/metal_engine.mm:567"
+        "src/metal/metal_engine.mm:618"
       ]
     },
     {
@@ -1530,7 +1881,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/metal/metal_engine.mm:591"
+        "src/metal/metal_engine.mm:642"
       ]
     },
     {
@@ -1540,7 +1891,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/mod.rs:1105"
+        "crates/sofuu-core/src/domains/infer/mod.rs:1108"
       ]
     },
     {
@@ -1561,7 +1912,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:796"
+        "src/simd/infer_kernels.cpp:808"
       ]
     },
     {
@@ -1571,7 +1922,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:577"
+        "src/simd/infer_kernels.cpp:589"
       ]
     },
     {
@@ -1581,7 +1932,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:595"
+        "src/simd/infer_kernels.cpp:607"
       ]
     },
     {
@@ -1591,7 +1942,7 @@
       "stability_tier": "T3",
       "determinism_tier": "exact",
       "evidence": [
-        "src/metal/metal_engine.mm:791"
+        "src/metal/metal_engine.mm:850"
       ]
     },
     {
@@ -1601,7 +1952,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:616"
+        "src/simd/infer_kernels.cpp:628"
       ]
     },
     {
@@ -1611,7 +1962,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:630"
+        "src/simd/infer_kernels.cpp:642"
       ]
     },
     {
@@ -1621,7 +1972,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:761"
+        "src/simd/infer_kernels.cpp:773"
       ]
     },
     {
@@ -1631,7 +1982,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:775"
+        "src/simd/infer_kernels.cpp:787"
       ]
     },
     {
@@ -1641,9 +1992,19 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:2084",
-        "crates/sofuu-core/src/infer/model.rs:4875",
-        "crates/sofuu-core/src/infer/model.rs:7203"
+        "crates/sofuu-core/src/domains/infer/model.rs:2248",
+        "crates/sofuu-core/src/domains/infer/model.rs:5065",
+        "crates/sofuu-core/src/domains/infer/model.rs:7440"
+      ]
+    },
+    {
+      "name": "SOFUU_REGEX_BUDGET_MS",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/rt/interrupt.rs:201"
       ]
     },
     {
@@ -1653,7 +2014,7 @@
       "stability_tier": "T2",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/gguf.rs:63"
+        "crates/sofuu-core/src/domains/infer/gguf.rs:63"
       ]
     },
     {
@@ -1663,7 +2024,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "src/simd/infer_kernels.cpp:4557"
+        "src/simd/infer_kernels.cpp:4569"
       ]
     },
     {
@@ -1673,7 +2034,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:728"
+        "crates/sofuu-core/src/domains/infer/model.rs:735"
       ]
     },
     {
@@ -1683,7 +2044,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:627"
+        "crates/sofuu-core/src/domains/infer/model.rs:634"
       ]
     },
     {
@@ -1693,7 +2054,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:520"
+        "src/simd/infer_kernels.cpp:532"
       ]
     },
     {
@@ -1703,7 +2064,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/modules/process.rs:2066"
+        "crates/sofuu-core/src/modules/process.rs:2676"
       ]
     },
     {
@@ -1713,7 +2074,28 @@
       "stability_tier": "T2",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/main.rs:1004"
+        "crates/sofuu-core/src/main.rs:3394",
+        "crates/sofuu-core/src/main.rs:3855"
+      ]
+    },
+    {
+      "name": "SOFUU_SLICE9_DURABLE_STORE",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/rt/kaze_memory.rs:719"
+      ]
+    },
+    {
+      "name": "SOFUU_SLICE9_STORAGE_CHILD",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/rt/storage.rs:1140"
       ]
     },
     {
@@ -1723,7 +2105,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/quant.rs:3215"
+        "crates/sofuu-core/src/domains/infer/quant.rs:3220"
       ]
     },
     {
@@ -1733,7 +2115,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/mod.rs:1731"
+        "crates/sofuu-core/src/domains/infer/mod.rs:1743"
       ]
     },
     {
@@ -1743,7 +2125,7 @@
       "stability_tier": "T3",
       "determinism_tier": "exact",
       "evidence": [
-        "crates/sofuu-core/src/infer/mod.rs:1758"
+        "crates/sofuu-core/src/domains/infer/mod.rs:1770"
       ]
     },
     {
@@ -1753,7 +2135,7 @@
       "stability_tier": "T3",
       "determinism_tier": "exact",
       "evidence": [
-        "crates/sofuu-core/src/infer/mod.rs:1898"
+        "crates/sofuu-core/src/domains/infer/mod.rs:1910"
       ]
     },
     {
@@ -1763,7 +2145,7 @@
       "stability_tier": "T3",
       "determinism_tier": "exact",
       "evidence": [
-        "crates/sofuu-core/src/infer/mod.rs:1763"
+        "crates/sofuu-core/src/domains/infer/mod.rs:1775"
       ]
     },
     {
@@ -1773,7 +2155,7 @@
       "stability_tier": "T3",
       "determinism_tier": "exact",
       "evidence": [
-        "crates/sofuu-core/src/infer/mod.rs:1787"
+        "crates/sofuu-core/src/domains/infer/mod.rs:1799"
       ]
     },
     {
@@ -1783,7 +2165,7 @@
       "stability_tier": "T3",
       "determinism_tier": "exact",
       "evidence": [
-        "crates/sofuu-core/src/infer/mod.rs:1911"
+        "crates/sofuu-core/src/domains/infer/mod.rs:1923"
       ]
     },
     {
@@ -1793,7 +2175,7 @@
       "stability_tier": "T3",
       "determinism_tier": "exact",
       "evidence": [
-        "crates/sofuu-core/src/infer/mod.rs:1759"
+        "crates/sofuu-core/src/domains/infer/mod.rs:1771"
       ]
     },
     {
@@ -1803,7 +2185,7 @@
       "stability_tier": "T3",
       "determinism_tier": "exact",
       "evidence": [
-        "crates/sofuu-core/src/infer/mod.rs:1916"
+        "crates/sofuu-core/src/domains/infer/mod.rs:1928"
       ]
     },
     {
@@ -1813,7 +2195,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:4770"
+        "crates/sofuu-core/src/domains/infer/model.rs:4960"
       ]
     },
     {
@@ -1823,7 +2205,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:5055"
+        "crates/sofuu-core/src/domains/infer/model.rs:5245"
       ]
     },
     {
@@ -1833,7 +2215,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:4720"
+        "crates/sofuu-core/src/domains/infer/model.rs:4910"
       ]
     },
     {
@@ -1843,7 +2225,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:4714"
+        "crates/sofuu-core/src/domains/infer/model.rs:4904"
       ]
     },
     {
@@ -1853,7 +2235,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/model.rs:4756"
+        "crates/sofuu-core/src/domains/infer/model.rs:4946"
       ]
     },
     {
@@ -1863,7 +2245,7 @@
       "stability_tier": "T2",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/rt/ai.rs:1692"
+        "crates/sofuu-core/src/rt/ai.rs:2196"
       ]
     },
     {
@@ -1873,8 +2255,8 @@
       "stability_tier": "T2",
       "determinism_tier": null,
       "evidence": [
-        "src/js/agent.js:2299",
-        "src/js/agent.js:5264"
+        "src/js/agent.js:3317",
+        "src/js/agent.js:7826"
       ]
     },
     {
@@ -1884,7 +2266,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "crates/sofuu-core/src/infer/qwen35.rs:1222"
+        "crates/sofuu-core/src/domains/infer/qwen35.rs:1223"
       ]
     },
     {
@@ -1894,7 +2276,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/chat.rs:280"
+        "crates/sofuu-core/src/chat.rs:281"
       ]
     },
     {
@@ -1904,7 +2286,7 @@
       "stability_tier": "T3",
       "determinism_tier": null,
       "evidence": [
-        "crates/sofuu-core/src/infer/lfm2.rs:3757"
+        "crates/sofuu-core/src/domains/infer/lfm2.rs:3771"
       ]
     },
     {
@@ -1914,7 +2296,7 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:845"
+        "src/simd/infer_kernels.cpp:857"
       ]
     },
     {
@@ -1924,7 +2306,40 @@
       "stability_tier": "T3",
       "determinism_tier": "unsure",
       "evidence": [
-        "src/simd/infer_kernels.cpp:818"
+        "src/simd/infer_kernels.cpp:830"
+      ]
+    },
+    {
+      "name": "SOFUU_TUI_FONT",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/rt/tui.rs:555"
+      ]
+    },
+    {
+      "name": "SOFUU_UI_BACKEND",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-gpu/src/backend/android.rs:190",
+        "crates/sofuu-gpu/src/backend/linux.rs:183",
+        "crates/sofuu-gpu/src/backend/windows.rs:169"
+      ]
+    },
+    {
+      "name": "SOFUU_UI_LIB",
+      "class": "tuning",
+      "numeric_effect": "unknown",
+      "stability_tier": "T3",
+      "determinism_tier": null,
+      "evidence": [
+        "crates/sofuu-core/src/ui_bridge.rs:268",
+        "crates/sofuu-core/src/ui_bridge.rs:330"
       ]
     }
   ]

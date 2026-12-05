@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# scripts/seed_sofuu_ui_repo.sh — seed the standalone `sofuu-ui` repository.
+# scripts/seed_sofuu_ui_repo.sh — bootstrap a standalone `sofuu-ui` checkout.
 #
-# PLAN-SPLIT-UI-EFFECTS-EXTERNAL-REPO §6 Phase 2. This copies the current
-# working tree (including uncommitted UI work, which is why `git subtree split`
-# alone is not enough yet) into a self-contained Cargo package:
+# PLAN-SPLIT-UI-EFFECTS-EXTERNAL-REPO §6 Phase 2. This is a **pre-cutover
+# bootstrap tool**: it copies the old in-tree staging crate
+# (`crates/sofuu-ui/`) into a self-contained Cargo package. The split is now
+# complete, so `sofuu-ui/` is the canonical source and this script exits early
+# unless a legacy `crates/sofuu-ui/` tree still exists.
 #
 #   <target>/Cargo.toml      standalone metadata + the same dependencies
-#   <target>/src/            ir, layout, text, draw, compiler, audit, fx, ...
+#   <target>/src/            ir, layout, text, draw, compiler, audit, fx, kit, ...
 #   <target>/assets/         SFD font atlases
 #   <target>/shaders/        canonical MSL + GLSL sources
 #   <target>/js/             ui.js + ui_kit.js + index.d.ts
@@ -33,6 +35,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+
+if [ ! -d "$ROOT/crates/sofuu-ui" ]; then
+    echo "seed-sofuu-ui: the split is complete; sofuu-ui/ is canonical." >&2
+    echo "  Edit sofuu-ui/ directly and run 'make sync-ui-js' to regenerate src/js." >&2
+    exit 0
+fi
 
 TARGET="${SOFUU_UI_REPO_DIR:-$HOME/projects/sofuu-ui}"
 repo_url="${SOFUU_UI_REPO_URL:-https://github.com/sofuu-runtime/sofuu-ui}"

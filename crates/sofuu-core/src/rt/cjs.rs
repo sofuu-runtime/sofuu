@@ -24,23 +24,10 @@ pub unsafe extern "C" fn is_cjs(source: *const c_char) -> c_int {
     if source.is_null() {
         return 0;
     }
-    let s = CStr::from_ptr(source).to_string_lossy();
-    let has_cjs = s.contains("module.exports")
-        || s.contains("exports.")
-        || s.contains("require(");
-    if !has_cjs {
-        return 0;
-    }
-    let has_esm = s.contains("export default ")
-        || s.contains("export {")
-        || s.contains("import {")
-        || s.contains("import \"")
-        || s.contains("import '");
-    if has_esm {
-        0
-    } else {
-        1
-    }
+    /* MS4.3: one byte pass in the opt-level-3 kernel crate replaces the
+     * eight full-string `.contains` scans this heuristic used to run. */
+    let s = CStr::from_ptr(source);
+    sofuu_kernels::classify_cjs(s.to_bytes()) as c_int
 }
 
 /// Wrap CJS source into an ESM that exports default module.exports.

@@ -45,6 +45,32 @@ impl AlignedBuffer {
         unsafe { ptr::write_bytes(ptr, 0, size) };
         Ok(Self { ptr, layout, size })
     }
+
+    /// Allocate `size` bytes **without zero-filling** for write-only scratch
+    /// slabs (decoded pixels, file reads, kernel tiles) that the caller
+    /// overwrites in full before any byte is read (MS1.2).
+    ///
+    /// # Safety
+    /// The returned bytes are uninitialized. Reading them before writing is
+    /// undefined behaviour, and exposing them to JavaScript without a full
+    /// overwrite would leak old heap contents.
+    pub unsafe fn new_uninit(size: usize, align: usize) -> Result<Self, String> {
+        if size == 0 {
+            return Err("cannot allocate 0 bytes".to_string());
+        }
+        let align = if align == 0 || !align.is_power_of_two() {
+            64
+        } else {
+            align
+        };
+        let layout = Layout::from_size_align(size, align)
+            .map_err(|e| format!("invalid memory layout: {e}"))?;
+        let ptr = alloc(layout);
+        if ptr.is_null() {
+            return Err(format!("failed to allocate {size} bytes aligned to {align}"));
+        }
+        Ok(Self { ptr, layout, size })
+    }
 }
 
 // ── QuickJS C Deallocator Trampolines ─────────────────────────────
@@ -585,6 +611,20 @@ mod tests {
         assert_eq!(buf.size, 1024);
         assert!(!buf.ptr.is_null());
         assert_eq!((buf.ptr as usize) % 64, 0, "must be 64-byte aligned");
+    }
+
+    #[test]
+    fn test_aligned_buffer_uninit_is_writable_without_zero_fill() {
+        // MS1.2: write-only scratch slabs must allocate without the extra
+        // memset pass while keeping the requested alignment.
+        let buf = unsafe { AlignedBuffer::new_uninit(4096, 64) }.expect("uninit buffer");
+        assert_eq!(buf.size, 4096);
+        assert_eq!((buf.ptr as usize) % 64, 0);
+        unsafe {
+            ptr::write_bytes(buf.ptr, 0xAB, buf.size);
+            assert_eq!(*buf.ptr, 0xAB);
+            dealloc(buf.ptr, buf.layout);
+        }
     }
 
     #[test]

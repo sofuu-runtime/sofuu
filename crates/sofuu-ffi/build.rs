@@ -91,7 +91,7 @@ fn main() {
     // existed for engine.c / ffi_shim.c and are gone with them; the Rust
     // side carries the same facts via cargo cfgs (has_qtsq).
     let mut cc = cc::Build::new();
-    cc.opt_level_str("s")
+    cc.opt_level_str("z")
         .warnings(false)
         .include(&deps.join("quickjs"))
         .include(&deps.join("libuv").join("include"))
@@ -102,7 +102,14 @@ fn main() {
         .define("CONFIG_VERSION", "\"2024-01-13\"")
         .flag_if_supported("-Wno-unused-parameter")
         .flag_if_supported("-Wno-sign-compare")
-        .flag_if_supported("-Wno-cast-function-type");
+        .flag_if_supported("-Wno-cast-function-type")
+        /* U1 size: one section per function lets ld64/ld.lld drop the parts
+         * of QuickJS the release CLI never calls. -Oz is the same trade the
+         * inference kernels already make on the Linux artifact. */
+        .flag_if_supported("-ffunction-sections")
+        .flag_if_supported("-fdata-sections")
+        .flag_if_supported("-fno-asynchronous-unwind-tables")
+        .flag_if_supported("-fno-unwind-tables");
 
     // MSVC: the vendored C uses POSIX headers QuickJS's own _WIN32 branches
     // don't fully cover (unistd.h, sys/time.h, dirent.h). A compat include
@@ -129,7 +136,7 @@ fn main() {
     cc.file(deps.join("quickjs/libbf.c"));
 
     // ── Runtime C sources ───────────────────────────────────────
-    // M10: only the SIMD kernels + the vendored http-parser remain. The
+    // M10: only the SIMD kernels remain. The
     // whole glue layer is retired — sofuu.c/engine.c/repl.c/ffi_shim.c
     // (M10) → crates/sofuu-core/src/rt/engine.rs, io/tui.c (M10) →
     // rt/tui.rs, all io/modules/http/mcp/npm/memory shells in M1–M9 →
@@ -138,7 +145,6 @@ fn main() {
     let sofuu_sources = [
         "simd/neon.c", // both compiled; each self-guards with #ifdef
         "simd/avx.c",
-        "../deps/http-parser/http_parser.c",
     ];
     for s in &sofuu_sources {
         cc.file(src.join(s));
@@ -155,13 +161,21 @@ fn main() {
     // emitted compiler's process exits.
     let kaze_dir = deps.join("kaze");
     let mut kaze = cc::Build::new();
-    kaze.opt_level_str("s")
+    kaze.opt_level_str("z")
         .warnings(false)
         .include(&kaze_dir)
         .define("KAZE_EMBEDDED", None)
         .flag_if_supported("-std=c99")
         .flag_if_supported("-Wno-unused-parameter")
-        .flag_if_supported("-Wno-unused-function");
+        .flag_if_supported("-Wno-unused-function")
+        /* U1 size: Kaze's generated compiler is the largest single archive in
+         * the CLI. -Oz plus per-function sections keeps the embed API and the
+         * VM reachable and lets the linker drop the self-hosted compiler's
+         * unused CLI/IO helpers. */
+        .flag_if_supported("-ffunction-sections")
+        .flag_if_supported("-fdata-sections")
+        .flag_if_supported("-fno-asynchronous-unwind-tables")
+        .flag_if_supported("-fno-unwind-tables");
     for source in ["kaze_rt.c", "kaze_vm.c", "kaze_embed.c"] {
         let path = kaze_dir.join(source);
         kaze.file(&path);

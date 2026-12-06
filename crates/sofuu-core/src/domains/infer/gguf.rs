@@ -39,9 +39,12 @@ pub struct TensorInfo {
 
 pub struct GgufFile {
     pub mmap: std::sync::Arc<MmapFile>,
-    /// Full file content in anonymous RSS (`SOFUU_RESIDENT_WEIGHTS=1`):
-    /// decode then never page-faults, at the cost of pinning ~model-size RAM.
-    pub resident: Option<Vec<u8>>,
+    /// `SOFUU_RESIDENT_WEIGHTS=1` compatibility flag. It no longer allocates a
+    /// second full RAM copy of the file (MS1.3): it only asks the kernel to
+    /// prefault the whole mapping with `madvise(MADV_WILLNEED)`, so the
+    /// qwen35 path still avoids decode-time page faults without doubling
+    /// process RSS (the old copy OOMed 8 GB hosts).
+    pub resident_advised: bool,
     pub version: u32,
     pub metadata: HashMap<String, GgufValue>,
     pub tensors: HashMap<String, TensorInfo>,
@@ -49,28 +52,22 @@ pub struct GgufFile {
 }
 
 impl GgufFile {
-    /// Bytes backing tensor offsets: the resident copy when enabled, else the mmap.
+    /// Bytes backing tensor offsets: always the (optionally prefaulted) mmap.
     pub fn as_bytes(&self) -> &[u8] {
-        match &self.resident {
-            Some(v) => v,
-            None => self.mmap.as_slice(),
-        }
+        self.mmap.as_slice()
     }
 
     pub fn open<P: AsRef<std::path::Path>>(path: P) -> io::Result<Self> {
         let path_ref = path.as_ref();
         let mmap = std::sync::Arc::new(MmapFile::open(path_ref)?);
-        let resident = if std::env::var("SOFUU_RESIDENT_WEIGHTS").as_deref() == Ok("1") {
-            // Only the qwen35 backend reads this copy; every other backend
-            // loads from the mmap, so the flag doubles RSS for nothing. On an
-            // 8 GB Pi that is the difference between running and an OOM abort.
+        let resident_advised = std::env::var("SOFUU_RESIDENT_WEIGHTS").as_deref() == Ok("1");
+        if resident_advised {
+            /* MS1.3: no std::fs::read copy — prefault the mapping instead. */
+            mmap.advise_willneed();
             eprintln!(
-                "[gguf] SOFUU_RESIDENT_WEIGHTS=1: reading a second copy of the file into RAM (only the qwen35 backend uses it)"
+                "[gguf] SOFUU_RESIDENT_WEIGHTS=1: prefaulting the mmap (no duplicate RAM copy)"
             );
-            Some(std::fs::read(path_ref)?)
-        } else {
-            None
-        };
+        }
         let bytes = mmap.as_slice();
         let mut r = ByteReader::new(bytes);
 
@@ -235,7 +232,7 @@ impl GgufFile {
         }
 
         Ok(Self {
-            resident,
+            resident_advised,
             mmap,
             version,
             metadata,

@@ -343,7 +343,13 @@ private:
     const std::function<void(size_t, size_t)> *current_task_;
 };
 
-static WorkerThreadPool g_pool;
+/* MS5 stability: never destroy the pool from a static destructor. A serve
+ * host can still have an inference thread in `parallel_for` when `exit()`
+ * unwinds the process; destroying `config_mutex_` / `sleep_mutex_` under it
+ * made libc++ abort with "mutex lock failed: Invalid argument" (t22). The
+ * process is terminating, so the worker threads and their arena are reclaimed
+ * by the OS — leaking the singleton is the standard, safe teardown here. */
+static WorkerThreadPool &g_pool = *new WorkerThreadPool();
 
 #pragma pack(push, 1)
 struct block_q4_0 {
@@ -518,8 +524,61 @@ struct sofuu_tile_entry {
     bool has_q = false;
     bool has_l = false;
 };
-static std::mutex g_tile_mutex;
-static std::unordered_map<const void *, sofuu_tile_entry> g_tile_map;
+/* MS5 stability: leak the process-lifetime tile registry. `sofuu.serve`
+ * keeps inference threads alive past the harness's `process.exit(0)`, and a
+ * model's `MmapFile` drop then calls `sofuu_tile_release_range` while C++
+ * static destructors are already running. Destroying this mutex/map under
+ * that caller aborts libc++ with "mutex lock failed: Invalid argument"
+ * (contract t22). The OS reclaims the pages at exit. */
+static std::mutex &g_tile_mutex = *new std::mutex();
+static std::unordered_map<const void *, sofuu_tile_entry> &g_tile_map =
+    *new std::unordered_map<const void *, sofuu_tile_entry>();
+
+// Optional-region budget counters. They used to be function-local statics that
+// only ever grew: unloading a model released its mmap but its repacked tiles
+// (and the budget credit they consumed) stayed in g_tile_map forever. Hoisted
+// so sofuu_tile_release_range() can free the entries AND reset the credit when
+// the last model goes away.
+static std::atomic<size_t> g_tile_apply2_used{0};
+static std::atomic<size_t> g_tile_lean_used{0};
+static std::atomic<size_t> g_tile_planes_used{0};
+static std::atomic<size_t> g_tile_i8mm_used{0};
+static std::atomic<size_t> g_tile_ss_used{0};
+static std::atomic<size_t> g_tile_q3_used{0};
+static std::atomic<size_t> g_tile_budget_used{0};
+
+// Test/diagnostic hook: how many weight matrices currently own a packed tile.
+extern "C" size_t sofuu_tile_count(void) {
+    std::lock_guard<std::mutex> lk(g_tile_mutex);
+    return g_tile_map.size();
+}
+
+// Drop every packed tile whose source weight pointer lies in [lo, lo+len).
+// The caller is a model's MmapFile destructor: the weights are about to be
+// unmapped, so any tile keyed into that range is dead. Keys are the tensor's
+// first data byte, i.e. always inside the mapping.
+extern "C" void sofuu_tile_release_range(const void *lo, size_t len) {
+    if (lo == nullptr || len == 0) return;
+    const uintptr_t first = reinterpret_cast<uintptr_t>(lo);
+    std::lock_guard<std::mutex> lk(g_tile_mutex);
+    for (auto it = g_tile_map.begin(); it != g_tile_map.end();) {
+        const uintptr_t w = reinterpret_cast<uintptr_t>(it->first);
+        if (w >= first && (w - first) < len) {
+            it = g_tile_map.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (g_tile_map.empty()) {
+        g_tile_apply2_used.store(0, std::memory_order_relaxed);
+        g_tile_lean_used.store(0, std::memory_order_relaxed);
+        g_tile_planes_used.store(0, std::memory_order_relaxed);
+        g_tile_i8mm_used.store(0, std::memory_order_relaxed);
+        g_tile_ss_used.store(0, std::memory_order_relaxed);
+        g_tile_q3_used.store(0, std::memory_order_relaxed);
+        g_tile_budget_used.store(0, std::memory_order_relaxed);
+    }
+}
 
 // 1 = decoded-scale sidecars disabled (default), 0 = enabled via
 // SOFUU_SCALE_SIDECAR=1. Measured on Pi 5 (2026-10-14): prefill GEMM is
@@ -599,7 +658,7 @@ static bool q4k_apply2_auto(size_t rows, size_t cols) {
     if (rows % 8 != 0 || cols % 256 != 0) return false;
     const size_t elems = rows * cols;
     if (elems > (size_t)16 << 20) return false;
-    static std::atomic<size_t> used{0};
+    std::atomic<size_t> &used = g_tile_apply2_used;
     // One tile block covers 8 weight rows x 256 k = 2048 elements.
     const size_t need = elems / 2048 * sizeof(tile_block_q4_Kx8q);
     if (need > optional_headroom()) return false;
@@ -635,7 +694,7 @@ static bool q4k_lean_auto(size_t rows, size_t cols) {
     if (rows % 8 != 0 || cols % 256 != 0) return false;
     const size_t elems = rows * cols;
     if (elems > (size_t)16 << 20) return false;
-    static std::atomic<size_t> used{0};
+    std::atomic<size_t> &used = g_tile_lean_used;
     const size_t need = elems / 2048 * sizeof(tile_block_q4_Kx8l);
     if (need > optional_headroom()) return false;
     static const size_t budget = [] {
@@ -653,7 +712,7 @@ static bool nibble_planes_auto(size_t rows, size_t cols) {
     if (!nibble_planes_enabled()) return false;
     const size_t elems = rows * cols;
     if (elems > (size_t)16 << 20) return false;
-    static std::atomic<size_t> used{0};
+    std::atomic<size_t> &used = g_tile_planes_used;
     const size_t need = elems / 2;  // one extra byte per element (lo+hi vs packed nibble)
     if (need > optional_headroom()) return false;
     const size_t budget = nibble_planes_budget_bytes();
@@ -704,7 +763,7 @@ static bool nibble_i8mm_auto(size_t rows, size_t cols) {
     if (!nibble_i8mm_enabled()) return false;
     const size_t elems = rows * cols;
     if (elems > (size_t)16 << 20) return false;
-    static std::atomic<size_t> used{0};
+    std::atomic<size_t> &used = g_tile_i8mm_used;
     const size_t need = elems / 2;  // one extra byte per element (lo+hi vs packed nibble)
     if (need > optional_headroom()) return false;
     const size_t budget = nibble_i8mm_budget_bytes();
@@ -780,7 +839,7 @@ static bool q4_ss_eligible(size_t rows, size_t cols) {
 }
 static bool q4_ss_admit(size_t rows, size_t cols) {
     if (!q4_ss_eligible(rows, cols)) return false;
-    static std::atomic<size_t> used{0};
+    std::atomic<size_t> &used = g_tile_ss_used;
     const size_t need = (rows * cols) / 256 * 192;
     if (need > optional_headroom()) return false;
     static const size_t budget = [] {
@@ -808,7 +867,7 @@ static bool q3_tile_admit(size_t rows, size_t cols) {
         const char *e = getenv("SOFUU_Q3K_TILE_MB");
         return e ? (size_t)strtoull(e, nullptr, 10) << 20 : (size_t)768 << 20;
     }();
-    static std::atomic<size_t> used{0};
+    std::atomic<size_t> &used = g_tile_q3_used;
     size_t u = used.load(std::memory_order_relaxed);
     while (true) {
         if (budget != 0 && u + need > budget) return false;
@@ -859,7 +918,7 @@ static bool tile_budget_admit(size_t need) {
     }();
     if (need > optional_headroom()) return false;
     if (budget == 0) return true;
-    static std::atomic<size_t> used{0};
+    std::atomic<size_t> &used = g_tile_budget_used;
     size_t u = used.load(std::memory_order_relaxed);
     while (true) {
         if (u + need > budget) return false;
@@ -4536,11 +4595,15 @@ struct sofuu_rope_table {
     size_t cap = 0;
     size_t filled = 0;
 };
-static std::mutex g_rope_tables_mutex;
+static std::mutex &g_rope_tables_mutex = *new std::mutex();
 // Exactly one LIVE table per (half_dim, freq_base) key. Retired tables are
 // parked (never freed) for readers that still hold their row pointers.
-static std::vector<std::shared_ptr<sofuu_rope_table>> g_rope_live;
-static std::vector<std::shared_ptr<sofuu_rope_table>> g_rope_retired;
+/* Leaked for the same teardown reason as the tile registry above: a serve
+ * thread may still build RoPE rows during `exit()`. */
+static std::vector<std::shared_ptr<sofuu_rope_table>> &g_rope_live =
+    *new std::vector<std::shared_ptr<sofuu_rope_table>>();
+static std::vector<std::shared_ptr<sofuu_rope_table>> &g_rope_retired =
+    *new std::vector<std::shared_ptr<sofuu_rope_table>>();
 
 static uint32_t sofuu_float_bits(float f) {
     uint32_t b;
@@ -7977,6 +8040,8 @@ extern "C" int sofuu_test_gemm_resid_pair_parity(int, int, int) { return -1; }
 // implementations; the non-ARM build routes to the generic GEMM/GEMV kernels
 // and the per-head attention path, so these entry points are inert.
 extern "C" int sofuu_tile_warm(const void *, size_t, size_t, unsigned) { return -1; }
+extern "C" void sofuu_tile_release_range(const void *, size_t) {}
+extern "C" size_t sofuu_tile_count(void) { return 0; }
 extern "C" void sofuu_tile_scale_sidecar_mode(int) {}
 extern "C" void sofuu_set_gqa_attn(int) {}
 extern "C" uint64_t sofuu_gqa_attn_calls(void) { return 0; }

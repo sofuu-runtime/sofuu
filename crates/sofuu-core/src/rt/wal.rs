@@ -216,9 +216,18 @@ pub fn fsync_file(path: &str) -> bool {
 /// fsync a file given as a path, so a store whose path is not UTF-8 can be
 /// committed with the same discipline.
 pub fn fsync_path(path: &Path) -> bool {
+    /* MS2.5: `sync_data` (fdatasync) is enough for a just-written file: it
+     * flushes the bytes and a changed size, while `sync_all` also flushes
+     * timestamps/inode metadata the commit contract never reads. The
+     * directory fsync still covers the rename. */
     std::fs::File::open(path)
-        .and_then(|f| f.sync_all())
-        .is_ok()
+        .map(|f| match f.sync_data() {
+            Ok(()) => true,
+            /* A filesystem without fdatasync support is not a reason to
+             * lose the durability guarantee. */
+            Err(_) => f.sync_all().is_ok(),
+        })
+        .unwrap_or(false)
 }
 
 /// fsync a directory so a rename/creation inside it is durable.
@@ -252,16 +261,27 @@ pub fn publish(tmp: &str, target: &str) -> bool {
 /// un-write the file, it only leaves the rename itself unrecorded across a
 /// power loss.
 pub fn publish_paths(tmp: &Path, target: &Path) -> bool {
-    if !fsync_path(tmp) {
-        return false;
-    }
-    if std::fs::rename(tmp, target).is_err() {
+    if !publish_no_dir_sync(tmp, target) {
         return false;
     }
     if let Some(parent) = target.parent() {
         fsync_dir_path(target_dir(parent));
     }
     true
+}
+
+/// MS2.5: fsync + rename WITHOUT the directory fsync.
+///
+/// A multi-file commit (N segments, then the manifest that references them)
+/// does not need one directory fsync per rename: the caller syncs the
+/// directory ONCE after the last segment, before publishing the manifest.
+/// The durability order is unchanged — segment bytes are stable and their
+/// names are recorded before the manifest can point at them.
+pub fn publish_no_dir_sync(tmp: &Path, target: &Path) -> bool {
+    if !fsync_path(tmp) {
+        return false;
+    }
+    std::fs::rename(tmp, target).is_ok()
 }
 
 /// The directory a rename into `parent` changed.
@@ -386,6 +406,37 @@ impl Journal {
             return Some(j);
         }
         None
+    }
+
+    /// Claim the journal AND record the first staged file in one write.
+    ///
+    /// MS2.5: the old caller did `begin()` (write an empty journal + fsync)
+    /// and then `record()` (rewrite it + fsync) for every flush. On APFS
+    /// those are two extra durability barriers in the measured flush tail;
+    /// the intent record is identical either way, so it is staged before the
+    /// single fsync instead.
+    pub fn begin_with(dir: &str, tmp: &str, target: &str) -> Option<Journal> {
+        let path = format!("{dir}/{JOURNAL_NAME}");
+        let sha = sha256_file(tmp)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        let mut j = Journal {
+            dir: dir.to_string(),
+            path,
+            entries: vec![JournalEntry {
+                target: target.to_string(),
+                tmp: tmp.to_string(),
+                sha256: sha,
+            }],
+        };
+        if j.flush().is_none() {
+            let _ = std::fs::remove_file(&j.path);
+            return None;
+        }
+        Some(j)
     }
 
     /// Record one staged file (hashed now, before any rename).
@@ -651,7 +702,10 @@ mod tests {
     fn a_bare_relative_target_resolves_to_the_current_directory() {
         assert_eq!(Path::new("store.json").parent(), Some(Path::new("")));
         assert_eq!(target_dir(Path::new("")), Path::new("."));
-        assert_eq!(target_dir(Path::new("/tmp/store.json")), Path::new("/tmp"));
+        assert_eq!(
+            target_dir(Path::new("/tmp/store.json").parent().unwrap()),
+            Path::new("/tmp")
+        );
     }
 
     #[test]

@@ -23,6 +23,9 @@ path = "src/micro_main.rs"
 
 [dependencies]
 sofuu-ffi = { path = "../sofuu-ffi" }
+# MS2/MS4: hot pure-compute kernels compiled at opt-level 3 (see workspace
+# profile override); keeps them out of the size-optimized core crate.
+sofuu-kernels = { path = "../sofuu-kernels" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
@@ -34,6 +37,10 @@ jpeg-decoder = { version = "0.3", default-features = false }
 # sofuu.crypto: RS256 JWT verification (public-key modular exponentiation).
 # num-bigint is pure Rust and keeps the no-OpenSSL posture.
 num-bigint = { version = "0.4", default-features = false, features = ["std"] }
+# MS4.6: zero-copy request-head parsing. Replaces the vendored C http-parser
+# on the server read path; the parser borrows the connection buffer instead
+# of handing fragments to C callbacks.
+httparse = { path = "../vendor/httparse", default-features = false, features = ["std"] }
 
 [build-dependencies]
 # AUDIT-2026-10-31 P1-8: build.rs gzips the shipped JS assets that are only

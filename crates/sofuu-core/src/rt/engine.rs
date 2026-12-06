@@ -31,7 +31,7 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::ffi_exports::sofuu_ts_strip_rs;
@@ -45,7 +45,7 @@ use crate::rt::{
     ai::mod_ai_register,
     cjs::{cjs_to_esm, is_cjs, mod_cjs_register},
     event_loop::{
-        sofuu_loop_alive, sofuu_loop_close, sofuu_loop_init, sofuu_loop_run, sofuu_loop_tick_nb,
+        sofuu_loop_alive, sofuu_loop_run, sofuu_loop_tick_nb,
     },
     fs::mod_fs_register,
     http_client::mod_http_client_register,
@@ -242,6 +242,89 @@ pub fn js_heap_limit() -> usize {
     JS_HEAP_LIMIT.load(Ordering::Relaxed)
 }
 
+// ── MS3.2: the garbage-collection threshold ──────────────────────
+//
+// QuickJS only runs a collection when the heap crosses
+// `JS_SetGCThreshold`. The old build pinned that at 64 MiB, so streaming
+// JSON/string garbage accumulated in 64 MiB waves before anything was
+// collected — the RSS sawtooth this plan exists to remove. The threshold is
+// now a function of the host profile (8 MiB on a 4 GiB SBC, 16 MiB on a dev
+// box), overridable with `SOFUU_JS_GC_THRESHOLD_MB` / `--js-gc-threshold`.
+const MIN_JS_GC_THRESHOLD: u64 = 1 * 1024 * 1024;
+const MAX_JS_GC_THRESHOLD: u64 = 256 * 1024 * 1024;
+const DEFAULT_JS_GC_THRESHOLD: u64 = 16 * 1024 * 1024;
+
+static JS_GC_THRESHOLD: AtomicUsize = AtomicUsize::new(DEFAULT_JS_GC_THRESHOLD as usize);
+static LAST_IDLE_GC_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The live QuickJS GC threshold in bytes.
+pub fn js_gc_threshold() -> usize {
+    JS_GC_THRESHOLD.load(Ordering::Relaxed)
+}
+
+/// Resolve the GC threshold: explicit env override, else 8/12/16 MiB by RAM.
+fn resolve_js_gc_threshold() -> usize {
+    if let Some(mb) = std::env::var_os("SOFUU_JS_GC_THRESHOLD_MB")
+        .and_then(|v| v.to_string_lossy().parse::<u64>().ok())
+        .filter(|mb| *mb > 0)
+    {
+        return mb
+            .saturating_mul(1024 * 1024)
+            .clamp(MIN_JS_GC_THRESHOLD, MAX_JS_GC_THRESHOLD) as usize;
+    }
+    let mb = match physical_memory_bytes() {
+        Some(bytes) if bytes <= 4 * 1024 * 1024 * 1024 => 8,
+        Some(bytes) if bytes <= 8 * 1024 * 1024 * 1024 => 12,
+        _ => 16,
+    };
+    (mb * 1024 * 1024) as usize
+}
+
+#[cfg(test)]
+pub(crate) fn gc_threshold_for_test(mb: u64) -> usize {
+    mb.saturating_mul(1024 * 1024)
+        .clamp(MIN_JS_GC_THRESHOLD, MAX_JS_GC_THRESHOLD) as usize
+}
+
+fn monotonic_ms() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// MS3.2: lightweight idle reclamation. Called from the event-loop idle
+/// pump; at most once per second, so a settled loop costs one atomic load
+/// per tick. A full `JS_RunGC` is cheap when there is nothing to collect and
+/// returns streamed garbage continuously instead of waiting for the next
+/// threshold wave.
+///
+/// # Safety
+/// `ctx` must be the live runtime context.
+pub unsafe fn idle_gc_tick(ctx: *mut qjs::JSContext) {
+    if ctx.is_null() {
+        return;
+    }
+    let now = monotonic_ms();
+    let last = LAST_IDLE_GC_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 1000 {
+        return;
+    }
+    if LAST_IDLE_GC_MS
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let rt = qjs::JS_GetRuntime(ctx);
+    if !rt.is_null() {
+        // SAFETY: rt is the runtime that owns ctx (loop thread).
+        unsafe { qjs::JS_RunGC(rt) };
+    }
+}
+
 /// Physical memory in bytes, when the platform can report it.
 fn physical_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
@@ -309,12 +392,18 @@ thread_local! {
 /// failure (sofuu_init's caller sees the same failure mode as C).
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_init() -> *mut SofuuRuntime {
+    let boot_trace = std::env::var_os("SOFUU_BOOT_TRACE").is_some();
+    let t0 = std::time::Instant::now();
     let eng = unsafe { engine_create() };
+    if boot_trace {
+        eprintln!("[boot] {:<24} {:>7.3} ms", "engine_create", t0.elapsed().as_secs_f64() * 1e3);
+    }
     if eng.is_null() {
         return ptr::null_mut();
     }
     // SAFETY: engine_create returned a live engine; builtins registered
     // before the runtime escapes (C order: register after create).
+    let t1 = std::time::Instant::now();
     if let Err(err) = unsafe { engine_register_builtins(eng) } {
         /* The documented C contract is NULL on failure, and a release build
          * aborts the process on a panic (panic = "abort"). Tear the partial
@@ -324,6 +413,9 @@ pub unsafe extern "C" fn sofuu_init() -> *mut SofuuRuntime {
         // SAFETY: eng is a live engine owned by this frame.
         unsafe { engine_destroy(eng) };
         return ptr::null_mut();
+    }
+    if boot_trace {
+        eprintln!("[boot] {:<24} {:>7.3} ms", "register_builtins", t1.elapsed().as_secs_f64() * 1e3);
     }
     let rt = Box::new(SofuuRuntime { engine: eng as *mut c_void });
     Box::into_raw(rt) as *mut SofuuRuntime
@@ -432,11 +524,14 @@ unsafe fn engine_create() -> *mut SofuuEngine {
         return ptr::null_mut();
     }
     // Memory limit (C-03: a quarter of RAM clamped to [512MB, 4GB], not the
-    // old flat 512MB — see the JS_HEAP_LIMIT docs) + GC threshold (64MB).
+    // old flat 512MB — see the JS_HEAP_LIMIT docs) + the profile-scaled GC
+    // threshold (MS3.2; `--js-gc-threshold` / SOFUU_JS_GC_THRESHOLD_MB).
     let heap_limit = resolve_js_heap_limit();
     JS_HEAP_LIMIT.store(heap_limit, Ordering::Relaxed);
+    let gc_threshold = resolve_js_gc_threshold();
+    JS_GC_THRESHOLD.store(gc_threshold, Ordering::Relaxed);
     unsafe { qjs::JS_SetMemoryLimit(rt, heap_limit) };
-    unsafe { qjs::JS_SetGCThreshold(rt, 64 * 1024 * 1024) };
+    unsafe { qjs::JS_SetGCThreshold(rt, gc_threshold) };
     let ctx = unsafe { qjs::JS_NewContext(rt) };
     if ctx.is_null() {
         // SAFETY: rt is orphaned and must be released.
@@ -450,8 +545,9 @@ unsafe fn engine_create() -> *mut SofuuEngine {
     unsafe { qjs::JS_SetModuleLoaderFunc(rt, None, Some(sofuu_module_loader), ptr::null_mut()) };
     // Unhandled-rejection tracker (M1 — Rust port; C's tracker is gone).
     unsafe { sofuu_rt_install_rejection_tracker(rt) };
-    // libuv event loop.
-    unsafe { sofuu_loop_init() };
+    // MS4.5: a dedicated libuv loop per engine (the legacy global loop is
+    // only the fallback for hand-built contexts).
+    unsafe { crate::rt::event_loop::sofuu_loop_init_for(ctx) };
     let eng = Box::into_raw(eng);
     // SAFETY: eng owns exactly these rt/ctx (no leaks on any path above).
     unsafe {
@@ -468,6 +564,8 @@ unsafe fn engine_create() -> *mut SofuuEngine {
 /// refused to register). The caller fails closed on it: a runtime missing a
 /// capsule must not be handed out as if it were complete.
 unsafe fn engine_register_builtins(eng: *mut SofuuEngine) -> Result<(), &'static str> {
+    let boot_trace = std::env::var_os("SOFUU_BOOT_TRACE").is_some();
+    let t0 = std::time::Instant::now();
     // SAFETY: eng is live.
     let ctx = unsafe { (*eng).ctx };
     unsafe {
@@ -611,10 +709,21 @@ unsafe fn engine_register_builtins(eng: *mut SofuuEngine) -> Result<(), &'static
         crate::rt::scouter::mod_scouter_register(ctx);
     }
 
+    if boot_trace {
+        eprintln!("[boot] {:<24} {:>7.3} ms", "native_modules", t0.elapsed().as_secs_f64() * 1e3);
+    }
     // Subsystem capsule declarative dispatch (PLAN-ZERO-RISK-MODULARIZATION §3.2)
+    let t1 = std::time::Instant::now();
     crate::domains::init_subsystems(ctx)?;
+    if boot_trace {
+        eprintln!("[boot] {:<24} {:>7.3} ms", "init_subsystems", t1.elapsed().as_secs_f64() * 1e3);
+    }
 
+    let t2 = std::time::Instant::now();
     unsafe { build_sofuu_global(ctx) };
+    if boot_trace {
+        eprintln!("[boot] {:<24} {:>7.3} ms", "build_sofuu_global", t2.elapsed().as_secs_f64() * 1e3);
+    }
     Ok(())
 }
 
@@ -799,25 +908,27 @@ unsafe fn build_sofuu_global(ctx: *mut qjs::JSContext) {
     unsafe { register_timing_globals(ctx) };
     unsafe { register_version_property(ctx) };
 
-    // Problem B: Web Standard APIs & Node.js built-ins compatibility layer
-    match compat_js() {
-        Some(src) => unsafe {
-            crate::shipped::eval_shipped(ctx as *mut c_void, src, "<compat>");
-        },
-        None => {
-            eprintln!("[sofuu] compat.js unavailable: embedded payload failed to inflate")
-        }
+    // Problem B: Web Standard APIs & Node.js built-ins compatibility layer.
+    // MS3.3: this shim runs on EVERY boot, so it ships as a bytecode snapshot
+    // (src/js/compat.bc.gz) instead of 85 KB of source: parse+compile was
+    // measured at ~4.4 ms of the cold-start budget, the snapshot at < 1 ms.
+    let t_compat = std::time::Instant::now();
+    let compat_ok = unsafe {
+        crate::shipped::eval_bytecode(ctx as *mut c_void, COMPAT_BC_GZ, "<compat>")
+    };
+    if !compat_ok {
+        eprintln!(
+            "[sofuu] compat.js unavailable: embedded bytecode load failed (run `make bc-check`)"
+        );
+    }
+    if std::env::var_os("SOFUU_BOOT_TRACE").is_some() {
+        eprintln!("[boot] {:<24} {:>7.3} ms", "<compat>", t_compat.elapsed().as_secs_f64() * 1e3);
     }
 }
 
-/// src/js/compat.js, compressed at build time — see shipped::inflate_gz.
-const COMPAT_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/compat.js.gz"));
-
-fn compat_js() -> Option<&'static str> {
-    static SRC: OnceLock<Option<String>> = OnceLock::new();
-    SRC.get_or_init(|| crate::shipped::inflate_gz(COMPAT_JS_GZ, "src/js/compat.js"))
-        .as_deref()
-}
+/// src/js/compat.bc.gz — the QuickJS bytecode snapshot of the compatibility
+/// shim, committed next to its source (scripts/gen-driver-bc.sh).
+const COMPAT_BC_GZ: &[u8] = include_bytes!("../../../../src/js/compat.bc.gz");
 
 // ── C-01 / C-03 error surfaces shared with promise.rs ─────────────
 
@@ -1564,6 +1675,7 @@ fn canonical_module_name(path: &str) -> String {
 /// engine_eval_file — load + (TS-strip) + eval a file as a module, then
 /// drain the event loop. Returns 0 on success (1 on any error).
 unsafe fn engine_eval_file(eng: *mut SofuuEngine, path_c: *const c_char) -> c_int {
+    crate::rt::event_loop::set_current_for(unsafe { (*eng).ctx });
     // SAFETY: path_c is a NUL-terminated C string.
     let path = unsafe { CStr::from_ptr(path_c) }.to_string_lossy().into_owned();
     let (source, len) = match engine_read_file(&path) {
@@ -1703,6 +1815,7 @@ unsafe fn engine_eval_string(
     filename: *const c_char,
 ) -> c_int {
     let ctx = unsafe { (*eng).ctx };
+    crate::rt::event_loop::set_current_for(ctx);
     let name = if filename.is_null() { c"<eval>".as_ptr() } else { filename };
     // SAFETY: source is a NUL-terminated C string; strlen from CStr.
     let src_len = unsafe { CStr::from_ptr(source) }.to_bytes().len();
@@ -1787,6 +1900,7 @@ unsafe fn eval_source(
     len: usize,
     name: *const c_char,
 ) -> (c_int, qjs::JSValue) {
+    crate::rt::event_loop::set_current_for(ctx);
     let is_module = match unsafe { module_only_source(ctx, source, len, name) } {
         Ok(is_module) => is_module,
         // Both parsers refused: the script's error is pending.
@@ -1862,6 +1976,7 @@ pub unsafe fn eval_compiled_and_run(
         eprintln!("[sofuu] {name}: no compiled program to run");
         return 1;
     }
+    crate::rt::event_loop::set_current_for(ctx);
     let mut inflated = Vec::new();
     let bc: &[u8] = if bytecode.len() >= 2 && bytecode[0] == 0x1f && bytecode[1] == 0x8b {
         if std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(bytecode), &mut inflated)
@@ -2054,7 +2169,7 @@ unsafe fn engine_destroy(eng: *mut SofuuEngine) {
     // while ctx is still live (close callbacks free JSValues with it).
     unsafe { crate::rt::ai::ai_abort_requests_for_ctx((*eng).ctx) };
     unsafe { crate::rt::event_loop::sofuu_loop_shutdown_engine((*eng).ctx) };
-    unsafe { sofuu_loop_close() };
+    unsafe { crate::rt::event_loop::sofuu_loop_close_engine((*eng).ctx) };
     unsafe { mod_process_cleanup((*eng).ctx) };
     unsafe { qjs::JS_RunGC((*eng).rt) };
     unsafe { qjs::JS_FreeContext((*eng).ctx) };
@@ -2227,6 +2342,7 @@ unsafe fn engine_eval_repl_inner(
 ) -> *mut c_char {
     let ctx = unsafe { (*eng).ctx };
     let rt = unsafe { (*eng).rt };
+    crate::rt::event_loop::set_current_for(ctx);
     let src_len = unsafe { CStr::from_ptr(source) }.to_bytes().len();
 
     let result = unsafe {

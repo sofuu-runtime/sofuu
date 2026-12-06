@@ -207,8 +207,16 @@ async function main() {
         agentU.model === model && agentU.provider === "local");
 
     // ── 4. one canonical shape: in/out/model/provider/cost_usd ──────────
-    const keys = Object.keys(u1 || {}).sort().join(",");
-    assert("canonical keys", keys === "cost_usd,in,model,out,provider");
+    /* The canonical core is exactly these five (SPEC §7.4); the same
+     * canonicalizer also carries the AGP-014 agent envelope fields
+     * (promptTokens/totalTokens/costUsd/llmCalls/estimated, pinned by
+     * T8.16). Assert the core is present and the raw producer aliases
+     * (pt/ct) did not leak through — not that the envelope has no extras. */
+    const keys = Object.keys(u1 || {});
+    const core = ["cost_usd", "in", "model", "out", "provider"];
+    assert("canonical keys",
+        core.every((k) => keys.indexOf(k) >= 0)
+        && keys.indexOf("pt") < 0 && keys.indexOf("ct") < 0);
 
     console.log(`\n=== t67 results: ${results.passed} passed, ${results.failed} failed ===`);
     process.exit(results.failed === 0 ? 0 : 1);

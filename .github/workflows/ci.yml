@@ -35,6 +35,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install nightly toolchain (size-cap build)
+        # U1: the 5,924,454 B cap does not fit a stable-std macOS build. The
+        # release path rebuilds std with panic=abort, which needs nightly plus
+        # rust-src; scripts/build_release_host.sh fails with install guidance
+        # when either is missing.
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+
       - name: Documentation freshness
         # Runs first because it takes ~50 ms and needs no toolchain: a doc that
         # asserts a retired measurement should not wait 20 minutes behind a build.
@@ -93,18 +100,21 @@ jobs:
       - name: Phase exit gates (QTSQ_UPGRADE_PLAN.md)
         # The plan's Phase 1/2 exit gates were never measured, so they were
         # claims rather than facts. This step measures them at CI size and
-        # prints PASS/FAIL per gate.
+        # prints PASS/FAIL per gate. Any gate regression fails the job.
         #
-        # continue-on-error is DELIBERATE and temporary. Full measurement
-        # (100k records / dim 64 / 200 flushes, release, 2026-10-30):
-        #   lazy open call   0.9 ms     PASS
-        #   usable access    0.658 s    PASS  (limit 1.0 s; was 170.04 s)
-        #   flush P99       53.7 ms     FAIL  (limit 50 ms; was 345.5 ms)
-        #   flush P50       34.5 ms     PASS
-        #   10k texts->10k  10000/10000 PASS
+        # MS1-MSA measured state (release, 2026-12-06):
+        #   brain_gates 20k/60   3/3 PASS
+        #     open 0.233 s (<=1.0), flush P99 25.9 ms (<=50), 2000/2000 distinct
+        #   brain_gates 100k/200 3/3 PASS
+        #     open 0.538 s (<=1.0), flush P99 39.7 ms (<=50), 10000/10000 distinct
+        # The 100k open was 3.56 s until the text-index rebuild stopped doing
+        # an O(N^2) linear scan per record (now a 64-bit-key bucket map with
+        # the exact-text check kept for collisions): hydrate text_index went
+        # 3.0 s -> 21 ms. flush P99 was 53.7 ms before flush stopped writing
+        # the full graph snapshot inline (deferred to cma_finalizer/close) and
+        # stopped the two-phase container repack (in-memory tensor probe).
         #
-        # The load path is 258x faster than it was. Each cause was measured
-        # before it was touched, in this order:
+        # Historical load path, measured in this order:
         #   170 s -> 13 s   the W3.1 graph snapshot was never written
         #    13 s -> 2.9 s  Argon2id ran per FILE (now KDF v2: per process)
         #   2.9 s -> 1.4 s  segment decode, now across threads (9.2x, verified
@@ -112,24 +122,6 @@ jobs:
         #   1.4 s -> 1.13 s a deep clone of all 100k metadata values
         #  1.13 s -> 0.658 s records were serialised to JSON and parsed straight
         #                   back out; they now travel as values
-        #
-        # Flush, same discipline. The container writer compressed every stream
-        # at QTSQ_LEVEL_FULL, and that codec runs at ~4.5 MB/s:
-        #     compress[tensor]  7.9 ms for 32 KB (saved 17 KB = 0.02 ms of disk)
-        #     compress[json]    3.3 ms for 40 KB
-        # Nobody had measured it because the profiler only timed
-        # pack/encrypt/write. Streams up to 1 MB now use QTSQ_LEVEL_STORE:
-        # 7.9 ms -> 0.11 ms, and a stored tensor is the identity, which also
-        # removed the two-phase write (the writer used to repack the whole
-        # segment to correct ~1 KB of CRCs).
-        #
-        # What is left is ~26 ms of flush bookkeeping OUTSIDE compression and
-        # writing (manifest rebuild, journal, publish) — not yet instrumented
-        # line by line, so not yet claimed.
-        #
-        # Gating on flush today would paint every PR red for a known, measured,
-        # documented 3.7 ms rather than a regression.
-        continue-on-error: true
         run: |
           cargo run --release -p sofuu-core --example brain_gates -- \
             --n 20000 --dim 64 --texts 2000 --flushes 60 --dirty 128
@@ -573,4 +565,44 @@ jobs:
           # PC-07: remap $HOME/$PWD out of the artifact — verify-dist.sh fails a
           # binary that carries /home/<runner>/... build paths.
           RUSTFLAGS="$(bash scripts/cross/remap_flags.sh)" cargo build --release -p sofuu-core
+          # `make` ships the stripped artifact and the cold-start gate is
+          # about that artifact: on this Mac, stripping took `eval "1+1"`
+          # from 11.3 ms to 7.6 ms p50 because dyld no longer maps/binds the
+          # local symbol table. Measure what users run.
+          strip target/release/sofuu || true
           bash scripts/verify-dist.sh dist ./target/release/sofuu
+
+      - name: Three-regime stability gates (MS1-M6)
+        # The plan's §3 gates: <12 ms cold start, flat 60 s idle, and the
+        # 1,000-turn sawtooth endurance run (turn-10 footprint +15%, p99/p50
+        # <= 2x). This job is the only CI lane with a real codec, so the
+        # brain-backed endurance workload can actually run here.
+        run: |
+          python3 scripts/bench/stability_gates.py --mode all \
+            --bin ./target/release/sofuu --runs 30 --idle-seconds 60 --turns 1000
+
+      - name: Heavy-load spike gate (50k HNSW/CMA)
+        # Clustered recall >= 98.5%, flush p99 < 50 ms and the resident
+        # footprint receipt. Local fixtures only; no model weights.
+        run: |
+          cargo run --release -p sofuu-core --example brain_gates -- \
+            --n 50000 --dim 64 --texts 5000 --flushes 200 --dirty 256
+          cargo run --release -p sofuu-core --example hnsw_recall_eval -- \
+            --n 50000 --dim 64 --queries 200 --fixture clustered --clusters 1000 --sigma 0.3
+          cargo run --release -p sofuu-core --example cma_footprint -- --n 50000 --dim 64
+          # The tile cache is keyed by pointers into the model mmap: dropping
+          # the mapping must evict that model's repacked tiles, or unload leaves
+          # ~1x the model bytes resident and a reload can alias a stale tile.
+          cargo test --release -p sofuu-core --lib tiles_are_released_with_their_weight_mapping
+
+      - name: Model swap / unload (needs a local GGUF)
+        # The plan's heavy gate also asks for a model swap that returns the
+        # process to baseline. CI has no weights, so this is BLOCKED rather
+        # than silently skipped or faked; provide a runner variable to run it.
+        run: |
+          if [ -n "${{ vars.SOFUU_CI_MODEL }}" ]; then
+            SOFUU_UNLOAD_MODEL="${{ vars.SOFUU_CI_MODEL }}" \
+              cargo run --release -p sofuu-core --example engine_unload
+          else
+            echo "BLOCKED: SOFUU_CI_MODEL is not set; no model weights were loaded"
+          fi

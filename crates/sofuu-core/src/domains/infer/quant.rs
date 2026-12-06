@@ -367,10 +367,26 @@ pub fn dequantize_q3_k_row(src: &[u8], dst: &mut [f32]) {
 /// Warm the packed-tile GEMM/GEMV cache for one weight matrix (q4_K/q6_K/q8_0).
 /// Subsequent matvec/matmat calls on this weight pointer route to the tile
 /// kernels. `ty` is the GGML type id (8 = q8_0, 12 = q4_K, 14 = q6_K).
-pub fn tile_warm(ptr: *const u8, rows: usize, cols: usize, ty: u32) {
+pub fn tile_warm(ptr: *const u8, rows: usize, cols: usize, ty: u32) -> i32 {
+    unsafe { sofuu_tile_warm(ptr, rows, cols, ty) }
+}
+
+/// Release every packed tile whose source weights lie in `[ptr, ptr+len)`.
+/// Called from `MmapFile::drop` before the mapping is torn down: the tile
+/// cache is keyed by the weight pointer, so an unload without this retained
+/// one full repacked copy of the model (the q4_K/q6_K tiles are ~1x the model
+/// bytes) and a subsequent load could match a recycled address against a
+/// stale tile.
+pub fn tile_release_range(ptr: *const u8, len: usize) {
     unsafe {
-        sofuu_tile_warm(ptr, rows, cols, ty);
+        sofuu_tile_release_range(ptr, len);
     }
+}
+
+/// Number of weight matrices currently holding a packed tile (test hook).
+#[cfg(test)]
+pub fn tile_count() -> usize {
+    unsafe { sofuu_tile_count() }
 }
 
 /// Force the q4_K decoded-scale sidecar off (`on = true`) or back on
@@ -631,6 +647,9 @@ extern "C" {
     fn sofuu_pool_failures() -> u64;
     fn sofuu_pool_short_fallback() -> u64;
     fn sofuu_tile_warm(w: *const u8, rows: usize, cols: usize, ty: u32) -> i32;
+    fn sofuu_tile_release_range(lo: *const u8, len: usize);
+    #[cfg(test)]
+    fn sofuu_tile_count() -> usize;
     fn sofuu_tile_scale_sidecar_mode(disable: i32);
     fn sofuu_bench_gemm(ty: u32, rows: i32, cols: i32, batch: i32, iters: i32);
     fn sofuu_bench_gemv(ty: u32, rows: i32, cols: i32, iters: i32);
@@ -3870,6 +3889,39 @@ fn check_attention_k16_parity(head_dim: usize) {
     /// a kernel dispatching again from inside a pool task, a task throwing,
     /// and a normal job issued after the throw. `sofuu_pool_selftest` drives
     /// all three; the bitmask names whichever failed.
+    /// MS5/MS1: the packed-tile cache is keyed by a pointer into the model's
+    /// mmap. Releasing the mapping must evict that model's tiles — and only
+    /// that model's tiles — or an unload keeps ~1x the model bytes resident
+    /// and a later load can hit a stale tile at a recycled address.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn tiles_are_released_with_their_weight_mapping() {
+        use crate::infer::mmap::MmapFile;
+        // One q4_K super-block (8 rows x 256 cols) is 144 bytes.
+        let base = std::env::temp_dir();
+        let p1 = base.join(format!("sofuu-tile-a-{}.bin", std::process::id()));
+        let p2 = base.join(format!("sofuu-tile-b-{}.bin", std::process::id()));
+        std::fs::write(&p1, vec![0u8; 144]).unwrap();
+        std::fs::write(&p2, vec![0u8; 144]).unwrap();
+        let start = tile_count();
+
+        let m1 = MmapFile::open(&p1).unwrap();
+        assert_eq!(tile_warm(m1.as_ptr(), 8, 256, 12), 0, "q4_K tile warm");
+        assert_eq!(tile_count(), start + 1);
+
+        let m2 = MmapFile::open(&p2).unwrap();
+        assert_eq!(tile_warm(m2.as_ptr(), 8, 256, 12), 0, "second tile warm");
+        assert_eq!(tile_count(), start + 2);
+
+        drop(m1);
+        assert_eq!(tile_count(), start + 1, "only the dropped mapping's tile goes");
+        drop(m2);
+        assert_eq!(tile_count(), start, "the last unload empties the tile cache");
+
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+    }
+
     #[test]
     fn test_pool_resilience_selftest() {
         let rc = pool_selftest();

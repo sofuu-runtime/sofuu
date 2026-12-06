@@ -1155,12 +1155,21 @@ impl crate::domains::Subsystem for KazeSubsystem {
         "kaze"
     }
 
-    fn register_js(&self, ctx: *mut sofuu_ffi::qjs::JSContext) -> Result<(), &'static str> {
-        unsafe {
-            mod_sfs_register(ctx);
-        }
+    fn register_js(&self, _ctx: *mut sofuu_ffi::qjs::JSContext) -> Result<(), &'static str> {
+        /* MS3.3 (cold start): `sofuu.sfs`/`.kaze` are a namespace object plus
+         * the 15 KB <kaze-async-driver> eval — 1.3-1.9 ms paid by boots that
+         * never run a Kaze program. Deferred to the first property read. */
         Ok(())
     }
+}
+
+/// Evaluate the `sofuu.sfs`/`sofuu.kaze` surface on demand.
+///
+/// # Safety
+/// `ctx` must be the live engine context.
+pub(crate) unsafe fn register_sfs(ctx: *mut sofuu_ffi::qjs::JSContext) {
+    // SAFETY: caller contract.
+    unsafe { mod_sfs_register(ctx) }
 }
 
 #[cfg(test)]

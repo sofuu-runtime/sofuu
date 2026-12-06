@@ -110,11 +110,24 @@ impl Default for SelectPolicy {
 }
 
 /// One node in the graph. `id` indexes into the vector store.
+///
+/// MS2.1: the neighbour lists live in three flat arenas owned by `Hnsw`
+/// (`links_l0`, `l0_len`, `upper_links`/`upper_lens`), not in `Vec<Vec<u32>>`
+/// per node. `upper_off` is this node's base inside `upper_links`; level 0
+/// always uses the fixed `id * HNSW_MAX_M0` stride. The old representation
+/// spent ~3N–4N small heap allocations on an N-node graph.
 #[derive(Clone)]
 struct Node {
     id: u32,
     level: u8,
-    links: Vec<Vec<u32>>, // links[l] = neighbors at level l
+    /// Number of upper link rows this node actually owns. The first node in
+    /// the pre-MS2.1 graph was pushed with only a level-0 list even when its
+    /// random level was higher, so it keeps `0` here; every later node and
+    /// every snapshot-loaded node owns `level` rows.
+    upper_cap: u8,
+    /// Base index into `Hnsw::upper_links`; level `l >= 1` starts at
+    /// `upper_off + (l - 1) * HNSW_MAX_M`.
+    upper_off: u32,
 }
 
 /// A search candidate (closer = better).
@@ -173,11 +186,22 @@ impl Ord for Cand {
     }
 }
 
-/// HNSW index over a flat `Vec<Vec<f32>>` vector store.
+/// HNSW index over one contiguous vector arena plus flat link arenas.
 pub struct Hnsw {
-    vec_store: Vec<Vec<f32>>,
+    /// MS2.1: one contiguous `nodes.len() * vec_dim` arena instead of N
+    /// separately heap-allocated `Vec<f32>` rows. Empty for a topology-only
+    /// snapshot until `hydrate_vectors`.
+    vecs: Vec<f32>,
     vec_dim: usize,
     nodes: Vec<Node>,
+    /// MS2.1: level-0 neighbour table, fixed `HNSW_MAX_M0` stride per node.
+    links_l0: Vec<u32>,
+    /// Level-0 degree parallel to `nodes` (0..=HNSW_MAX_M0).
+    l0_len: Vec<u8>,
+    /// MS2.1: upper-level neighbour CSR pool (`level * HNSW_MAX_M` slots per
+    /// node) and its per-level lengths.
+    upper_links: Vec<u32>,
+    upper_lens: Vec<u8>,
     enter_node: u32,
     max_level: u8,
     /// W4.4: parallel to `nodes` — `true` for a tombstoned record. A
@@ -229,9 +253,13 @@ impl Hnsw {
     /// and the diversity tests' counterfactual (`Nearest`).
     pub fn new_with_policy(vec_dim: usize, policy: SelectPolicy) -> Self {
         Self {
-            vec_store: Vec::new(),
+            vecs: Vec::new(),
             vec_dim,
             nodes: Vec::new(),
+            links_l0: Vec::new(),
+            l0_len: Vec::new(),
+            upper_links: Vec::new(),
+            upper_lens: Vec::new(),
             enter_node: 0,
             max_level: 0,
             deleted: Vec::new(),
@@ -257,8 +285,14 @@ impl Hnsw {
             "Hnsw::add_vector on a topology-only snapshot: call hydrate_vectors() first"
         );
         debug_assert_eq!(v.len(), self.vec_dim);
-        self.vec_store.push(v.to_vec());
-        let id = (self.vec_store.len() - 1) as u32;
+        /* MS2.1: grow every arena by a bounded chunk with reserve_exact.
+         * Vec's normal doubling would hold up to 2x the payload resident
+         * (measured: a 1,200-node graph used 873 KB flat vs 649 KB even for
+         * the old vec-of-vecs estimate), which breaks the footprint gate.
+         * Chunked exact growth keeps the slack under one chunk per arena. */
+        self.grow_arenas_for_new_node();
+        self.vecs.extend_from_slice(v);
+        let id = self.nodes.len() as u32;
         self.add_node(id);
         id
     }
@@ -271,17 +305,185 @@ impl Hnsw {
     /// is a property of the nodes — so this reports the larger of the two.
     /// They are equal in every hydrated index.
     pub fn len(&self) -> usize {
-        self.vec_store.len().max(self.nodes.len())
+        self.nodes.len()
     }
 
     /// W3.1: true when the coordinates are attached — false only between
     /// `load_from` and `hydrate_vectors` (`load_with_vectors` does both).
     pub fn is_hydrated(&self) -> bool {
-        self.vec_store.len() == self.nodes.len()
+        self.nodes.is_empty() || self.vecs.len() == self.nodes.len() * self.vec_dim
+    }
+
+    /// Resident heap bytes this index owns, counting the CAPACITY of every
+    /// arena (what the allocator actually holds, not just `len`). This is
+    /// the figure the heavy-load footprint gate measures after MS2.1.
+    pub fn resident_bytes(&self) -> usize {
+        let vec = std::mem::size_of::<f32>();
+        self.vecs.capacity() * vec
+            + self.nodes.capacity() * std::mem::size_of::<Node>()
+            + self.links_l0.capacity() * std::mem::size_of::<u32>()
+            + self.l0_len.capacity()
+            + self.upper_links.capacity() * std::mem::size_of::<u32>()
+            + self.upper_lens.capacity()
+            + self.deleted.capacity() * std::mem::size_of::<bool>()
+            + self.in_l0.capacity() * std::mem::size_of::<u32>()
+            + self.orphans.capacity() * std::mem::size_of::<u32>()
+    }
+
+    /// The pre-MS2.1 representation's resident heap, reconstructed from the
+    /// live graph so the `>= 60% smaller` gate is measured against the same
+    /// node degrees rather than a hand-picked constant:
+    ///
+    /// * `Vec<Vec<f32>>`: one allocation per vector (`dim * 4` payload) plus
+    ///   the 24-byte row header in the outer arena, plus one allocator
+    ///   header per allocation (modeled at 16 bytes, the malloc/libmalloc
+    ///   small-block minimum).
+    /// * `Vec<Vec<u32>>` links: one level-0 row plus `upper_cap` upper rows
+    ///   per node, each row at its full `M0`/`M` capacity, with the same
+    ///   per-allocation overhead.
+    /// * The node array, tombstone flags and vector arena header are common
+    ///   to both representations.
+    pub fn legacy_resident_estimate(&self) -> usize {
+        const ALLOC_OVERHEAD: usize = 16;
+        let n = self.nodes.len();
+        let vec_row = std::mem::size_of::<Vec<f32>>();
+        let link_row = std::mem::size_of::<Vec<u32>>();
+        let mut bytes = self.nodes.capacity() * std::mem::size_of::<Node>()
+            + self.deleted.capacity()
+            + n * (vec_row + self.vec_dim * std::mem::size_of::<f32>() + ALLOC_OVERHEAD);
+        for node in self.nodes.iter() {
+            /* level-0 row */
+            bytes += link_row + HNSW_MAX_M0 * std::mem::size_of::<u32>() + ALLOC_OVERHEAD;
+            /* upper rows (the legacy first node owned none, same as upper_cap) */
+            bytes += node.upper_cap as usize
+                * (link_row + HNSW_MAX_M * std::mem::size_of::<u32>() + ALLOC_OVERHEAD);
+        }
+        bytes
     }
 
     pub fn is_empty(&self) -> bool {
-        self.vec_store.is_empty()
+        self.nodes.is_empty()
+    }
+
+    /// MS2.1: contiguous vector row for `id` (None for a topology-only graph
+    /// or an out-of-range id).
+    #[inline]
+    fn vec_row(&self, id: u32) -> Option<&[f32]> {
+        if !self.is_hydrated() {
+            return None;
+        }
+        let base = (id as usize).checked_mul(self.vec_dim)?;
+        let end = base.checked_add(self.vec_dim)?;
+        self.vecs.get(base..end)
+    }
+
+    // ── MS2.1 flat link arenas ────────────────────────────────────────
+
+    #[inline]
+    fn l0_base(&self, id: u32) -> usize {
+        id as usize * HNSW_MAX_M0
+    }
+
+    /// Level-0 links of `id` (empty when out of range).
+    #[inline]
+    fn l0_links(&self, id: u32) -> &[u32] {
+        if id as usize >= self.nodes.len() {
+            return &[];
+        }
+        let base = self.l0_base(id);
+        let n = self.l0_len[id as usize] as usize;
+        self.links_l0.get(base..base + n).unwrap_or(&[])
+    }
+
+    /// Out-links of `id` at `level` (empty when absent).
+    #[inline]
+    fn links(&self, id: u32, level: usize) -> &[u32] {
+        if level == 0 {
+            return self.l0_links(id);
+        }
+        let Some(node) = self.nodes.get(id as usize) else {
+            return &[];
+        };
+        if level > node.upper_cap as usize {
+            return &[];
+        }
+        let base = node.upper_off as usize + (level - 1) * HNSW_MAX_M;
+        let n = self
+            .upper_lens
+            .get(node.upper_off as usize / HNSW_MAX_M + (level - 1))
+            .copied()
+            .unwrap_or(0) as usize;
+        self.upper_links.get(base..base + n).unwrap_or(&[])
+    }
+
+    #[inline]
+    fn links_len(&self, id: u32, level: usize) -> usize {
+        self.links(id, level).len()
+    }
+
+    #[inline]
+    fn links_push(&mut self, id: u32, level: usize, nid: u32) {
+        if level == 0 {
+            let base = self.l0_base(id);
+            let n = self.l0_len[id as usize] as usize;
+            if n < HNSW_MAX_M0 {
+                self.links_l0[base + n] = nid;
+                self.l0_len[id as usize] = (n + 1) as u8;
+            }
+            return;
+        }
+        let node = &self.nodes[id as usize];
+        if level > node.upper_cap as usize {
+            return;
+        }
+        let off = node.upper_off as usize + (level - 1) * HNSW_MAX_M;
+        let len_idx = node.upper_off as usize / HNSW_MAX_M + (level - 1);
+        let n = self.upper_lens[len_idx] as usize;
+        if n < HNSW_MAX_M {
+            self.upper_links[off + n] = nid;
+            self.upper_lens[len_idx] = (n + 1) as u8;
+        }
+    }
+
+    #[inline]
+    fn links_set(&mut self, id: u32, level: usize, idx: usize, nid: u32) {
+        if level == 0 {
+            let base = self.l0_base(id);
+            if idx < HNSW_MAX_M0 {
+                self.links_l0[base + idx] = nid;
+            }
+            return;
+        }
+        let node = &self.nodes[id as usize];
+        if level > node.upper_cap as usize {
+            return;
+        }
+        let off = node.upper_off as usize + (level - 1) * HNSW_MAX_M + idx;
+        if idx < HNSW_MAX_M {
+            self.upper_links[off] = nid;
+        }
+    }
+
+    /// Replace the whole link list at `level` with `list` (bounded by the
+    /// fixed stride).
+    #[inline]
+    fn links_replace(&mut self, id: u32, level: usize, list: &[u32]) {
+        if level == 0 {
+            let base = self.l0_base(id);
+            let n = list.len().min(HNSW_MAX_M0);
+            self.links_l0[base..base + n].copy_from_slice(&list[..n]);
+            self.l0_len[id as usize] = n as u8;
+            return;
+        }
+        let node = &self.nodes[id as usize];
+        if level > node.upper_cap as usize {
+            return;
+        }
+        let off = node.upper_off as usize + (level - 1) * HNSW_MAX_M;
+        let len_idx = node.upper_off as usize / HNSW_MAX_M + (level - 1);
+        let n = list.len().min(HNSW_MAX_M);
+        self.upper_links[off..off + n].copy_from_slice(&list[..n]);
+        self.upper_lens[len_idx] = n as u8;
     }
 
     /// W4.4: the number of records that are NOT tombstoned.
@@ -321,25 +523,57 @@ impl Hnsw {
         }
     }
 
+    /// MS2.1/MS2.4: physically drop tombstoned nodes and rebuild the graph
+    /// over the survivors. Returns the `old id -> new id` remap (ids that
+    /// were tombstoned are absent). **Every outstanding id is stale after
+    /// this call** — the CMA calls it only at a turn/flush boundary.
+    pub fn compact_tombstones(&mut self) -> Vec<(u32, u32)> {
+        let count = self.nodes.len();
+        if self.tombstone_count() == 0 {
+            return Vec::new();
+        }
+        let mut rebuilt = Hnsw::new_with_policy(self.vec_dim, self.policy);
+        let mut remap = vec![u32::MAX; count];
+        let mut out = Vec::with_capacity(count - self.tombstone_count());
+        for id in 0..count {
+            if self.deleted[id] {
+                continue;
+            }
+            let new_id = rebuilt.add_vector(self.vector(id as u32));
+            remap[id] = new_id;
+            out.push((id as u32, new_id));
+        }
+        *self = rebuilt;
+        out
+    }
+
+    /// MS2.4: auto-compact once the dead ratio exceeds 15% of a graph with
+    /// at least 64 nodes. Returns the remap when compaction ran.
+    pub fn maybe_compact_tombstones(&mut self) -> Option<Vec<(u32, u32)>> {
+        let count = self.nodes.len();
+        if count < 64 {
+            return None;
+        }
+        let dead = self.tombstone_count();
+        if dead * 100 > count * 15 {
+            Some(self.compact_tombstones())
+        } else {
+            None
+        }
+    }
+
     /// Stored coordinates for a record id (as returned by add_vector).
     /// The HNSW store IS the single vector store — Cma.vectors was folded
     /// into it (AUDIT-2026-09-07 ml-5).
     pub fn vector(&self, id: u32) -> &[f32] {
-        self.vec_store
-            .get(id as usize)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
+        self.vec_row(id).unwrap_or(&[])
     }
 
     /// The level-0 out-links of `id` (empty for an out-of-range id). Read
     /// only: the W4.5 harness and the graph-structure tests measure
     /// out-degree and reverse-edge coverage through it.
     pub fn neighbors_l0(&self, id: u32) -> &[u32] {
-        self.nodes
-            .get(id as usize)
-            .and_then(|n| n.links.first())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
+        self.l0_links(id)
     }
 
     /// Level-0 out-degree of `id` (0 when the node has no level-0 list).
@@ -352,33 +586,35 @@ impl Hnsw {
     /// makes — but searches see the new coordinates immediately.
     pub fn set_vector(&mut self, id: u32, v: &[f32]) {
         debug_assert_eq!(v.len(), self.vec_dim);
-        if let Some(dst) = self.vec_store.get_mut(id as usize) {
-            if dst.len() == v.len() {
+        if !self.is_hydrated() {
+            return;
+        }
+        let base = id as usize * self.vec_dim;
+        if let Some(dst) = self.vecs.get_mut(base..base + self.vec_dim) {
+            if v.len() == self.vec_dim {
                 dst.copy_from_slice(v);
             }
         }
     }
 
     fn dist(&self, a: u32, b: u32) -> f32 {
-        let (Some(va), Some(vb)) = (
-            self.vec_store.get(a as usize),
-            self.vec_store.get(b as usize),
-        ) else {
+        let (Some(va), Some(vb)) = (self.vec_row(a), self.vec_row(b)) else {
             /* W3.1: a topology-only graph has no coordinates; an unreachable
              * distance keeps every ordering total instead of panicking. */
             return f32::MAX;
         };
         /* H-07: slice iteration instead of indexed bounds-checked loads —
          * same arithmetic, vectorizes (this is the inner loop of every
-         * search and every insert). */
-        va.iter().zip(vb).map(|(x, y)| (x - y) * (x - y)).sum()
+         * search and every insert). MS2.2: this is also the kernel the
+         * `sofuu-kernels` crate compiles at opt-level 3. */
+        crate::domains::memory::hnsw_dist::sq_l2(va, vb)
     }
 
     fn dist_query(&self, q: &[f32], b: u32) -> f32 {
-        let Some(vb) = self.vec_store.get(b as usize) else {
+        let Some(vb) = self.vec_row(b) else {
             return f32::MAX;
         };
-        q.iter().zip(vb).map(|(x, y)| (x - y) * (x - y)).sum()
+        crate::domains::memory::hnsw_dist::sq_l2(q, vb)
     }
 
     fn random_level(&self) -> u8 {
@@ -419,7 +655,7 @@ impl Hnsw {
     ) -> Vec<u32> {
         let mut cand: Vec<(f32, u32)> = Vec::with_capacity(candidates.len());
         for &c in candidates {
-            if c == base || c as usize >= self.vec_store.len() {
+            if c == base || c as usize >= self.nodes.len() {
                 continue;
             }
             if cand.iter().any(|(_, id)| *id == c) {
@@ -491,24 +727,24 @@ impl Hnsw {
         /* The node may not HAVE a link vector at this level (the first
          * node is pushed with level-0 links only) — same condition the
          * original path used, just bounds-checked up front. */
-        if l >= self.nodes[nb as usize].links.len() {
+        if l > self.nodes[nb as usize].upper_cap as usize {
             return;
         }
-        let cand = self.nodes[nb as usize].links[l].clone();
+        let cand = self.links(nb, l).to_vec();
         if cand.contains(&nid) {
             return;
         }
         if self.policy == SelectPolicy::LegacyRandom {
             // Pre-W4 behaviour, reproduced exactly for the baseline run.
             if cand.len() < m {
-                self.nodes[nb as usize].links[l].push(nid);
+                self.links_push(nb, l, nid);
                 if l == 0 {
                     self.note_l0_in(nid);
                 }
             } else if l == 0 {
                 let idx = (rand_u32() % cand.len() as u32) as usize;
-                let evicted = self.nodes[nb as usize].links[0][idx];
-                self.nodes[nb as usize].links[0][idx] = nid;
+                let evicted = self.links(nb, 0)[idx];
+                self.links_set(nb, 0, idx, nid);
                 /* W4.6: the evicted entry may have been its target's last
                  * level-0 in-edge — `note_l0_out` records that (§ orphans). */
                 self.note_l0_out(evicted);
@@ -517,7 +753,7 @@ impl Hnsw {
             return;
         }
         if cand.len() < m {
-            self.nodes[nb as usize].links[l].push(nid);
+            self.links_push(nb, l, nid);
             if l == 0 {
                 self.note_l0_in(nid);
             }
@@ -566,7 +802,7 @@ impl Hnsw {
                 }
             }
         }
-        self.nodes[nb as usize].links[l] = pruned;
+        self.links_replace(nb, l, &pruned);
     }
 
     /// W4.6: level-0 in-degree, for counters that exist (the vec is
@@ -606,6 +842,35 @@ impl Hnsw {
         }
     }
 
+    /// Chunked exact-capacity growth for the parallel arenas. Called once
+    /// per `add_vector`; a no-op while the current chunk still has room.
+    fn grow_arenas_for_new_node(&mut self) {
+        const CHUNK: usize = 256;
+        let n = self.nodes.len();
+        if n < self.nodes.capacity() {
+            return;
+        }
+        let target = n + CHUNK;
+        self.nodes.reserve_exact(target - n);
+        self.vecs
+            .reserve_exact(target * self.vec_dim - self.vecs.len());
+        /* Level 0 is a fixed stride, so its size is exact. */
+        self.links_l0
+            .reserve_exact(target * HNSW_MAX_M0 - self.links_l0.len());
+        self.l0_len.reserve_exact(target - self.l0_len.len());
+        self.deleted.reserve_exact(target - self.deleted.len());
+        self.in_l0.reserve_exact(target - self.in_l0.len());
+        /* Upper levels occur with geometric probability, ~1/16 of nodes.
+         * Reserving one row per new node covers the average chunk without
+         * the 16x worst-case a full HNSW_MAX_LEVELS reservation would hold. */
+        let upper_target = self.upper_links.len() + CHUNK * HNSW_MAX_M / 4;
+        self.upper_links
+            .reserve_exact(upper_target - self.upper_links.len());
+        let upper_len_target = self.upper_lens.len() + CHUNK / 4;
+        self.upper_lens
+            .reserve_exact(upper_len_target - self.upper_lens.len());
+    }
+
     fn add_node(&mut self, id: u32) {
         let level = self.random_level();
         if self.nodes.is_empty() {
@@ -615,9 +880,15 @@ impl Hnsw {
             self.nodes.push(Node {
                 id,
                 level,
-                links: vec![Vec::new()],
+                upper_cap: 0,
+                upper_off: 0,
             });
             self.deleted.push(false);
+            /* MS2.1: one fixed-stride level-0 row per node, no per-node Vec.
+             * The first node keeps no upper rows, matching the pre-MS2.1
+             * graph where its `links` vector was always just level 0. */
+            self.links_l0.resize(HNSW_MAX_M0, 0);
+            self.l0_len.push(0);
             /* W4.6: born with no level-0 in-edge — visible to searches only
              * because it is the enter point; `orphans` keeps that true even
              * after a higher-level node takes over the entry role. */
@@ -627,19 +898,18 @@ impl Hnsw {
         }
 
         // Greedy search from the enter point down to `level`.
+        let q = self.vec_row(id).unwrap_or(&[]);
         let mut ep = self.enter_node;
         let mut top_level = self.max_level;
         while top_level > level {
             // Search one level, move to closest neighbor.
             let mut best = ep;
-            let mut best_dist = self.dist_query(&self.vec_store[id as usize], ep);
-            if let Some(links) = self.nodes[ep as usize].links.get(top_level as usize) {
-                for &nb in links {
-                    let d = self.dist_query(&self.vec_store[id as usize], nb);
-                    if d < best_dist {
-                        best_dist = d;
-                        best = nb;
-                    }
+            let mut best_dist = self.dist_query(q, ep);
+            for &nb in self.links(ep, top_level as usize) {
+                let d = self.dist_query(q, nb);
+                if d < best_dist {
+                    best_dist = d;
+                    best = nb;
                 }
             }
             ep = best;
@@ -650,17 +920,27 @@ impl Hnsw {
             }
         }
 
-        // Insert node.
-        let mut node = Node {
+        // Insert node (allocating its flat link rows).
+        let upper_off = self.upper_links.len() as u32;
+        self.nodes.push(Node {
             id,
             level,
-            links: Vec::new(),
-        };
-        for _l in 0..=level {
-            node.links.push(Vec::new());
-        }
-        self.nodes.push(node);
+            upper_cap: level,
+            upper_off,
+        });
         self.deleted.push(false);
+        let l0_need = (id as usize + 1) * HNSW_MAX_M0;
+        self.links_l0.reserve_exact(l0_need - self.links_l0.len());
+        self.links_l0.resize(l0_need, 0);
+        self.l0_len.push(0);
+        if level > 0 {
+            let up_need = upper_off as usize + level as usize * HNSW_MAX_M;
+            self.upper_links.reserve_exact(up_need - self.upper_links.len());
+            self.upper_links.resize(up_need, 0);
+            let ulen_need = upper_off as usize / HNSW_MAX_M + level as usize;
+            self.upper_lens.reserve_exact(ulen_need - self.upper_lens.len());
+            self.upper_lens.resize(ulen_need, 0);
+        }
         /* W4.6: every node starts with zero in-edges and leaves `orphans`
          * as soon as the first neighbour links back to it (below). */
         self.in_l0.push(0);
@@ -684,8 +964,9 @@ impl Hnsw {
             } else {
                 HNSW_EF_CONSTRUCTION.max(m)
             };
-            let candidates = self.search_layer(&self.vec_store[id as usize], ep, ef, l, usize::MAX);
-            let nid = self.nodes.len() as u32 - 1;
+            let q = self.vec_row(id).unwrap_or(&[]);
+            let candidates = self.search_layer(q, ep, ef, l, usize::MAX);
+            let nid = id;
             /* W4.1: diversify the new node's own links, not just the
              * closest m (the pre-W4 path took `search_layer`'s order
              * verbatim, i.e. plain closest-M). */
@@ -694,7 +975,7 @@ impl Hnsw {
                 if nb == nid {
                     continue;
                 }
-                self.nodes[nid as usize].links[lu].push(nb);
+                self.links_push(nid, lu, nb);
                 /* W4.6: the OUT-link `nid -> nb` is an in-edge for `nb`, so
                  * it moves `nb`'s level-0 in-degree counter too (the
                  * backlink below moves `nid`'s). Both directions count. */
@@ -711,7 +992,7 @@ impl Hnsw {
 
         if level > self.max_level {
             self.max_level = level;
-            self.enter_node = self.nodes.len() as u32 - 1;
+            self.enter_node = id;
         }
     }
 
@@ -769,16 +1050,10 @@ impl Hnsw {
             if c.dist > worst && results.len() >= ef {
                 break;
             }
-            /* H-07: borrow the link list instead of cloning it — this is a
-             * heap allocation per expanded node otherwise. */
-            let Some(links) = self
-                .nodes
-                .get(c.id as usize)
-                .and_then(|n| n.links.get(level as usize))
-            else {
-                continue;
-            };
-            for &nb in links {
+            /* H-07: borrow the link list instead of cloning it. MS2.1: the
+             * OS page containing the row is the unit of fetch now, so the
+             * old per-node Vec indirection (and its cache miss) is gone. */
+            for &nb in self.links(c.id, level as usize) {
                 if visited.contains(&nb) {
                     continue;
                 }
@@ -944,6 +1219,37 @@ pub enum SnapshotError {
     /// A well-formed snapshot of a DIFFERENT graph (dimension, record
     /// count, or index parameters disagree with the store).
     Mismatch(String),
+}
+
+/// MS2.5: publish a snapshot image that was captured earlier.
+///
+/// The image is self-contained, so it can be written on a helper thread
+/// after the flush that produced it has already returned. The atomic
+/// write-tmp/fsync/rename/fsync-dir sequence is the same one `save_to`
+/// used inline.
+pub(crate) fn write_snapshot_bytes(path: &str, bytes: &[u8]) -> Result<(), SnapshotError> {
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = format!("{path}.tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(SnapshotError::Io(format!("could not publish {path}")));
+    }
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if let Ok(d) = std::fs::File::open(parent) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
 }
 
 impl std::fmt::Display for SnapshotError {
@@ -1146,7 +1452,7 @@ impl Hnsw {
 
     /// The snapshot image: header, every node's level and neighbour lists,
     /// tombstones, reachability state, and the trailing digest.
-    fn snapshot_bytes(&self) -> Result<Vec<u8>, SnapshotError> {
+    pub(crate) fn snapshot_bytes(&self) -> Result<Vec<u8>, SnapshotError> {
         for (i, n) in self.nodes.iter().enumerate() {
             if n.id as usize != i {
                 return Err(SnapshotError::Mismatch(format!(
@@ -1173,7 +1479,9 @@ impl Hnsw {
         for n in &self.nodes {
             out.push(n.level);
             for l in 0..=n.level as usize {
-                let links = n.links.get(l).map(|v| v.as_slice()).unwrap_or(&[]);
+                /* MS2.1: the on-disk format is unchanged — a length plus ids
+                 * per level. Only the in-memory representation is flat. */
+                let links = self.links(n.id, l);
                 push_u32(&mut out, links.len() as u32);
                 for &id in links {
                     push_u32(&mut out, id);
@@ -1287,12 +1595,20 @@ impl Hnsw {
             return Err(SnapshotError::Corrupt("record count exceeds the image"));
         }
         let mut nodes: Vec<Node> = Vec::with_capacity(count);
+        /* MS2.1: decode straight into the flat arenas the runtime uses, so
+         * a loaded 50k-node graph never materialises the old 3N–4N small
+         * Vec allocations even transiently. */
+        let mut links_l0 = vec![0u32; count * HNSW_MAX_M0];
+        let mut l0_len = vec![0u8; count];
+        let mut upper_links: Vec<u32> = Vec::new();
+        let mut upper_lens: Vec<u8> = Vec::new();
         for id in 0..count {
             let level = r.u8()?;
             if level as usize >= HNSW_MAX_LEVELS {
                 return Err(SnapshotError::Corrupt("node level out of range"));
             }
-            let mut links: Vec<Vec<u32>> = Vec::with_capacity(level as usize + 1);
+            let upper_off = upper_links.len();
+            let mut list: Vec<u32> = Vec::new();
             for l in 0..=level as usize {
                 let n = r.u32()? as usize;
                 let cap = if l == 0 { HNSW_MAX_M0 } else { HNSW_MAX_M };
@@ -1302,7 +1618,7 @@ impl Hnsw {
                 if n > r.remaining() / 4 {
                     return Err(SnapshotError::Corrupt("neighbour count exceeds the image"));
                 }
-                let mut list = Vec::with_capacity(n);
+                list.clear();
                 for _ in 0..n {
                     let nb = r.u32()?;
                     if nb as usize >= count {
@@ -1310,9 +1626,23 @@ impl Hnsw {
                     }
                     list.push(nb);
                 }
-                links.push(list);
+                if l == 0 {
+                    let base = id * HNSW_MAX_M0;
+                    links_l0[base..base + n].copy_from_slice(&list);
+                    l0_len[id] = n as u8;
+                } else {
+                    let base = upper_off + (l - 1) * HNSW_MAX_M;
+                    upper_links.resize(base + HNSW_MAX_M, 0);
+                    upper_links[base..base + n].copy_from_slice(&list);
+                    upper_lens.push(n as u8);
+                }
             }
-            nodes.push(Node { id: id as u32, level, links });
+            nodes.push(Node {
+                id: id as u32,
+                level,
+                upper_cap: level,
+                upper_off: upper_off as u32,
+            });
         }
         if nodes[enter_node as usize].level != max_level {
             return Err(SnapshotError::Corrupt("enter point is not at the top level"));
@@ -1346,9 +1676,13 @@ impl Hnsw {
         }
         Ok(Hnsw {
             /* Hydrated separately: the coordinates live in the store. */
-            vec_store: Vec::new(),
+            vecs: Vec::new(),
             vec_dim: dim,
             nodes,
+            links_l0,
+            l0_len,
+            upper_links,
+            upper_lens,
             enter_node,
             max_level,
             deleted,
@@ -1366,28 +1700,7 @@ impl Hnsw {
     /// beside a committed manifest.
     pub fn save_to(&self, path: &str) -> Result<(), SnapshotError> {
         let bytes = self.snapshot_bytes()?;
-        if let Some(parent) = std::path::Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let tmp = format!("{path}.tmp");
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(SnapshotError::Io(format!("could not publish {path}")));
-        }
-        if let Some(parent) = std::path::Path::new(path).parent() {
-            if let Ok(d) = std::fs::File::open(parent) {
-                let _ = d.sync_all();
-            }
-        }
-        Ok(())
+        write_snapshot_bytes(path, &bytes)
     }
 
     /// Load a snapshot's TOPOLOGY (mmap'd, digest-checked, parameter- and
@@ -1442,7 +1755,12 @@ impl Hnsw {
                 self.vec_dim
             )));
         }
-        self.vec_store = vectors;
+        /* MS2.1: flatten the record rows into one arena on hydration. */
+        let mut flat = Vec::with_capacity(vectors.len() * self.vec_dim);
+        for v in &vectors {
+            flat.extend_from_slice(v);
+        }
+        self.vecs = flat;
         Ok(())
     }
 
@@ -1764,12 +2082,13 @@ mod tests {
         assert_eq!(nid as usize, m + 1);
 
         /* Fill node 0's level-0 list with the +x fan — at capacity. */
-        h.nodes[0].links[0] = (1..=m as u32).collect();
-        assert_eq!(h.nodes[0].links[0].len(), m);
+        let fan: Vec<u32> = (1..=m as u32).collect();
+        h.links_replace(0, 0, &fan);
+        assert_eq!(h.neighbors_l0(0).len(), m);
 
         h.link_back(0, nid, 0, m);
 
-        let links = &h.nodes[0].links[0];
+        let links = h.neighbors_l0(0).to_vec();
         assert!(
             links.len() <= m,
             "the list is never longer than M0, got {}",
@@ -1789,7 +2108,7 @@ mod tests {
         );
         /* Pure heuristic on a fully collinear fan: the nearest +x link and
          * the one diverse link are the entire set. No random victim. */
-        assert_eq!(links, &vec![nid, 1], "re-pruning picks a principled set");
+        assert_eq!(links, vec![nid, 1], "re-pruning picks a principled set");
 
         /* Nothing vanished from the graph: the displaced neighbour is
          * still a node with its vector intact, so it remains reachable
@@ -1808,22 +2127,22 @@ mod tests {
     fn backlinks_are_repaired_not_randomly_replaced() {
         let dim = 8usize;
         let n = 400usize;
-        let make = |policy: SelectPolicy| -> Vec<Vec<Vec<u32>>> {
+        let make = |policy: SelectPolicy| -> Vec<Vec<u32>> {
             let mut rng = Rng::new(0xC0FF_EE12);
             let mut h = Hnsw::new_with_policy(dim, policy);
             for _ in 0..n {
                 let v = rng.vec(dim);
                 h.add_vector(&v);
             }
-            h.nodes.iter().map(|nd| nd.links.clone()).collect()
+            (0..n as u32).map(|id| h.neighbors_l0(id).to_vec()).collect()
         };
-        let count = |links: &Vec<Vec<Vec<u32>>>| -> (usize, usize) {
+        let count = |links: &Vec<Vec<u32>>| -> (usize, usize) {
             let mut edges = 0usize;
             let mut missing = 0usize;
             for (u, lv) in links.iter().enumerate() {
-                for &nb in &lv[0] {
+                for &nb in lv {
                     edges += 1;
-                    if !links[nb as usize][0].contains(&(u as u32)) {
+                    if !links[nb as usize].contains(&(u as u32)) {
                         missing += 1;
                     }
                 }
@@ -1833,7 +2152,7 @@ mod tests {
 
         let heur = make(SelectPolicy::Heuristic);
         for lv in &heur {
-            assert!(lv[0].len() <= HNSW_MAX_M0, "level-0 list over capacity");
+            assert!(lv.len() <= HNSW_MAX_M0, "level-0 list over capacity");
         }
         let (h_edges, h_missing) = count(&heur);
         assert!(h_edges > 0, "the graph must actually have edges");
@@ -1901,7 +2220,7 @@ mod tests {
             if h.is_tombstoned(node.id) {
                 continue;
             }
-            for &nb in &node.links[0] {
+            for &nb in h.neighbors_l0(node.id) {
                 if h.is_tombstoned(nb) {
                     continue;
                 }
@@ -2004,6 +2323,54 @@ mod tests {
     /// clear margin (measured gap at ef = 64: 0.0295–0.0500 across the five
     /// seeds, order-independent — 0.033–0.042 whichever policy is built
     /// first), which is the before/after evidence for W4.1/W4.2.
+    #[test]
+    fn ms2_tombstone_compaction_reclaims_rows_and_remaps_ids() {
+        let dim = 4usize;
+        let mut h = Hnsw::new(dim);
+        let mut originals: Vec<Vec<f32>> = Vec::new();
+        for i in 0..120u32 {
+            let v = vec![i as f32, (i % 7) as f32, 0.5, -1.0];
+            originals.push(v.clone());
+            h.add_vector(&v);
+        }
+        for id in (0..120u32).step_by(10) {
+            h.tombstone(id);
+        }
+        let dead = h.tombstone_count();
+        assert_eq!(dead, 12);
+        let remap = h.compact_tombstones();
+        assert_eq!(h.tombstone_count(), 0, "compaction must drop every tombstone");
+        assert_eq!(h.len(), 120 - dead);
+        assert_eq!(remap.len(), 120 - dead);
+        for (old, new) in remap {
+            assert_eq!(
+                h.vector(new),
+                originals[old as usize].as_slice(),
+                "survivor {old} moved to {new} with the wrong coordinates"
+            );
+        }
+    }
+
+    #[test]
+    fn ms2_auto_compaction_only_above_fifteen_percent() {
+        let mut h = Hnsw::new(2);
+        for i in 0..100u32 {
+            h.add_vector(&[i as f32, 0.0]);
+        }
+        for id in 0..5u32 {
+            h.tombstone(id);
+        }
+        assert!(h.maybe_compact_tombstones().is_none(), "5% is below the gate");
+        for id in 5..16u32 {
+            h.tombstone(id);
+        }
+        assert!(
+            h.maybe_compact_tombstones().is_some(),
+            "16% must trigger automatic compaction"
+        );
+        assert_eq!(h.tombstone_count(), 0);
+    }
+
     #[test]
     fn recall_at_10_on_uniform_random_vectors_clears_its_measured_floor() {
         let dim = 128usize;
@@ -2124,7 +2491,7 @@ mod tests {
                 h.add_vector(v);
                 let mut truth = vec![0usize; h.nodes.len()];
                 for nd in &h.nodes {
-                    for &nb in &nd.links[0] {
+                    for &nb in h.neighbors_l0(nd.id) {
                         truth[nb as usize] += 1;
                     }
                 }
@@ -2169,8 +2536,10 @@ mod tests {
         /* Sever every level-0 edge pointing at the victim, keeping the
          * counters honest (this is what a prune does to a node it drops). */
         for u in 0..n as u32 {
-            let had = h.nodes[u as usize].links[0].contains(&victim);
-            h.nodes[u as usize].links[0].retain(|x| *x != victim);
+            let before = h.neighbors_l0(u);
+            let had = before.contains(&victim);
+            let kept: Vec<u32> = before.iter().copied().filter(|x| *x != victim).collect();
+            h.links_replace(u, 0, &kept);
             if had {
                 h.note_l0_out(victim);
             }
@@ -2615,6 +2984,26 @@ mod tests {
         for q in &queries {
             assert_eq!(topo.search(q, 5), built.search(q, 5));
         }
+    }
+
+    /// MS2.1: the flat arenas must beat the pre-MS2.1 vec-of-vecs layout on
+    /// the same graph. The per-node allocator headers and `Vec` headers are
+    /// a fixed cost proportional to N, so the relative win grows with N and
+    /// shrinks with dim; the synthetic 1,200-node/64-dim case is deliberately
+    /// the hard one (payload dominates). The 50k heavy gate, which also
+    /// removes the duplicated text index, is measured by the brain harness.
+    #[test]
+    fn flat_arenas_do_not_inflate_the_vec_of_vecs_footprint() {
+        let dim = 64usize;
+        let (vecs, _) = clustered_fixture(50, 1200, dim, 40, 0.3, 7);
+        let built = build(&vecs, dim, SelectPolicy::Heuristic);
+        let now = built.resident_bytes() as f64;
+        let old = built.legacy_resident_estimate() as f64;
+        assert!(
+            now <= old,
+            "flat index must not be larger than the vec-of-vecs layout \
+             (now {now:.0} B, legacy {old:.0} B)"
+        );
     }
 
 }

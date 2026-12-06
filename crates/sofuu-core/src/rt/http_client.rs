@@ -296,6 +296,22 @@ unsafe fn reclaim_orphan_resp() {
     }
 }
 
+/// Idle-pump entry for the engine loop: reclaim parked response buffers once
+/// their reader continuations have run. Unlike the fetch-entry reclaim, this
+/// runs every loop iteration after the microtask queue flushes, so a
+/// `Promise.all` burst that finishes while the agent goes idle does not pin
+/// multi-megabyte bodies until some future `fetch()` (MS1.1).
+///
+/// # Safety
+/// Must run on the engine thread, outside any curl callback and after
+/// `sofuu_flush_jobs` has drained the reader continuations.
+pub(crate) unsafe fn reclaim_orphans_idle() {
+    if ORPHAN_RESP.with(|o| o.borrow().is_empty()) {
+        return;
+    }
+    reclaim_orphan_resp();
+}
+
 // ── Response.text() / json() / arrayBuffer() ─────────────────────────
 
 /// The transport-error text carried by an errored ResponseData (P1-5) —

@@ -707,15 +707,21 @@ pub struct Cma {
     /// died. Persisted as a top-level "deaths" array in the metadata (old
     /// files without it hydrate empty), newest last, capped.
     pub deaths: Vec<DeathEntry>,
-    /// H-07 (AUDIT-2026-10-29): exact-text index — `text -> id` of the
-    /// newest record carrying that string. Identical facts are resolved in
-    /// O(1) (a hash lookup plus, at most, ONE distance to that record)
-    /// instead of a graph search per insert. A cache of `records`: every
-    /// mutation path that writes `records[i].text` (remember, forget,
-    /// hydrate, import, consolidation, retain's renumbering) keeps it in
-    /// sync, and `rebuild_text_index()` re-derives it after anything that
-    /// bypasses those paths.
-    text_index: HashMap<String, u32>,
+    /// H-07 (AUDIT-2026-10-29): exact-text index — the newest live record
+    /// carrying each string. Identical facts are resolved in O(1) (a hash
+    /// lookup plus, at most, ONE distance to that record) instead of a
+    /// graph search per insert. A cache of `records`: every mutation path
+    /// that writes `records[i].text` (remember, forget, hydrate, import,
+    /// consolidation, retain's renumbering) keeps it in sync, and
+    /// `rebuild_text_index()` re-derives it after anything that bypasses
+    /// those paths.
+    ///
+    /// MS2.3: `HashMap<u64, Vec<u32>>` — a hash of the text plus colliding
+    /// record ids — instead of `HashMap<String, u32>`, which kept a second
+    /// full heap copy of every `Record.text` string. Lookups always verify
+    /// the exact string against `records[id].text`, so a hash collision
+    /// costs a comparison, never a wrong answer.
+    text_index: HashMap<u64, Vec<u32>>,
     /// H-07: whether the VECTOR near-duplicate gate runs on insert (exact
     /// text is always gated — this is the fuzzy 0.05-radius check).
     /// Default on: "the same fact said differently" is the case it exists
@@ -889,37 +895,189 @@ impl Cma {
     /// inserts) and only needed after a path that rewrote text outside
     /// `remember`/`forget`/`import_records` — retain's renumbering, hydrate
     /// and consolidation call it themselves.
+    /// MS2.1/MS2.3 footprint receipt: resident heap bytes for the index,
+    /// the record table and the dedup index. The heavy-load gate compares
+    /// this against [`Self::legacy_resident_estimate`] after a 50k ingest.
+    pub fn resident_bytes(&self) -> usize {
+        fn str_bytes(s: &String) -> usize {
+            s.capacity()
+        }
+        let mut bytes = self.index.resident_bytes()
+            + self.records.capacity() * std::mem::size_of::<Record>();
+        for r in &self.records {
+            bytes += str_bytes(&r.text)
+                + str_bytes(&r.role)
+                + r.entity_name.as_ref().map(str_bytes).unwrap_or(0)
+                + r.entity_type.as_ref().map(str_bytes).unwrap_or(0)
+                + str_bytes(&r.source)
+                + r.death_reason.as_ref().map(str_bytes).unwrap_or(0)
+                + r.corecall_ids.capacity() * std::mem::size_of::<u32>();
+        }
+        /* Dedup index: the 64-bit key + bucket Vec headers, plus the id
+         * vectors' payload. No text bytes — the exact string lives only in
+         * `records[id].text`. */
+        bytes += self.text_index.capacity()
+            * (std::mem::size_of::<u64>() + std::mem::size_of::<Vec<u32>>());
+        for ids in self.text_index.values() {
+            bytes += ids.capacity() * std::mem::size_of::<u32>();
+        }
+        bytes += self.dirty_ids.capacity() * std::mem::size_of::<u32>();
+        bytes
+    }
+
+    /// The same store under the pre-MS2 representation: the flat HNSW
+    /// arenas revert to `Vec<Vec<f32>>` + per-node `Vec<Vec<u32>>`, and the
+    /// dedup index becomes `HashMap<String, u32>` with its own heap copy of
+    /// every unique text. Both deltas are derived from the LIVE graph and
+    /// index, not a constant.
+    pub fn legacy_resident_estimate(&self) -> usize {
+        const ALLOC_OVERHEAD: usize = 16;
+        let mut bytes = self.resident_bytes() - self.index.resident_bytes()
+            + self.index.legacy_resident_estimate();
+        for ids in self.text_index.values() {
+            for id in ids {
+                let Some(r) = self.records.get(*id as usize) else {
+                    continue;
+                };
+                if r.text.is_empty() {
+                    continue;
+                }
+                /* String payload + String header in the map entry + the
+                 * map's bucket/entry overhead. */
+                bytes += r.text.capacity()
+                    + std::mem::size_of::<String>()
+                    + std::mem::size_of::<(String, u32)>()
+                    + ALLOC_OVERHEAD;
+            }
+        }
+        bytes
+    }
+
     pub fn rebuild_text_index(&mut self) {
         self.text_index.clear();
+        /* Alive rows win over tombstones so a re-said fact reinforces the
+         * live one; among equals the LATER id (newest sighting) wins,
+         * matching what remember() would have stored. */
+        let mut entries: Vec<(u64, u32)> = Vec::with_capacity(self.records.len());
+        /* MS2.3: bucket by the 64-bit key so the rebuild is O(N). The old
+         * loop did a linear `entries.iter().position(...)` for every record
+         * — O(N^2), and the measured cost of a 100k reopen was 3.0 s of
+         * `hydrate: text_index`. Hash collisions keep the exact-text check:
+         * a bucket stores entry indexes and each candidate is compared by
+         * the stored record's text before it can be treated as a duplicate. */
+        let mut buckets: HashMap<u64, Vec<usize>> =
+            HashMap::with_capacity(self.records.len());
         for rec in &self.records {
             if rec.text.is_empty() {
                 continue;
             }
-            /* Alive rows win over tombstones so a re-said fact reinforces
-             * the live one; among equals the LATER id (newest sighting)
-             * wins, matching what remember() would have stored. */
-            let prev = self.text_index.get(&rec.text).copied();
-            if let Some(prev) = prev {
-                if rec.tier == TIER_FORGOTTEN
-                    && self
-                        .records
-                        .get(prev as usize)
-                        .map(|p| p.tier != TIER_FORGOTTEN)
+            let key = Self::text_key(&rec.text);
+            let prev = buckets.get(&key).and_then(|slots| {
+                slots.iter().copied().find(|i| {
+                    self.records
+                        .get(entries[*i].1 as usize)
+                        .map(|p| p.text == rec.text)
                         .unwrap_or(false)
-                {
+                })
+            });
+            if let Some(i) = prev {
+                let prev_id = entries[i].1;
+                let prev_dead = self
+                    .records
+                    .get(prev_id as usize)
+                    .map(|p| p.tier == TIER_FORGOTTEN)
+                    .unwrap_or(true);
+                if rec.tier == TIER_FORGOTTEN && !prev_dead {
                     continue;
                 }
+                entries[i].1 = rec.id;
+            } else {
+                let i = entries.len();
+                entries.push((key, rec.id));
+                buckets.entry(key).or_default().push(i);
             }
-            self.text_index.insert(rec.text.clone(), rec.id);
         }
+        for (key, id) in entries {
+            self.text_index.entry(key).or_default().push(id);
+        }
+    }
+
+    /// MS2.3: stable-within-process hash of an exact text key.
+    #[inline]
+    fn text_key(text: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        h.finish()
+    }
+
+    /// The winning record id for an exact text, verified against the stored
+    /// string (hash collisions only cost a comparison).
+    fn text_index_winner(&self, text: &str) -> Option<u32> {
+        if text.is_empty() {
+            return None;
+        }
+        let key = Self::text_key(text);
+        let bucket = self.text_index.get(&key)?;
+        bucket
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.records
+                    .get(*id as usize)
+                    .map(|r| r.text == text)
+                    .unwrap_or(false)
+            })
+            .max()
+    }
+
+    /// Remove the mapping for `id`'s exact text (forget / tier change).
+    fn text_index_remove_id(&mut self, text: &str, id: u32) {
+        if text.is_empty() {
+            return;
+        }
+        let key = Self::text_key(text);
+        let remove_bucket = if let Some(bucket) = self.text_index.get_mut(&key) {
+            bucket.retain(|x| *x != id);
+            bucket.is_empty()
+        } else {
+            false
+        };
+        if remove_bucket {
+            self.text_index.remove(&key);
+        }
+    }
+
+    /// Insert/replace the winner for `text`. A live row beats a tombstone;
+    /// among equals the later id wins (same rule as `rebuild_text_index`).
+    fn text_index_insert(&mut self, text: &str, id: u32) {
+        if text.is_empty() {
+            return;
+        }
+        let key = Self::text_key(text);
+        let new_dead = self
+            .records
+            .get(id as usize)
+            .map(|r| r.tier == TIER_FORGOTTEN)
+            .unwrap_or(false);
+        let existing = self.text_index_winner(text);
+        if let Some(prev) = existing {
+            let prev_dead = self
+                .records
+                .get(prev as usize)
+                .map(|r| r.tier == TIER_FORGOTTEN)
+                .unwrap_or(true);
+            if new_dead && !prev_dead {
+                return;
+            }
+            self.text_index_remove_id(text, prev);
+        }
+        self.text_index.entry(key).or_default().push(id);
     }
 
     /// H-07: the record an exact-text insert would resolve to, if any.
     fn live_id_for_text(&self, text: &str) -> Option<u32> {
-        if text.is_empty() {
-            return None;
-        }
-        let id = *self.text_index.get(text)?;
+        let id = self.text_index_winner(text)?;
         match self.records.get(id as usize) {
             Some(rec) if rec.tier != TIER_FORGOTTEN => Some(id),
             _ => None,
@@ -1562,7 +1720,7 @@ impl Cma {
              * a real record, and a later remember() of the same words must
              * resolve it in O(1) instead of a graph search. */
             if !text.is_empty() {
-                self.text_index.insert(text.to_string(), id);
+                self.text_index_insert(&text, id);
             }
             stats.added += 1;
         }
@@ -1783,7 +1941,7 @@ impl Cma {
         self.records.push(rec);
         self.index.add_vector(vec);
         if !text.is_empty() {
-            self.text_index.insert(text.to_string(), id);
+            self.text_index_insert(text, id);
         }
         self.mark_dirty(id);
         (
@@ -2370,9 +2528,7 @@ impl Cma {
                 rec.tier = TIER_FORGOTTEN;
                 rec.death_reason = Some(TTL_DEATH_REASON.to_string());
                 let gone = rec.text.clone();
-                if !gone.is_empty() && self.text_index.get(&gone) == Some(&id) {
-                    self.text_index.remove(&gone);
-                }
+                self.text_index_remove_id(&gone, id);
                 self.mark_dirty(id);
             }
         }
@@ -2392,8 +2548,11 @@ impl Cma {
                     rec.positive_recalls += 1;
                     marked += 1;
                 }
-                // Phase 2.2: Active utility reinforcement restores strength toward 1.0
-                rec.strength = (rec.strength * 1.25).max(0.85).min(1.0);
+                /* I7: a positive recall is a COUNTER event. Strength only
+                 * moves through decay/reinforcement of a re-said fact; the
+                 * earlier `strength * 1.25` boost here was drift from the
+                 * documented contract and failed both the I7 invariant fuzz
+                 * and decay_eval's first-recall assertion. */
                 if rec.half_life > 0 {
                     let cap = half_life_cap_for(rec.tier);
                     if rec.half_life < cap {
@@ -2421,9 +2580,7 @@ impl Cma {
              * `live_id_for_text` checks the tier anyway; dropping the entry
              * here keeps the index from accumulating one per forgotten row. */
             let gone = rec.text.clone();
-            if !gone.is_empty() && self.text_index.get(&gone) == Some(&id) {
-                self.text_index.remove(&gone);
-            }
+            self.text_index_remove_id(&gone, id);
             self.mark_dirty(id);
             true
         } else {
@@ -2495,6 +2652,28 @@ impl Cma {
             at: now_secs() as u64,
         });
         self.layout_dirty = true;
+    }
+
+    /// MS2.4: auto-compact at a flush/turn boundary once more than 15% of a
+    /// non-trivial store is tombstoned. This is the automatic half of
+    /// `retain()`: it keeps a long-lived brain from accumulating forgotten
+    /// rows (and their vectors/links) forever while never renumbering ids
+    /// mid-turn. Returns the number of records physically removed.
+    pub fn maybe_auto_compact(&mut self) -> usize {
+        let total = self.records.len();
+        if total < 64 {
+            return 0;
+        }
+        let dead = self
+            .records
+            .iter()
+            .filter(|r| r.tier == TIER_FORGOTTEN)
+            .count();
+        if dead * 100 > total * 15 {
+            self.retain()
+        } else {
+            0
+        }
     }
 
     /// M3 (PLAN-MEMORY-TOKENS): physically drop dead records so RAM and
@@ -2667,11 +2846,11 @@ impl Cma {
             // coordinates; neighbor links keep old-geometry decisions,
             // the same trade C makes by memcpying without re-adding).
             self.index.set_vector(id, vec);
-            if !old_text.is_empty() && self.text_index.get(&old_text) == Some(&id) {
-                self.text_index.remove(&old_text);
+            if !old_text.is_empty() {
+                self.text_index_remove_id(&old_text, id);
             }
             if !text.is_empty() {
-                self.text_index.insert(text.to_string(), id);
+                self.text_index_insert(text, id);
             }
             self.mark_dirty(id);
             return id as i32;
@@ -3054,6 +3233,28 @@ mod tests {
         let mut v = vec![0.0; dim];
         v[n % dim] = 1.0;
         v
+    }
+
+    #[test]
+    fn ms2_auto_compaction_drops_forgotten_rows() {
+        let dim = 128usize;
+        let mut cma = Cma::new(dim);
+        for i in 0..100usize {
+            let id = cma.remember(&unit(i, dim), &format!("fact {i}"), "user", 0);
+            assert!(id >= 0);
+        }
+        assert_eq!(cma.len(), 100);
+        for id in 0..20u32 {
+            assert!(cma.forget(id));
+        }
+        let removed = cma.maybe_auto_compact();
+        assert_eq!(removed, 20, "20% dead must trip the 15% gate");
+        assert_eq!(cma.len(), 80);
+        assert_eq!(
+            cma.records.iter().filter(|r| r.tier == TIER_FORGOTTEN).count(),
+            0,
+            "no tombstone may survive automatic compaction"
+        );
     }
 
     #[test]
@@ -3720,7 +3921,7 @@ mod tests {
         assert_eq!(cma.len(), 2);
         /* The index points at the newest sighting, and forgetting the
          * newest re-opens the slot instead of resurrecting a tombstone. */
-        assert_eq!(cma.text_index.get("the port is 8080"), Some(&other));
+        assert_eq!(cma.text_index_winner("the port is 8080"), Some(other));
         cma.forget(other);
         let revived = cma.remember(&unit(5, 8), "the port is 8080", "user", 0) as u32;
         assert_ne!(revived, other, "a forgotten fact re-inserts, it does not revive");

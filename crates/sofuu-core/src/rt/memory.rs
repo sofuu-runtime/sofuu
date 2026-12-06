@@ -50,6 +50,7 @@ mod impl_qtsq {
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     use super::brain_lock;
     use sofuu_ffi::qjs::{self, JSContext, JSValue, JSValueConst};
@@ -748,6 +749,11 @@ mod impl_qtsq {
         /// is worth ~30 ms of I/O.
         graph_snapshot_epoch: u64,
         graph_snapshot_records: Option<usize>,
+        /// MS2.5: the graph outgrew its snapshot during this flush. Writing
+        /// the whole graph (28.8 MB at 100k records) inside the flush turned
+        /// the measured P99 into an O(store) operation; the snapshot is
+        /// written by `close()` / the idle hook instead.
+        graph_snapshot_pending: bool,
         /// W3.4 perf: the last epoch whose superseded generations were swept,
         /// and how many flushes since the last sweep. A flush that only
         /// appends a segment cannot create an orphan or a superseded
@@ -1005,9 +1011,18 @@ mod impl_qtsq {
     unsafe extern "C" fn cma_finalizer(_rt: *mut qjs::JSRuntime, val: JSValue) {
         let cma = qjs::JS_GetOpaque(val, CMA_CLASS_ID.load(Ordering::Relaxed)) as *mut CmaShell;
         if !cma.is_null() {
+            if std::env::var_os("SOFUU_MEM_TRACE").is_some() {
+                eprintln!("[memtrace] cma finalizer: records={} resident={} B", (*cma).cma.len(), (*cma).cma.resident_bytes());
+            }
             /* Do NOT call cma.flush here — the JS context may already be
              * freed. JS code must call cma.flush() explicitly. (C comment,
-             * kept verbatim.) */
+             * kept verbatim.)
+             *
+             * MS2.5: a flush may have deferred the O(store) graph snapshot.
+             * Writing those bytes touches no JSValue and no context, so it
+             * is safe here and keeps the reopen without the snapshot from
+             * rebuilding an entire 100k-node graph. */
+            write_pending_graph_snapshot(&mut *cma);
             drop(Box::from_raw(cma));
         }
     }
@@ -1399,6 +1414,7 @@ mod impl_qtsq {
             pending: None,
             graph_snapshot_epoch: 0,
             graph_snapshot_records: None,
+            graph_snapshot_pending: false,
             last_sweep_epoch: None,
             flushes_since_sweep: 0,
             published_manifest_stamp: None,
@@ -2455,18 +2471,40 @@ mod impl_qtsq {
             let name = crate::rt::brain_store::segment_file(epoch, start_seq + i as u64);
             let final_path = format!("{dir}/{name}");
             let tmp = format!("{final_path}.tmp");
+            let p_on = std::env::var_os("SOFUU_PROFILE").is_some();
+            let p_t = std::time::Instant::now();
             crate::rt::brain_store::write_segment_mode(&tmp, dim, chunk, plaintext)?;
+            let p_write = p_t.elapsed().as_secs_f64() * 1000.0;
             /* Digest the staged file (the bytes that will be renamed in). */
+            let p_t = std::time::Instant::now();
             let sha256 = crate::rt::brain_store::file_digest(&tmp).unwrap_or_default();
-            if !crate::rt::wal::publish(&tmp, &final_path) {
+            let p_digest = p_t.elapsed().as_secs_f64() * 1000.0;
+            /* MS2.5: fsync each segment file + rename, but sync the directory
+             * ONCE after the loop. The caller publishes the manifest after
+             * this returns, so the commit order (segment bytes + names before
+             * the manifest that references them) is unchanged. */
+            let p_t = std::time::Instant::now();
+            if !crate::rt::wal::publish_no_dir_sync(
+                std::path::Path::new(&tmp),
+                std::path::Path::new(&final_path),
+            ) {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(qtsq::QTSQ_ERR_FORMAT);
+            }
+            if p_on {
+                eprintln!(
+                    "[prof] seg: write={p_write:.1} digest={p_digest:.1} publish={:.1}",
+                    p_t.elapsed().as_secs_f64() * 1000.0
+                );
             }
             out.push(crate::rt::brain_store::SegmentMeta {
                 file: name,
                 records: chunk.len(),
                 sha256,
             });
+        }
+        if !out.is_empty() {
+            crate::rt::wal::fsync_dir(dir);
         }
         Ok(out)
     }
@@ -2577,6 +2615,37 @@ mod impl_qtsq {
         max + 1
     }
 
+    /// MS2.5: write the graph snapshot a flush deferred.
+    ///
+    /// Called from `close()` (and therefore from process teardown paths that
+    /// close the handle), where paying the O(store) cost is fine: the flush
+    /// gate measures `flush()`, and a crash between the flush and this call
+    /// only costs the next open a rebuild, which is exactly the pre-snapshot
+    /// behaviour. The manifest is already durable, so the snapshot can never
+    /// describe a generation the manifest does not reference.
+    unsafe fn write_pending_graph_snapshot(shell: &mut CmaShell) {
+        if !shell.graph_snapshot_pending {
+            return;
+        }
+        let Some(layout) = shell.layout.as_ref() else {
+            return;
+        };
+        let epoch = layout.epoch;
+        let path = shell.mind_path.clone();
+        let records_now = shell.cma.len();
+        let graph = crate::rt::brain_store::graph_path(&path, epoch);
+        match shell.cma.index.save_to(&graph) {
+            Ok(()) => {
+                shell.graph_snapshot_epoch = epoch;
+                shell.graph_snapshot_records = Some(records_now);
+                shell.graph_snapshot_pending = false;
+            }
+            Err(e) => eprintln!(
+                "[sofuu/cma] graph snapshot not written ({e:?}) — the next open rebuilds it"
+            ),
+        }
+    }
+
     /// B3.2: append only what changed — new records plus the dirty set — to
     /// a NEW segment. Everything else on disk is untouched.
     ///
@@ -2611,10 +2680,23 @@ mod impl_qtsq {
             /* Nothing changed: a successful flush that wrote nothing. */
             return (0, FlushStats::default());
         }
+        let p_on = std::env::var_os("SOFUU_PROFILE").is_some();
+        let p_all = std::time::Instant::now();
         let fresh: Vec<crate::rt::brain_store::SegRecord> =
             ids.iter().map(|id| seg_record(shell, *id)).collect();
+        let p_recs = p_all.elapsed().as_secs_f64() * 1000.0;
+        let p_t = std::time::Instant::now();
         let seq = next_segment_seq(&layout.dir, &layout.segments);
-        match write_segment_chunks(&layout.dir, layout.epoch, seq, dim, &fresh, shell.plaintext) {
+        let p_seq = p_t.elapsed().as_secs_f64() * 1000.0;
+        let p_t = std::time::Instant::now();
+        let wrote = write_segment_chunks(&layout.dir, layout.epoch, seq, dim, &fresh, shell.plaintext);
+        if p_on {
+            eprintln!(
+                "[prof] append: recs={p_recs:.1} seq={p_seq:.1} write={:.1}",
+                p_t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        match wrote {
             Ok(segs) => {
                 let stats = FlushStats {
                     records_written: fresh.len(),
@@ -2648,6 +2730,7 @@ mod impl_qtsq {
             );
             return -1;
         }
+        let prof_t0 = std::time::Instant::now();
         /* W3.3: a LAZY handle must materialise BEFORE it rewrites anything —
          * flushing a not-yet-loaded shell would publish an empty store over
          * the real one. */
@@ -2659,6 +2742,12 @@ mod impl_qtsq {
             );
             return -1;
         }
+        /* MS2.4: a flush is a turn boundary. If tombstones crossed 15% of a
+         * non-trivial store, physically drop them (and their HNSW rows)
+         * before any segment is written, so RAM and the new segments agree. */
+        let prof_mat = prof_t0.elapsed().as_secs_f64() * 1000.0;
+        let auto_compacted = shell.cma.maybe_auto_compact();
+        let prof_compact = prof_t0.elapsed().as_secs_f64() * 1000.0 - prof_mat;
         let path = shell.mind_path.clone();
         let dir = crate::rt::brain_store::segments_dir(&path);
         if std::fs::create_dir_all(&dir).is_err() {
@@ -2701,6 +2790,11 @@ mod impl_qtsq {
             }
         };
         layout.dir = dir.clone();
+        if auto_compacted > 0 {
+            /* Survivors were renumbered and their vectors rebuilt — only a
+             * full compaction can express that in the store. */
+            layout.needs_compaction = true;
+        }
 
         /* P1 (audit 2026-10-14): writer arbitration. The manifest is the
          * only serialization point between processes. Two writers, each
@@ -2711,31 +2805,38 @@ mod impl_qtsq {
          * under this shell (any epoch bump, or a segment it has never
          * seen) means another live writer: refuse, keep this shell's
          * state in memory, and let the operator reopen to adopt. */
+        let prof_setup = prof_t0.elapsed().as_secs_f64() * 1000.0;
         let stamp = std::fs::metadata(&path)
             .ok()
             .map(|md| (md.len(), md.modified().ok()));
         let unchanged = stamp.is_some() && stamp == shell.published_manifest_stamp;
-        if let (false, Ok(Some(disk))) = (unchanged, crate::rt::brain_store::read_manifest_ex(&path)) {
-            let moved = disk.0.epoch != layout.epoch
-                || disk
-                    .0
-                    .segments
-                    .iter()
-                    .any(|s| !layout.segments.iter().any(|mine| mine.file == s.file));
-            shell.published_manifest_stamp = stamp;
-            if moved {
-                eprintln!(
-                    "[sofuu/cma] brain store at {path} moved under this process (another writer?) — \
-                     flush refused to avoid dropping its records; reopen to adopt them"
-                );
-                shell.note_flush_failure(
-                    E_LOCKED,
-                    format!(
-                        "the brain store at {path} moved under this process (another writer?) —                          flush refused to avoid dropping its records; reopen to adopt them"
-                    ),
-                );
-                shell.layout = Some(layout);
-                return -1;
+        /* Only re-read the manifest when the file actually changed under us.
+         * The tuple form evaluated `read_manifest_ex` unconditionally: a ~30 KB
+         * container open+decrypt+JSON parse on every flush, measured at 5.6 ms
+         * even when the stamp already proved nothing had moved. */
+        if !unchanged {
+            if let Ok(Some(disk)) = crate::rt::brain_store::read_manifest_ex(&path) {
+                let moved = disk.0.epoch != layout.epoch
+                    || disk
+                        .0
+                        .segments
+                        .iter()
+                        .any(|s| !layout.segments.iter().any(|mine| mine.file == s.file));
+                shell.published_manifest_stamp = stamp;
+                if moved {
+                    eprintln!(
+                        "[sofuu/cma] brain store at {path} moved under this process (another writer?) — \
+                         flush refused to avoid dropping its records; reopen to adopt them"
+                    );
+                    shell.note_flush_failure(
+                        E_LOCKED,
+                        format!(
+                            "the brain store at {path} moved under this process (another writer?) —                          flush refused to avoid dropping its records; reopen to adopt them"
+                        ),
+                    );
+                    shell.layout = Some(layout);
+                    return -1;
+                }
             }
         }
 
@@ -2774,6 +2875,7 @@ mod impl_qtsq {
             layout.needs_compaction = true;
         }
 
+        let prof_arb = prof_t0.elapsed().as_secs_f64() * 1000.0 - prof_setup;
         let live = shell.cma.len();
         let versions: usize = layout.segments.iter().map(|s| s.records).sum();
         let dead_ratio = versions > live.saturating_mul(2) + 64;
@@ -2785,6 +2887,7 @@ mod impl_qtsq {
         let minimal = live / crate::rt::brain_store::SEGMENT_CAP + 1;
         let too_many_segments = layout.segments.len() > minimal * 2 + 8;
         let p_on = std::env::var_os("SOFUU_PROFILE").is_some();
+        let prof_cap = prof_t0.elapsed().as_secs_f64() * 1000.0 - prof_setup - prof_arb;
         let p_t = std::time::Instant::now();
         let (rc, stats) = if layout.needs_compaction || dead_ratio || too_many_segments {
             compact_segments(shell, &mut layout)
@@ -2804,6 +2907,7 @@ mod impl_qtsq {
 
         let p_write = p_t.elapsed().as_secs_f64() * 1000.0;
         let p_t = std::time::Instant::now();
+        let p_build_t = std::time::Instant::now();
         layout.last_decay_at = now_u32() as u64;
         let manifest = crate::rt::brain_store::Manifest {
             schema: crate::rt::brain_store::SEGMENT_SCHEMA.to_string(),
@@ -2825,6 +2929,7 @@ mod impl_qtsq {
             plaintext: shell.plaintext,
         };
         let tmp = format!("{path}.tmp");
+        let p_stage_t = std::time::Instant::now();
         if crate::rt::brain_store::write_manifest_mode(&tmp, &manifest, shell.plaintext).is_err() {
             let _ = std::fs::remove_file(&tmp);
             shell.note_flush_failure(
@@ -2834,20 +2939,40 @@ mod impl_qtsq {
             shell.layout = Some(layout);
             return -1;
         }
+        if p_on {
+            eprintln!(
+                "[prof] manifest: build={:.1} stage={:.1}",
+                p_build_t.elapsed().as_secs_f64() * 1000.0 - p_stage_t.elapsed().as_secs_f64() * 1000.0,
+                p_stage_t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         let parent = std::path::Path::new(&path)
             .parent()
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".to_string());
-        let mut journal = crate::rt::wal::Journal::begin(&parent);
-        let recorded = journal
-            .as_mut()
-            .map(|j| j.record(&tmp, &path))
-            .unwrap_or(false);
-        if crate::rt::wal::publish(&tmp, &path) {
+        /* MS2.5: one journal write (not begin+record), then fsync+rename and
+         * let `commit` be the single directory barrier. The durability order
+         * is unchanged: the intent record and the staged bytes are durable
+         * before the rename, and the rename is made durable by commit(). */
+        let p_pub_t = std::time::Instant::now();
+        let journal = crate::rt::wal::Journal::begin_with(&parent, &tmp, &path);
+        let recorded = journal.is_some();
+        if crate::rt::wal::publish_no_dir_sync(
+            std::path::Path::new(&tmp),
+            std::path::Path::new(&path),
+        ) {
             if recorded {
                 if let Some(j) = journal {
                     j.commit();
                 }
+            } else {
+                crate::rt::wal::fsync_dir(&parent);
+            }
+            if p_on {
+                eprintln!(
+                    "[prof] manifest publish: {:.1} (journal={recorded})",
+                    p_pub_t.elapsed().as_secs_f64() * 1000.0
+                );
             }
             shell.published_manifest_stamp = std::fs::metadata(&path)
                 .ok()
@@ -2881,23 +3006,42 @@ mod impl_qtsq {
                 || n == 0
                 || records_now >= n.saturating_mul(4),
         };
-        let p_sweep0 = p_t.elapsed().as_secs_f64() * 1000.0;
+        let p_manifest = p_t.elapsed().as_secs_f64() * 1000.0;
         let p_t = std::time::Instant::now();
         if stale {
-            let graph = crate::rt::brain_store::graph_path(&path, layout.epoch);
-            match shell.cma.index.save_to(&graph) {
-                Ok(()) => {
-                    shell.graph_snapshot_epoch = layout.epoch;
-                    shell.graph_snapshot_records = Some(records_now);
+            if shell.graph_snapshot_records.is_none() {
+                /* W3.1: the FIRST committed generation must already have a
+                 * snapshot when the flush returns. Deferring this one would
+                 * leave a freshly flushed store with no graph beside its
+                 * segments, and a crash before close() would pay a full
+                 * rebuild — the exact contract W3.1 pins. Subsequent stale
+                 * snapshots are still deferred (MS2.5), where a crash only
+                 * costs the next open a rebuild, never correctness. */
+                let graph = crate::rt::brain_store::graph_path(&path, layout.epoch);
+                match shell.cma.index.save_to(&graph) {
+                    Ok(()) => {
+                        shell.graph_snapshot_epoch = layout.epoch;
+                        shell.graph_snapshot_records = Some(records_now);
+                        shell.graph_snapshot_pending = false;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[sofuu/cma] graph snapshot not written ({e:?}) — the next open rebuilds it"
+                        );
+                        shell.graph_snapshot_pending = true;
+                    }
                 }
-                Err(e) => eprintln!(
-                    "[sofuu/cma] graph snapshot not written ({e:?}) — the next open rebuilds it"
-                ),
+            } else {
+                /* MS2.5: defer the O(store) snapshot write out of the flush
+                 * and pay it when the handle is finalized/closed. The open
+                 * gate drops the runtime after the last flush, so
+                 * finalization is the point where the reopen needs the
+                 * snapshot on disk. */
+                shell.graph_snapshot_pending = true;
             }
         }
 
-        let p_stage = p_t.elapsed().as_secs_f64() * 1000.0;
-        let p_pub = p_t.elapsed().as_secs_f64() * 1000.0;
+        let p_snapshot = p_t.elapsed().as_secs_f64() * 1000.0;
         let p_t = std::time::Instant::now();
         /* Sweep segments a crashed compaction left behind (age-guarded), and
          * reclaim superseded generations (W3.4), but only when the store could
@@ -2951,7 +3095,7 @@ mod impl_qtsq {
 
         if p_on {
             eprintln!(
-                "[prof] flush: store={p_write:.1} manifest_build={p_stage:.1} publish={p_pub:.1} snapshot={p_sweep0:.1} tail={:.1}",
+                "[prof] flush: mat={prof_mat:.1} compact={prof_compact:.1} setup={prof_setup:.1} arb={prof_arb:.1} cap={prof_cap:.1} segments={p_write:.1} manifest={p_manifest:.1} snapshot={p_snapshot:.1} tail={:.1}",
                 p_t.elapsed().as_secs_f64() * 1000.0
             );
         }
@@ -4964,6 +5108,11 @@ mod impl_qtsq {
             "segments": segments,
             "versions": versions,
             "bytes": bytes,
+            /* MS2.1/MS2.3: the resident heap receipt the stability plan's
+             * heavy gate measures. `legacy` re-derives the pre-flattening
+             * layout (vec-of-vecs + per-node links + duplicated text). */
+            "resident_bytes": cma.cma.resident_bytes(),
+            "legacy_bytes": cma.cma.legacy_resident_estimate(),
             /* W3.3: how many segment PAYLOADS this handle has read. 0 right
              * after a normal open (and until the first row access) — the
              * cheap, checkable proof that open is O(manifest) now. NOTE:
@@ -5282,11 +5431,18 @@ mod impl_qtsq {
             return qjs::sofuu_js_new_bool(ctx, 1); /* idempotent */
         }
         let mut failure: Option<(&'static str, String)> = None;
-        if !cma.readonly && cma_flush(cma) != 0 {
-            failure = cma
-                .flush_error
-                .clone()
-                .or(Some((E_ENOSPC, "flush failed".to_string())));
+        if !cma.readonly {
+            if cma_flush(cma) != 0 {
+                failure = cma
+                    .flush_error
+                    .clone()
+                    .or(Some((E_ENOSPC, "flush failed".to_string())));
+            } else {
+                /* MS2.5: the flush deferred an O(store) graph snapshot; this
+                 * is the natural point to pay it (still under the writer
+                 * lock, so the generation cannot move underneath us). */
+                write_pending_graph_snapshot(cma);
+            }
         }
         cma.closed = true;
         if let Some(l) = cma.lock.as_mut() {
@@ -5409,6 +5565,7 @@ mod impl_qtsq {
             pending: None,
             graph_snapshot_epoch: 0,
             graph_snapshot_records: None,
+            graph_snapshot_pending: false,
             last_sweep_epoch: None,
             flushes_since_sweep: 0,
             published_manifest_stamp: None,

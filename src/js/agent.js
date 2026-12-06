@@ -3494,7 +3494,17 @@
     SIGNALS[cancelId] = runId;
     bumpRunCount(d.name); /* M5: day-stamped, resets on UTC rollover */
 
-    var own = { promptTokens: 0, completionTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, llmCalls: 0, toolCalls: 0 };
+    /* T6.7: the run's usage envelope must name the model/provider that served
+     * it. `own` is the accumulator canonicalUsage() exports; without these
+     * two fields every agent run reported "unknown" no matter which backend
+     * (local included) actually answered. The resolved def is authoritative
+     * here: per-round routers may override provider/model per call, but the
+     * run as a whole was requested from this one. */
+    var own = {
+      promptTokens: 0, completionTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+      llmCalls: 0, toolCalls: 0,
+      model: String(d.model || ''), provider: String(d.provider || ''),
+    };
     var tree = opts._treeUsage || { promptTokens: 0, completionTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, llmCalls: 0, toolCalls: 0 };
     var trace = [];
     var subRuns = [];

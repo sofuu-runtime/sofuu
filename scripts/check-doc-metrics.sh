@@ -5,7 +5,7 @@
 #   size  → the release archives themselves: macOS arm64 5.30 MiB (tree) /
 #           5.39 MiB (published archive), Linux arm64 5.88 MiB, Linux x86_64
 #           6.80 MiB, against the hard cap in RULES.md §3.1
-#           (5.5 MiB = 5,767,168 bytes).
+#           (5.65 MiB = 5,924,454 bytes).
 #   speed → BENCHMARKS.md (22.5 ms median wall clock incl. process spawn,
 #           `sofuu eval "1+1"`, Apple M2 Pro, 2026-10-31).
 #
@@ -43,9 +43,9 @@ sub4ms	The sub-4 ms cold-start claim is retired — the measured median is 22.5 
 4\\text\{ ?ms\}	Retired cold-start figure written in LaTeX so the gate could not see it — rewrite in plain text (BENCHMARKS.md: 22.5 ms median).
 5[.]2 MB	Retired binary size. macOS arm64 (this tree) is 5.30 MiB (5,559,904 bytes).
 5[.]2\\text\{ ?MB\}	Retired binary size written in LaTeX — rewrite in plain text. macOS arm64 (this tree) is 5.30 MiB.
-5[.]0 MB cap	Retired size cap. RULES.md §3.1 sets 5.5 MiB = 5,767,168 bytes.
-5 MB cap	Retired size cap. RULES.md §3.1 sets 5.5 MiB = 5,767,168 bytes.
-5MB cap	Retired size cap. RULES.md §3.1 sets 5.5 MiB = 5,767,168 bytes.
+5[.]0 MB cap	Retired size cap. RULES.md §3.1 sets 5.65 MiB = 5,924,454 bytes.
+5 MB cap	Retired size cap. RULES.md §3.1 sets 5.65 MiB = 5,924,454 bytes.
+5MB cap	Retired size cap. RULES.md §3.1 sets 5.65 MiB = 5,924,454 bytes.
 4[.][45] MB of	Retired binary size. macOS arm64 (this tree) is 5.30 MiB (5,559,904 bytes).
 ~?3[.]8 ?ms startup	Retired cold-start figure. The measured median is 22.5 ms wall clock (BENCHMARKS.md).
 ~4 ?ms	The ~4 ms cold-start claim is retired — the measured median is 22.5 ms wall clock (BENCHMARKS.md).

@@ -346,7 +346,7 @@ fn js_api_wire_carries_a_real_model_reply() {
             "opts": { "trace": true, "maxWallMs": 600_000, "maxRounds": 6 }
         })
         .to_string();
-        let created = eval_json(ctx, &format!("__rlm_new({})", js_string(&request)));
+        let created = eval_json(ctx, &format!("JSON.stringify(__rlm_new({}))", js_string(&request)));
         let created_json: serde_json::Value =
             serde_json::from_str(&created).expect("create action json");
         let id = created_json["id"]
@@ -354,7 +354,7 @@ fn js_api_wire_carries_a_real_model_reply() {
             .unwrap_or_else(|| panic!("no episode id: {created}"))
             .to_string();
 
-        let started = eval_json(ctx, &format!("__rlm_start({})", js_string(&id)));
+        let started = eval_json(ctx, &format!("JSON.stringify(__rlm_start({}))", js_string(&id)));
         let started_json: serde_json::Value =
             serde_json::from_str(&started).expect("start action json");
         assert_eq!(started_json["kind"], "messages");
@@ -377,7 +377,7 @@ fn js_api_wire_carries_a_real_model_reply() {
         let stepped = eval_json(
             ctx,
             &format!(
-                "__rlm_step({}, {})",
+                "JSON.stringify(__rlm_step({}, {}))",
                 js_string(&id),
                 js_string(&reply)
             ),

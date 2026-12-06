@@ -460,17 +460,20 @@
 
   function hostRing(sid) {
     var r = H.ring[sid];
-    if (!r) r = H.ring[sid] = { buf: [], next: 1 };
+    if (!r) r = H.ring[sid] = { buf: [], next: 1, last: Date.now() };
+    r.last = Date.now();
     return r;
   }
 
   function hostRingLatest(sid) {
     var r = H.ring[sid];
+    if (r) r.last = Date.now();
     return r ? r.next - 1 : 0;
   }
 
   function hostRingOldest(sid) {
     var r = H.ring[sid];
+    if (r) r.last = Date.now();
     return (r && r.buf.length) ? r.buf[0].seq : (r ? r.next : 1);
   }
 
@@ -1198,7 +1201,8 @@
 
   function recordTurn(data, prepared, answer, usage) {
     var sid = str(data.session_id) || str(data.sessionId);
-    if (!sid || !S.sessions[sid]) return;
+    var sess = sid ? h3Get(sid) : null;
+    if (!sess) return;
     var promptText = '';
     var msgs = prepared.messages || [];
     for (var i = msgs.length - 1; i >= 0; i--) {
@@ -1207,13 +1211,14 @@
         break;
       }
     }
-    S.sessions[sid].turns.push({
-      index: S.sessions[sid].turns.length,
+    sess.turns.push({
+      index: sess.turns.length,
       prompt: promptText,
       answer: answer,
       usage: usage,
       created_at: Math.floor(Date.now() / 1000),
     });
+    h3Touch(sess);
   }
 
   /* ── agent runs ─────────────────────────────────────────────── */
@@ -1667,12 +1672,133 @@
     return false;
   }
 
+  /* ── bounded session / replay-ring caches (MS1.5) ───────────────
+   *
+   * An OpenAI-shaped session (`S.sessions`) or host replay ring (`H.ring`)
+   * used to live until an explicit DELETE, so a long-running daemon leaked
+   * every client that disconnected without cleaning up. Both are now LRU +
+   * idle-TTL bounded. Evicted H3 sessions are written to
+   * `<project>/.sofuu/sessions/<id>.serve.json` first, and re-read lazily, so
+   * inactive sessions cost zero resident RAM. Host rings only mirror chat.js
+   * turns (which already persist under `.sofuu/sessions/`) and are dropped. */
+  var H3_SESSION_MAX = 128;
+  var H3_SESSION_TTL_MS = 30 * 60 * 1000;
+  var HOST_RING_SESSIONS_MAX = 64;
+  var HOST_RING_TTL_MS = 30 * 60 * 1000;
+
+  function h3SessionsDir() {
+    var base = (cfg && (cfg.project || cfg.workspace)) || '.';
+    return base.replace(/\/+$/, '') + '/.sofuu/sessions';
+  }
+
+  function h3SnapshotPath(sid) {
+    return h3SessionsDir() + '/' + encodeURIComponent(sid) + '.serve.json';
+  }
+
+  function h3Persist(sid) {
+    var sess = S.sessions[sid];
+    if (!sess) return;
+    try {
+      var dir = h3SessionsDir();
+      try { sofuu.fs.mkdirSync(dir); } catch (eMkdir) { /* exists */ }
+      sofuu.fs.writeFileSync(h3SnapshotPath(sid), JSON.stringify({
+        id: sess.id,
+        object: 'session',
+        title: sess.title,
+        created_at: sess.created_at,
+        turns: sess.turns || [],
+      }));
+    } catch (eWrite) {
+      /* A read-only workspace must not take the live session down with it. */
+    }
+  }
+
+  function h3Restore(sid) {
+    try {
+      var raw = sofuu.fs.readFileSync(h3SnapshotPath(sid));
+      if (!raw) return null;
+      var o = JSON.parse(String(raw));
+      if (!o || o.id !== sid || !Array.isArray(o.turns)) return null;
+      return {
+        id: sid,
+        object: 'session',
+        title: str(o.title),
+        created_at: Number(o.created_at) || Math.floor(Date.now() / 1000),
+        turns: o.turns,
+        __last_used: Date.now(),
+      };
+    } catch (eRead) {
+      return null;
+    }
+  }
+
+  function h3Touch(sess) {
+    if (sess) sess.__last_used = Date.now();
+    return sess;
+  }
+
+  /* Returns the live session, rehydrating a snapshot evicted earlier. */
+  function h3Get(sid) {
+    if (!sid) return null;
+    var sess = S.sessions[sid];
+    if (sess) return h3Touch(sess);
+    sess = h3Restore(sid);
+    if (sess) S.sessions[sid] = sess;
+    return sess;
+  }
+
+  function h3Evict() {
+    var now = Date.now();
+    var ids = Object.keys(S.sessions);
+    if (!ids.length) return;
+    ids.sort(function (a, b) {
+      return (S.sessions[a].__last_used || 0) - (S.sessions[b].__last_used || 0);
+    });
+    var overCap = ids.length > H3_SESSION_MAX;
+    for (var i = 0; i < ids.length; i++) {
+      var sess = S.sessions[ids[i]];
+      if (!sess) continue;
+      var idle = now - (sess.__last_used || sess.created_at * 1000 || 0) > H3_SESSION_TTL_MS;
+      var evictForCap = overCap && now - (sess.__last_used || 0) > 60 * 1000;
+      /* Never evict a session whose turns are actively being written by a
+       * running request: the handler touches it on entry. */
+      if (!idle && !evictForCap) continue;
+      h3Persist(ids[i]);
+      delete S.sessions[ids[i]];
+      if (evictForCap) overCap = Object.keys(S.sessions).length > H3_SESSION_MAX;
+    }
+  }
+
+  function hostEvictRings() {
+    var now = Date.now();
+    var ids = Object.keys(H.ring);
+    ids.sort(function (a, b) {
+      return (H.ring[a].last || 0) - (H.ring[b].last || 0);
+    });
+    var overCap = ids.length > HOST_RING_SESSIONS_MAX;
+    for (var i = 0; i < ids.length; i++) {
+      var sid = ids[i];
+      var r = H.ring[sid];
+      if (!r) continue;
+      var hasSubs = !!(H.subs[sid] && H.subs[sid].length);
+      var idle = now - (r.last || 0) > HOST_RING_TTL_MS;
+      if (!hasSubs && (idle || overCap)) {
+        delete H.ring[sid];
+        overCap = Object.keys(H.ring).length > HOST_RING_SESSIONS_MAX;
+      }
+    }
+  }
+
   /* ── the handler ────────────────────────────────────────────── */
 
   function createHandler(opts) {
     var cfg = normalize(opts);
 
     return async function handler(req, res) {
+      /* MS1.5: bounded LRU/TTL sweep, once per request. Both are O(#sessions)
+       * and no-ops when the caches are small. */
+      h3Evict();
+      hostEvictRings();
       /* Pass 2.4: only routes that can allocate turn-sized state reclaim at
        * their boundary. Health probes must stay allocation-free and fast. */
       var heavy = false;
@@ -1908,6 +2034,7 @@
             title: str(sdata.title),
             created_at: Math.floor(Date.now() / 1000),
             turns: [],
+            __last_used: Date.now(),
           };
           send(res, 200, {
             id: sid,
@@ -1932,11 +2059,30 @@
           send(res, 200, { object: 'list', data: list });
           return;
         }
+        /* DELETE /v1/sessions/:id — the lifecycle end clients issue when
+         * they disconnect cleanly. Without it the only way out was the LRU
+         * sweep, so a client that DID delete still paid eviction latency and
+         * the snapshot lingered. Remove the live entry and its disk snapshot;
+         * h3Get() would otherwise rehydrate a deleted session on the next
+         * read. */
+        var delSessMatch = /^\/v1\/sessions\/([^/]+)$/.exec(path);
+        if (!cfg.hostMode && method === 'DELETE' && delSessMatch) {
+          var delId = '';
+          try { delId = decodeURIComponent(delSessMatch[1]); } catch (eDelDec) { delId = delSessMatch[1]; }
+          if (!S.sessions[delId]) {
+            fail(res, 404, "no session '" + delId + "'", 'invalid_request_error', 'session_not_found');
+            return;
+          }
+          delete S.sessions[delId];
+          try { sofuu.fs.unlinkSync(h3SnapshotPath(delId)); } catch (eUnlink) { /* no snapshot */ }
+          send(res, 200, { id: delId, object: 'session', deleted: true });
+          return;
+        }
         var turnsMatch = /^\/v1\/sessions\/([^/]+)\/turns$/.exec(path);
         if (method === 'GET' && turnsMatch) {
           var wantId = '';
           try { wantId = decodeURIComponent(turnsMatch[1]); } catch (eDec) { wantId = turnsMatch[1]; }
-          var sess = S.sessions[wantId];
+          var sess = h3Get(wantId);
           if (!sess) {
             fail(res, 404, "no session '" + wantId + "'", 'invalid_request_error', 'session_not_found');
             return;

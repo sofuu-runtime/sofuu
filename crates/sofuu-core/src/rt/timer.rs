@@ -10,6 +10,7 @@
 // C symbol replaced: `mod_timer_register` (engine.c calls it unchanged).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::raw::{c_int, c_uint};
 use std::ptr;
@@ -42,17 +43,46 @@ struct Timer {
 const MAX_TIMERS: usize = 65536;
 
 thread_local! {
-    /// Registry of active timers (linear scan, exactly like the C array).
-    static TIMERS: RefCell<Vec<*mut Timer>> = const { RefCell::new(Vec::new()) };
+    /// MS4.3: id -> timer. The old registry was a `Vec` scanned linearly on
+    /// every clearTimeout/setInterval (O(N) in live timers).
+    static TIMERS: RefCell<HashMap<c_uint, *mut Timer>> = RefCell::new(HashMap::new());
     /// Global ID counter (wraps, like C's g_next_id++).
     static NEXT_ID: RefCell<c_uint> = const { RefCell::new(1) };
+    /// MS4.3: recycled uv_timer_t blocks. Handles are fixed-size and all
+    /// init on the same loop, so a closed one is immediately reusable.
+    static TIMER_HANDLES: RefCell<Vec<*mut UvTimer>> = const { RefCell::new(Vec::new()) };
+}
+
+const TIMER_HANDLE_POOL_MAX: usize = 256;
+
+unsafe fn timer_handle_alloc() -> *mut UvTimer {
+    if let Some(h) = TIMER_HANDLES.with(|p| p.borrow_mut().pop()) {
+        return h;
+    }
+    libc::malloc(uv::sofuu_uv_timer_size()) as *mut UvTimer
+}
+
+unsafe fn timer_handle_release(handle: *mut UvTimer) {
+    let pooled = TIMER_HANDLES.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() < TIMER_HANDLE_POOL_MAX {
+            p.push(handle);
+            true
+        } else {
+            false
+        }
+    });
+    if !pooled {
+        libc::free(handle as *mut c_void);
+    }
 }
 
 fn timer_register(t: *mut Timer) -> bool {
     TIMERS.with(|ts| {
         let mut ts = ts.borrow_mut();
         if ts.len() < MAX_TIMERS {
-            ts.push(t);
+            // SAFETY: t is a live Box'd Timer owned by the caller.
+            ts.insert(unsafe { (*t).id }, t);
             true
         } else {
             false
@@ -62,15 +92,14 @@ fn timer_register(t: *mut Timer) -> bool {
 
 fn timer_unregister(t: *mut Timer) {
     TIMERS.with(|ts| {
-        let mut ts = ts.borrow_mut();
-        if let Some(i) = ts.iter().position(|x| *x == t) {
-            ts.swap_remove(i);
-        }
+        // SAFETY: t is live at every unregister site (called before close).
+        let id = unsafe { (*t).id };
+        ts.borrow_mut().remove(&id);
     });
 }
 
 unsafe fn timer_find(id: c_uint) -> Option<*mut Timer> {
-    TIMERS.with(|ts| ts.borrow().iter().copied().find(|t| unsafe { (**t).id } == id))
+    TIMERS.with(|ts| ts.borrow().get(&id).copied())
 }
 
 /// Close callback: free the Box'd Timer + the handle storage once libuv
@@ -84,7 +113,7 @@ unsafe extern "C" fn on_timer_close(handle: *mut UvHandle) {
     }
     qjs::sofuu_js_free_value((*t).ctx, (*t).callback);
     qjs::sofuu_js_free_value((*t).ctx, (*t).async_context);
-    libc::free(handle as *mut c_void);
+    timer_handle_release(handle as *mut UvTimer);
     drop(Box::from_raw(t));
 }
 
@@ -163,7 +192,7 @@ unsafe fn timer_create(ctx: *mut JSContext, cb: JSValueConst, delay_ms: u64, rep
         handle: ptr::null_mut(),
         async_context: async_ctx,
     }));
-    let handle = libc::malloc(uv::sofuu_uv_timer_size()) as *mut UvTimer;
+    let handle = timer_handle_alloc();
     // SAFETY: uv handles start with the `data` field.
     *(handle as *mut *mut Timer) = t;
     (*t).handle = handle;
@@ -273,7 +302,7 @@ unsafe extern "C" fn on_sleep_close(handle: *mut UvHandle) {
             qjs::sofuu_js_free_value(ctx, (*p).async_context);
             libc::free(p as *mut c_void);
         }
-        libc::free(handle as *mut c_void);
+        timer_handle_release(handle as *mut UvTimer);
         drop(Box::from_raw(req));
     }
 }
@@ -326,7 +355,7 @@ unsafe extern "C" fn js_sleep(
         promise: out,
         handle: ptr::null_mut(),
     }));
-    let handle = libc::malloc(uv::sofuu_uv_timer_size()) as *mut UvTimer;
+    let handle = timer_handle_alloc();
     *(handle as *mut *mut SleepReq) = req;
     (*req).handle = handle;
 

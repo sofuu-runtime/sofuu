@@ -8,6 +8,7 @@
 //
 // C symbol replaced: `mod_fs_register` (engine.c calls it unchanged).
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 
@@ -21,8 +22,52 @@ use crate::rt::promise::{
 };
 
 // libuv requests are allocated at their true size via the C shim.
+//
+// MS4.4: a request block is fixed-size and carries no state across
+// `uv_fs_req_cleanup`, so the completion path recycles it instead of
+// returning it to malloc. A readFile does 4 requests (open/fstat/read/close);
+// the old path paid 4 malloc/free pairs per file.
+thread_local! {
+    static FS_REQ_POOL: RefCell<Vec<*mut UvFs>> = const { RefCell::new(Vec::new()) };
+}
+const FS_REQ_POOL_MAX: usize = 128;
+
 fn fs_req_alloc() -> *mut UvFs {
-    unsafe { libc::malloc(uv::sofuu_uv_fs_size()) as *mut UvFs }
+    let req = FS_REQ_POOL.with(|p| p.borrow_mut().pop());
+    match req {
+        Some(req) => {
+            // SAFETY: pooled blocks are exactly sofuu_uv_fs_size() bytes and
+            // are no longer referenced by libuv after req_cleanup.
+            unsafe {
+                ptr::write_bytes(req as *mut u8, 0, uv::sofuu_uv_fs_size());
+            }
+            req
+        }
+        None => unsafe { libc::malloc(uv::sofuu_uv_fs_size()) as *mut UvFs },
+    }
+}
+
+/// Return a completed fs request to the pool.
+///
+/// # Safety
+/// `req` must be a block from `fs_req_alloc`, and `uv_fs_req_cleanup` must
+/// already have released its owned resources.
+unsafe fn fs_req_free(req: *mut UvFs) {
+    if req.is_null() {
+        return;
+    }
+    let pooled = FS_REQ_POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() < FS_REQ_POOL_MAX {
+            p.push(req);
+            true
+        } else {
+            false
+        }
+    });
+    if !pooled {
+        fs_req_free(req);
+    }
 }
 
 /// C error formatting: uv_strerror(neg_errno) — the helper mirrors fs.c.
@@ -62,7 +107,7 @@ unsafe extern "C" fn rf_close_cb(req_fs: *mut UvFs) {
     // SAFETY: req_fs is a live uv_fs_t whose data points at the Box.
     uv::uv_fs_req_cleanup(req_fs);
     let r = *(req_fs as *mut *mut ReadReq);
-    libc::free(req_fs as *mut c_void);
+    fs_req_free(req_fs);
     drop(Box::from_raw(r)); /* frees path + buf */
 }
 
@@ -71,7 +116,7 @@ unsafe extern "C" fn rf_read_cb(req_fs: *mut UvFs) {
     let r = *(req_fs as *mut *mut ReadReq);
     let n = uv::sofuu_uv_fs_result(req_fs);
     uv::uv_fs_req_cleanup(req_fs);
-    libc::free(req_fs as *mut c_void);
+    fs_req_free(req_fs);
 
     let ctx = (*(*r).promise).ctx;
 
@@ -144,7 +189,7 @@ unsafe extern "C" fn rf_open_cb(req_fs: *mut UvFs) {
     let r = *(req_fs as *mut *mut ReadReq);
     let result = uv::sofuu_uv_fs_result(req_fs);
     uv::uv_fs_req_cleanup(req_fs);
-    libc::free(req_fs as *mut c_void);
+    fs_req_free(req_fs);
 
     if result < 0 {
         sofuu_promise_reject_str((*r).promise, uv_err_str(result as c_int).as_ptr());
@@ -426,7 +471,7 @@ struct WriteReq {
 unsafe extern "C" fn wf_close_cb(req_fs: *mut UvFs) {
     uv::uv_fs_req_cleanup(req_fs);
     let r = *(req_fs as *mut *mut WriteReq);
-    libc::free(req_fs as *mut c_void);
+    fs_req_free(req_fs);
     drop(Box::from_raw(r));
 }
 
@@ -435,7 +480,7 @@ unsafe extern "C" fn wf_write_cb(req_fs: *mut UvFs) {
     let ctx = (*(*r).promise).ctx;
     let result = uv::sofuu_uv_fs_result(req_fs);
     uv::uv_fs_req_cleanup(req_fs);
-    libc::free(req_fs as *mut c_void);
+    fs_req_free(req_fs);
 
     if result < 0 {
         sofuu_promise_reject_str((*r).promise, uv_err_str(result as c_int).as_ptr());
@@ -465,7 +510,7 @@ unsafe extern "C" fn wf_open_cb(req_fs: *mut UvFs) {
     let r = *(req_fs as *mut *mut WriteReq);
     let result = uv::sofuu_uv_fs_result(req_fs);
     uv::uv_fs_req_cleanup(req_fs);
-    libc::free(req_fs as *mut c_void);
+    fs_req_free(req_fs);
 
     if result < 0 {
         sofuu_promise_reject_str((*r).promise, uv_err_str(result as c_int).as_ptr());
@@ -580,7 +625,7 @@ unsafe extern "C" fn js_exists(
     let req = fs_req_alloc();
     let r = uv::uv_fs_stat(sofuu_loop_get(), req, path.as_ptr(), None);
     uv::uv_fs_req_cleanup(req);
-    libc::free(req as *mut c_void);
+    fs_req_free(req);
 
     let mut out: *mut PromiseHandle = ptr::null_mut();
     let promise = sofuu_promise_new(ctx, &mut out);
@@ -608,7 +653,7 @@ unsafe extern "C" fn js_readdir(
 
     if r < 0 {
         uv::uv_fs_req_cleanup(req);
-        libc::free(req as *mut c_void);
+        fs_req_free(req);
         sofuu_promise_reject_str(out, uv_err_str(r).as_ptr());
         return promise;
     }
@@ -631,7 +676,7 @@ unsafe extern "C" fn js_readdir(
         idx += 1;
     }
     uv::uv_fs_req_cleanup(req);
-    libc::free(req as *mut c_void);
+    fs_req_free(req);
 
     sofuu_promise_resolve(out, arr);
     qjs::sofuu_js_free_value(ctx, arr); /* resolve dups it */
@@ -668,7 +713,7 @@ unsafe extern "C" fn js_mkdir(
         let req = fs_req_alloc();
         r = uv::uv_fs_mkdir(sofuu_loop_get(), req, path.as_ptr(), 0o755, None);
         uv::uv_fs_req_cleanup(req);
-        libc::free(req as *mut c_void);
+        fs_req_free(req);
     } else {
         /* Recursive: mkdir every path component (left to right), ignoring
          * EEXIST — the C port also scanned for an existing ancestor, but its
@@ -695,7 +740,7 @@ unsafe extern "C" fn js_mkdir(
                 let req = fs_req_alloc();
                 let er = uv::uv_fs_mkdir(sofuu_loop_get(), req, p, 0o755, None);
                 uv::uv_fs_req_cleanup(req);
-                libc::free(req as *mut c_void);
+                fs_req_free(req);
                 if er < 0 && er != uv::UV_EEXIST {
                     result = er;
                     break;
@@ -738,13 +783,13 @@ unsafe extern "C" fn js_rm(
     let req = fs_req_alloc();
     let mut r = uv::uv_fs_unlink(sofuu_loop_get(), req, path.as_ptr(), None);
     uv::uv_fs_req_cleanup(req);
-    libc::free(req as *mut c_void);
+    fs_req_free(req);
     if r == uv::UV_EISDIR || r == uv::UV_EPERM {
         /* Likely a directory (or a dir where unlink is denied) — try rmdir. */
         let req2 = fs_req_alloc();
         r = uv::uv_fs_rmdir(sofuu_loop_get(), req2, path.as_ptr(), None);
         uv::uv_fs_req_cleanup(req2);
-        libc::free(req2 as *mut c_void);
+        fs_req_free(req2);
     }
     /* UV_ENOENT is treated as success: rm of a missing path is a no-op. */
     if r == 0 || r == uv::UV_ENOENT {
@@ -768,7 +813,7 @@ struct RfbReq {
 unsafe extern "C" fn rfb_close_cb(req_fs: *mut UvFs) {
     uv::uv_fs_req_cleanup(req_fs);
     let r = *(req_fs as *mut *mut RfbReq);
-    libc::free(req_fs as *mut c_void);
+    fs_req_free(req_fs);
     drop(Box::from_raw(r));
 }
 
@@ -776,7 +821,7 @@ unsafe extern "C" fn rfb_read_cb(req_fs: *mut UvFs) {
     let r = *(req_fs as *mut *mut RfbReq);
     let n = uv::sofuu_uv_fs_result(req_fs);
     uv::uv_fs_req_cleanup(req_fs);
-    libc::free(req_fs as *mut c_void);
+    fs_req_free(req_fs);
 
     let ctx = (*(*r).promise).ctx;
 
@@ -788,33 +833,30 @@ unsafe extern "C" fn rfb_read_cb(req_fs: *mut UvFs) {
         // reserved in rfb_open_cb; the Vec's length now covers only those
         // bytes, so no uninitialized byte is ever observable.
         unsafe { (*r).buf.set_len(n as usize) };
-        let global = qjs::sofuu_js_get_global_object(ctx);
-        let ctor = qjs::sofuu_js_get_property_str(ctx, global, c"Uint8Array".as_ptr());
-        qjs::sofuu_js_free_value(ctx, global);
-        let lenv = qjs::sofuu_js_new_int32(ctx, n as i32);
-        let arr = qjs::JS_CallConstructor(ctx, ctor, 1, &lenv);
-        qjs::sofuu_js_free_value(ctx, lenv);
-        qjs::sofuu_js_free_value(ctx, ctor);
-        if qjs::is_exception(arr) {
+        /* MS1.2: hand the Vec to QuickJS as an external ArrayBuffer and view
+         * it as a Uint8Array — zero copies. The old path allocated a second
+         * `n`-byte Uint8Array and memcpy'd the whole read into it, doubling
+         * the transient peak for a 256 MB file. `create_typed_view` consumes
+         * the ArrayBuffer reference; the free_vec_u8_cb destructor returns
+         * the Vec when JS collects the view. */
+        let bytes = unsafe { std::mem::take(&mut (*r).buf) };
+        let ab = unsafe { crate::rt::zerocopy::new_zerocopy_u8_buffer(ctx, bytes) };
+        if qjs::is_exception(ab) {
+            qjs::sofuu_js_free_value(ctx, ab);
             sofuu_promise_reject_str((*r).promise, c"failed to allocate Uint8Array".as_ptr());
             (*r).promise = ptr::null_mut();
         } else {
-            /* Copy bytes into the array's backing buffer. */
-            let mut off: usize = 0;
-            let mut len: usize = 0;
-            let ab = qjs::JS_GetTypedArrayBuffer(ctx, arr, &mut off, &mut len, ptr::null_mut());
-            if !qjs::is_exception(ab) {
-                let mut ab_size: usize = 0;
-                let dst = qjs::JS_GetArrayBuffer(ctx, &mut ab_size, ab);
-                if !dst.is_null() && off + (n as usize) <= ab_size {
-                    std::ptr::copy_nonoverlapping((*r).buf.as_ptr(), dst.add(off), n as usize);
-                }
-                qjs::sofuu_js_free_value(ctx, ab);
+            let arr = unsafe {
+                crate::rt::zerocopy::create_typed_view(ctx, ab, "Uint8Array", None, None)
+            };
+            if qjs::is_exception(arr) {
+                qjs::sofuu_js_free_value(ctx, arr);
+                sofuu_promise_reject_str((*r).promise, c"failed to allocate Uint8Array".as_ptr());
+                (*r).promise = ptr::null_mut();
             } else {
-                qjs::sofuu_js_free_value(ctx, ab);
+                sofuu_promise_resolve((*r).promise, arr);
+                qjs::sofuu_js_free_value(ctx, arr);
             }
-            sofuu_promise_resolve((*r).promise, arr);
-            qjs::sofuu_js_free_value(ctx, arr);
         }
         sofuu_flush_jobs(ctx);
     }
@@ -828,7 +870,7 @@ unsafe extern "C" fn rfb_open_cb(req_fs: *mut UvFs) {
     let r = *(req_fs as *mut *mut RfbReq);
     let result = uv::sofuu_uv_fs_result(req_fs);
     uv::uv_fs_req_cleanup(req_fs);
-    libc::free(req_fs as *mut c_void);
+    fs_req_free(req_fs);
 
     if result < 0 {
         sofuu_promise_reject_str((*r).promise, uv_err_str(result as c_int).as_ptr());

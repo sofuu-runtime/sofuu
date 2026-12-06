@@ -696,14 +696,14 @@ impl TransformerModel {
             && gpu_allowed
             && cfg!(target_os = "macos")
             && std::env::var("SOFUU_GPU_DECODE").map(|v| v != "0").unwrap_or(true)
-            && gguf.resident.is_none()
+            && !gguf.resident_advised
             && kv4_geom
             && final_seq_len > kv4_ring_min;
         if kv_dtype.is_quantized() && !kv4_want {
             eprintln!(
                 "[kv4] {} KV cache requested, but it does not apply here (gpu_allowed={gpu_allowed} geometry_ok={kv4_geom} ctx={final_seq_len} resident={}) - keeping the f32 KV cache",
                 kv_dtype.label(),
-                gguf.resident.is_some()
+                gguf.resident_advised
             );
         } else if kv4_want {
             eprintln!(
@@ -1173,7 +1173,7 @@ impl TransformerModel {
                 // GPU decode forward 18.6ms (kernels 15.2 + host 3.3) vs CPU 25.6ms.
                 // SOFUU_GPU_DECODE=0 opts out.
                 && std::env::var("SOFUU_GPU_DECODE").map(|v| v != "0").unwrap_or(true)
-                && gguf.resident.is_none()
+                && !gguf.resident_advised
                 // rope gate — every Metal rope site (decode single-token q/k,
                 // the batched rope+KV the prefill/chain pass uses, and the
                 // warp-cooperative attention forms) takes ONE profile: n_rot,
@@ -1236,7 +1236,7 @@ impl TransformerModel {
                     "not macOS"
                 } else if std::env::var("SOFUU_GPU_DECODE").map(|v| v == "0").unwrap_or(false) {
                     "SOFUU_GPU_DECODE=0"
-                } else if gguf.resident.is_some() {
+                } else if gguf.resident_advised {
                     "resident weights (SOFUU_RESIDENT_WEIGHTS=1)"
                 } else if let Some(why) = rope_gate {
                     why
@@ -8540,7 +8540,7 @@ mod tests {
         add("output_norm.weight", [64, 1], GGML_TYPE_F32, &mut off);
         GgufFile {
             mmap: std::sync::Arc::new(crate::infer::mmap::MmapFile::open(&path).unwrap()),
-            resident: None,
+            resident_advised: false,
             version: 3,
             metadata,
             tensors,
@@ -9187,7 +9187,7 @@ impl GgufGpu {
             eprintln!("[gguf-gpu] disabled: seq > 4096 above the kernel range");
             return None;
         }
-        if gguf.resident.is_some() {
+        if gguf.resident_advised {
             eprintln!("[gguf-gpu] disabled: resident-weights path is the 27B CPU optimum");
             return None;
         }

@@ -25,10 +25,12 @@
 
 use serde_json::{json, Map, Value};
 use sofuu_ffi::qjs::{self, JSContext, JSValue, JSValueConst};
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::{BufRead, Write};
 use std::os::raw::c_int;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 pub const SCHEMA_VERSION: u64 = 1;
 
@@ -306,18 +308,26 @@ fn last_seq_locked(file: &mut std::fs::File) -> u64 {
     if file.seek(SeekFrom::Start(start)).is_err() {
         return 0;
     }
-    let mut buf = String::new();
-    if file.read_to_string(&mut buf).is_err() {
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
         return 0;
     }
-    // A tail window that starts mid-file begins mid-line; drop that fragment.
+    /* MS4.1: the old scan parsed every line in the window into a serde DOM
+     * just to read one integer. Walk the bytes backwards instead: the last
+     * `"seq":<digits>` occurrence is the last sequence number written (the
+     * log is append-only and R6.3 enforces monotonicity). */
+    if let Some(last) = last_seq_in_bytes(&buf) {
+        return last;
+    }
+    /* Unknown/torn tail: fall back to the full parse once. */
+    let text = String::from_utf8_lossy(&buf);
     let text = if start > 0 {
-        match buf.find('\n') {
-            Some(i) => &buf[i + 1..],
+        match text.find('\n') {
+            Some(i) => &text[i + 1..],
             None => "",
         }
     } else {
-        buf.as_str()
+        &text
     };
     let mut last = 0u64;
     for line in text.lines() {
@@ -332,19 +342,73 @@ fn last_seq_locked(file: &mut std::fs::File) -> u64 {
             .seek(SeekFrom::Start(0))
             .ok()
             .and_then(|_| {
-                let mut all = String::new();
-                file.read_to_string(&mut all).ok().map(|_| all)
+                let mut all = Vec::new();
+                file.read_to_end(&mut all).ok().map(|_| all)
             })
-            .map(|all| {
-                all.lines()
-                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                    .filter_map(|v| v.get("seq").and_then(Value::as_u64))
-                    .last()
-                    .unwrap_or(0)
-            })
+            .and_then(|all| last_seq_in_bytes(&all))
             .unwrap_or(0);
     }
     last
+}
+
+/// MS4.1: reverse byte scan for the last `"seq":<digits>` in `buf`.
+fn last_seq_in_bytes(buf: &[u8]) -> Option<u64> {
+    const NEEDLE: &[u8] = b"\"seq\":";
+    /* Only complete lines count. A torn final line (the crash signature the
+     * full-file recovery path already tolerates) starts after the last
+     * newline and must not become the resume point. */
+    let mut end = if buf.last() == Some(&b'\n') {
+        buf.len()
+    } else {
+        match buf.iter().rposition(|b| *b == b'\n') {
+            Some(i) => i + 1,
+            None => 0,
+        }
+    };
+    while end >= NEEDLE.len() {
+        let hay = &buf[..end];
+        let pos = hay.windows(NEEDLE.len()).rposition(|w| w == NEEDLE)?;
+        let mut i = pos + NEEDLE.len();
+        while i < buf.len() && buf[i] == b' ' {
+            i += 1;
+        }
+        let start = i;
+        while i < buf.len() && buf[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > start {
+            if let Ok(s) = std::str::from_utf8(&buf[start..i]).unwrap_or("").parse() {
+                return Some(s);
+            }
+        }
+        end = pos;
+    }
+    None
+}
+
+/// MS4.1: process-local sequence cursor. `len` is the file length after the
+/// last append made through this process; a cache hit means nobody appended
+/// behind our back, so the next seq is known without touching the file.
+struct SeqCursor {
+    len: u64,
+    last: u64,
+}
+
+static SEQ_CACHE: OnceLock<Mutex<HashMap<PathBuf, SeqCursor>>> = OnceLock::new();
+
+fn seq_cache() -> &'static Mutex<HashMap<PathBuf, SeqCursor>> {
+    SEQ_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_seq(path: &PathBuf, len: u64) -> Option<u64> {
+    let cache = seq_cache().lock().ok()?;
+    cache.get(path).filter(|c| c.len == len).map(|c| c.last)
+}
+
+fn remember_seq(path: &PathBuf, len: u64, last: u64) {
+    if let Ok(mut cache) = seq_cache().lock() {
+        cache.insert(path.clone(), SeqCursor { len, last });
+    }
 }
 
 /// Kinds whose batch forces `sync_all` even without `durable`: these are the
@@ -455,7 +519,14 @@ pub fn append(args: &Value) -> Value {
         Ok(l) => l,
         Err(e) => return json!({"ok": false, "code": "E_INTERNAL", "message": e}),
     };
-    let mut seq = last_seq_locked(&mut file);
+    let len_before = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut seq = match cached_seq(&path, len_before) {
+        Some(last) => last,
+        None => last_seq_locked(&mut file),
+    };
+    /* `seq` may be advanced by an explicit value on a rejected event; the
+     * cache must only remember what actually landed. */
+    let mut last_written = seq;
     let mut written = 0usize;
     let mut errors: Vec<Value> = Vec::new();
     let mut sync_wanted = args.get("durable").and_then(Value::as_bool).unwrap_or(false);
@@ -489,12 +560,17 @@ pub fn append(args: &Value) -> Value {
             line.push('\n');
             if file.write_all(line.as_bytes()).is_ok() {
                 written += 1;
+                last_written = seq;
                 // Only a line that actually landed moves the resume point.
                 if forces_sync(ev.get("kind").and_then(Value::as_str).unwrap_or("")) {
                     sync_wanted = true;
                 }
             }
         }
+    }
+    if written > 0 {
+        let len_after = file.metadata().map(|m| m.len()).unwrap_or(0);
+        remember_seq(&path, len_after, last_written);
     }
     // Flush unconditionally: `File` is unbuffered today, so this costs nothing
     // now and keeps "the batch left the process" a property of the writer if
@@ -935,6 +1011,17 @@ mod tests {
             "turn_id": turn, "seq": seq, "surface": "js",
             "ts": "2026-10-25T12:00:00Z", "payload": payload,
         })
+    }
+
+    #[test]
+    fn ms4_last_seq_reverse_scan_reads_the_tail_without_json_parsing() {
+        let log = b"{\"seq\":41,\"kind\":\"delta\"}\n{\"seq\":42,\"kind\":\"stop\"}\n";
+        assert_eq!(last_seq_in_bytes(log), Some(42));
+        assert_eq!(last_seq_in_bytes(b""), None);
+        assert_eq!(last_seq_in_bytes(b"no seq here"), None);
+        // A torn final line must not mask the last complete sequence.
+        let torn = b"{\"seq\":7}\n{\"seq\":8,\"kind\":\"del";
+        assert_eq!(last_seq_in_bytes(torn), Some(7));
     }
 
     #[test]

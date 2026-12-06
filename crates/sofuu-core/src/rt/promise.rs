@@ -275,6 +275,26 @@ pub unsafe fn report_dropped_continuations(ctx: *mut JSContext) -> bool {
 /// # Safety
 /// ctx must be the live runtime context.
 pub unsafe fn sofuu_flush_jobs_ceiling(ctx: *mut JSContext, ceiling: usize) -> bool {
+    sofuu_flush_jobs_until(ctx, ceiling, None)
+}
+
+/// [`sofuu_flush_jobs_ceiling`] with an optional wall-clock deadline.
+///
+/// The deadline is checked every 1,024 jobs, NOT once per iteration: the
+/// point is to make a runaway chain interruptible without turning every
+/// drain into a clock read. Hitting the deadline returns false without
+/// reporting a failure or marking the run fatal — the bounded loop's own
+/// top-of-iteration check then exits cleanly. A queue that is merely long
+/// still drains completely (up to `ceiling`), so normal microtask ordering
+/// is unchanged.
+///
+/// # Safety
+/// ctx must be the live runtime context.
+pub unsafe fn sofuu_flush_jobs_until(
+    ctx: *mut JSContext,
+    ceiling: usize,
+    deadline: Option<std::time::Instant>,
+) -> bool {
     let rt = qjs::JS_GetRuntime(ctx);
     if qjs::JS_IsJobPending(rt) == 0 {
         report_dropped_continuations(ctx);
@@ -287,6 +307,16 @@ pub unsafe fn sofuu_flush_jobs_ceiling(ctx: *mut JSContext, ceiling: usize) -> b
         if executed >= ceiling {
             report_runaway_microtasks(ctx, executed);
             return false;
+        }
+        if executed & 0x3ff == 0 {
+            if let Some(deadline) = deadline {
+                if std::time::Instant::now() >= deadline {
+                    /* Work remains, but the bounded caller asked to be
+                     * interruptible. Do not report a runaway or mark the
+                     * run fatal: this is a timeout, not a script error. */
+                    return false;
+                }
+            }
         }
         let err = qjs::JS_ExecutePendingJob(rt, &mut ctx2);
         if err < 0 {

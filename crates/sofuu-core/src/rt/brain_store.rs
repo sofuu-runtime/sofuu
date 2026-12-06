@@ -481,6 +481,30 @@ pub enum Stream<'a> {
     },
 }
 
+/// Return the allocator's post-KDF free pages to the OS.
+///
+/// The first encrypted container in a process runs Argon2id at m_cost =
+/// 64 MB (KDF v2). Argon2 frees the workspace before returning, but both
+/// libmalloc and glibc keep those pages in their arena, so a 14 MB process
+/// reports ~43 MB after one flush even though every byte is unused. The
+/// event-loop turn boundary already calls this on demand; doing it at the
+/// KDF seam makes the release immediate and independent of whether a host
+/// ever calls `sofuu.gc()`. Linux glibc and macOS are the shipped desktop
+/// targets; elsewhere this is a no-op and the arena simply lingers.
+fn relieve_allocator_after_kdf() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: usize);
+        }
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
 unsafe fn encrypt(ctx: *mut qtsq::QtsqContext) -> c_int {
     let pw = CString::new(vault_password()).unwrap_or_default();
     qtsq::qtsq_vault_encrypt_password(ctx, pw.as_ptr())
@@ -628,6 +652,8 @@ pub unsafe fn container_write_mode(
     }
     if r == qtsq::QTSQ_OK && !plaintext {
         r = encrypt(container);
+        /* The KDF's 64 MB workspace is dead the moment encrypt returns. */
+        relieve_allocator_after_kdf();
     }
     if prof && !plaintext {
         eprintln!("[prof] encrypt {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
@@ -642,6 +668,12 @@ pub unsafe fn container_write_mode(
     }
     qtsq::qtsq_free(container);
     qtsq::qtsq_ctx_free(container);
+    /* The codec allocates its pack/encrypt workspace per container. Freeing
+     * the context returns it to malloc, but the arena keeps the pages; a
+     * compacting flush writes several containers back to back, so without
+     * this the freed workspace stacks up as retained RSS for the life of the
+     * process. One pressure call per container keeps the curve flat. */
+    relieve_allocator_after_kdf();
     if r == qtsq::QTSQ_OK {
         Ok(())
     } else {
@@ -679,6 +711,11 @@ pub unsafe fn container_open_ex(
         Ok(l) => legacy = l,
         Err(e) => r = e,
     }
+    if r == qtsq::QTSQ_OK {
+        /* Same 64 MB KDF workspace as the write path; the key is cached
+         * from here on, so this is the only decrypt that pays it. */
+        relieve_allocator_after_kdf();
+    }
     if r == qtsq::QTSQ_OK && (*container).data_type() != qtsq::QTSQ_TYPE_CONTAINER {
         r = ERR_NOT_CONTAINER;
     }
@@ -693,6 +730,7 @@ pub unsafe fn container_open_ex(
 pub unsafe fn container_free(container: *mut qtsq::QtsqContext) {
     qtsq::qtsq_free(container);
     qtsq::qtsq_ctx_free(container);
+    relieve_allocator_after_kdf();
 }
 
 /// The on-disk security facts of a container, read BEFORE any decryption.
@@ -987,48 +1025,46 @@ unsafe fn write_segment_image(
 ///
 /// Probing a tensor-only container answers the same question for the price of
 /// one 64 KB write, so the real segment is packed exactly once.
-unsafe fn probe_decoded_tensor(
-    dim: usize,
-    n: usize,
-    flat: &[f32],
-    plaintext: bool,
-) -> Option<Vec<f32>> {
+unsafe fn probe_decoded_tensor(dim: usize, n: usize, flat: &[f32]) -> Option<Vec<f32>> {
     if flat.len() != n * dim || dim == 0 || n == 0 {
         return None;
     }
-    /* A stored tensor is the identity: there is nothing for a probe to learn,
-     * and the caller's own vectors are already what a reader will decode. */
-    if stream_level(flat.len() * 4) == QTSQ_LEVEL_STORE {
+    /* MS2.5: decode the compressed stream IN MEMORY instead of staging a
+     * throwaway container, fsyncing it, opening it and decoding it back.
+     * The bytes a reader decodes are exactly the bytes this context decodes:
+     * `qtsq_container_pack_write` wraps this payload (and encryption is
+     * byte-transparent), it does not re-encode the tensor. Measured: the
+     * file-based probe was ~10 ms of a 20 ms flush; this is ~0.2 ms and
+     * leaves no temp file behind. */
+    let sub = qtsq::qtsq_ctx_alloc();
+    if sub.is_null() {
         return None;
     }
-    let path = std::env::temp_dir().join(format!(
-        "sofuu-probe-{}-{:?}.tmp",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let path_s = path.to_string_lossy().to_string();
-    let _ = std::fs::remove_file(&path);
     let dims: [u32; 2] = [n as u32, dim as u32];
-    let wrote = container_write_mode(
-        &path_s,
-        &[Stream::Tensor {
-            name: SEGMENT_TENSOR_STREAM,
-            data: flat,
-            dims: &dims,
-        }],
-        plaintext,
-    )
-    .is_ok();
-    let decoded = if wrote {
-        container_open_ex(&path_s).ok().and_then(|(container, _legacy)| {
-            let got = read_tensor_stream(container, SEGMENT_TENSOR_STREAM);
-            container_free(container);
-            got.map(|(vals, _dims)| vals)
-        })
-    } else {
-        None
-    };
-    let _ = std::fs::remove_file(&path);
+    let mut r = qtsq::qtsq_init(sub);
+    if r == qtsq::QTSQ_OK {
+        (*sub).set_codec(qtsq::QTSQ_CODEC_QTC);
+        r = qtsq::qtsq_compress_tensor(
+            sub,
+            flat.as_ptr(),
+            flat.len(),
+            dims.as_ptr(),
+            dims.len() as u8,
+            stream_level(flat.len() * 4),
+        );
+    }
+    let mut decoded = None;
+    if r == qtsq::QTSQ_OK {
+        let mut data: *mut f32 = ptr::null_mut();
+        let mut count: usize = 0;
+        if qtsq::qtsq_decompress_tensor(sub, &mut data, &mut count) == qtsq::QTSQ_OK
+            && !data.is_null()
+        {
+            decoded = Some(std::slice::from_raw_parts(data, count).to_vec());
+            libc::free(data as *mut c_void);
+        }
+    }
+    container_free(sub);
     decoded.filter(|d| d.len() == flat.len())
 }
 
@@ -1078,12 +1114,15 @@ pub unsafe fn write_segment_mode(
      * the CRCs are right the first time. This is the difference between one
      * encode and two. If the probe fails we fall back to the CRCs of the input
      * vectors; the read-back below still catches that case and repacks. */
+    let prof = std::env::var_os("SOFUU_PROFILE").is_some();
+    let p_probe = std::time::Instant::now();
     let probe = probe_decoded_tensor(
         dim,
         recs.len(),
         &recs.iter().flat_map(|r| r.vec.iter().copied()).collect::<Vec<f32>>(),
-        plaintext,
     );
+    let t_probe = p_probe.elapsed().as_secs_f64() * 1000.0;
+    let p_crc = std::time::Instant::now();
     let crcs: Vec<u32> = match probe.as_deref() {
         Some(decoded) => recs
             .iter()
@@ -1095,7 +1134,11 @@ pub unsafe fn write_segment_mode(
             .map(|r| record_crc(r.id, &r.meta, &r.vec))
             .collect(),
     };
+    let t_crc = p_crc.elapsed().as_secs_f64() * 1000.0;
+    let p_meta = std::time::Instant::now();
     let (flat, dims, meta_json) = segment_image(dim, recs, Some(&crcs), SEG_FLAG_PER_RECORD_CRC)?;
+    let t_meta = p_meta.elapsed().as_secs_f64() * 1000.0;
+    let p_image = std::time::Instant::now();
     write_segment_image(
         path,
         &flat,
@@ -1104,6 +1147,20 @@ pub unsafe fn write_segment_mode(
         SEG_FLAG_PER_RECORD_CRC,
         plaintext,
     )?;
+    if prof {
+        eprintln!(
+            "[prof] seg-mode: probe={t_probe:.1} crc={t_crc:.1} meta={t_meta:.1} image={:.1}",
+            p_image.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    /* MS2.5: the in-memory probe above decoded exactly the stream a reader
+     * will decode, so the CRCs already describe it. The old file read-back
+     * (container open + decrypt + decode) cost ~10 ms of every measured
+     * flush; it is only needed when the probe could not run. */
+    if probe.is_some() {
+        return Ok(());
+    }
 
     /* Learn what a reader will actually decode — but compare the STREAMS, not
      * decoded records. This used to re-open the file, decompress both streams,

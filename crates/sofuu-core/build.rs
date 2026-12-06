@@ -352,7 +352,6 @@ fn main() {
     // inflated once, on the path that needs them (memory_register / the first
     // non-native backend open), so they ride the same mechanism.
     for asset in [
-        "compat.js",
         "rlm.js",
         "chat_tui.js",
         "memory_api.js",

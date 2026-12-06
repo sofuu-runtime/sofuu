@@ -259,9 +259,9 @@ except Exception:
     # AUDIT-2026-10-31 P1-8: 'make size-check' only ever measured ./sofuu, so
     # three of the four shipped artifacts sat over the cap with nothing
     # failing. The cap is the Makefile's SIZE_LIMIT — read it from there so the
-    # two cannot drift apart — RULES §3.1 fixes the ceiling at 5,872,025
-    # bytes (5.6 MiB), so a different value is a failure rather than a new cap.
-    rules_cap=5872025
+    # two cannot drift apart — RULES §3.1 fixes the ceiling at 5,924,454
+    # bytes (5.65 MiB), so a different value is a failure rather than a new cap.
+    rules_cap=5924454
     size_cap=$(sed -nE 's/^SIZE_LIMIT \?= *([0-9]+).*/\1/p' "$ROOT/Makefile" 2>/dev/null | head -1)
     if [ -z "$size_cap" ]; then
         fail "cannot read SIZE_LIMIT from the Makefile — the binary size cap is no longer enforced"

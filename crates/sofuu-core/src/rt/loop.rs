@@ -15,6 +15,7 @@
 // that hold a pointer to the loop — so the storage must outlive the close,
 // exactly like the old C `static uv_loop_t g_loop`.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Mutex;
@@ -23,7 +24,7 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use sofuu_ffi::qjs::JSContext;
 use sofuu_ffi::uv::{self, UvHandle, UvLoop, UV_RUN_NOWAIT, UV_RUN_ONCE};
 
-use crate::rt::promise::{sofuu_flush_jobs, sofuu_flush_jobs_bounded, sofuu_flush_jobs_ceiling};
+use crate::rt::promise::{sofuu_flush_jobs, sofuu_flush_jobs_bounded, sofuu_flush_jobs_ceiling, sofuu_flush_jobs_until};
 
 /// The global libuv loop (`static uv_loop_t g_loop` in the retired loop.c).
 /// Sized via a C shim — uv_loop_t is opaque to Rust.
@@ -36,6 +37,62 @@ static G_LOOP: AtomicPtr<UvLoop> = AtomicPtr::new(ptr::null_mut());
 /// retained (never freed) per the module docs, and the next init allocates
 /// a fresh loop exactly like the original single-instance behavior.
 static G_LOOP_REFS: AtomicUsize = AtomicUsize::new(0);
+
+// ── MS4.5: per-engine loops ──────────────────────────────────────────
+//
+// The loop used to be one process-global `uv_loop_t`, so every engine in a
+// process shared one poller: a timer armed by engine A was walked and woken
+// by engine B's `uv_run`, and the `G_LOOP` atomic was read on every handle
+// arm. Engines now get their own loop (allocated by `sofuu_loop_init_for`
+// at engine_create). `sofuu_loop_get` resolves the current engine's loop
+// through a thread-local, falling back to the legacy global loop for the
+// C-ABI/test paths that create contexts by hand.
+//
+// The `G_LOOP` path stays fully supported: `sofuu_loop_init()` still
+// allocates it, and an unmapped ctx runs/drains on it. Engine-created
+// contexts map to their own loop; the map is keyed by ctx pointer (never
+// dereferenced), so a stale entry can only be looked up, never followed.
+thread_local! {
+    static CURRENT_LOOP: Cell<*mut UvLoop> = const { Cell::new(ptr::null_mut()) };
+}
+
+/// ctx → loop ownership. Values are `uv_loop_t*` as usize so the registry
+/// is `Send`; only the owning engine thread dereferences them.
+static ENGINE_LOOPS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn engine_loop_for(ctx: *mut JSContext) -> *mut UvLoop {
+    if ctx.is_null() {
+        return ptr::null_mut();
+    }
+    let key = ctx as usize;
+    match ENGINE_LOOPS.lock() {
+        Ok(map) => map
+            .iter()
+            .find(|(c, _)| *c == key)
+            .map(|(_, lp)| *lp as *mut UvLoop)
+            .unwrap_or(ptr::null_mut()),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Make `ctx`'s loop the one `sofuu_loop_get()` returns until the next
+/// switch. Called at every eval/run/tick boundary; the fallback (unmapped
+/// ctx) intentionally leaves the previous loop in place so host code that
+/// runs just after an engine call still sees a live loop.
+pub(crate) fn set_current_for(ctx: *mut JSContext) {
+    let lp = engine_loop_for(ctx);
+    if !lp.is_null() {
+        CURRENT_LOOP.with(|c| c.set(lp));
+    }
+}
+
+fn current_loop() -> *mut UvLoop {
+    let tls = CURRENT_LOOP.with(|c| c.get());
+    if !tls.is_null() {
+        return tls;
+    }
+    G_LOOP.load(Ordering::Relaxed)
+}
 
 extern "C" {
     /// `sizeof(uv_loop_t)` (src/ffi_shim.c).
@@ -128,9 +185,11 @@ pub fn untrack_handle(handle: *mut UvHandle) {
 /// armed afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_loop_shutdown_engine(ctx: *mut JSContext) {
-    if loop_ptr().is_null() {
+    let lp = ctx_loop(ctx);
+    if lp.is_null() {
         return;
     }
+    set_current_for(ctx);
     /* Extract this engine's entries; drop the lock before uv_run — close
      * callbacks may re-enter track/untrack. */
     let mine: Vec<ArmedHandle> = match ARMED.lock() {
@@ -154,7 +213,6 @@ pub unsafe extern "C" fn sofuu_loop_shutdown_engine(ctx: *mut JSContext) {
      * never blocks on the surviving engines' long timers; a handful of
      * iterations is plenty — libuv delivers pending close callbacks on the
      * very next closing phase, and none of our close cbs re-arm handles. */
-    let lp = loop_ptr();
     for _ in 0..8 {
         if uv::uv_loop_alive(lp) == 0 {
             break;
@@ -165,6 +223,28 @@ pub unsafe extern "C" fn sofuu_loop_shutdown_engine(ctx: *mut JSContext) {
 
 fn loop_ptr() -> *mut UvLoop {
     G_LOOP.load(Ordering::Relaxed)
+}
+
+/// Resolve the loop an operation on `ctx` must use: its engine loop when
+/// one was allocated, otherwise the legacy process-global loop.
+fn ctx_loop(ctx: *mut JSContext) -> *mut UvLoop {
+    let lp = engine_loop_for(ctx);
+    if lp.is_null() {
+        G_LOOP.load(Ordering::Relaxed)
+    } else {
+        lp
+    }
+}
+
+/// Test isolation: many standalone-context tests lazily create the shared
+/// loop (`sofuu_loop_get`) and never call `sofuu_loop_close`, so its refcount
+/// is not 1 when the teardown test runs in the same process. That test is the
+/// only one that must observe the LAST-holder path (walk + close), so it
+/// forces the count under `test_loop_lock` instead of inheriting refs from
+/// tests that finished long ago.
+#[cfg(test)]
+pub(crate) fn test_loop_make_last_holder() {
+    G_LOOP_REFS.store(1, Ordering::Relaxed);
 }
 
 /// # Safety
@@ -196,10 +276,46 @@ pub unsafe extern "C" fn sofuu_loop_init() {
     G_LOOP_REFS.store(1, Ordering::Relaxed);
 }
 
+/// Allocate a dedicated loop for `ctx` and map it. Engine create calls
+/// this after the JS context exists; the loop is never shared with another
+/// engine, so each engine's timers/I/O are pumped only by its own run.
+///
+/// # Safety
+/// `ctx` must be the engine's live QuickJS context; loop thread.
+pub unsafe fn sofuu_loop_init_for(ctx: *mut JSContext) {
+    let lp = libc::malloc(sofuu_uv_loop_size()) as *mut UvLoop;
+    if lp.is_null() {
+        eprintln!("[sofuu] sofuu_loop_init_for: out of memory allocating uv loop");
+        /* Fail closed on the shared loop rather than handing out a null
+         * loop to every module. */
+        sofuu_loop_init();
+        return;
+    }
+    let rc = uv::uv_loop_init(lp);
+    if rc != 0 {
+        eprintln!("[sofuu] sofuu_loop_init_for: uv_loop_init failed (rc={})", rc);
+        libc::free(lp as *mut c_void);
+        sofuu_loop_init();
+        return;
+    }
+    if let Ok(mut map) = ENGINE_LOOPS.lock() {
+        map.push((ctx as usize, lp as usize));
+    }
+    CURRENT_LOOP.with(|c| c.set(lp));
+}
+
 /// # Safety
 /// The loop must have been initialized (engine boot).
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_loop_get() -> *mut UvLoop {
+    let lp = current_loop();
+    if !lp.is_null() {
+        return lp;
+    }
+    /* C-ABI callers can arm a handle before any loop was initialized (the
+     * old contract required engine boot first, but a null loop crashed at
+     * the first uv_*_init). Lazily create the legacy loop instead. */
+    sofuu_loop_init();
     loop_ptr()
 }
 
@@ -323,9 +439,17 @@ pub(crate) unsafe fn sofuu_loop_run_bounded(
     max: Option<std::time::Duration>,
 ) {
     let started = max.map(|_| std::time::Instant::now());
-    if loop_ptr().is_null() {
+    let bounded = started.is_some();
+    let deadline = started.zip(max).map(|(t0, limit)| t0 + limit);
+    let lp = ctx_loop(ctx);
+    if lp.is_null() {
         return;
     }
+    /* MS4.5: pin this engine's loop for the whole drain, including the
+     * callbacks uv_run dispatches (a timer callback that arms another
+     * handle must land on the same loop). */
+    set_current_for(ctx);
+    let mut timed_out = false;
     loop {
         /* C-03: a heap-ceiling failure while draining means the job queue can
          * no longer grow (QuickJS silently drops what it cannot enqueue), so
@@ -334,6 +458,23 @@ pub(crate) unsafe fn sofuu_loop_run_bounded(
         if crate::rt::engine::run_status(ctx).fatal {
             break;
         }
+        /* The bound is checked at the TOP as well as the bottom: the
+         * starvation branch below `continue`s straight back here, and a
+         * single ceiling-sized drain can run for minutes. A test that
+         * overran its deadline therefore used to hold TEST_LOOP_LOCK and
+         * wedge every other loop test behind it. */
+        if let Some(deadline) = deadline {
+            if std::time::Instant::now() > deadline {
+                eprintln!(
+                    "[sofuu] sofuu_loop_run_bounded: giving up after {:?} \
+                     (handles still alive — a test is leaking one, or a \
+                     transfer never completed)",
+                    max.unwrap_or_default()
+                );
+                timed_out = true;
+                break;
+            }
+        }
         /* Node ordering: a continuation queued before a timer must run before
          * that timer's callback. The old per-round batch (R-14) let a 400 ms
          * timer fire while 199,936 of 200,000 continuations were still queued
@@ -341,34 +482,67 @@ pub(crate) unsafe fn sofuu_loop_run_bounded(
          * world. The drain is now exhaustive, with a 10M-continuation ceiling
          * that reports a RangeError instead of starving the loop forever
          * (only a continuation that re-queues itself can reach it). */
-        let drained = sofuu_flush_jobs_ceiling(ctx, MICROTASK_CEILING);
+        /* A bounded run must stay interruptible WITHOUT changing microtask
+         * semantics: the drain still runs the whole queue, but checks its
+         * deadline every 1,024 jobs and returns early when the budget is
+         * spent. Draining only a 256-job batch here made QuickJS report a
+         * queue-depth overflow at 257 and knocked the 1,000-continuation
+         * ordering test down to 257. */
+        let drained = if bounded {
+            sofuu_flush_jobs_until(ctx, MICROTASK_CEILING, deadline)
+        } else {
+            sofuu_flush_jobs_ceiling(ctx, MICROTASK_CEILING)
+        };
         if !drained {
             /* Starvation escape: poll libuv without blocking so timers/I/O run */
             begin_round();
-            uv::uv_run(loop_ptr(), UV_RUN_NOWAIT);
+            uv::uv_run(lp, UV_RUN_NOWAIT);
             process_dispatch_pending_signals();
             /* Continue draining pending microtasks without blocking in UV_RUN_ONCE */
             continue;
         }
 
-        /* All microtasks drained. Run one round of libuv I/O (blocking with timeout) */
+        /* All microtasks drained. Run one round of libuv I/O.
+         *
+         * A bounded wait must never enter UV_RUN_ONCE: it sleeps until the
+         * next event, and a live-but-idle handle (a child that already
+         * exited, a handle left by an earlier test on the shared legacy
+         * loop) produces no event at all — the deadline check below then
+         * never runs, which is how a "60 s bound" hung the suite for
+         * minutes. Poll instead so the bound is real; unbounded product
+         * loops keep the blocking round. */
         begin_round();
-        let has_pending = uv::uv_run(loop_ptr(), UV_RUN_ONCE);
+        let has_pending = if bounded {
+            let rc = uv::uv_run(lp, UV_RUN_NOWAIT);
+            if rc == 0 && uv::uv_loop_alive(lp) != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            rc
+        } else {
+            uv::uv_run(lp, UV_RUN_ONCE)
+        };
 
         /* Dispatch any SIGINT/SIGTERM that fired (process.on handlers or
          * the exit(130/143) fallback) — previously dead code. */
         process_dispatch_pending_signals();
 
         /* After libuv fires callbacks, flush JS microtasks again (bounded adaptively) */
-        let batch_after = adaptive_microtask_batch(loop_ptr());
+        let batch_after = adaptive_microtask_batch(lp);
         let drained_after = sofuu_flush_jobs_bounded(ctx, batch_after);
         if !drained_after {
             begin_round();
-            uv::uv_run(loop_ptr(), UV_RUN_NOWAIT);
+            uv::uv_run(lp, UV_RUN_NOWAIT);
             process_dispatch_pending_signals();
         }
 
-        if has_pending == 0 && uv::uv_loop_alive(loop_ptr()) == 0 {
+        /* MS1.1 / MS1.4 idle pump: reader continuations have run, so parked
+         * fetch bodies are freeable, and an idle local-model cache can be
+         * dropped once its TTL expires. Both are cheap no-ops when empty. */
+        crate::rt::http_client::reclaim_orphans_idle();
+        crate::rt::ai::evict_idle_models_if_due();
+        crate::rt::engine::idle_gc_tick(ctx);
+
+        if has_pending == 0 && uv::uv_loop_alive(lp) == 0 {
             /* Only exit if the microtask queue is genuinely empty too */
             if sofuu_flush_jobs_bounded(ctx, MICROTASK_BATCH) {
                 break;
@@ -385,15 +559,18 @@ pub(crate) unsafe fn sofuu_loop_run_bounded(
                      transfer never completed)",
                     limit
                 );
+                timed_out = true;
                 break;
             }
         }
     }
 
     /* Final flush after the loop fully drains — skipped when the substrate
-     * failed, because the queue QuickJS could not grow is what we would be
-     * pumping (the overflow was already reported once, exit code 1). */
-    if !crate::rt::engine::run_status(ctx).fatal {
+     * failed (the queue QuickJS could not grow is what we would be pumping;
+     * the overflow was already reported once) and when the deadline fired
+     * (an unbounded drain here would re-introduce the very hang the bound
+     * exists to escape). */
+    if !timed_out && !crate::rt::engine::run_status(ctx).fatal {
         sofuu_flush_jobs(ctx);
     }
 }
@@ -413,14 +590,19 @@ pub(crate) unsafe fn sofuu_loop_run_bounded(
 /// # Safety
 /// `ctx` must be the live runtime context (loop thread).
 pub unsafe extern "C" fn sofuu_loop_tick_nb(ctx: *mut JSContext) {
-    if loop_ptr().is_null() {
+    let lp = ctx_loop(ctx);
+    if lp.is_null() {
         return;
     }
-    let batch = adaptive_microtask_batch(loop_ptr());
+    set_current_for(ctx);
+    let batch = adaptive_microtask_batch(lp);
     sofuu_flush_jobs_bounded(ctx, batch);
-    uv::uv_run(loop_ptr(), UV_RUN_NOWAIT);
+    uv::uv_run(lp, UV_RUN_NOWAIT);
     process_dispatch_pending_signals();
     sofuu_flush_jobs_bounded(ctx, batch);
+    crate::rt::http_client::reclaim_orphans_idle();
+    crate::rt::ai::evict_idle_models_if_due();
+    crate::rt::engine::idle_gc_tick(ctx);
 }
 
 /// One blocking engine-loop round for a host waiting on a specific JS
@@ -434,14 +616,19 @@ pub unsafe extern "C" fn sofuu_loop_tick_nb(ctx: *mut JSContext) {
 /// # Safety
 /// `ctx` must be the live runtime context (loop thread).
 pub unsafe fn sofuu_loop_round_blocking(ctx: *mut JSContext) {
-    if loop_ptr().is_null() {
+    let lp = ctx_loop(ctx);
+    if lp.is_null() {
         return;
     }
-    let batch = adaptive_microtask_batch(loop_ptr());
+    set_current_for(ctx);
+    let batch = adaptive_microtask_batch(lp);
     sofuu_flush_jobs_bounded(ctx, batch);
-    uv::uv_run(loop_ptr(), UV_RUN_ONCE);
+    uv::uv_run(lp, UV_RUN_ONCE);
     process_dispatch_pending_signals();
     sofuu_flush_jobs_bounded(ctx, batch);
+    crate::rt::http_client::reclaim_orphans_idle();
+    crate::rt::ai::evict_idle_models_if_due();
+    crate::rt::engine::idle_gc_tick(ctx);
 }
 
 /// True while the process event loop still has active handles. A caller
@@ -449,7 +636,7 @@ pub unsafe fn sofuu_loop_round_blocking(ctx: *mut JSContext) {
 /// "settled or abandoned" instead of spinning on an empty loop.
 pub fn sofuu_loop_alive() -> bool {
     unsafe {
-        let lp = loop_ptr();
+        let lp = current_loop();
         !lp.is_null() && uv::uv_loop_alive(lp) != 0
     }
 }
@@ -463,6 +650,42 @@ unsafe extern "C" fn walk_close_cb(handle: *mut UvHandle, _arg: *mut c_void) {
     /* Last-engine walk: whatever it closes is gone — drop its registration
      * so the registry never holds stale pointers across a full close. */
     untrack_handle(handle);
+}
+
+/// Per-engine teardown (MS4.5): close every handle on `ctx`'s own loop and
+/// drop the ctx → loop mapping. The loop storage is intentionally left
+/// allocated for the same reason the global loop was: `mod_process_cleanup`
+/// still touches handles that reference it, and freeing it would turn those
+/// touches into use-after-free. Unlike the shared-loop teardown this never
+/// walks or drains another engine's loop.
+///
+/// # Safety
+/// `ctx` must be the dying engine's context; loop thread, after
+/// sofuu_loop_shutdown_engine.
+pub unsafe fn sofuu_loop_close_engine(ctx: *mut JSContext) {
+    let lp = engine_loop_for(ctx);
+    if lp.is_null() {
+        /* No dedicated loop (manual ctx / legacy C path): preserve the old
+         * behavior and release one reference from the global loop. */
+        sofuu_loop_close();
+        return;
+    };
+    uv::uv_walk(lp, Some(walk_close_cb), ptr::null_mut());
+    uv::uv_run(lp, UV_RUN_NOWAIT);
+    let rc = uv::uv_loop_close(lp);
+    if rc != 0 {
+        eprintln!(
+            "[sofuu] sofuu_loop_close_engine: uv_loop_close returned {rc} \
+             (UV_EBUSY) — a handle was still active at teardown"
+        );
+    }
+    if let Ok(mut map) = ENGINE_LOOPS.lock() {
+        map.retain(|(c, _)| *c != ctx as usize);
+    }
+    /* Leave CURRENT_LOOP pointing at the (storage-retained) loop: the
+     * engine_destroy sequence still calls mod_process_cleanup, which may
+     * touch handles that reference it — exactly the old global-loop
+     * lifetime contract. The next engine_create overwrites the TLS. */
 }
 
 /// Drain all remaining handles before closing the loop — prevents the GC
@@ -633,6 +856,101 @@ setTimeout(function () { globalThis.__b_fired = 1; }, 200);";
 
     /// Teardown closes a live handle and leaves the loop empty.
     ///
+    /// MS4.5: two contexts with dedicated loops must not pump each other's
+    /// timers. Before the split, engine A's `sofuu_loop_run` drained the
+    /// shared loop and fired B's 200 ms timer early; the handle registries
+    /// were also walked cross-engine. Each run must now observe only its
+    /// own loop, and closing A must leave B's loop alive.
+    #[test]
+    fn per_engine_loops_isolate_timers_and_teardown() {
+        let _loop_guard = crate::rt::test_loop_lock();
+        unsafe {
+            let rt_a = qjs::JS_NewRuntime();
+            let ctx_a = qjs::JS_NewContext(rt_a);
+            sofuu_loop_init_for(ctx_a);
+            mod_timer_register(ctx_a);
+            let src = c"globalThis.__fired = 0; \
+setTimeout(function () { globalThis.__fired = 1; }, 30);";
+            let r = qjs::JS_Eval(
+                ctx_a,
+                src.as_ptr(),
+                src.to_bytes().len(),
+                c"<ms4-loop-a>".as_ptr(),
+                qjs::JS_EVAL_TYPE_GLOBAL,
+            );
+            assert!(!qjs::is_exception(r));
+            qjs::sofuu_js_free_value(ctx_a, r);
+
+            let rt_b = qjs::JS_NewRuntime();
+            let ctx_b = qjs::JS_NewContext(rt_b);
+            sofuu_loop_init_for(ctx_b);
+            mod_timer_register(ctx_b);
+            let src = c"globalThis.__fired = 0; \
+setTimeout(function () { globalThis.__fired = 1; }, 30);";
+            let r = qjs::JS_Eval(
+                ctx_b,
+                src.as_ptr(),
+                src.to_bytes().len(),
+                c"<ms4-loop-b>".as_ptr(),
+                qjs::JS_EVAL_TYPE_GLOBAL,
+            );
+            assert!(!qjs::is_exception(r));
+            qjs::sofuu_js_free_value(ctx_b, r);
+
+            assert_ne!(
+                engine_loop_for(ctx_a),
+                engine_loop_for(ctx_b),
+                "each engine must own a distinct loop"
+            );
+
+            /* A's run polls only A's loop. */
+            sofuu_loop_run(ctx_a);
+            let mut fired = 0;
+            let v = qjs::JS_Eval(
+                ctx_a,
+                c"globalThis.__fired".as_ptr(),
+                c"globalThis.__fired".to_bytes().len(),
+                c"<ms4-loop-probe>".as_ptr(),
+                qjs::JS_EVAL_TYPE_GLOBAL,
+            );
+            qjs::JS_ToInt32(ctx_a, &mut fired, v);
+            qjs::sofuu_js_free_value(ctx_a, v);
+            assert_eq!(fired, 1, "the owning engine's timer must fire");
+
+            /* B's loop has its own timer, still armed until B runs. */
+            assert!(uv::uv_loop_alive(engine_loop_for(ctx_b)) != 0);
+            sofuu_loop_run(ctx_b);
+            let mut fired_b = 0;
+            let v = qjs::JS_Eval(
+                ctx_b,
+                c"globalThis.__fired".as_ptr(),
+                c"globalThis.__fired".to_bytes().len(),
+                c"<ms4-loop-probe>".as_ptr(),
+                qjs::JS_EVAL_TYPE_GLOBAL,
+            );
+            qjs::JS_ToInt32(ctx_b, &mut fired_b, v);
+            qjs::sofuu_js_free_value(ctx_b, v);
+            assert_eq!(fired_b, 1, "the second engine's timer must fire on its run");
+
+            let b_loop = engine_loop_for(ctx_b);
+            sofuu_loop_close_engine(ctx_a);
+            assert!(
+                engine_loop_for(ctx_a).is_null(),
+                "A's loop mapping must be dropped"
+            );
+            assert_eq!(
+                engine_loop_for(ctx_b),
+                b_loop,
+                "closing A must leave B's loop mapped and untouched"
+            );
+            sofuu_loop_close_engine(ctx_b);
+            qjs::JS_FreeContext(ctx_a);
+            qjs::JS_FreeRuntime(rt_a);
+            qjs::JS_FreeContext(ctx_b);
+            qjs::JS_FreeRuntime(rt_b);
+        }
+    }
+
     /// Covers the HANDLE half of `sofuu_loop_close`: an armed uv_timer keeps
     /// the loop non-idle, the walk closes it, and the loop must come back
     /// empty. That invariant is worth pinning on its own.
@@ -654,6 +972,9 @@ setTimeout(function () { globalThis.__b_fired = 1; }, 200);";
         let _loop_guard = crate::rt::test_loop_lock();
         unsafe {
             sofuu_loop_init();
+            /* This process may hold refs from tests that only needed a loop
+             * for one call. The close under test must be the last holder. */
+            test_loop_make_last_holder();
 
             /* Arm a genuinely live libuv handle: a 60s one-shot timer keeps
              * the loop non-idle for its whole duration, so a close that waits

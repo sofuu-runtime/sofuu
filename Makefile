@@ -4,7 +4,10 @@
 # ──────────────────────────────────────────────────────────────────
 #
 # `make`           → Rust-first build (cargo; build.rs compiles the C
-#                    engine layer: QuickJS + SIMD + http-parser)
+#                    engine layer: QuickJS + SIMD + http-parser). On macOS
+#                    the release path rebuilds std on nightly to hold the
+#                    size cap; SOFUU_BUILD_STD=0 opts into stable std for
+#                    local debugging (over cap, never publish it).
 # `make test`      → real-resource gates + the blocked-suite report
 # `make size-check`→ fail if binary exceeds SIZE_LIMIT (default 5.65 MiB = 5,924,454 B)
 # `make c-only`    → REMOVED in M10 (the pure-C binary died; see
@@ -36,18 +39,24 @@ QTSQ_LIB_GUARD = $(firstword $(wildcard $(SOFUU_QTSQ_DIR)/libqtsq.a $(SOFUU_QTSQ
 # Targets
 # ──────────────────────────────────────────────────────────────────
 
-.PHONY: real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check docs-lint bc-check cargo-build sandbox-stress \
+.PHONY: real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check docs-lint bc-check cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
 	kaze-drift-check kaze-drift-strict kaze-embed embedded-kaze-gates clippy-ratchet panic-ratchet agent-size-report agent-overhead-check \
 	observability-stress asan fuzz-simd policy-dx modern-npm sbom sign-dist \
         deps scoreboard scoreboard-check cuda-check \
         libsofuu libsofuu-linux-x86_64 zig-install linux linux-x86_64 linux-arm64 windows-x86_64 \
         release-archives dist \
-        headless-test abi-check ui-gates ui-shaders-check ui-js-sync-check ui-lib-test ui-lib-perf ui-perf-stability ui-journeys ui-journeys-windowed ui-design-journeys ui-emu-renderers ui-gl-parity ui-kit-parity ui-catalog-parity sync-ui-js sync-ui-dts ui-update dist-macos dist-linux dist-ios dist-android dist-all \
-        sdk-jvm-check android-sdk android-aar android-publish-local \
-        desktop desktop-dev desktop-clean \
+        headless-test abi-check ui-gates ui-shaders-check ui-js-sync-check ui-lib-test ui-lib-perf ui-perf-stability ui-journeys ui-journeys-windowed ui-design-journeys ui-emu-renderers ui-gl-parity ui-kit-parity ui-catalog-parity ui-token-lint ui-goldens ui-goldens-update ui-contact-sheet ui-brand-transplant sync-ui-js sync-ui-dts ui-update dist-macos dist-linux dist-ios dist-android dist-all \
+        sdk-jvm-check android-sdk android-aar android-publish-local android-v2-apk \
+        desktop desktop-dev desktop-clean desktop-native desktop-native-bundle desktop-native-check desktop-tauri \
         ios-engine ios-engine-deps ios-project ios-typecheck ios-app ios-sim
 
 SIZE_LIMIT ?= 5924454   # 5.65 MiB hard cap (bytes)
+
+# U1 (2026-12-06): the stable std does not fit the cap on macOS. The host
+# release script rebuilds std with panic=abort (see
+# scripts/build_release_host.sh); SOFUU_BUILD_STD=0 keeps the stable build for
+# debugging and is explicitly over the cap.
+SOFUU_BUILD_STD ?= 1
 
 # The artifact the real-resource gates exercise: an explicit SOFUU_BIN wins,
 # then the debug build, then the stripped release copy at the repository root.
@@ -90,7 +99,7 @@ cargo-build:
 	@# E2b: build the offscreen GPU backend as a dylib. `sofuu`/`sofuu-emu`
 	@# load it at runtime via dlopen, so this does not link it into the CLI.
 	RUSTFLAGS="$(SOFUU_REMAP_FLAGS) $(SOFUU_LINK_FLAGS) $$RUSTFLAGS" cargo build --release -p sofuu-gpu
-	RUSTFLAGS="$(SOFUU_REMAP_FLAGS) $(SOFUU_LINK_FLAGS) $$RUSTFLAGS" cargo build --release
+	@SOFUU_BUILD_STD="$(SOFUU_BUILD_STD)" SOFUU_LINK_FLAGS="$(SOFUU_LINK_FLAGS)" bash scripts/build_release_host.sh
 
 $(TARGET): cargo-build
 	@echo "  \033[36mCARGO\033[0m  $@  [arch=$(ARCH)]"
@@ -270,8 +279,11 @@ sbom:
 sign-dist:
 	@sh scripts/sign_release.sh "$${MANIFEST:-dist/SHA256SUMS}"
 
-# ── Size cap check (CI: fails if binary exceeds 5MB) ────────────
-size-check: $(TARGET)
+# ── Size cap check (CI: fails if binary exceeds 5.65 MiB) ──────
+size-cap-sync:
+	@./scripts/check-size-cap-sync.sh
+
+size-check: size-cap-sync $(TARGET)
 	@SIZE=$$(stat -f%z $(TARGET) 2>/dev/null || stat -c%s $(TARGET) 2>/dev/null); \
 	if [ "$$SIZE" -gt "$(SIZE_LIMIT)" ]; then \
 		echo "  \033[31m✗ Size $$SIZE bytes exceeds cap $(SIZE_LIMIT) bytes\033[0m"; \
@@ -279,6 +291,36 @@ size-check: $(TARGET)
 	else \
 		echo "  \033[32m✓ Size $$SIZE bytes ≤ $(SIZE_LIMIT) bytes\033[0m"; \
 	fi
+
+# ── Three-regime stability gates (PLAN-SOFUU-MEMORY-AND-SPEED §3) ──
+# Baseline/cold-start, 60 s idle and the 1,000-turn sawtooth endurance run
+# against the shipped artifact. A QTSQ-enabled binary is required: the
+# endurance workload opens a brain, so a codec-less build fails loudly rather
+# than passing a degraded run. See docs/plans/PLAN-SOFUU-MEMORY-AND-SPEED-
+# STABILIZATION.md §3 for the thresholds.
+stability-gates: $(TARGET)
+	@python3 scripts/bench/stability_gates.py --mode all --bin ./$(TARGET) \
+	  --runs $${SOFUU_GATE_RUNS:-30} --idle-seconds $${SOFUU_GATE_IDLE:-60} \
+	  --turns $${SOFUU_GATE_TURNS:-1000}
+
+# Heavy-load spike gate: 50k-record HNSW/CMA, clustered recall, flush p99 and
+# the resident-footprint receipt. Uses the local weights/fixtures only.
+heavy-gates:
+	@# 200 flushes: the plan defines the P99 over >= 200 samples, and a
+	@# 100-sample P99 includes the single compaction rewrite as the tail.
+	@cargo run --release -p sofuu-core --example brain_gates -- \
+	  --n 50000 --dim 64 --texts 5000 --flushes 200 --dirty 256
+	@cargo run --release -p sofuu-core --example hnsw_recall_eval -- \
+	  --n 50000 --dim 64 --queries 200 --fixture clustered --clusters 1000 --sigma 0.3
+	@cargo run --release -p sofuu-core --example cma_footprint -- --n 50000 --dim 64
+	@# Model swap/unload: the MS1.4 receipt. BLOCKED (exit 2) with no local
+	@# GGUF — never a fabricated pass, never a download.
+	@rc=0; SOFUU_UNLOAD_MODEL="$(SOFUU_UNLOAD_MODEL)" \
+	  cargo run --release -p sofuu-core --example engine_unload || rc=$$?; \
+	if [ "$$rc" -eq 2 ]; then \
+	  echo "engine-unload: BLOCKED (set SOFUU_UNLOAD_MODEL to an existing local GGUF)"; \
+	elif [ "$$rc" -ne 0 ]; then exit $$rc; fi
+	@cargo test --release -p sofuu-core --lib tiles_are_released_with_their_weight_mapping
 
 # ── Documentation freshness (no build required) ─────────────────
 # Prose is not compiled, so a retired measurement only fails when a human reads it.
@@ -300,12 +342,40 @@ desktop:
 	cd $(DESKTOP_DIR) && npm install --no-audit --no-fund && npm run tauri build
 	@echo "  \033[32m✓\033[0m bundle: target/release/bundle/ (src-tauri is a workspace member)"
 
+# U7 renamed the Tauri build to an explicit companion target; `desktop`
+# remains as the historical alias so PLAN-DESKTOP docs stay valid.
+desktop-tauri: desktop
+
 desktop-dev:
 	@echo "  \033[36mTAURI\033[0m  sofuu-desktop (dev)"
 	cd $(DESKTOP_DIR) && npm install --no-audit --no-fund && npm run tauri dev
 
 desktop-clean:
-	rm -rf $(DESKTOP_DIR)/dist
+	rm -rf $(DESKTOP_DIR)/dist build/desktop.bundle.js
+
+# U7 / Reliability §6.3 option (b): the primary desktop surface is the native
+# sofuu_ui_* shell, not the Tauri WebView. It evaluates the same v2_ui app the
+# Android host ships; app/desktop.js only adds the wide-viewport sidebar.
+# The Tauri build above remains an optional companion (PLAN-DESKTOP features).
+DESKTOP_NATIVE_BUNDLE = build/desktop.bundle.js
+
+desktop-native-bundle:
+	@node scripts/v2_ui_bundle.js --out $(DESKTOP_NATIVE_BUNDLE) \
+		--desktop $(DESKTOP_DIR)/native-shell/app/desktop.js
+
+desktop-native-check: desktop-native-bundle
+	@cargo build --release -p sofuu-desktop-shell
+	@./target/release/sofuu-desktop-shell --check $(DESKTOP_NATIVE_BUNDLE)
+	@./target/release/sofuu-desktop-shell --check --width 480 --height 720 $(DESKTOP_NATIVE_BUNDLE)
+
+desktop-native: desktop-native-bundle
+	@cargo build --release -p sofuu-desktop-shell
+	@if [ ! -f libsofuu_gpu.dylib ] && [ ! -f libsofuu_gpu.so ]; then \
+		echo "  build the GPU backend first: cargo build --release -p sofuu-gpu"; \
+		exit 1; \
+	fi
+	@SOFUU_UI_LIB="$$(pwd)/$$(if [ -f libsofuu_gpu.dylib ]; then echo libsofuu_gpu.dylib; else echo libsofuu_gpu.so; fi)" \
+		./target/release/sofuu-desktop-shell $(DESKTOP_NATIVE_BUNDLE)
 
 # ── header sync: one source of truth for the C ABI ───────────────
 # include/sofuu_embed.h is the contract. The mobile apps, the Android SDK
@@ -664,6 +734,14 @@ mobile-engine-release:
 mobile-apk:
 	@cd sofuu-android && ./gradlew :app:assembleDebug
 
+# sofuu-android-v-2 (pure GPU shell). Builds the debug APK and verifies the
+# 16 KB ELF page alignment Google Play requires for targetSdk 35. Release
+# packaging still needs the production keystore (see R9), so this target is
+# the reproducible packaging gate that does not fabricate a signature.
+android-v2-apk:
+	@cd sofuu-android-v-2 && ./gradlew :app:assembleDebug --offline
+	@set -e; 	 SDK=$$(sed -n 's/^sdk.dir=//p' sofuu-android-v-2/local.properties); 	 BT=$$(ls -d "$$SDK"/build-tools/* 2>/dev/null | sort -V | tail -1); 	 APK=sofuu-android-v-2/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk; 	 "$$BT/zipalign" -c -P 16 -v 4 "$$APK" >/dev/null; 	 SIZE=$$(stat -f%z "$$APK" 2>/dev/null || stat -c%s "$$APK"); 	 echo "  \033[32m✓\033[0m $$APK (16 KB aligned, $$SIZE bytes)"
+
 # ── Sofuu Mobile (iOS app) ─────────────────────────────────────────
 # The iOS app lives in sofuu-ios/ (SwiftUI + Swift concurrency, linking
 # libsofuu through its C ABI — no JNI). Its Xcode project is generated from
@@ -827,7 +905,7 @@ abi-check: libsofuu
 #  • headless `libsofuu` (--no-default-features) exports none of the additive
 #    sofuu_ui_* surface and has no sofuu-ui dependency in its graph;
 #  • 10k DrawList frames hold steady-state RSS flat (no per-frame allocation).
-ui-gates: ui-js-sync-check ui-shaders-check ui-lib-test ui-journeys ui-design-journeys ui-catalog-parity host-automation-check
+ui-gates: $(TARGET) size-cap-sync ui-js-sync-check ui-shaders-check ui-lib-test ui-token-lint ui-goldens ui-brand-transplant ui-journeys ui-design-journeys ui-catalog-parity ui-v2-host-check host-automation-check
 	@bash scripts/check_ui_c_abi.sh
 	@bash scripts/check_ui_headless.sh
 	@cargo test -p sofuu-capi --lib ui_10k_frame_rss_gate -- --ignored --nocapture
@@ -893,12 +971,39 @@ ui-kit-parity: $(TARGET)
 		--platforms ios,android,macos,windows,linux --mode filmstrip \
 		--out target/ui-kit-filmstrip/gallery.png --fail-on-error
 
+# U7 Apple convergence: macOS/iOS render the shared v2 `sofuu.ui` tree through
+# GpuUiMetalView. This gate mounts both generated bundles through the embedded
+# C ABI (attach -> eval -> DrawList -> a11y -> resize), audits the same trees
+# through the emulator, and typechecks both apps. It needs no GPU.
+ui-v2-host-check: $(TARGET)
+	@bash scripts/check_ui_v2_host.sh
+
 # Catalog craft gate: all eight family specimens on phone + desktop, light +
 # dark, with zero audit errors **and** zero warnings. Uses the same embedded
 # ui_kit snapshot as the binary, so run `make sync-ui-js` first after a kit
 # edit. `SOFUU_BIN` selects a non-default binary.
 ui-catalog-parity: $(TARGET)
 	@SOFUU_BIN=./$(TARGET) bash scripts/check-ui-catalog.sh
+
+# U7 token lint: components read semantic/accent tokens, never raw colours.
+ui-token-lint:
+	@bash scripts/check-ui-tokens.sh
+
+# U7 per-state visual regression: 5 states x 2 themes x 2 DPIs. Baselines live
+# in sofuu-ui/tests/goldens/ui; `make ui-goldens-update` regenerates them.
+ui-goldens: $(TARGET)
+	@SOFUU_BIN=./$(TARGET) bash scripts/check-ui-goldens.sh
+
+ui-goldens-update: $(TARGET)
+	@SOFUU_BIN=./$(TARGET) bash scripts/check-ui-goldens.sh --update
+
+# Human-review contact sheet rebuilt from the checked-in baselines.
+ui-contact-sheet: $(TARGET)
+	@SOFUU_BIN=./$(TARGET) bash scripts/check-ui-goldens.sh --contact-only
+
+# U7 brand transplant: 3 accents x 2 typefaces x 2 themes, layout-neutral.
+ui-brand-transplant: $(TARGET)
+	@SOFUU_BIN=./$(TARGET) python3 scripts/ui_brand_transplant.py
 
 ui-js-sync-check:
 	@bash scripts/check_ui_js_sync.sh

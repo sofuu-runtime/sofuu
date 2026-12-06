@@ -32,8 +32,13 @@ pub fn init_subsystems(ctx: *mut JSContext) -> Result<(), &'static str> {
         &crate::domains::infer::InferSubsystem,
     ];
 
+    let trace = std::env::var_os("SOFUU_BOOT_TRACE").is_some();
     for sub in subsystems {
+        let t0 = std::time::Instant::now();
         sub.register_js(ctx)?;
+        if trace {
+            eprintln!("[boot] {:<24} {:>7.3} ms", format!("subsystem:{}", sub.name()), t0.elapsed().as_secs_f64() * 1e3);
+        }
     }
     Ok(())
 }

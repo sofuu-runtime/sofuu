@@ -272,6 +272,7 @@ fn print_help() {
     println!("  sofuu dev [dir]          Start AI-native full-stack dev server with hot reload (experimental)");
     println!("  sofuu doctor             Run environment health check (QTSQ, Metal GPU, SIMD, policy)");
     println!("  sofuu version            Print version, commit hash, and target architecture");
+    println!("  sofuu --js-gc-threshold <m> Set the QuickJS GC threshold in MiB (default 8-16 by host)");
     println!("  sofuu licenses           Print open-source licenses and attribution");
     println!("  sofuu help               Print this help overview");
     println!("  sofuu <command> --help   Show detailed help and all flags for a subcommand");
@@ -4179,6 +4180,41 @@ fn quiet_broken_pipe_exit() {
     }));
 }
 
+/// Consume `--js-gc-threshold <MiB>` / `--js-gc-threshold=<MiB>` from the
+/// global argument vector and export it for `engine_create`. Returns an error
+/// (never a silent default) when the value is missing or not a number, so a
+/// typo cannot leave the process running on a threshold the user did not ask
+/// for.
+fn take_js_gc_threshold(args: &mut Vec<String>) -> Result<(), String> {
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].clone();
+        let value = if arg == "--js-gc-threshold" {
+            if i + 1 >= args.len() {
+                return Err("--js-gc-threshold needs a value in MiB".to_string());
+            }
+            let v = args[i + 1].clone();
+            args.drain(i..=i + 1);
+            v
+        } else if let Some(v) = arg.strip_prefix("--js-gc-threshold=") {
+            let v = v.to_string();
+            args.remove(i);
+            v
+        } else {
+            i += 1;
+            continue;
+        };
+        let mb: u64 = value
+            .parse()
+            .map_err(|_| format!("--js-gc-threshold '{value}' is not a number of MiB"))?;
+        if mb == 0 {
+            return Err("--js-gc-threshold must be at least 1 MiB".to_string());
+        }
+        std::env::set_var("SOFUU_JS_GC_THRESHOLD_MB", mb.min(256).to_string());
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     // conhost (cmd.exe) prints ANSI escapes as literal text until the
     // process opts in — enable VT processing before anything prints
@@ -4206,7 +4242,16 @@ fn main() -> ExitCode {
      * loop therefore never reaches the signal dispatch. SIGTERM keeps its
      * default disposition (rc 143). */
     sofuu_core::modules::process::cli_install_sigint_stop();
-    let args: Vec<String> = env::args().collect();
+    let mut args: Vec<String> = env::args().collect();
+
+    /* MS3.2: `--js-gc-threshold <MiB>` is a runtime-wide flag, consumed
+     * before subcommand dispatch so every arm (eval/run/serve/chat/agent)
+     * sees it and no subcommand parser has to know about it. It sets the
+     * same environment variable the engine reads at `engine_create`. */
+    if let Err(e) = take_js_gc_threshold(&mut args) {
+        eprintln!("\x1b[31mError:\x1b[0m {e}");
+        return ExitCode::FAILURE;
+    }
 
     // M3: give the JS side process.argv (the ported mod_process_set_args;
     // the retired C main.c did the same).
@@ -5165,7 +5210,14 @@ fn main() -> ExitCode {
         "ui" => {
             /* PLAN-GPU-PLATFORM-UI-EMULATOR: headless AI screenshots + the
              * interactive emulator shell. The core never links sofuu-ui; the
-             * `sofuu-emu` companion binary owns rendering and audit. */
+             * `sofuu-emu` companion binary owns rendering and audit.
+             *
+             * U4/R7: `sofuu ui` inherits the same policy floor as `run`:
+             * explicit `--policy` / `SOFUU_POLICY` wins, otherwise the layered
+             * `~/.sofuu/policy.json` + `<cwd>/.sofuu/policy.json` document is
+             * installed before the app evaluates. Host bridges and app tools
+             * see one effective policy. */
+            let (policy, clean) = take_policy_arg(&args);
             let rt = match SofuuRuntime::init() {
                 Some(rt) => rt,
                 None => {
@@ -5173,7 +5225,16 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let rc = sofuu_core::emu_cli::cmd_ui(&rt, &args);
+            let policy_result = match policy {
+                Some(path) => sofuu_core::rt::policy::install_file(&rt, &path),
+                None => sofuu_core::rt::policy::layered_policy_from_disk()
+                    .and_then(|doc| sofuu_core::rt::policy::install_document(&rt, &doc)),
+            };
+            if let Err(error) = policy_result {
+                eprintln!("\x1b[31mError:\x1b[0m {error}");
+                return ExitCode::FAILURE;
+            }
+            let rc = sofuu_core::emu_cli::cmd_ui(&rt, &clean);
             if rc == 0 {
                 ExitCode::SUCCESS
             } else {

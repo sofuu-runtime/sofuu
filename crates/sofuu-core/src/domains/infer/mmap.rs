@@ -130,6 +130,23 @@ impl MmapFile {
         }
     }
 
+    /// Prefault the whole mapping without copying it (MS1.3). The kernel
+    /// reads the file into the page cache and maps it read-only; RSS stays
+    /// bounded by what the process actually touches, unlike the old
+    /// `std::fs::read` resident copy.
+    pub fn advise_willneed(&self) {
+        #[cfg(unix)]
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::madvise(
+                    self.ptr as *mut libc::c_void,
+                    self.len,
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
+    }
+
     /// Advise sequential access for a specific byte range.
     pub fn advise_sequential_range(&self, offset: usize, length: usize) {
         #[cfg(unix)]
@@ -144,6 +161,12 @@ impl MmapFile {
 impl Drop for MmapFile {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.len > 0 {
+            /* The packed-tile cache is keyed by weight pointers into this
+             * mapping. Release those entries BEFORE unmapping: otherwise an
+             * engine drop leaves ~1x the model bytes of repacked tiles in the
+             * process (measured: 927 MB retained after unloading a 0.6B
+             * model) and a later load can alias a recycled address. */
+            crate::infer::quant::tile_release_range(self.ptr, self.len);
             unsafe {
                 libc::munmap(self.ptr as *mut libc::c_void, self.len);
             }

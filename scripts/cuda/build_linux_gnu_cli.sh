@@ -54,7 +54,7 @@ export SOFUU_QTSQ_DIR="$QTSQ_DIR"
 export SOFUU_ZLIB_DIR="$QTSQ_DIR"
 
 # The glibc binary is not size-gated; it is a test/GPU artifact, not the
-# 5,767,168 B release. Keep the build-host path remaps so a staged binary does
+# 5,924,454 B release. Keep the build-host path remaps so a staged binary does
 # not leak the producing machine.
 if [ -z "${SOFUU_BUILD:-}" ]; then
     _rev=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)

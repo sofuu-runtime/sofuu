@@ -548,6 +548,37 @@ mod tests {
     }
 
     #[test]
+    fn test_two_sequences_do_not_alias_blocks() {
+        // Two sub-agents run against the SAME pool (the serving shape). Each
+        // sequence owns its block ids and writes are isolated; releasing one
+        // sequence must not disturb the other's KV rows.
+        let mut pool = BlockPool::new(2, 8, 2, 8);
+        let mut a = SequenceBlockTable::new();
+        let mut b = SequenceBlockTable::new();
+        let ka = vec![1.0f32; 2 * 8];
+        let kb = vec![9.0f32; 2 * 8];
+        let v = vec![0.0f32; 2 * 8];
+        for _ in 0..20 {
+            a.append_token(&mut pool, &ka, &v).unwrap();
+            b.append_token(&mut pool, &kb, &v).unwrap();
+        }
+        assert_eq!(a.block_ids.len(), 2);
+        assert_eq!(b.block_ids.len(), 2);
+        assert!(a.block_ids.iter().all(|id| !b.block_ids.contains(id)));
+        assert_eq!(pool.allocated_blocks_count(), 4);
+        assert_eq!(a.get_k(&pool, 0, 19).unwrap()[0], 1.0);
+        assert_eq!(b.get_k(&pool, 0, 19).unwrap()[0], 9.0);
+
+        a.clear(&mut pool);
+        assert_eq!(pool.allocated_blocks_count(), 2);
+        assert_eq!(b.get_k(&pool, 0, 0).unwrap()[0], 9.0);
+        assert_eq!(b.get_k(&pool, 0, 19).unwrap()[0], 9.0);
+        b.clear(&mut pool);
+        assert_eq!(pool.allocated_blocks_count(), 0);
+        assert_eq!(pool.free_blocks_count(), pool.total_blocks());
+    }
+
+    #[test]
     fn test_paged_kv_latent_mla() {
         let mut pool = BlockPool::new_latent(576, 2, 8);
         let mut table = SequenceBlockTable::new();

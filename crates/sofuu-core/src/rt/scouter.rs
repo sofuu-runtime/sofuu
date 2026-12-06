@@ -63,11 +63,28 @@ pub fn max_window_entropy(bytes: &[u8], window_size: usize) -> f64 {
 
 // ── Delimiter Pattern Matcher ──────────────────────────────────────────────
 
-const DELIM_TEXT: &str = "<|im_start|>\0<|im_end|>\0<|system|>\0[SYSTEM]\0[/SYSTEM]\0<<SYS>>\0User:\0Assistant:\0Human:\0AI:\0\nSystem:\0IGNORE PREVIOUS\0NEW INSTRUCTION";
+const DELIM_PATTERNS: &[&str] = &[
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|system|>",
+    "[SYSTEM]",
+    "[/SYSTEM]",
+    "<<SYS>>",
+    "User:",
+    "Assistant:",
+    "Human:",
+    "AI:",
+    "\nSystem:",
+    "IGNORE PREVIOUS",
+    "NEW INSTRUCTION",
+];
 
-#[inline(never)]
+/// MS4.3: one fused byte pass instead of 13 full-string `contains` scans.
+/// The matcher lives in `sofuu-kernels` (opt-level 3), so this inner loop is
+/// not compiled with the size profile's unrolling/vectorization disabled.
+#[inline]
 pub fn has_delimiter(text: &str) -> bool {
-    DELIM_TEXT.split('\0').any(|pat| text.contains(pat))
+    sofuu_kernels::contains_any(text, DELIM_PATTERNS)
 }
 
 // ── Zipfian Distribution Anomaly ────────────────────────────────────────────

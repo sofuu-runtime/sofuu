@@ -30,10 +30,14 @@
     return err;
   }
 
-  function parseHostJson(raw, what) {
-    var a;
-    try { a = JSON.parse(raw); }
-    catch (e) { throw makeError('ERR_JSON_PARSE', 'rlm: bad ' + what + ' JSON from host: ' + e); }
+  /* The host functions return a ready JS object (MS4.2); the string branch
+   * keeps a build whose host still speaks the old string wire compatible. */
+  function hostValue(raw, what) {
+    var a = raw;
+    if (typeof raw === 'string') {
+      try { a = JSON.parse(raw); }
+      catch (e) { throw makeError('ERR_JSON_PARSE', 'rlm: bad ' + what + ' JSON from host: ' + e); }
+    }
     if (a && a.error) throw makeError('ERR_RLM_HOST', 'rlm: ' + a.error);
     return a;
   }
@@ -247,7 +251,7 @@
         })
       : [];
 
-    var created = parseHostJson(__rlm_new(JSON.stringify({
+    var created = hostValue(__rlm_new(JSON.stringify({
       context: String(context == null ? '' : context),
       question: String(question == null ? '' : question),
       opts: {
@@ -291,7 +295,7 @@
       }
     }, 100);
     try {
-      var action = parseHostJson(__rlm_start(id), 'action');
+      var action = hostValue(__rlm_start(id), 'action');
       for (;;) {
         /* Boundary enforcement is INLINE at every action return — a fast
          * mock (or a fast provider round) can finish several rounds inside
@@ -310,7 +314,7 @@
         }
         if (action.kind === 'messages') {
           var reply = await ask(opts, action.messages, ep);
-          action = parseHostJson(__rlm_step(id, reply), 'action');
+          action = hostValue(__rlm_step(id, reply), 'action');
         } else if (action.kind === 'resolve_llm') {
           /* v1: every sub-prompt is a PLAIN completion. Recursive nested
            * episodes (a sub-answer produced by sofuu.rlm.query itself at
@@ -319,7 +323,7 @@
           var answers = await Promise.all(action.prompts.map(function (p) {
             return ask(opts, [{ role: 'user', content: p }], ep);
           }));
-          action = parseHostJson(__rlm_feed_llm(id, JSON.stringify(answers)), 'action');
+          action = hostValue(__rlm_feed_llm(id, JSON.stringify(answers)), 'action');
         } else if (action.kind === 'resolve_tools') {
           /* A4 full form: run each sandbox tool() call through the
            * caller's executor (the agent's normal tool path — timeout,
@@ -335,7 +339,7 @@
               function (e) { return 'tool error: ' + String((e && e.message) || e); }
             );
           }));
-          action = parseHostJson(__rlm_feed_tools(id, JSON.stringify(results)), 'action');
+          action = hostValue(__rlm_feed_tools(id, JSON.stringify(results)), 'action');
         } else if (action.kind === 'done') {
           var r = action.result || {};
           var out = {

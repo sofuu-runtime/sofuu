@@ -213,6 +213,57 @@ pub fn kaze_async_js() -> &'static str {
     })
 }
 
+/// MS3.1: a driver that is inflated/evaluated on first namespace access
+/// rather than at boot. `property` is the `sofuu.<property>` slot the
+/// bootstrap installs a getter on; `key` is the name the Rust loader
+/// receives; `deps` are loaded first (a driver that reads another lazy
+/// namespace at top level needs it present).
+pub struct LazyDriver {
+    pub property: &'static str,
+    pub key: &'static str,
+    pub deps: &'static [&'static str],
+    pub src: &'static str,
+    pub bc: &'static [u8],
+    pub label: &'static str,
+}
+
+/// Drivers deferred until first access (MS3.1). Order in this table is the
+/// bootstrap order, not the eval order — `deps` carries that.
+pub const LAZY_DRIVERS: &[LazyDriver] = &[
+    /* MS3.2: the agent runtime is the heaviest eager driver (3.8 ms / 117 KB
+     * gz). Its namespace object is created natively, so `install_lazy_drivers`
+     * installs method accessors on the live object rather than this table's
+     * whole-property getter (property name `agent` selects that path). */
+    LazyDriver { property: "agent", key: "agent", deps: &[], src: AGENT_JS, bc: AGENT_BC, label: "<agent-driver>" },
+    /* MS3.1: the 220 KB toolpack driver is only needed once an agent asks
+     * for a code/memory/web/system tool. `sofuu.tools` is created by this
+     * getter; every reader in agent.js/plugins.js is a runtime access, so a
+     * minimal `sofuu eval` never pays for it. */
+    LazyDriver { property: "tools", key: "tools", deps: &[], src: TOOLS_JS, bc: TOOLS_BC, label: "<tools-driver>" },
+    /* Search is only touched by a tool call or `sofuu.web.*`; the CLI's
+     * `web` arm evaluates it on demand. */
+    LazyDriver { property: "web", key: "web", deps: &[], src: WEB_JS, bc: WEB_BC, label: "<web-driver>" },
+    /* The host functions are native; this driver only adds `sofuu.logs`'
+     * renderer and is read by the CLI after boot. */
+    LazyDriver { property: "observability", key: "observability", deps: &[], src: OBSERVABILITY_JS, bc: OBSERVABILITY_BC, label: "<observability-driver>" },
+    LazyDriver { property: "extractor", key: "extractor", deps: &[], src: EXTRACTOR_JS, bc: EXTRACTOR_BC, label: "<extractor-driver>" },
+    LazyDriver { property: "evaluators", key: "evaluators", deps: &[], src: EVALUATORS_JS, bc: EVALUATORS_BC, label: "<evaluators-driver>" },
+    LazyDriver { property: "triggers", key: "triggers", deps: &["evaluators"], src: TRIGGERS_JS, bc: TRIGGERS_BC, label: "<triggers-driver>" },
+    LazyDriver { property: "chat", key: "chat", deps: &[], src: CHAT_JS, bc: CHAT_BC, label: "<chat-driver>" },
+    LazyDriver { property: "serve", key: "serve", deps: &[], src: SERVE_JS, bc: SERVE_BC, label: "<serve-driver>" },
+    LazyDriver { property: "channels", key: "channels", deps: &[], src: CHANNELS_JS, bc: CHANNELS_BC, label: "<channels-driver>" },
+    LazyDriver { property: "plugins", key: "plugins", deps: &[], src: PLUGINS_JS, bc: PLUGINS_BC, label: "<plugins-driver>" },
+    LazyDriver { property: "providers", key: "providers", deps: &["plugins"], src: PROVIDERS_JS, bc: PROVIDERS_BC, label: "<providers-driver>" },
+    LazyDriver { property: "ui", key: "ui", deps: &[], src: UI_JS, bc: UI_BC, label: "<ui-driver>" },
+    LazyDriver { property: "uiKit", key: "ui_kit", deps: &["ui"], src: UI_KIT_JS, bc: UI_KIT_BC, label: "<ui-kit-driver>" },
+    LazyDriver { property: "emu", key: "emu", deps: &["ui"], src: EMU_JS, bc: EMU_BC, label: "<emu-driver>" },
+];
+
+/// Resolve a lazy driver by its loader key.
+pub fn lazy_driver(key: &str) -> Option<&'static LazyDriver> {
+    LAZY_DRIVERS.iter().find(|d| d.key == key)
+}
+
 /// Inflate one gzipped embedded asset (AUDIT-2026-10-31 P1-8).
 ///
 /// The shipped JS that only one code path needs is embedded gzipped, so its
@@ -452,8 +503,8 @@ mod tests {
     /// that holds it to the files the binary actually embeds.
     #[test]
     fn gzipped_shipped_assets_match_their_sources() {
+        use std::io::Read as _;
         for (asset, src) in [
-            ("compat.js", include_str!("../../../src/js/compat.js")),
             ("rlm.js", include_str!("../../../src/js/rlm.js")),
             ("chat_tui.js", include_str!("../../../src/js/chat_tui.js")),
             ("kaze_async.js", include_str!("../../../src/js/kaze_async.js")),
@@ -465,6 +516,21 @@ mod tests {
             assert_eq!(got.len(), src.len(), "{asset}: inflated length differs from source");
             assert!(got == src, "{asset}: staged gzip does not match src/js/{asset}");
         }
+
+        /* compat.js is no longer staged by build.rs: the engine evaluates the
+         * committed QuickJS bytecode (src/js/compat.bc.gz) instead of parsing
+         * 85 KB of source at every boot. The gzip must still inflate to the
+         * committed snapshot — `make bc-check` keeps the snapshot itself in
+         * sync with compat.js. */
+        let mut bc = Vec::new();
+        flate2::read::GzDecoder::new(&include_bytes!("../../../src/js/compat.bc.gz")[..])
+            .read_to_end(&mut bc)
+            .expect("compat.bc.gz must inflate");
+        assert_eq!(
+            bc,
+            include_bytes!("../../../src/js/compat.bc"),
+            "compat.bc.gz does not inflate to the committed compat.bc"
+        );
     }
 
     /// Source text is embedded in debug builds only, so this runs there.

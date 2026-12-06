@@ -4480,50 +4480,212 @@ fn require_model(m: Option<&str>) -> bool {
     matches!(m, Some(m) if !m.trim().is_empty())
 }
 
-static LOCAL_ENGINE: std::sync::Mutex<Option<(String, crate::infer::InferEngine)>> = std::sync::Mutex::new(None);
-static CONTINUOUS_SERVER: std::sync::Mutex<Option<(String, std::sync::Arc<crate::infer::continuous::ContinuousBatchServer>)>> =
-    std::sync::Mutex::new(None);
+/* ── MS1.4: unified local-model registry ──────────────────────────────
+ *
+ * `LOCAL_ENGINE` and `CONTINUOUS_SERVER` were two independent singletons, so
+ * `ai.inferLocal` plus `serve --infer` on the same GGUF locked two complete
+ * engines and KV caches, and neither cache ever dropped a model. One
+ * registry now owns the engine (shared by both APIs) plus the optional
+ * continuous-batching server, with an idle TTL, a small LRU bound and an
+ * explicit `unloadModel()`.
+ */
+struct CachedModel {
+    path: String,
+    engine: std::sync::Arc<std::sync::Mutex<crate::infer::InferEngine>>,
+    server: Option<std::sync::Arc<crate::infer::continuous::ContinuousBatchServer>>,
+    last_used: std::time::Instant,
+}
 
-fn get_continuous_server(model_path: &str) -> Result<std::sync::Arc<crate::infer::continuous::ContinuousBatchServer>, String> {
+static MODELS: std::sync::Mutex<Vec<CachedModel>> = std::sync::Mutex::new(Vec::new());
+static LAST_EVICT_CHECK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Idle TTL for a cached local model. `0` disables TTL eviction.
+fn model_idle_ttl() -> std::time::Duration {
+    let secs = std::env::var("SOFUU_MODEL_IDLE_TTL_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(300);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Hard cap on resident models (least-recently-used goes first).
+fn model_cache_max() -> usize {
+    std::env::var("SOFUU_MODEL_CACHE_MAX")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(2)
+        .max(1)
+}
+
+fn model_registry() -> std::sync::MutexGuard<'static, Vec<CachedModel>> {
+    MODELS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Fetch (loading on first use) the shared engine for `model_path`, touching
+/// its LRU stamp and enforcing TTL / cache-size bounds.
+fn cached_model(
+    model_path: &str,
+) -> Result<
+    (
+        std::sync::Arc<std::sync::Mutex<crate::infer::InferEngine>>,
+        Option<std::sync::Arc<crate::infer::continuous::ContinuousBatchServer>>,
+    ),
+    String,
+> {
     let clean = crate::infer::clean_model_path(model_path);
     let clean_str = clean.to_string_lossy().into_owned();
-    let mut guard = CONTINUOUS_SERVER.lock().unwrap_or_else(|p| p.into_inner());
-    let needs_reload = match &*guard {
-        Some((path, _)) => path != &clean_str,
-        None => true,
-    };
-    if needs_reload {
-        let eng = crate::infer::InferEngine::load(&clean_str)?;
+    let now = std::time::Instant::now();
+    let ttl = model_idle_ttl();
+    let mut models = model_registry();
+
+    /* Drop expired entries before deciding hit/miss. A running inference
+     * holds its own Arc, so eviction only releases the registry's reference. */
+    if !ttl.is_zero() {
+        models.retain(|m| m.path == clean_str || now.duration_since(m.last_used) < ttl);
+    }
+    if let Some(i) = models.iter().position(|m| m.path == clean_str) {
+        models[i].last_used = now;
+        let m = &models[i];
+        return Ok((m.engine.clone(), m.server.clone()));
+    }
+
+    /* LRU bound: never keep more than `model_cache_max()` resident models. */
+    let max = model_cache_max();
+    while models.len() >= max {
+        let oldest = models
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, m)| m.last_used)
+            .map(|(i, _)| i);
+        match oldest {
+            Some(i) => {
+                models.remove(i);
+            }
+            None => break,
+        }
+    }
+
+    let eng = crate::infer::InferEngine::load(&clean_str)?;
+    let engine = std::sync::Arc::new(std::sync::Mutex::new(eng));
+    models.push(CachedModel {
+        path: clean_str,
+        engine: engine.clone(),
+        server: None,
+        last_used: now,
+    });
+    Ok((engine, None))
+}
+
+fn get_continuous_server(
+    model_path: &str,
+) -> Result<std::sync::Arc<crate::infer::continuous::ContinuousBatchServer>, String> {
+    let (engine, existing) = cached_model(model_path)?;
+    if let Some(srv) = existing {
+        return Ok(srv);
+    }
+    /* Single-threaded runtime: create and store under the registry lock so a
+     * second caller cannot build a duplicate server for the same engine. */
+    let clean = crate::infer::clean_model_path(model_path);
+    let clean_str = clean.to_string_lossy().into_owned();
+    let mut models = model_registry();
+    if let Some(i) = models.iter().position(|m| m.path == clean_str) {
+        if let Some(srv) = &models[i].server {
+            return Ok(srv.clone());
+        }
         let srv = std::sync::Arc::new(crate::infer::continuous::ContinuousBatchServer::new(
-            std::sync::Arc::new(std::sync::Mutex::new(eng)),
+            engine.clone(),
         ));
-        *guard = Some((clean_str, srv));
+        models[i].server = Some(srv.clone());
+        models[i].last_used = std::time::Instant::now();
+        return Ok(srv);
     }
-    match guard.as_ref() {
-        Some((_, srv)) => Ok(srv.clone()),
-        None => Err("continuous server was not initialised".to_string()),
-    }
+    drop(models);
+    Err("local model registry entry disappeared".to_string())
 }
 
 fn with_local_engine<R, F: FnOnce(&mut crate::infer::InferEngine) -> Result<R, String>>(
     model_path: &str,
     f: F,
 ) -> Result<R, String> {
-    let clean = crate::infer::clean_model_path(model_path);
-    let clean_str = clean.to_string_lossy().into_owned();
-    let mut guard = LOCAL_ENGINE.lock().unwrap_or_else(|p| p.into_inner());
-    let needs_reload = match &*guard {
-        Some((path, _)) => path != &clean_str,
-        None => true,
+    let (engine, _) = cached_model(model_path)?;
+    let mut guard = engine.lock().unwrap_or_else(|p| p.into_inner());
+    f(&mut guard)
+}
+
+/// Drop cached engines (and their KV caches) whose idle TTL expired.
+/// Returns the number of models released.
+fn evict_idle_models() -> usize {
+    let ttl = model_idle_ttl();
+    if ttl.is_zero() {
+        return 0;
+    }
+    let now = std::time::Instant::now();
+    let mut models = model_registry();
+    let before = models.len();
+    models.retain(|m| now.duration_since(m.last_used) < ttl);
+    before - models.len()
+}
+
+/// Idle-loop hook (MS1.4). Rate-limited to once per second so a hot event
+/// loop never takes the registry lock on every iteration.
+pub(crate) fn evict_idle_models_if_due() {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_EVICT_CHECK_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < 1000 {
+        return;
+    }
+    if LAST_EVICT_CHECK_MS
+        .compare_exchange(
+            last,
+            now_ms,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let _ = evict_idle_models();
+}
+
+/// Explicit model unload (`sofuu.ai.unloadModel`): a path drops just that
+/// model, no argument drops every cached model. Returns how many were
+/// released from the registry (active runs keep their own reference until
+/// they finish, then the memory is freed).
+pub fn unload_model(path: Option<&str>) -> usize {
+    let key = path.map(|p| crate::infer::clean_model_path(p).to_string_lossy().into_owned());
+    let mut models = model_registry();
+    let before = models.len();
+    match key {
+        Some(k) => models.retain(|m| m.path != k),
+        None => models.clear(),
+    }
+    before - models.len()
+}
+
+unsafe extern "C" fn js_ai_unload_model(
+    ctx: *mut JSContext,
+    _this: JSValueConst,
+    argc: c_int,
+    argv: *const JSValueConst,
+) -> JSValue {
+    let path = if argc >= 1 {
+        cstr_opt(ctx, *argv).and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+    } else {
+        None
     };
-    if needs_reload {
-        let eng = crate::infer::InferEngine::load(&clean_str)?;
-        *guard = Some((clean_str, eng));
-    }
-    match guard.as_mut() {
-        Some((_, eng)) => f(eng),
-        None => Err("local engine was not initialised".to_string()),
-    }
+    let n = unload_model(path.as_deref());
+    qjs::sofuu_js_new_int32(ctx, n as i32)
 }
 
 fn format_chatml(messages: &[AiMessage], system_prompt: Option<&str>, tools: &[AiToolDef]) -> String {
@@ -7672,7 +7834,7 @@ unsafe extern "C" fn js_ai_apply_chat_template(
 
 thread_local! {
     // JS_CFUNC_DEF(name, length, func): magic=0, u.func = { length, generic, func }.
-    static AI_FUNCS: [qjs::JSCFunctionListEntry; 21] = [
+    static AI_FUNCS: [qjs::JSCFunctionListEntry; 22] = [
         qjs::JSCFunctionListEntry {
             name: c"complete".as_ptr(),
             prop_flags: qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE | qjs::JS_PROP_ENUMERABLE,
@@ -7700,6 +7862,13 @@ thread_local! {
             def_type: qjs::JS_DEF_CFUNC,
             magic: 0,
             u: qjs::JSCFunctionListEntryFunc { length: 3, cproto: 0, _pad: [0; 6], cfunc: js_ai_stream_local },
+        },
+        qjs::JSCFunctionListEntry {
+            name: c"unloadModel".as_ptr(),
+            prop_flags: qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE | qjs::JS_PROP_ENUMERABLE,
+            def_type: qjs::JS_DEF_CFUNC,
+            magic: 0,
+            u: qjs::JSCFunctionListEntryFunc { length: 1, cproto: 0, _pad: [0; 6], cfunc: js_ai_unload_model },
         },
         qjs::JSCFunctionListEntry {
             name: c"applyChatTemplate".as_ptr(),
@@ -7874,6 +8043,26 @@ mod tests {
     /// Eval `src` on a bare context and return Some(exception-text) when it
     /// throws. JSON/JS strings are NUL-terminated buffers (the QuickJS
     /// reader peeks past input_len — see rlm/js_api.rs).
+    /// Clear the embedded-runtime defaults another test may have installed
+    /// on this worker thread. `embed_config` keeps per-thread runtime
+    /// settings (from `sofuu_rt_new`) and process-global defaults (from
+    /// model resolution); either one makes `ai.complete`/`ai.embed` see a
+    /// model that this test deliberately did not configure, which is why
+    /// these two failed only in the full parallel suite.
+    fn clear_embed_defaults() {
+        crate::embed_config::set_defaults(None, None, None);
+        crate::embed_config::install_runtime_settings(
+            false,
+            None,
+            false,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+
     fn eval_exc(ctx: *mut JSContext, src: &str) -> Option<String> {
         let c_src = CString::new(src).unwrap();
         unsafe {
@@ -7911,6 +8100,12 @@ mod tests {
     /// back.
     #[test]
     fn missing_model_is_an_actionable_error() {
+        /* Promise settlement and the rejection tracker use process-global
+         * loop state; another engine test closing its loop mid-flight made
+         * these two fail only in the full parallel suite. Serialize with the
+         * same lock every other engine-booting test takes. */
+        let _loop_guard = crate::rt::test_loop_lock();
+        clear_embed_defaults();
         unsafe {
             let rt = qjs::JS_NewRuntime();
             let ctx = qjs::JS_NewContext(rt);
@@ -7958,6 +8153,12 @@ mod tests {
     /// throws; remote-without-model still throws the actionable error.
     #[test]
     fn embed_local_default_and_batch() {
+        /* Promise settlement and the rejection tracker use process-global
+         * loop state; another engine test closing its loop mid-flight made
+         * these two fail only in the full parallel suite. Serialize with the
+         * same lock every other engine-booting test takes. */
+        let _loop_guard = crate::rt::test_loop_lock();
+        clear_embed_defaults();
         unsafe {
             let rt = qjs::JS_NewRuntime();
             let ctx = qjs::JS_NewContext(rt);
@@ -8874,12 +9075,19 @@ mod tests {
 
         // The liquid-400 class: unknown model + config maxout 384000 vs an
         // endpoint that publishes 8192. The wire must carry 8192.
+        //
+        // `:free` is a reasoning family in the registry, so the OpenAI wire
+        // carries `max_completion_tokens` rather than legacy `max_tokens`;
+        // the assertion is about the CLAMP, not the parameter spelling.
+        let has_cap_8192 = |b: &str| {
+            b.contains("\"max_tokens\":8192") || b.contains("\"max_completion_tokens\":8192")
+        };
         let b = build_openai_body_v2(&cfg(
             "any/unknown-model:free",
             Some("https://gw.example.com/v1/chat/completions"),
             384_000,
         ));
-        assert!(b.contains("\"max_tokens\":8192"), "oversized config clamped to the endpoint's real cap: {b}");
+        assert!(has_cap_8192(&b), "oversized config clamped to the endpoint's real cap: {b}");
 
         // Same model, NO explicit config → the discovered cap supplies it.
         let b = build_openai_body_v2(&cfg(
@@ -8887,7 +9095,7 @@ mod tests {
             Some("https://gw.example.com/v1"),
             0,
         ));
-        assert!(b.contains("\"max_tokens\":8192"), "discovered cap for an otherwise-unknown model: {b}");
+        assert!(has_cap_8192(&b), "discovered cap for an otherwise-unknown model: {b}");
 
         // A KNOWN registry family the endpoint hosts smaller: the
         // endpoint's numbers win over the name-keyed table.
@@ -9802,5 +10010,15 @@ mod tests {
             qjs::JS_FreeContext(ctx);
             qjs::JS_FreeRuntime(rt);
         }
+    }
+
+    #[test]
+    fn unload_model_is_idempotent_and_path_scoped() {
+        // An empty registry reports zero releases rather than underflowing;
+        // unloading an unknown path is a no-op. These are the contract the
+        // MS1.4 JS binding (`sofuu.ai.unloadModel`) exposes.
+        assert_eq!(unload_model(None), 0);
+        assert_eq!(unload_model(Some("/nonexistent/never-loaded.gguf")), 0);
+        assert_eq!(model_cache_max(), model_cache_max().max(1));
     }
 }

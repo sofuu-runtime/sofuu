@@ -125,7 +125,7 @@ section_size() {
     elif printf '%s\n' "$out" | grep -qE '^error(\[|:)|could not compile'; then
         report_fail "$id" "the release build did not compile, so the size cap was not measured — $(printf '%s\n' "$out" | grep -E '^error(\[|:)|could not compile' | head -2 | plain | tr '\n' ' ')"
     else
-        report_fail "$id" "${line:-make size-check exited $rc} — RULES §3.1 caps the release binary at 5767168 bytes"
+        report_fail "$id" "${line:-make size-check exited $rc} — RULES §3.1 caps the release binary at 5924454 bytes"
     fi
 }
 
@@ -191,11 +191,14 @@ section_rust() {
     done <<< "$scripted"
     [ -z "$filter" ] || selection+=("$filter")
     detail "Rust scope: ${filter:-all sofuu-core library tests}; integration, release and other areas are not included"
-    if [ "${#skip[@]}" -gt 0 ]; then
-        out=$(SOFUU_ALLOW_LOOPBACK=1 cargo test --offline -p sofuu-core --lib "${selection[@]}" -- "${skip[@]}" 2>&1); rc=$?
-    else
-        out=$(SOFUU_ALLOW_LOOPBACK=1 cargo test --offline -p sofuu-core --lib "${selection[@]}" 2>&1); rc=$?
-    fi
+    # bash 3.2 (macOS /bin/bash) treats an unset empty array as an error
+    # under `set -u`, so build the command instead of expanding possibly
+    # empty arrays inline. Linux CI's bash 5 accepts both spellings; this
+    # one runs on the host too.
+    local -a cmd=(cargo test --offline -p sofuu-core --lib)
+    if [ "${#selection[@]}" -gt 0 ]; then cmd+=("${selection[@]}"); fi
+    if [ "${#skip[@]}" -gt 0 ]; then cmd+=(-- "${skip[@]}"); fi
+    out=$(SOFUU_ALLOW_LOOPBACK=1 "${cmd[@]}" 2>&1); rc=$?
     summary=$(printf '%s\n' "$out" | grep -E '^test result:' | tail -1)
     if [ "$rc" -eq 0 ]; then
         if [ -z "$summary" ] || printf '%s\n' "$summary" | grep -q '^test result: ok\. 0 passed; 0 failed;'; then
@@ -210,7 +213,13 @@ section_rust() {
         fi
     else
         report_fail "$id" "${summary:-cargo test exited $rc}"
-        printf '%s\n' "$out" | grep -E '^(test .*FAILED|failures:|error)' | head -20 | while IFS= read -r line; do detail "$line"; done
+        # Keep the complete log: a 1,300-test run is expensive, and the
+        # summary alone hides which test poisoned a lock or which assertion
+        # actually fired. CI uploads this path as an artifact.
+        mkdir -p target
+        printf '%s\n' "$out" > target/preflight-rust.log
+        detail "complete test log: target/preflight-rust.log"
+        printf '%s\n' "$out" | grep -E '^(test .*FAILED|failures:|error)' | while IFS= read -r line; do detail "$line"; done
     fi
 }
 

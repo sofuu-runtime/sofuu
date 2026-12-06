@@ -135,9 +135,9 @@ build_one() {
     cp "$QTSQ_DIR/compressor/include/"*.h "$out/compressor/include/"
     local linkargs=(-target "$target")
     # QTSQ is 1,019,120 B of the linked Linux artifact — a third of the overage
-    # against the 5,767,168 B cap in RULES.md §3.1 — so its optimisation level
+    # against the 5,924,454 B cap in RULES.md §3.1 — so its optimisation level
     # is a size decision, not a detail. -Oz is the default because the cap does
-    # not fit without it (5,723,504 B against 5,767,168 B with every lever on);
+    # not fit without it (5,723,504 B against 5,924,454 B with every lever on);
     # QTSQ_OPT=-O2 restores the faster codec for a caller that is not shipping
     # the release artifact. No unwind tables either: nothing in QTSQ unwinds
     # through a signal handler, and the tables are pure weight in a static

@@ -1,5 +1,7 @@
-// @sofuu-source-only — eval'd at registration; NOT a shipped .bc driver
-// (scripts/gen-driver-bc.sh and scripts/check-driver-bc.sh skip this marker).
+// Shipped as a QuickJS bytecode snapshot (compat.bc.gz): the compatibility
+// shim is evaluated at every boot, so it must not pay source parsing. The
+// source stays the single source of truth; scripts/gen-driver-bc.sh rebuilds
+// the snapshot and scripts/check-driver-bc.sh fails on a stale one.
 //
 // compat.js — Web Standard APIs & Node.js Compatibility Shim
 // Eliminates Problem B: The "Compatibility Wall" (Why Devs Leave in 60 Seconds)

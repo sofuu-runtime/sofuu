@@ -991,6 +991,61 @@ fn merge_layers(layers: &[serde_json::Value]) -> serde_json::Value {
     out
 }
 
+/// Install an already-validated policy document into a runtime through the
+/// same `sofuu.policy.set` validator every CLI command uses.
+pub fn install_document(
+    rt: &sofuu_ffi::SofuuRuntime,
+    doc: &serde_json::Value,
+) -> Result<(), String> {
+    if !doc.is_object() {
+        return Err("policy must be a JSON object".to_string());
+    }
+    /* The interactive emulator creates its JS runtime on the GPU worker
+     * thread, after the CLI installed the policy on the main thread's
+     * runtime. Remember the document so the worker installs the same floor. */
+    if let Ok(mut slot) = remembered().lock() {
+        *slot = Some(doc.clone());
+    }
+    let json = serde_json::to_string(doc).map_err(|e| e.to_string())?;
+    let code = format!(
+        "var __p = sofuu.policy.set({json}); var __o = JSON.parse(__p); if (!__o.ok) throw new Error(__o.error || 'invalid policy');"
+    );
+    if rt.eval_string(&code, "<policy>") != 0 {
+        return Err("policy rejected by the runtime parser".to_string());
+    }
+    Ok(())
+}
+
+fn remembered() -> &'static std::sync::Mutex<Option<serde_json::Value>> {
+    static REMEMBERED: std::sync::OnceLock<std::sync::Mutex<Option<serde_json::Value>>> =
+        std::sync::OnceLock::new();
+    REMEMBERED.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Install the policy document most recently installed in this process.
+/// The interactive emulator's worker runtime calls this before evaluating the
+/// app so `--policy` / `SOFUU_POLICY` / layered disk policy covers host tools
+/// and `fetch`, not just the main thread.
+pub fn install_remembered(rt: &sofuu_ffi::SofuuRuntime) -> Result<(), String> {
+    let doc = remembered()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(doc) = doc {
+        install_document(rt, &doc)?;
+    }
+    Ok(())
+}
+
+/// Read and validate one policy file, then install it. Fail closed.
+pub fn install_file(rt: &sofuu_ffi::SofuuRuntime, path: &str) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("--policy {path}: {e}"))?;
+    let doc: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("--policy {path}: not valid JSON: {e}"))?;
+    validate_policy(&doc).map_err(|e| format!("--policy {path}: {e}"))?;
+    install_document(rt, &doc).map_err(|e| format!("--policy {path}: {e}"))
+}
+
 /// The layered policy from disk — `~/.sofuu/policy.json`, then
 /// `<cwd>/.sofuu/policy.json` (project wins; deny arrays union) — WITHOUT
 /// installing it. The CLI audit needs the effective document without a live

@@ -884,6 +884,42 @@ fn process_rss_bytes() -> u64 {
     0
 }
 
+/// Physical footprint (bytes) the OS attributes to this process.
+///
+/// macOS distinguishes RESIDENT SIZE — which counts mapped file pages and
+/// malloc's empty, reclaimable regions — from PHYSICAL FOOTPRINT, the number
+/// jetsam actually charges. A process can report 30 MB RSS while its
+/// footprint is 6 MB, so `memoryUsage().rss` alone is a poor leak signal on
+/// Darwin. `footprint` is 0 on platforms that do not expose it.
+fn process_footprint_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: proc_pid_rusage fills the caller's buffer for the requested
+        // flavor; RUSAGE_INFO_V4's struct contains ri_phys_footprint.
+        unsafe {
+            let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+            let rc = libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V4,
+                &mut info as *mut libc::rusage_info_v4 as *mut libc::rusage_info_t,
+            );
+            if rc == 0 {
+                return info.ri_phys_footprint;
+            }
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn js_process_footprint(
+    ctx: *mut JSContext,
+    _this: JSValueConst,
+    _argc: c_int,
+    _argv: *const JSValueConst,
+) -> JSValue {
+    qjs::sofuu_js_new_float64(ctx, process_footprint_bytes() as f64)
+}
+
 unsafe extern "C" fn js_process_rss(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -937,6 +973,14 @@ unsafe extern "C" fn js_process_memory_usage(
         obj,
         c"arrayBuffers".as_ptr(),
         qjs::sofuu_js_new_float64(ctx, m.binary_object_size as f64),
+    );
+    /* Not a Node field: the OS-attributed footprint, which is the number a
+     * leak gate must use on Darwin (rss counts reclaimable empty regions). */
+    qjs::sofuu_js_set_property_str(
+        ctx,
+        obj,
+        c"footprint".as_ptr(),
+        qjs::sofuu_js_new_float64(ctx, process_footprint_bytes() as f64),
     );
     obj
 }
@@ -4411,6 +4455,12 @@ pub unsafe extern "C" fn mod_process_register(ctx: *mut JSContext) {
         memory_usage,
         c"rss".as_ptr(),
         qjs::sofuu_js_new_cfunction(ctx, js_process_rss, c"rss".as_ptr(), 0),
+    );
+    qjs::sofuu_js_set_property_str(
+        ctx,
+        memory_usage,
+        c"footprint".as_ptr(),
+        qjs::sofuu_js_new_cfunction(ctx, js_process_footprint, c"footprint".as_ptr(), 0),
     );
     qjs::sofuu_js_set_property_str(ctx, process, c"memoryUsage".as_ptr(), memory_usage);
 

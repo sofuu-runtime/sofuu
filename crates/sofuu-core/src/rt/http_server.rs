@@ -18,7 +18,6 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use sofuu_ffi::http_parser::{self, HttpParser, HttpParserSettings};
 use sofuu_ffi::qjs::{self, JSContext, JSValue, JSValueConst};
 use sofuu_ffi::uv::{self, UvHandle, UvStream, UvTcp, UvTimer, UvWriteReq};
 
@@ -67,7 +66,15 @@ struct Server {
 struct Client {
     tcp: *mut UvTcp,
     srv: *mut Server,
-    parser: HttpParser,
+    /* MS4.6: the bytes read from the socket, and the parsed head prefix.
+     * `httparse` borrows this buffer directly at the head boundary (zero
+     * copy); the body is sliced out of it once the declared length arrived. */
+    inbuf: Vec<u8>,
+    head_len: usize,
+    head_done: c_int,
+    body_rem: usize,
+    dispatched: c_int,
+    method: Vec<u8>,
     /* request accumulation */
     url: Vec<u8>,
     body: Vec<u8>,
@@ -77,9 +84,7 @@ struct Client {
     route: Vec<u8>,
     started: std::time::Instant,
     disconnect_logged: c_int,
-    /* header accumulation (http-parser fragments names/values across reads) */
-    hdr_field: Vec<u8>,
-    hdr_value: Vec<u8>,
+    /* headers, complete when the head parsed */
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     hdr_bytes: usize,
     /* net-3: per-connection deadline timer (malloc'd uv_timer_t). Armed at
@@ -130,22 +135,17 @@ impl Client {
         Client {
             tcp: ptr::null_mut(),
             srv,
-            parser: HttpParser {
-                bits0: 0,
-                nread: 0,
-                content_length: 0,
-                http_major: 0,
-                http_minor: 0,
-                bits1: 0,
-                data: ptr::null_mut(),
-            },
+            inbuf: Vec::new(),
+            head_len: 0,
+            head_done: 0,
+            body_rem: 0,
+            dispatched: 0,
+            method: Vec::new(),
             url: Vec::new(),
             body: Vec::new(),
             route: Vec::new(),
             started: std::time::Instant::now(),
             disconnect_logged: 0,
-            hdr_field: Vec::new(),
-            hdr_value: Vec::new(),
             headers: Vec::new(),
             hdr_bytes: 0,
             hdr_timer: ptr::null_mut(),
@@ -315,6 +315,44 @@ struct WriteReq {
     close_after: c_int, /* close the connection once this write flushes */
 }
 
+/* MS4.7: the `uv_write_t` slab. A streaming response allocates one per
+ * chunk; malloc/free at that rate is pure allocator traffic, so completed
+ * requests are parked here and reused. The mirror struct is deliberately
+ * NOT stored inside the uv region (uv_write_t is larger than the mirror and
+ * libuv writes its own fields); the pool holds only the true-size block.
+ * 64 covers a full pipeline's worth of in-flight writes without growing
+ * large on an idle server. */
+const WRITE_REQ_POOL_MAX: usize = 64;
+
+thread_local! {
+    static WRITE_REQ_POOL: RefCell<Vec<*mut UvWriteReq>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe fn write_req_alloc() -> *mut UvWriteReq {
+    if let Some(p) = WRITE_REQ_POOL.with(|pool| pool.borrow_mut().pop()) {
+        return p;
+    }
+    libc::malloc(uv::sofuu_uv_write_size()) as *mut UvWriteReq
+}
+
+unsafe fn write_req_free(req: *mut UvWriteReq) {
+    if req.is_null() {
+        return;
+    }
+    let pooled = WRITE_REQ_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < WRITE_REQ_POOL_MAX {
+            pool.push(req);
+            true
+        } else {
+            false
+        }
+    });
+    if !pooled {
+        libc::free(req as *mut c_void);
+    }
+}
+
 unsafe extern "C" fn on_write_done(req: *mut UvWriteReq, status: c_int) {
     // SAFETY: req->data (first field of uv_req_t) was set at queue_write;
     // libuv reserves it for the user.
@@ -322,7 +360,7 @@ unsafe extern "C" fn on_write_done(req: *mut UvWriteReq, status: c_int) {
     let c = (*wr).client;
     let close_after = (*wr).close_after;
     libc::free((*wr).data as *mut c_void);
-    libc::free(req as *mut c_void);
+    write_req_free(req);
     drop(Box::from_raw(wr));
     if status < 0 {
         /* R-32: a failed write IS the abort surfacing (EPIPE/ECONNRESET) —
@@ -356,7 +394,7 @@ unsafe fn queue_write(c: *mut Client, buf: *mut c_char, len: usize, close_after:
         client: c,
         close_after,
     }));
-    let wreq = libc::malloc(uv::sofuu_uv_write_size()) as *mut UvWriteReq;
+    let wreq = write_req_alloc();
     if wreq.is_null() {
         // OOM: drop ownership cleanly instead of leaking buf/Box.
         libc::free(buf as *mut c_void);
@@ -372,7 +410,7 @@ unsafe fn queue_write(c: *mut Client, buf: *mut c_char, len: usize, close_after:
         // the async path so res.closed() sees it immediately.
         (*c).peer_closed = 1;
         libc::free(buf as *mut c_void);
-        libc::free(wreq as *mut c_void);
+        write_req_free(wreq);
         drop(Box::from_raw(wr));
     }
 }
@@ -908,83 +946,101 @@ unsafe extern "C" fn js_req_on(
     qjs::sofuu_js_dup_value(ctx, this_val)
 }
 
-// ── http_parser callbacks ───────────────────────────────────────────
+// ── request parsing (MS4.6: httparse) ───────────────────────────────
 
-/// Commits the pending (field, value) pair if one is complete.
-unsafe fn client_commit_header(c: *mut Client) -> c_int {
-    if (*c).hdr_field.is_empty() {
-        return 0;
+/// Parse the request head from `inbuf`, then dispatch once the declared body
+/// has arrived.
+///
+/// Returns 1 when a request was dispatched, 0 when more bytes are needed,
+/// and -1 when the request is malformed or over a cap (the caller closes).
+/// The head parse borrows `inbuf` directly — no C callback fragments, no
+/// second copy of the request line or headers.
+unsafe fn client_parse_request(c: *mut Client) -> c_int {
+    if (*c).dispatched != 0 {
+        return 1;
     }
-    if (*c).headers.len() + 1 > MAX_REQ_HEADER_COUNT {
-        return 1; /* → parser error → close */
-    }
-    let f = std::mem::take(&mut (*c).hdr_field);
-    let v = std::mem::take(&mut (*c).hdr_value);
-    (*c).headers.push((f, v));
-    0
-}
-
-unsafe extern "C" fn cb_header_field(p: *mut HttpParser, at: *const c_char, len: usize) -> c_int {
-    let c = (*p).data as *mut Client;
-    /* A new field name starting means the previous pair is complete. */
-    if !(*c).hdr_value.is_empty() {
-        let rc = client_commit_header(c);
-        if rc != 0 {
-            return rc;
+    if (*c).head_done == 0 {
+        /* A head that never terminates cannot be buffered forever. */
+        if (*c).inbuf.len() > MAX_REQ_HEADERS + MAX_REQ_URL {
+            return -1;
+        }
+        let mut headers = [httparse::EMPTY_HEADER; MAX_REQ_HEADER_COUNT];
+        let mut req = httparse::Request::new(&mut headers);
+        match req.parse(&(*c).inbuf) {
+            Ok(httparse::Status::Partial) => return 0,
+            Err(_) => return -1,
+            Ok(httparse::Status::Complete(n)) => {
+                let (Some(method), Some(path)) = (req.method, req.path) else {
+                    return -1;
+                };
+                if path.len() + 1 > MAX_REQ_URL {
+                    return -1;
+                }
+                (*c).method.extend_from_slice(method.as_bytes());
+                (*c).url.extend_from_slice(path.as_bytes());
+                let mut total = 0usize;
+                let mut content_length = 0usize;
+                for h in req.headers.iter() {
+                    total += h.name.len() + h.value.len();
+                    if total > MAX_REQ_HEADERS
+                        || (*c).headers.len() + 1 > MAX_REQ_HEADER_COUNT
+                    {
+                        return -1;
+                    }
+                    if h.name.eq_ignore_ascii_case("content-length") {
+                        let Ok(v) = std::str::from_utf8(h.value)
+                            .ok()
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                            .ok_or(())
+                        else {
+                            return -1;
+                        };
+                        if v > MAX_REQ_BODY {
+                            return -1;
+                        }
+                        content_length = v;
+                    }
+                    if h.name.eq_ignore_ascii_case("transfer-encoding")
+                        && h.value
+                            .windows(7)
+                            .any(|w| w.eq_ignore_ascii_case(b"chunked"))
+                    {
+                        /* Responses are chunked; requests on this server are
+                         * Connection: close with Content-Length. A chunked
+                         * request body would need the decoder http-parser
+                         * used to provide — refuse rather than guess. */
+                        return -1;
+                    }
+                    (*c).headers
+                        .push((h.name.as_bytes().to_vec(), h.value.to_vec()));
+                }
+                (*c).head_len = n;
+                (*c).head_done = 1;
+                (*c).body_rem = content_length;
+                /* net-3: headers arrived — the slowloris window closes;
+                 * switch to the idle deadline. */
+                client_arm_timer(c, IDLE_TIMEOUT_MS.load(Ordering::Relaxed));
+            }
         }
     }
-    if (*c).hdr_bytes + len > MAX_REQ_HEADERS {
-        return 1; /* cap, no OOM */
+    let have = (*c).inbuf.len().saturating_sub((*c).head_len);
+    if have < (*c).body_rem {
+        return 0;
     }
-    (*c).hdr_bytes += len;
-    (*c).hdr_field.extend_from_slice(std::slice::from_raw_parts(at as *const u8, len));
-    0
-}
-
-unsafe extern "C" fn cb_header_value(p: *mut HttpParser, at: *const c_char, len: usize) -> c_int {
-    let c = (*p).data as *mut Client;
-    if (*c).hdr_bytes + len > MAX_REQ_HEADERS {
-        return 1; /* cap, no OOM */
-    }
-    (*c).hdr_bytes += len;
-    (*c).hdr_value.extend_from_slice(std::slice::from_raw_parts(at as *const u8, len));
-    0
-}
-
-unsafe extern "C" fn cb_headers_complete(p: *mut HttpParser) -> c_int {
-    let c = (*p).data as *mut Client;
-    /* Commit the final pending pair. Return 0 = keep parsing the body. */
-    let rc = client_commit_header(c);
-    if rc == 0 {
-        /* net-3: headers arrived — the slowloris window closes; switch to
-         * the idle deadline (a dribbling/stalled body now trips it). */
-        client_arm_timer(c, IDLE_TIMEOUT_MS.load(Ordering::Relaxed));
-    }
-    rc
-}
-
-unsafe extern "C" fn cb_url(p: *mut HttpParser, at: *const c_char, len: usize) -> c_int {
-    let c = (*p).data as *mut Client;
-    if (*c).url.len() + len + 1 > MAX_REQ_URL {
-        return 1; /* → parser error → close */
-    }
-    (*c).url.extend_from_slice(std::slice::from_raw_parts(at as *const u8, len));
-    0
-}
-
-unsafe extern "C" fn cb_body(p: *mut HttpParser, at: *const c_char, len: usize) -> c_int {
-    let c = (*p).data as *mut Client;
+    let end = (*c).head_len + (*c).body_rem;
+    (*c).body
+        .extend_from_slice(&(&(*c).inbuf)[(*c).head_len..end]);
     /* net-3: body progress resets the idle deadline. */
     client_arm_timer(c, IDLE_TIMEOUT_MS.load(Ordering::Relaxed));
-    if (*c).body.len() + len + 1 > MAX_REQ_BODY {
-        return 1; /* cap, no OOM */
-    }
-    (*c).body.extend_from_slice(std::slice::from_raw_parts(at as *const u8, len));
-    0
+    (*c).dispatched = 1;
+    client_dispatch(c);
+    1
 }
 
-unsafe extern "C" fn cb_message_complete(p: *mut HttpParser) -> c_int {
-    let c = (*p).data as *mut Client;
+/// Build the JS req/res pair and run the server handler. Called exactly once
+/// per connection (the server answers Connection: close).
+unsafe fn client_dispatch(c: *mut Client) {
+
     let ctx = (*(*c).srv).ctx;
 
     /* R-32: keep the route for the disconnect log — `url` is reset at the
@@ -992,10 +1048,7 @@ unsafe extern "C" fn cb_message_complete(p: *mut HttpParser) -> c_int {
     (*c).route = (*c).url.clone();
 
     (*c).req_val.set(qjs::sofuu_js_new_object(ctx));
-    let method_c = CString::new(
-        CStr::from_ptr(http_parser::http_method_str((*p).method())).to_bytes(),
-    )
-    .unwrap_or_default();
+    let method_c = CString::new((*c).method.clone()).unwrap_or_default();
     qjs::sofuu_js_set_property_str(
         ctx,
         (*c).req_val.get(),
@@ -1056,6 +1109,7 @@ unsafe extern "C" fn cb_message_complete(p: *mut HttpParser) -> c_int {
     (*c).url.clear();
     (*c).body.clear();
     (*c).headers.clear();
+    (*c).method.clear();
     (*c).hdr_bytes = 0;
 
     (*c).res_val.set(qjs::JS_NewObjectClass(ctx, RES_CLASS_ID.load(Ordering::Relaxed) as c_int));
@@ -1127,24 +1181,7 @@ unsafe extern "C" fn cb_message_complete(p: *mut HttpParser) -> c_int {
     req_dispatch_pending(c);
     qjs::sofuu_js_free_value(ctx, (*c).req_val.replace(qjs::sofuu_js_undefined()));
     qjs::sofuu_js_free_value(ctx, (*c).res_val.replace(qjs::sofuu_js_undefined()));
-    0
-}
-
-thread_local! {
-    // Port of the C static `http_parser_settings g_settings`.
-    static SETTINGS: HttpParserSettings = HttpParserSettings {
-        on_message_begin: None,
-        on_url: Some(cb_url),
-        on_status: None,
-        on_header_field: Some(cb_header_field),
-        on_header_value: Some(cb_header_value),
-        on_headers_complete: Some(cb_headers_complete),
-        on_body: Some(cb_body),
-        on_message_complete: Some(cb_message_complete),
-        on_chunk_header: None,
-        on_chunk_complete: None,
-    };
-}
+    }
 
 // ── libuv callbacks ─────────────────────────────────────────────────
 
@@ -1158,13 +1195,22 @@ unsafe extern "C" fn on_read(s: *mut UvStream, n: isize, b: *const uv::UvBuf) {
     // SAFETY: the client tcp handle's data points at the client.
     let c = *(s as *mut *mut Client);
     if n > 0 {
-        let parsed = http_parser::http_parser_execute(
-            &mut (*c).parser,
-            SETTINGS.with(|st| st as *const HttpParserSettings),
-            (*b).base,
-            n as usize,
-        );
-        if parsed < n as usize || (*c).parser.http_errno() != http_parser::HPE_OK {
+        /* MS4.6: buffer, parse the head zero-copy, dispatch when the body
+         * the head declared has arrived. One request per connection. */
+        let mut bad = false;
+        let n = n as usize;
+        if (*c).inbuf.len() + n > MAX_REQ_HEADERS + MAX_REQ_URL + MAX_REQ_BODY {
+            bad = true;
+        } else {
+            (*c).inbuf
+                .extend_from_slice(std::slice::from_raw_parts((*b).base as *const u8, n));
+            /* Parses a partial head, or completes the body across reads;
+             * returns 1 once the request was dispatched (idempotent). */
+            if client_parse_request(c) < 0 {
+                bad = true;
+            }
+        }
+        if bad {
             /* Malformed, oversized, or half-parsed request: close instead
              * of holding the fd + buffers forever. */
             if (*c).closing == 0 {
@@ -1213,8 +1259,6 @@ unsafe extern "C" fn on_connection(s: *mut UvStream, status: c_int) {
     let tcp = libc::malloc(uv::sofuu_uv_tcp_size()) as *mut UvTcp;
     (*c).tcp = tcp;
     uv::uv_tcp_init(sofuu_loop_get(), tcp);
-    http_parser::http_parser_init(&mut (*c).parser, http_parser::HTTP_REQUEST);
-    (*c).parser.data = c as *mut c_void;
     *(tcp as *mut *mut Client) = c; /* for on_read / client_free */
     /* net-3: arm the absolute headers deadline right at accept. The timer
      * carries the client in its data slot like the tcp handle does. */

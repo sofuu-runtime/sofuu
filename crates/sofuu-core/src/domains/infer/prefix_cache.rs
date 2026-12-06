@@ -421,3 +421,144 @@ impl PrefixCache {
         self.blocks = 0;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens(start: u32, n: usize) -> Vec<u32> {
+        (0..n as u32).map(|i| start + i).collect()
+    }
+
+    fn block(toks: &[u32]) -> PrefixBlock {
+        let n_h = 1;
+        let head_dim = 2;
+        let n = n_h * KV_BLOCK_SIZE * head_dim;
+        PrefixBlock::new(
+            toks.to_vec(),
+            (0..n).map(|i| i as f32).collect(),
+            (0..n).map(|i| 100.0 + i as f32).collect(),
+            n_h,
+            head_dim,
+        )
+    }
+
+    fn cfg(max_blocks: usize, max_bytes: usize) -> PrefixCacheConfig {
+        PrefixCacheConfig { enabled: true, max_bytes, max_blocks, min_tokens: 64 }
+    }
+
+    #[test]
+    fn shared_prefix_is_one_copy_behind_two_handles() {
+        // "Two sub-agents share a system prompt": both insert the same first
+        // two blocks. The index must store them once and hand both callers the
+        // SAME Arc, which is the memory win the plan calls for.
+        let mut cache = PrefixCache::new(cfg(64, 1 << 20));
+        let sys = tokens(0, 32);
+        let mut snapshots = 0;
+        cache.insert(&sys, &mut |depth| {
+            snapshots += 1;
+            Some(block(&sys[depth * KV_BLOCK_SIZE..(depth + 1) * KV_BLOCK_SIZE]))
+        });
+        assert_eq!(snapshots, 2, "first sequence snapshots both blocks");
+        assert_eq!(cache.stats().blocks, 2);
+
+        let first = cache.lookup(&sys);
+        let second = cache.lookup(&sys);
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+        for i in 0..2 {
+            assert!(Arc::ptr_eq(&first[i], &second[i]), "block {i} must be shared");
+            // index + two live callers
+            assert_eq!(Arc::strong_count(&first[i]), 3);
+        }
+        let payload = first[0].k.clone();
+        drop(first);
+        drop(second);
+        let again = cache.lookup(&sys);
+        assert_eq!(again[0].k, payload, "payload is immutable across restores");
+    }
+
+    #[test]
+    fn diverging_suffix_snapshots_only_the_tail() {
+        let mut cache = PrefixCache::new(cfg(64, 1 << 20));
+        let a = tokens(0, 48);
+        cache.insert(&a, &mut |d| {
+            Some(block(&a[d * KV_BLOCK_SIZE..(d + 1) * KV_BLOCK_SIZE]))
+        });
+        let mut b = a.clone();
+        b.extend(tokens(100, 16)); // shared 48-token prefix, one new block
+        let mut tail_snapshots = 0;
+        cache.insert(&b, &mut |d| {
+            if d >= 3 {
+                tail_snapshots += 1;
+            }
+            Some(block(&b[d * KV_BLOCK_SIZE..(d + 1) * KV_BLOCK_SIZE]))
+        });
+        assert_eq!(tail_snapshots, 1, "shared blocks are never re-snapshotted");
+        assert_eq!(cache.stats().blocks, 4);
+        let hit = cache.lookup(&b);
+        assert_eq!(hit.len(), 4);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().hit_tokens, 64);
+    }
+
+    #[test]
+    fn leaf_lru_eviction_keeps_the_prefix_and_makes_progress() {
+        let mut cache = PrefixCache::new(cfg(2, 1 << 20));
+        let toks = tokens(0, 64);
+        cache.insert(&toks, &mut |d| {
+            Some(block(&toks[d * KV_BLOCK_SIZE..(d + 1) * KV_BLOCK_SIZE]))
+        });
+        let s = cache.stats();
+        assert_eq!(s.blocks, 2, "budget enforced by evicting tail leaves");
+        assert!(s.blocks_evicted >= 2);
+        let hit = cache.lookup(&toks);
+        assert_eq!(hit.len(), 2, "the surviving blocks are the front of the chain");
+    }
+
+    #[test]
+    fn byte_budget_evicts_leaf_payloads() {
+        let one = block(&tokens(0, KV_BLOCK_SIZE)).bytes();
+        let mut cache = PrefixCache::new(cfg(64, one + one / 2));
+        let toks = tokens(0, 48);
+        cache.insert(&toks, &mut |d| {
+            Some(block(&toks[d * KV_BLOCK_SIZE..(d + 1) * KV_BLOCK_SIZE]))
+        });
+        let s = cache.stats();
+        assert_eq!(s.blocks, 1);
+        assert!(s.bytes <= one + one / 2);
+    }
+
+    #[test]
+    fn disabled_cache_allocates_and_hashes_nothing() {
+        let mut cache = PrefixCache::new(PrefixCacheConfig::disabled());
+        let toks = tokens(0, 64);
+        let mut called = false;
+        cache.insert(&toks, &mut |_| {
+            called = true;
+            None
+        });
+        assert!(!called);
+        assert!(cache.lookup(&toks).is_empty());
+        let s = cache.stats();
+        assert_eq!(s.blocks, 0);
+        assert_eq!(s.bytes, 0);
+        assert_eq!(s.hits + s.misses, 0);
+    }
+
+    #[test]
+    fn clear_drops_the_index_but_keeps_it_usable() {
+        let mut cache = PrefixCache::new(cfg(64, 1 << 20));
+        let toks = tokens(0, 32);
+        cache.insert(&toks, &mut |d| {
+            Some(block(&toks[d * KV_BLOCK_SIZE..(d + 1) * KV_BLOCK_SIZE]))
+        });
+        assert_eq!(cache.stats().blocks, 2);
+        cache.clear();
+        assert_eq!(cache.stats().blocks, 0);
+        cache.insert(&toks, &mut |d| {
+            Some(block(&toks[d * KV_BLOCK_SIZE..(d + 1) * KV_BLOCK_SIZE]))
+        });
+        assert_eq!(cache.lookup(&toks).len(), 2);
+    }
+}

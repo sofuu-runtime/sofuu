@@ -28,6 +28,12 @@ use super::{GenerateOptions, InferEngine};
 //   SOFUU_PREFILL_THREADS / SOFUU_DECODE_THREADS — explicit
 //   SOFUU_NUM_THREADS — decode fallback (the app's CPU-threads setting)
 
+/// Upper bound for an explicit override. The pool itself clamps to 64, but
+/// past the performance-cluster size the barrier makes extra workers pure
+/// overhead, so the phase schedule refuses absurd values instead of letting a
+/// typo create a 64-thread prefill team.
+const MAX_PHASE_THREADS: usize = 32;
+
 /// Read a thread-count env var if present and sane.
 fn env_threads(name: &str) -> Option<usize> {
     std::env::var(name)
@@ -35,28 +41,44 @@ fn env_threads(name: &str) -> Option<usize> {
         .trim()
         .parse::<usize>()
         .ok()
-        .filter(|n| *n > 0 && *n <= 8)
+        .filter(|n| *n > 0 && *n <= MAX_PHASE_THREADS)
 }
 
 #[derive(PartialEq, Clone, Copy)]
 enum PoolPhase { Prefill, Decode }
 
+/// Pure phase->threads decision, separated from the environment so the
+/// scheduling contract is testable without mutating process globals.
+fn pool_threads_with(
+    phase: PoolPhase,
+    online: usize,
+    pref: Option<usize>,
+    dec: Option<usize>,
+    num: Option<usize>,
+) -> usize {
+    let online = online.max(1);
+    match phase {
+        // Default = the kernel pool's own mobile default (4 = the big
+        // cluster). More threads only help with UNEVEN chunk splits —
+        // parallel_for splits equally, so every little-core worker in the
+        // barrier caps prefill at that core's pace. Up to 32 threads remain
+        // available via env for kernels that support them.
+        PoolPhase::Prefill => pref.unwrap_or_else(|| 4.min(online)),
+        PoolPhase::Decode => dec.or(num).unwrap_or_else(|| 4.min(online)),
+    }
+}
+
 fn pool_threads_for(phase: PoolPhase) -> usize {
     let online = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    match phase {
-        PoolPhase::Prefill => env_threads("SOFUU_PREFILL_THREADS")
-            // Default = the kernel pool's own mobile default (4 = the big
-            // cluster). More threads only help with UNEVEN chunk splits —
-            // parallel_for splits equally, so every little-core worker in
-            // the barrier caps prefill at that core's pace. 8-16 threads
-            // remain available via env for kernels that support them.
-            .unwrap_or_else(|| 4.min(online)),
-        PoolPhase::Decode => env_threads("SOFUU_DECODE_THREADS")
-            .or_else(|| env_threads("SOFUU_NUM_THREADS"))
-            .unwrap_or_else(|| 4.min(online)),
-    }
+    pool_threads_with(
+        phase,
+        online,
+        env_threads("SOFUU_PREFILL_THREADS"),
+        env_threads("SOFUU_DECODE_THREADS"),
+        env_threads("SOFUU_NUM_THREADS"),
+    )
 }
 
 /// Resize the pool for the phase if the current count differs. The pool
@@ -813,5 +835,51 @@ mod tests {
         } else {
             panic!("Expected Token");
         }
+    }
+
+    #[test]
+    fn phase_sizing_prefers_explicit_overrides() {
+        // Prefill and decode are allowed to differ: compute-bound prefill
+        // wants the big cluster, bandwidth-bound decode can use a narrower
+        // team without hurting token latency.
+        assert_eq!(pool_threads_with(PoolPhase::Prefill, 10, Some(8), Some(2), None), 8);
+        assert_eq!(pool_threads_with(PoolPhase::Decode, 10, Some(8), Some(2), None), 2);
+    }
+
+    #[test]
+    fn phase_sizing_falls_back_in_order() {
+        assert_eq!(
+            pool_threads_with(PoolPhase::Decode, 10, None, None, Some(3)),
+            3,
+            "SOFUU_NUM_THREADS is the documented decode fallback"
+        );
+        assert_eq!(
+            pool_threads_with(PoolPhase::Decode, 10, None, Some(6), Some(3)),
+            6,
+            "the phase-specific variable wins over the generic one"
+        );
+    }
+
+    #[test]
+    fn phase_defaults_never_exceed_the_machine() {
+        assert_eq!(pool_threads_with(PoolPhase::Prefill, 2, None, None, None), 2);
+        assert_eq!(pool_threads_with(PoolPhase::Decode, 1, None, None, None), 1);
+        assert_eq!(pool_threads_with(PoolPhase::Prefill, 10, None, None, None), 4);
+    }
+
+    #[test]
+    fn phase_override_parser_refuses_zero_and_absurd_values() {
+        assert_eq!(MAX_PHASE_THREADS, 32);
+        // The parser filter is what rejects these; assert its boundary in the
+        // same place the decision function consumes it.
+        let parse = |v: &str| {
+            v.trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0 && *n <= MAX_PHASE_THREADS)
+        };
+        assert_eq!(parse("0"), None);
+        assert_eq!(parse("33"), None);
+        assert_eq!(parse("16"), Some(16));
     }
 }

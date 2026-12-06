@@ -6,13 +6,13 @@ members = [
     "crates/sofuu-capi",
     "crates/sofuu-gpu",
     "crates/sofuu-emu",
-    "sofuu-desktop/src-tauri",
-    "crates/ml-train",
+    "crates/sofuu-raster",
+    "crates/sofuu-kernels",
 ]
 # The standalone `sofuu-ui` repository is a sibling checkout (gitignored by
 # this repo) and is consumed as a path dependency. It has its own `[workspace]`
 # table; `exclude` keeps cargo from trying to fold it into this workspace.
-exclude = ["sofuu-ui"]
+exclude = ["sofuu-ui", "crates/vendor/httparse"]
 # PLAN-ML-GATES §9: ml-train is a DEV-ONLY trainer — `make` / `cargo build`
 # never touch it, the shipped binary is untouched. Reproduce weights with
 # `cargo run -p ml-train --release -- freshness`.
@@ -38,6 +38,7 @@ default-members = [
 # (or `SOFUU_UI_DIR` pointing at a checkout).
 [workspace.dependencies]
 sofuu-ui = { path = "sofuu-ui" }
+sofuu-raster = { path = "crates/sofuu-raster" }
 
 [workspace.package]
 version = "0.3.0-beta"
@@ -56,6 +57,13 @@ panic = "abort"
 
 [profile.release.package.sofuu-core]
 opt-level = "z"
+
+# MS2/MS4: hot pure-compute kernels (HNSW distance scans, scanner DFA) are
+# compiled at full optimization while cold CLI/formatting code stays at "z".
+# Keeping them in their own crate is what lets both size and speed gates pass.
+[profile.release.package.sofuu-kernels]
+opt-level = 3
+codegen-units = 1
 
 # Debug builds stay fast to compile.
 [profile.dev]

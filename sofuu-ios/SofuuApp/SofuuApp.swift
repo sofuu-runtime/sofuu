@@ -34,7 +34,20 @@ private struct Root: View {
 
     var body: some View {
         SofuuTheme(dark: store.resolvedDark(systemScheme == .dark)) {
-            Shell(store: store)
+            ZStack {
+                // PLAN-GPU-UI U7: the primary screen is the shared
+                // `sofuu.ui` v2 app on the embedded Metal canvas, the same
+                // tree Android and the native desktop shell render.
+                SofuuV2Root(
+                    store: store,
+                    dark: store.resolvedDark(systemScheme == .dark))
+                    .ignoresSafeArea()
+                // Keychain / engine configuration stays a native page above
+                // the shared app tree.
+                if store.state.settingsOpen {
+                    SettingsScreen(store: store) { store.openSettings(false) }
+                }
+            }
         }
         .onAppear {
             // The Android app asks for POST_NOTIFICATIONS on first launch;

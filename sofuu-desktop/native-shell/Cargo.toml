@@ -1,0 +1,15 @@
+[package]
+name = "sofuu-desktop-shell"
+version = "0.1.0"
+description = "Native AppKit/Win32/Wayland shell for the shared sofuu.ui desktop app (no WebView)"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "sofuu-desktop-shell"
+path = "src/main.rs"
+
+[dependencies]
+sofuu-core = { path = "../../crates/sofuu-core" }
+sofuu-ffi = { path = "../../crates/sofuu-ffi" }
+serde_json = "1"

@@ -26,7 +26,7 @@ fi
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
-node "$ROOT/build/v2_ui_bundle.js" --out "$BUNDLE" >/dev/null
+node "$ROOT/scripts/v2_ui_bundle.js" --out "$BUNDLE" >/dev/null
 
 check_report() {
   local report="$1"
@@ -161,7 +161,7 @@ if [[ ! -s "$EXPORT_JS" ]] || ! grep -q '"id": "starter_0"' "$EXPORT_JS"; then
   echo "error: design export did not contain starter_0" >&2
   exit 1
 fi
-node "$ROOT/build/v2_ui_bundle.js" --out "$APPLIED_BUNDLE" --design "$EXPORT_JS" >/dev/null
+node "$ROOT/scripts/v2_ui_bundle.js" --out "$APPLIED_BUNDLE" --design "$EXPORT_JS" >/dev/null
 
 "$SOFUU_BIN" ui emu "$BUNDLE" --headless \
   --platform android --device sofuu-phone-411 \
@@ -206,7 +206,7 @@ echo "== design_export_empty =="
   --platform android --device sofuu-phone-411 --no-design-doc \
   --design-export "$EMPTY_JS" \
   >"$OUT/design_export_empty.stdout.log" 2>&1
-node "$ROOT/build/v2_ui_bundle.js" --out "$EMPTY_BUNDLE" --design "$EMPTY_JS" >/dev/null
+node "$ROOT/scripts/v2_ui_bundle.js" --out "$EMPTY_BUNDLE" --design "$EMPTY_JS" >/dev/null
 
 "$SOFUU_BIN" ui emu "$BUNDLE" --headless \
   --platform android --device sofuu-phone-411 --no-design-doc \

@@ -189,7 +189,9 @@
   function topBar(t) {
     var ink = t.dark ? t.muted : t.text;
     return ui.row('topbar', [
-      I.iconButton('tb_menu', I.menu(ink), { onClick: openMenu }),
+      I.iconButton('tb_menu', I.menu(ink), { onClick: function () {
+        if (V.shell && V.shell.openDrawer) V.shell.openDrawer(); else openMenu();
+      } }),
       ui.row('tb_pills', [
         // v1's null session (the "new chat" shortcut) is the ACTIVE pill, so
         // its label is accent-coloured and bold. Ghost mode has no plate.
@@ -415,7 +417,7 @@
   }
 
   function composer(t) {
-    var ink = t.dark ? t.textMuted : t.text;
+    var ink = t.dark ? t.muted : t.text;
     return ui.col('composer', [
       ui.row('composer_modes', [
         actionPill('comp_mode', MODES[state.mode], t, I.chat(t.accent), function () {

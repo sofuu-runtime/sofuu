@@ -2,9 +2,39 @@
 
 # Sofuu Desktop
 
-Tauri 2 desktop shell for the Sofuu runtime. The engine (`sofuu-core` + the
-QuickJS C core via `sofuu-ffi`) links in-process; the React/TypeScript
-frontend is UI-only — every runtime touch lives in `src-tauri`.
+Two desktop hosts for the Sofuu runtime. The **native GPU shell**
+(`native-shell/`, U7 convergence) owns the primary surface and renders through
+`sofuu_ui_*` with no WebView. The **Tauri 2 companion** (`src-tauri/`) keeps
+the React/TypeScript settings, keychain and diff-view features; its engine
+(`sofuu-core` + the QuickJS C core via `sofuu-ffi`) links in-process and every
+runtime touch lives in Rust.
+
+## Native GPU shell (U7 convergence)
+
+`native-shell/` is the convergence surface from
+[Reliability §6.3](../docs/reliability/GPU-UI-AND-EMULATOR-RELIABILITY.md#6-catalog-craft-verification-emulator-design-mode--native-app-convergence)
+option (b): a native AppKit/Win32/Wayland window that evaluates the same
+`v2_ui` app the Android host ships and renders it through `sofuu_ui_*` — the
+WebView is not in the primary render path. `app/desktop.js` adds the
+wide-viewport sidebar; below 820 px the shared phone layout is used unchanged.
+
+```sh
+make desktop-native-bundle   # build/desktop.bundle.js (v2_ui + desktop.js)
+make desktop-native-check    # headless: desktop + phone layout assertions
+make desktop-native          # open the native GPU window
+```
+
+`desktop-native-check` runs without a GPU compiler (it only evaluates the
+bundle and records the scene patches). It checks `1280×800` for the persistent
+sidebar and `480×720` for the unchanged shared phone layout, then opens the
+drawer in both: the phone shows it, the desktop consumes it. Plain shell
+windows can shrink to `360×280`; screen-exact emulator windows keep their
+device floor. `desktop-native` needs
+`libsofuu_gpu.{dylib,so}` (built by `make`, or set `SOFUU_UI_LIB`). The bundle
+itself is produced by the tracked `scripts/v2_ui_bundle.js --desktop`, which
+appends `app/desktop.js` after the shared app; the Tauri build below remains an
+optional companion for keychain/settings/diff-view features and is no longer
+the only desktop host.
 
 ## macOS
 

@@ -12,7 +12,7 @@
 //! - QuadInstance 80 B: `vec4 rect`, `vec4 radii`, `uvec4 colors`, `vec4 params`, `uint clip`, 3 pad
 //! - RibbonInstance 48 B: `vec4 (x0,y0t,y0b,x1)`, `vec2 (y1t,y1b)`, `uvec4 (ct,cb,clip,pad)`
 //! - StrokeInstance 48 B: `vec4 (p0,p1)`, `vec4 (width,feather,dash,gap)`, `uvec4 (color,clip,pad,pad)`
-//! - GlyphInstance 48 B: `vec4 (pos,size)`, `vec4 uv`, `uint color`, `float px_range`, `uint clip`
+//! - GlyphInstance 48 B: `vec4 (pos,size)`, `vec4 uv`, `uint color`, `float px_range`, `uint clip`, `uint flags`
 //!
 //! Clip rectangles (16 B each) are uploaded into a std140 `ClipsBlock` UBO of 256 `vec4`s (4 KiB,
 //! well inside the guaranteed 16 KiB GLES 3.0 minimum). Scenes with more than 256 clips are split
@@ -64,7 +64,9 @@ const GL_UNSIGNED_INT: GLenum = 0x1405;
 const GL_UNSIGNED_BYTE: GLenum = 0x1401;
 const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 const GL_TEXTURE_2D: GLenum = 0x0DE1;
+const GL_TEXTURE_2D_ARRAY: GLenum = 0x8C1A;
 const GL_TEXTURE0: GLenum = 0x84C0;
+const GL_TEXTURE1: GLenum = 0x84C1;
 const GL_FRAMEBUFFER_BINDING: GLenum = 0x8CA6;
 const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
 const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
@@ -78,6 +80,8 @@ const GL_RGBA8: GLenum = 0x8058;
 const GL_RGBA: GLenum = 0x1908;
 const GL_COLOR_BUFFER_BIT: GLbitfield = 0x0000_4000;
 const GL_BLEND: GLenum = 0x0BE2;
+/// `GL_SCISSOR_TEST`: clip clears/draws to the layer viewport (E6 GPU strip).
+const GL_SCISSOR_TEST: GLenum = 0x0C11;
 const GL_ONE: GLenum = 1;
 const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
 const GL_VERSION: GLenum = 0x1F02;
@@ -135,6 +139,7 @@ gl_api! {
     fn glClear(mask: GLbitfield) -> ();
     fn glEnable(cap: GLenum) -> ();
     fn glDisable(cap: GLenum) -> ();
+    fn glScissor(x: GLint, y: GLint, w: GLsizei, h: GLsizei) -> ();
     fn glBlendFuncSeparate(srgb: GLenum, drgb: GLenum, sa: GLenum, da: GLenum) -> ();
     fn glGenBuffers(n: GLsizei, out: *mut GLuint) -> ();
     fn glBindBuffer(target: GLenum, buf: GLuint) -> ();
@@ -171,6 +176,7 @@ gl_api! {
     fn glGenTextures(n: GLsizei, out: *mut GLuint) -> ();
     fn glBindTexture(target: GLenum, tex: GLuint) -> ();
     fn glTexImage2D(target: GLenum, level: GLint, internal: GLint, w: GLsizei, h: GLsizei, border: GLint, format: GLenum, ty: GLenum, data: *const c_void) -> ();
+    fn glTexImage3D(target: GLenum, level: GLint, internal: GLint, w: GLsizei, h: GLsizei, depth: GLsizei, border: GLint, format: GLenum, ty: GLenum, data: *const c_void) -> ();
     fn glTexParameteri(target: GLenum, pname: GLenum, value: GLint) -> ();
     fn glActiveTexture(unit: GLenum) -> ();
     fn glPixelStorei(pname: GLenum, value: GLint) -> ();
@@ -253,6 +259,9 @@ pub struct GlesRenderer {
     icon_w: u32,
     icon_h: u32,
     icon_pixels: Vec<u8>,
+    /// Paged premultiplied RGBA8 colour-emoji atlas (`texture2d_array`).
+    emoji_tex: GLuint,
+    emoji_layers: u32,
     initialized: bool,
 }
 
@@ -320,6 +329,8 @@ impl GlesRenderer {
             icon_w: icons.width,
             icon_h: icons.height,
             icon_pixels: icons.pixels.clone(),
+            emoji_tex: 0,
+            emoji_layers: 0,
             initialized: false,
         };
         renderer.init_resources()?;
@@ -514,6 +525,41 @@ impl GlesRenderer {
                 );
             }
 
+            // Colour emoji: one transparent 1×1 layer until the first page is
+            // packed, then `update_emoji` replaces the array texture.
+            let mut emoji = 0u32;
+            GlApi::req(api.glGenTextures, "glGenTextures")?(1, &mut emoji);
+            self.emoji_tex = emoji;
+            GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE1);
+            GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D_ARRAY, emoji);
+            let clear = [0u8; 4];
+            GlApi::req(api.glTexImage3D, "glTexImage3D")?(
+                GL_TEXTURE_2D_ARRAY,
+                0,
+                GL_RGBA8 as GLint,
+                1,
+                1,
+                1,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                clear.as_ptr().cast(),
+            );
+            for (param, value) in [
+                (GL_TEXTURE_MIN_FILTER, GL_LINEAR),
+                (GL_TEXTURE_MAG_FILTER, GL_LINEAR),
+                (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE),
+                (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE),
+            ] {
+                GlApi::req(api.glTexParameteri, "glTexParameteri")?(
+                    GL_TEXTURE_2D_ARRAY,
+                    param,
+                    value as GLint,
+                );
+            }
+            GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE0);
+            self.emoji_layers = 0;
+
             GlApi::req(api.glDisable, "glDisable")?(0x0B71); // GL_DEPTH_TEST
             GlApi::req(api.glEnable, "glEnable")?(GL_BLEND);
             // Shaders output premultiplied alpha (rgba = rgb*alpha, alpha), exactly like Metal.
@@ -596,6 +642,7 @@ impl GlesRenderer {
             }
             if let Some(f) = api.glUniform1i {
                 f(loc("u_atlas"), 0);
+                f(loc("u_emoji"), 1);
                 f(loc("u_blur_tex"), 0);
                 f(loc("u_blur_src"), 0);
             }
@@ -720,11 +767,14 @@ impl GlesRenderer {
                 f(4, 1, GL_FLOAT, 0, stride, ptr(36));
                 en(5);
                 i(5, 1, GL_UNSIGNED_INT, stride, ptr(40));
+                en(6);
+                i(6, 1, GL_UNSIGNED_INT, stride, ptr(44));
                 d(1, 1);
                 d(2, 1);
                 d(3, 1);
                 d(4, 1);
                 d(5, 1);
+                d(6, 1);
             }
         }
         Ok(())
@@ -821,13 +871,87 @@ impl GlesRenderer {
         let fb_w = (uniforms.viewport_size[0] * scale).round().max(1.0) as GLsizei;
         let fb_h = (uniforms.viewport_size[1] * scale).round().max(1.0) as GLsizei;
         unsafe {
+            if let Some(f) = api.glDisable {
+                f(GL_SCISSOR_TEST);
+            }
             GlApi::req(api.glViewport, "glViewport")?(0, 0, fb_w, fb_h);
             GlApi::req(api.glClearColor, "glClearColor")?(0.0, 0.0, 0.0, 0.0);
             GlApi::req(api.glClear, "glClear")?(GL_COLOR_BUFFER_BIT);
-            if dl.cmds.is_empty() {
-                return Ok(());
-            }
+            self.render_into(uniforms, dl, fb_w, fb_h)
+        }
+    }
 
+    /// Paint several logical regions into one swapchain frame (E6 GPU strip).
+    ///
+    /// The full surface is cleared once, then every layer is rendered through
+    /// its own scissored viewport. App-layer pixels are identical to
+    /// [`Self::render`] because the app layer always starts at `(0, 0)` with a
+    /// scissor of exactly its viewport.
+    pub fn render_layers(
+        &mut self,
+        surface: [f32; 2],
+        layers: &[super::RenderLayer<'_>],
+    ) -> Result<(), String> {
+        if !self.initialized {
+            return Err("E_UI_GL_INIT: renderer is not initialized".to_string());
+        }
+        let api = self.api;
+        let scale = layers
+            .iter()
+            .map(|l| l.uniforms.scale_factor)
+            .fold(1.0f32, f32::max)
+            .max(1.0);
+        let fb_w = (surface[0] * scale).round().max(1.0) as GLsizei;
+        let fb_h = (surface[1] * scale).round().max(1.0) as GLsizei;
+        unsafe {
+            if let Some(f) = api.glDisable {
+                f(GL_SCISSOR_TEST);
+            }
+            GlApi::req(api.glViewport, "glViewport")?(0, 0, fb_w, fb_h);
+            GlApi::req(api.glClearColor, "glClearColor")?(0.0, 0.0, 0.0, 0.0);
+            GlApi::req(api.glClear, "glClear")?(GL_COLOR_BUFFER_BIT);
+            if let Some(f) = api.glEnable {
+                f(GL_SCISSOR_TEST);
+            }
+        }
+        for layer in layers {
+            let x = (layer.origin[0] * scale).round() as GLint;
+            let top = (layer.origin[1] * scale).round() as GLint;
+            let w = (layer.uniforms.viewport_size[0] * scale).round().max(1.0) as GLsizei;
+            let h = (layer.uniforms.viewport_size[1] * scale).round().max(1.0) as GLsizei;
+            // GL's window origin is bottom-left; the scheduler's is top-left.
+            let y = fb_h - top - h;
+            let x = x.clamp(-fb_w, fb_w);
+            let y = y.clamp(-fb_h, fb_h);
+            unsafe {
+                GlApi::req(api.glScissor, "glScissor")?(x, y, w, h);
+                GlApi::req(api.glViewport, "glViewport")?(x, y, w, h);
+            }
+            self.render_into(&layer.uniforms, layer.dl, w, h)?;
+        }
+        unsafe {
+            if let Some(f) = api.glDisable {
+                f(GL_SCISSOR_TEST);
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute the draw list into the already-bound framebuffer and viewport.
+    /// Clears are owned by the caller so layered frames never wipe an earlier
+    /// layer.
+    fn render_into(
+        &mut self,
+        uniforms: &FrameUniforms,
+        dl: &DrawList,
+        fb_w: GLsizei,
+        fb_h: GLsizei,
+    ) -> Result<(), String> {
+        let api = self.api;
+        if dl.cmds.is_empty() {
+            return Ok(());
+        }
+        unsafe {
             unsafe fn bytes_of<T>(v: &[T]) -> &[u8] {
                 std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v))
             }
@@ -845,6 +969,8 @@ impl GlesRenderer {
             self.upload_streaming(6, bytes_of(&dl.particles))?;
             self.upload_streaming(7, bytes_of(&dl.backdrops))?;
 
+            GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE1);
+            GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D_ARRAY, self.emoji_tex);
             GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE0);
             GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D, self.atlas_tex);
             GlApi::req(api.glEnable, "glEnable")?(GL_BLEND);
@@ -975,34 +1101,11 @@ impl GlesRenderer {
                                     }
                                 }
                             }
-                            5 => {
-                                for inst in &dl.effects[start..end] {
-                                    let clip = inst.kind_and_clip >> 16;
-                                    if let Some(id) = remap(clip) {
-                                        let mut copy = *inst;
-                                        copy.kind_and_clip =
-                                            (copy.kind_and_clip & 0xffff) | (id << 16);
-                                        out.extend_from_slice(bytes_of(std::slice::from_ref(
-                                            &copy,
-                                        )));
-                                    }
-                                }
-                            }
                             _ => {
-                                for inst in &dl.particles[start..end] {
-                                    let clip = inst.shape_clip >> 4;
-                                    if let Some(id) = remap(clip) {
-                                        let mut copy = *inst;
-                                        copy.shape_clip = (copy.shape_clip & 0xf) | (id << 4);
-                                        out.extend_from_slice(bytes_of(std::slice::from_ref(
-                                            &copy,
-                                        )));
-                                    }
-                                }
+                                // Effects/particles pack their clip id inline; the GPU-side
+                                // remap happens in the shader, so pass them through unchanged.
+                                out.extend_from_slice(bytes_of(&dl.effects[start..end]));
                             }
-                        }
-                        if out.is_empty() {
-                            continue;
                         }
                         Some(out)
                     };
@@ -1112,6 +1215,50 @@ impl GlesRenderer {
         Ok(())
     }
 
+    /// Upload the paged colour-emoji atlas as a `texture2d_array`.
+    ///
+    /// Zero pages keeps the transparent dummy layer bound, so a scene without
+    /// emoji never allocates an RGBA texture.
+    pub fn update_emoji(&mut self, atlas: &GlyphAtlas) -> Result<(), String> {
+        let layers = atlas.emoji_page_count();
+        if layers == 0 {
+            return Ok(());
+        }
+        self.emoji_layers = layers;
+        let api = self.api;
+        unsafe {
+            GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE1);
+            GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D_ARRAY, self.emoji_tex);
+            GlApi::req(api.glPixelStorei, "glPixelStorei")?(GL_UNPACK_ALIGNMENT, 1);
+            GlApi::req(api.glTexImage3D, "glTexImage3D")?(
+                GL_TEXTURE_2D_ARRAY,
+                0,
+                GL_RGBA8 as GLint,
+                sofuu_ui::text::EMOJI_PAGE_SIZE as GLsizei,
+                sofuu_ui::text::EMOJI_PAGE_SIZE as GLsizei,
+                layers as GLsizei,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                atlas.emoji_pixels().as_ptr().cast(),
+            );
+            for (param, value) in [
+                (GL_TEXTURE_MIN_FILTER, GL_LINEAR),
+                (GL_TEXTURE_MAG_FILTER, GL_LINEAR),
+                (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE),
+                (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE),
+            ] {
+                GlApi::req(api.glTexParameteri, "glTexParameteri")?(
+                    GL_TEXTURE_2D_ARRAY,
+                    param,
+                    value as GLint,
+                );
+            }
+            GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE0);
+        }
+        Ok(())
+    }
+
     /// Re-create every GPU object after a lost EGL surface/context. Scene state lives in
     /// `sofuu-ui` and is intentionally untouched.
     pub fn rebuild_after_loss(&mut self) -> Result<(), String> {
@@ -1129,6 +1276,9 @@ impl GlesRenderer {
                 }
                 if self.icon_tex != 0 {
                     f(1, &self.icon_tex);
+                }
+                if self.emoji_tex != 0 {
+                    f(1, &self.emoji_tex);
                 }
             }
             if let Some(f) = api.glDeleteBuffers {
@@ -1179,6 +1329,8 @@ impl GlesRenderer {
         }
         self.atlas_tex = 0;
         self.icon_tex = 0;
+        self.emoji_tex = 0;
+        self.emoji_layers = 0;
         self.clip_ubo = 0;
         self.corner_vbo = 0;
         self.vaos = [0; 4];

@@ -15,7 +15,7 @@ if [[ ! -x "$SOFUU_BIN" ]]; then
   exit 1
 fi
 if [[ ! -f "$BUNDLE" ]]; then
-  node "$ROOT/build/v2_ui_bundle.js" --out "$BUNDLE" >/dev/null
+  node "$ROOT/scripts/v2_ui_bundle.js" --out "$BUNDLE" >/dev/null
 fi
 mkdir -p "$OUT"
 

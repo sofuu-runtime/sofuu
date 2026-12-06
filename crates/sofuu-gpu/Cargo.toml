@@ -16,6 +16,7 @@ path = "src/bin/sofuu-library.rs"
 
 [dependencies]
 sofuu-ui = { workspace = true }
+sofuu-raster = { workspace = true }
 libc = "0.2"
 serde_json = { version = "1", default-features = false, features = ["std"] }
 png = { version = "0.17", default-features = false }

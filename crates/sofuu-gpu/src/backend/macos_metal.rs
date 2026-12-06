@@ -13,6 +13,8 @@ use crate::backend::{NativeWindowBackend, WindowGeometry, WindowRect};
 use crate::WindowConfig;
 
 pub(crate) const MSL_SOURCE: &str = sofuu_ui::shaders::METAL_SRC_NUL;
+/// Build-time precompiled Metal library; empty when the toolchain was absent.
+pub(crate) const MSL_LIB: &[u8] = sofuu_ui::shaders::METAL_LIB;
 
 const EV_POINTER_MOVE: u32 = 1;
 const EV_POINTER_DOWN: u32 = 2;
@@ -73,6 +75,8 @@ extern "C" {
         device_utf8: *const libc::c_char,
         profiles_json: *const libc::c_char,
         msl_source_utf8: *const libc::c_char,
+        msl_lib_bytes: *const u8,
+        msl_lib_len: usize,
         atlas_pixels: *const u8,
         atlas_w: u32,
         atlas_h: u32,
@@ -145,6 +149,19 @@ extern "C" {
         cmds_count: u32,
     );
     fn sofuu_macos_reduce_motion() -> libc::c_int;
+    fn sofuu_macos_update_atlas(
+        win: *mut SofuuMacWindow,
+        pixels: *const u8,
+        width: u32,
+        height: u32,
+    );
+    fn sofuu_macos_update_emoji(
+        win: *mut SofuuMacWindow,
+        pixels: *const u8,
+        width: u32,
+        height: u32,
+        layers: u32,
+    );
     fn sofuu_macos_strip_set_collapsed(collapsed: libc::c_int);
     fn sofuu_macos_strip_set_design(json_utf8: *const libc::c_char);
     fn sofuu_macos_window_activate(win: *mut SofuuMacWindow);
@@ -266,6 +283,8 @@ impl MacosMetalBackend {
                 device_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
                 profiles_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
                 MSL_SOURCE.as_ptr() as *const libc::c_char,
+                MSL_LIB.as_ptr(),
+                MSL_LIB.len(),
                 atlas.pixels.as_ptr(),
                 atlas.width,
                 atlas.height,
@@ -450,6 +469,31 @@ impl NativeWindowBackend for MacosMetalBackend {
 
     fn reduce_motion(&self) -> bool {
         unsafe { sofuu_macos_reduce_motion() != 0 }
+    }
+
+    fn update_atlas(&mut self, atlas: &GlyphAtlas) {
+        if atlas.width == 0 || atlas.height == 0 || atlas.pixels.is_empty() {
+            return;
+        }
+        unsafe {
+            sofuu_macos_update_atlas(self.win, atlas.pixels.as_ptr(), atlas.width, atlas.height);
+        }
+    }
+
+    fn update_emoji(&mut self, atlas: &GlyphAtlas) {
+        let layers = atlas.emoji_page_count();
+        if layers == 0 || atlas.emoji_pixels().is_empty() {
+            return;
+        }
+        unsafe {
+            sofuu_macos_update_emoji(
+                self.win,
+                atlas.emoji_pixels().as_ptr(),
+                sofuu_ui::text::EMOJI_PAGE_SIZE,
+                sofuu_ui::text::EMOJI_PAGE_SIZE,
+                layers,
+            );
+        }
     }
 
     fn backend_name(&self) -> &'static str {

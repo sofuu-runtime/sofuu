@@ -235,9 +235,75 @@ fn draw_quad(img: &mut RgbaImage, dl: &DrawList, q: &QuadInstance, xf: Transform
     let shadow_a = shadow[3] as f32 / 255.0;
     let border_a = border[3] as f32 / 255.0;
 
+    /* Interior fast path. A pixel this far inside every edge cannot see the
+     * rounded corner, the AA band or the border, so its coverage is exactly 1
+     * and the SDF (sqrt + two smoothsteps) is pure overhead. The theme
+     * background spans the whole device and is responsible for most of a
+     * headless frame's pixels; skipping the SDF there is what keeps a warm
+     * software capture in the single-digit-millisecond range. */
+    let mut r_max = 0.0f32;
+    for r in q.radii.iter() {
+        r_max = r_max.max(*r);
+    }
+    let inset = r_max + aa + border_w + 1.0;
+    let ix0 = center[0] - half[0] + inset;
+    let ix1 = center[0] + half[0] - inset;
+    let iy0 = center[1] - half[1] + inset;
+    let iy1 = center[1] + half[1] - inset;
+    let interior_ok = blur <= 0.01 && shadow_a <= 0.001 && ix0 < ix1 && iy0 < iy1;
+    let clip = dl.clips.get(q.clip_id as usize);
+
     for py in y0..y1 {
         let ly = xf.logical(py as f32 + 0.5, 1);
+        let inside_row = interior_ok && ly > iy0 && ly < iy1;
+        /* The gradient is constant across a row, so compute it once. */
+        let mut row_rgba = [0u8; 4];
+        let mut span0 = x0;
+        let mut span1 = x0;
+        if inside_row {
+            let t = ((ly - q.rect[1]) / grad_h).clamp(0.0, 1.0);
+            let a = (full[3] as f32 * (1.0 - t) + full_b[3] as f32 * t) / 255.0 * opacity;
+            if a <= 0.001 {
+                continue;
+            }
+            row_rgba = [
+                ((full[0] as f32 * (1.0 - t) + full_b[0] as f32 * t)).round() as u8,
+                ((full[1] as f32 * (1.0 - t) + full_b[1] as f32 * t)).round() as u8,
+                ((full[2] as f32 * (1.0 - t) + full_b[2] as f32 * t)).round() as u8,
+                (a * 255.0).round() as u8,
+            ];
+            span0 = (xf.px(ix0, 0).max(0.0) as u32).max(x0);
+            span1 = (xf.px(ix1, 0).min(img.width as f32) as u32).min(x1);
+            if let Some(c) = clip {
+                let cx0 = xf.px(c.x, 0).max(0.0) as u32;
+                let cx1 = xf.px(c.x + c.w, 0).min(img.width as f32) as u32;
+                span0 = span0.max(cx0);
+                span1 = span1.min(cx1);
+            }
+            if span0 > span1 {
+                span0 = x0;
+                span1 = x0;
+            }
+        }
         for px in x0..x1 {
+            if px >= span0 && px < span1 {
+                let i = img.idx(px, py);
+                let dst = &mut img.pixels[i..i + 4];
+                if row_rgba[3] == 255 {
+                    dst.copy_from_slice(&row_rgba);
+                } else {
+                    let sa = row_rgba[3] as u32;
+                    let ia = 255 - sa;
+                    for ch in 0..3 {
+                        dst[ch] = ((row_rgba[ch] as u32 * sa
+                            + dst[ch] as u32 * ia
+                            + 127)
+                            / 255) as u8;
+                    }
+                    dst[3] = ((sa * 255 + dst[3] as u32 * ia + 127) / 255) as u8;
+                }
+                continue;
+            }
             let lx = xf.logical(px as f32 + 0.5, 0);
             if !clip_ok(dl, q.clip_id, lx, ly) {
                 continue;
@@ -410,6 +476,8 @@ fn draw_glyph(
         return;
     }
     let c = unpack_rgba8(g.color);
+    let colour = g.flags & sofuu_ui::text::GLYPH_FLAG_COLOR != 0;
+    let page = g.flags >> sofuu_ui::text::GLYPH_PAGE_SHIFT;
     let du = ((g.uv[2] - g.uv[0]) / g.size[0]).abs().max(1e-6);
     let dv = ((g.uv[3] - g.uv[1]) / g.size[1]).abs().max(1e-6);
     let range = 0.5
@@ -427,6 +495,26 @@ fn draw_glyph(
                 + (g.uv[2] - g.uv[0]) * ((lx - g.pos[0]) / g.size[0]).clamp(0.0, 1.0);
             let v = g.uv[1]
                 + (g.uv[3] - g.uv[1]) * ((ly - g.pos[1]) / g.size[1]).clamp(0.0, 1.0);
+            if colour {
+                // The emoji atlas is premultiplied RGBA8; `blend` takes straight
+                // colours, so un-premultiply before compositing.
+                let [r, gch, b, ea] = sample_emoji(atlas, u, v, page);
+                let a = ea * c[3] as f32 / 255.0;
+                if a > 0.002 {
+                    let inv = 1.0 / ea.max(1e-6);
+                    img.blend(
+                        px,
+                        py,
+                        [
+                            (r * inv).min(1.0),
+                            (gch * inv).min(1.0),
+                            (b * inv).min(1.0),
+                        ],
+                        a,
+                    );
+                }
+                continue;
+            }
             let sd = sample_atlas(atlas, u, v) / 255.0 - 0.5;
             let cov = smoothstep(-0.48, 0.44, sd * range);
             let a = c[3] as f32 / 255.0 * cov;
@@ -444,6 +532,45 @@ fn draw_glyph(
             }
         }
     }
+}
+
+/// Bilinear sample of premultiplied `RGBA8` colour-emoji pages.
+fn sample_emoji(atlas: &GlyphAtlas, u: f32, v: f32, page: u32) -> [f32; 4] {
+    let size = sofuu_ui::text::EMOJI_PAGE_SIZE as usize;
+    let pages = atlas.emoji_page_count() as usize;
+    let pixels = atlas.emoji_pixels();
+    if page as usize >= pages || pixels.len() < pages * size * size * 4 {
+        return [0.0; 4];
+    }
+    let base = page as usize * size * size * 4;
+    let x = (u.clamp(0.0, 1.0) * size as f32 - 0.5).max(0.0);
+    let y = (v.clamp(0.0, 1.0) * size as f32 - 0.5).max(0.0);
+    let x0 = (x.floor() as usize).min(size - 1);
+    let y0 = (y.floor() as usize).min(size - 1);
+    let x1 = (x0 + 1).min(size - 1);
+    let y1 = (y0 + 1).min(size - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let texel = |xx: usize, yy: usize| -> [f32; 4] {
+        let i = base + (yy * size + xx) * 4;
+        [
+            pixels[i] as f32 / 255.0,
+            pixels[i + 1] as f32 / 255.0,
+            pixels[i + 2] as f32 / 255.0,
+            pixels[i + 3] as f32 / 255.0,
+        ]
+    };
+    let p00 = texel(x0, y0);
+    let p10 = texel(x1, y0);
+    let p01 = texel(x0, y1);
+    let p11 = texel(x1, y1);
+    let mut out = [0.0f32; 4];
+    for i in 0..4 {
+        let top = p00[i] + (p10[i] - p00[i]) * fx;
+        let bottom = p01[i] + (p11[i] - p01[i]) * fx;
+        out[i] = top + (bottom - top) * fy;
+    }
+    out
 }
 
 /// Software sprite pass: SDF icons sample the built-in icon atlas. Bitmap
@@ -591,6 +718,49 @@ mod tests {
         let (img, stats) = rasterize(&dl, &atlas, [80.0, 40.0], 1.0, [0, 0, 0, 255]);
         assert!(stats.glyphs >= 2);
         assert!(img.pixels.chunks_exact(4).any(|p| p[0] > 180));
+    }
+
+    #[test]
+    fn colour_emoji_is_sampled_from_the_rgba_pages() {
+        let mut atlas = GlyphAtlas::builtin();
+        atlas.prepare_text("🌍", sofuu_ui::text::TextStyle::sans(32.0, 400));
+        if atlas.emoji_glyph_count() == 0 {
+            eprintln!("no colour emoji font on this host; skipping raster assertion");
+            return;
+        }
+        let mut dl = DrawList::new();
+        dl.reset([64.0, 64.0]);
+        atlas.layout_dl(
+            "🌍",
+            8.0,
+            8.0,
+            32.0,
+            hex_rgba(0xFFFFFF, 255),
+            false,
+            None,
+            &mut dl,
+        );
+        assert!(
+            dl.glyphs
+                .iter()
+                .any(|g| g.flags & sofuu_ui::text::GLYPH_FLAG_COLOR != 0),
+            "emoji must select the RGBA glyph path"
+        );
+        let (img, stats) = rasterize(&dl, &atlas, [64.0, 64.0], 1.0, [0, 0, 0, 255]);
+        assert!(stats.glyphs >= 1);
+        let colourful = img
+            .pixels
+            .chunks_exact(4)
+            .filter(|p| {
+                let max = p[0].max(p[1]).max(p[2]) as i32;
+                let min = p[0].min(p[1]).min(p[2]) as i32;
+                max - min > 16 && p[3] > 0
+            })
+            .count();
+        assert!(
+            colourful > 20,
+            "expected RGBA colour pixels, found {colourful}"
+        );
     }
 
     #[test]

@@ -1,0 +1,354 @@
+{
+  "name": "v2-remote-a5",
+  "description": "Drawer -> LAN pair -> offline reconnect -> replay -> SSE drop -> models -> settings -> 1k transcript, with typed host envelopes and zero audit errors.",
+  "steps": [
+    {
+      "do": "wait",
+      "wait": "settled",
+      "assert": {
+        "node": "starter_0",
+        "visible": true
+      },
+      "screenshot": {
+        "path": "out/v2_remote_01_home.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "tb_menu",
+      "wait": {
+        "ms": 150
+      },
+      "assert": {
+        "node": "drawer_remote",
+        "visible": true,
+        "min_touch": true
+      }
+    },
+    {
+      "do": "tap",
+      "id": "drawer_remote",
+      "wait": {
+        "ms": 200
+      },
+      "assert": [
+        {
+          "node": "remote_status",
+          "text": "Not paired"
+        },
+        {
+          "node": "remote_pair",
+          "visible": true,
+          "min_touch": true
+        }
+      ],
+      "screenshot": {
+        "path": "out/v2_remote_02_unpaired.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "remote_pair",
+      "wait": {
+        "ms": 350
+      },
+      "assert": [
+        {
+          "node": "remote_status",
+          "contains": "Mac Connected"
+        },
+        {
+          "node": "remote_replay_value",
+          "text": "0"
+        }
+      ],
+      "screenshot": {
+        "path": "out/v2_remote_03_paired.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "host",
+      "fault": "offline",
+      "wait": {
+        "ms": 40
+      }
+    },
+    {
+      "do": "tap",
+      "id": "remote_reconnect",
+      "wait": {
+        "ms": 250
+      },
+      "assert": [
+        {
+          "node": "remote_status",
+          "contains": "Reconnecting"
+        },
+        {
+          "node": "remote_notice",
+          "text": "E_EMU_OFFLINE"
+        }
+      ],
+      "screenshot": {
+        "path": "out/v2_remote_04_offline.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "host",
+      "clear_fault": "offline",
+      "wait": {
+        "ms": 40
+      }
+    },
+    {
+      "do": "tap",
+      "id": "remote_reconnect",
+      "wait": {
+        "ms": 300
+      },
+      "assert": [
+        {
+          "node": "remote_status",
+          "contains": "Mac Connected"
+        },
+        {
+          "node": "remote_replay_value",
+          "text": "3"
+        },
+        {
+          "node": "remote_notice",
+          "contains": "Replayed 3 missed events"
+        }
+      ],
+      "screenshot": {
+        "path": "out/v2_remote_05_replayed.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "host",
+      "fault": "sse_drop",
+      "wait": {
+        "ms": 40
+      }
+    },
+    {
+      "do": "tap",
+      "id": "remote_reconnect",
+      "wait": {
+        "ms": 250
+      },
+      "assert": {
+        "node": "remote_notice",
+        "text": "E_SSE_DROP"
+      }
+    },
+    {
+      "do": "host",
+      "clear_fault": "sse_drop",
+      "wait": {
+        "ms": 40
+      }
+    },
+    {
+      "do": "tap",
+      "id": "route_menu",
+      "wait": {
+        "ms": 150
+      }
+    },
+    {
+      "do": "tap",
+      "id": "drawer_models",
+      "wait": {
+        "ms": 200
+      },
+      "assert": [
+        {
+          "node": "models_local_title",
+          "visible": true
+        },
+        {
+          "node": "model_local_1",
+          "visible": true,
+          "min_touch": true
+        },
+        {
+          "node": "model_api_1",
+          "visible": true
+        }
+      ],
+      "screenshot": {
+        "path": "out/v2_remote_06_models.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "model_local_1",
+      "wait": {
+        "ms": 120
+      },
+      "assert": {
+        "node": "models_notice",
+        "contains": "llama-3.2-1b"
+      }
+    },
+    {
+      "do": "tap",
+      "id": "model_api_1",
+      "wait": {
+        "ms": 120
+      },
+      "assert": {
+        "node": "models_notice",
+        "text": "Profile: OpenRouter"
+      }
+    },
+    {
+      "do": "tap",
+      "id": "route_menu",
+      "wait": {
+        "ms": 150
+      }
+    },
+    {
+      "do": "tap",
+      "id": "drawer_settings",
+      "wait": {
+        "ms": 200
+      },
+      "assert": [
+        {
+          "node": "settings_theme_title",
+          "visible": true
+        },
+        {
+          "node": "settings_tokens_value",
+          "visible": true
+        },
+        {
+          "node": "settings_stress",
+          "visible": true,
+          "min_touch": true
+        }
+      ],
+      "screenshot": {
+        "path": "out/v2_remote_07_settings.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "settings_theme",
+      "wait": {
+        "ms": 250
+      },
+      "assert": {
+        "node": "settings_theme_value",
+        "text": "Dark"
+      },
+      "screenshot": {
+        "path": "out/v2_remote_08_dark.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "settings_theme",
+      "wait": {
+        "ms": 250
+      },
+      "assert": {
+        "node": "settings_theme_value",
+        "text": "Light"
+      }
+    },
+    {
+      "do": "tap",
+      "id": "settings_notify",
+      "wait": {
+        "ms": 200
+      },
+      "assert": {
+        "node": "settings_notice",
+        "text": "Notification delivered"
+      }
+    },
+    {
+      "do": "tap",
+      "id": "settings_stress",
+      "wait": {
+        "ms": 400
+      },
+      "assert": {
+        "node": "chat_list",
+        "visible": true
+      },
+      "screenshot": {
+        "path": "out/v2_remote_09_stress1k.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "scroll",
+      "id": "chat_list",
+      "dy": -1200,
+      "wait": {
+        "ms": 250
+      },
+      "assert": {
+        "node": "chat_list",
+        "visible": true
+      },
+      "screenshot": {
+        "path": "out/v2_remote_10_stress_scrolled.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    }
+  ]
+}

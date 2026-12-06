@@ -1414,6 +1414,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> blurKawasePipeline;
 @property (nonatomic, strong) id<MTLTexture> atlasTexture;
 @property (nonatomic, strong) id<MTLTexture> iconTexture;
+@property (nonatomic, strong) id<MTLTexture> emojiTexture;
 @property (nonatomic, strong) id<MTLSamplerState> atlasSampler;
 @property (nonatomic, strong) id<MTLTexture> snapshotTexture;
 @property (nonatomic, strong) id<MTLTexture> blurTextureA;
@@ -1429,6 +1430,12 @@ typedef struct {
 @property (nonatomic, strong) id<MTLBuffer> effectBuf;
 @property (nonatomic, strong) id<MTLBuffer> particleBuf;
 @property (nonatomic, strong) id<MTLBuffer> backdropBuf;
+/* Triple-buffered upload rings: a frame memcpys into one of three equal
+ * slots and binds the matching offset, so the CPU never overwrites bytes the
+ * GPU is still reading from the previous frame. `uploadCommands` holds the
+ * command buffer that owns each slot; reuse waits for it first. */
+@property (nonatomic, assign) NSUInteger uploadSlot;
+@property (nonatomic, strong) NSMutableArray* uploadCommands;
 @end
 
 @implementation SofuuMacWindow
@@ -1499,24 +1506,43 @@ static void ensure_blur_textures(SofuuMacWindow* win, NSUInteger width, NSUInteg
                                     MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
 }
 
+/* Upload `data` into one slot of a persistent three-slot ring.
+ *
+ * The returned buffer is bound at `*offsetOut` (slot * stride), never at 0,
+ * so the previous two frames' bytes stay intact while the GPU reads them.
+ * Growing reallocates all three slots to the same rounded power-of-two
+ * stride; nothing here is freed between frames, which is what makes a
+ * steady-state 120 Hz stream allocation-free. */
 static id<MTLBuffer> ensure_upload_buffer(
     id<MTLDevice> device,
     id<MTLBuffer> buf,
     const void* data,
-    NSUInteger bytes
+    NSUInteger bytes,
+    NSUInteger slot,
+    NSUInteger* offsetOut
 ) {
-    if (bytes == 0 || data == NULL) return buf;
-    if (!buf || buf.length < bytes) {
+    if (bytes == 0 || data == NULL) {
+        if (offsetOut) *offsetOut = 0;
+        return buf;
+    }
+    NSUInteger stride = buf ? buf.length / 3 : 0;
+    if (!buf || stride < bytes) {
         NSUInteger cap = 4096;
         while (cap < bytes) cap *= 2;
-        buf = [device newBufferWithLength:cap options:MTLResourceStorageModeShared];
+        buf = [device newBufferWithLength:cap * 3
+                                  options:MTLResourceStorageModeShared];
+        stride = cap;
     }
-    memcpy(buf.contents, data, bytes);
+    NSUInteger offset = slot * stride;
+    memcpy((uint8_t*)buf.contents + offset, data, bytes);
+    if (offsetOut) *offsetOut = offset;
     return buf;
 }
 
 static SofuuMacWindow* create_renderer(
     const char* msl_source_utf8,
+    const uint8_t* msl_lib_bytes,
+    size_t msl_lib_len,
     const uint8_t* atlas_pixels,
     uint32_t atlas_w,
     uint32_t atlas_h,
@@ -1529,9 +1555,21 @@ static SofuuMacWindow* create_renderer(
         if (!device) return NULL;
 
         NSError* err = nil;
-        NSString* src = [NSString stringWithUTF8String:msl_source_utf8];
-        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-        id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&err];
+        id<MTLLibrary> lib = nil;
+        if (msl_lib_bytes && msl_lib_len > 0) {
+            dispatch_data_t data = dispatch_data_create(
+                msl_lib_bytes, msl_lib_len, dispatch_get_main_queue(), ^{});
+            lib = [device newLibraryWithData:data error:&err];
+            if (!lib) {
+                NSLog(@"[sofuu-gpu] precompiled metallib rejected (%@); compiling source",
+                      err);
+            }
+        }
+        if (!lib) {
+            NSString* src = [NSString stringWithUTF8String:msl_source_utf8];
+            MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+            lib = [device newLibraryWithSource:src options:opts error:&err];
+        }
         if (!lib) {
             NSLog(@"[sofuu-gpu] MSL compile error: %@", err);
             return NULL;
@@ -1580,6 +1618,23 @@ static SofuuMacWindow* create_renderer(
                        bytesPerRow:icon_w];
         }
 
+        MTLTextureDescriptor* emojiDesc = [[MTLTextureDescriptor alloc] init];
+        emojiDesc.textureType = MTLTextureType2DArray;
+        emojiDesc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        emojiDesc.width = 1;
+        emojiDesc.height = 1;
+        emojiDesc.arrayLength = 1;
+        emojiDesc.mipmapLevelCount = 1;
+        emojiDesc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> emojiTex = [device newTextureWithDescriptor:emojiDesc];
+        uint8_t emoji_blank[4] = {0, 0, 0, 0};
+        [emojiTex replaceRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1)
+                    mipmapLevel:0
+                          slice:0
+                      withBytes:emoji_blank
+                    bytesPerRow:4
+                  bytesPerImage:4];
+
         MTLSamplerDescriptor* sampDesc = [[MTLSamplerDescriptor alloc] init];
         sampDesc.minFilter = MTLSamplerMinMagFilterLinear;
         sampDesc.magFilter = MTLSamplerMinMagFilterLinear;
@@ -1601,6 +1656,7 @@ static SofuuMacWindow* create_renderer(
         r.blurKawasePipeline = blurKawasePipe;
         r.atlasTexture = atlasTex;
         r.iconTexture = iconTex;
+        r.emojiTexture = emojiTex;
         r.atlasSampler = atlasSampler;
         return r;
     }
@@ -1621,6 +1677,8 @@ void* sofuu_macos_create_window_ex(
     const char* device_utf8,
     const char* profiles_json,
     const char* msl_source_utf8,
+    const uint8_t* msl_lib_bytes,
+    size_t msl_lib_len,
     const uint8_t* atlas_pixels,
     uint32_t atlas_w,
     uint32_t atlas_h,
@@ -1638,7 +1696,8 @@ void* sofuu_macos_create_window_ex(
         [NSApp finishLaunching];
 
         SofuuMacWindow* handle = create_renderer(
-            msl_source_utf8, atlas_pixels, atlas_w, atlas_h,
+            msl_source_utf8, msl_lib_bytes, msl_lib_len,
+            atlas_pixels, atlas_w, atlas_h,
             icon_pixels, icon_w, icon_h);
         if (!handle) return NULL;
         id<MTLDevice> device = handle.device;
@@ -1788,7 +1847,7 @@ void* sofuu_macos_create_window(
         title_utf8, width, height, min_w, min_h,
         1, 1, 0.0f, 18.0f, 0,
         NULL, NULL, NULL,
-        msl_source_utf8, atlas_pixels, atlas_w, atlas_h,
+        msl_source_utf8, NULL, 0, atlas_pixels, atlas_w, atlas_h,
         NULL, 0, 0,
         cb, user_ctx, NULL, NULL);
 }
@@ -1905,6 +1964,73 @@ void sofuu_macos_get_metrics(void* winPtr, float* out_w, float* out_h, float* ou
     *out_scale = (float)scale;
 }
 
+/* Re-upload the dynamic glyph atlas after runtime fallback packing grew it.
+ * The texture is recreated only when the dimensions changed: UVs are stored
+ * normalized, so a taller atlas needs a matching R8 texture, while same-size
+ * updates can replace the texel region in place. */
+void sofuu_macos_update_atlas(void* winPtr, const uint8_t* pixels, uint32_t w, uint32_t h) {
+    if (!winPtr || !pixels || w == 0 || h == 0) return;
+    @autoreleasepool {
+        SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
+        id<MTLDevice> device = win.device;
+        if (!device) return;
+        id<MTLTexture> tex = win.atlasTexture;
+        if (!tex || tex.width != w || tex.height != h) {
+            MTLTextureDescriptor* desc = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                             width:w
+                                            height:h
+                                         mipmapped:NO];
+            desc.usage = MTLTextureUsageShaderRead;
+            tex = [device newTextureWithDescriptor:desc];
+            win.atlasTexture = tex;
+        }
+        if (!tex) return;
+        [tex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+               mipmapLevel:0
+                 withBytes:pixels
+               bytesPerRow:w];
+    }
+}
+
+/* Re-upload the paged RGBA8 colour-emoji atlas as a 2D texture array.
+ * `layers` is the page count; a new page count recreates the texture, and a
+ * same-count update replaces all layers in place. */
+void sofuu_macos_update_emoji(
+    void* winPtr,
+    const uint8_t* pixels,
+    uint32_t w,
+    uint32_t h,
+    uint32_t layers
+) {
+    if (!winPtr || !pixels || w == 0 || h == 0 || layers == 0) return;
+    @autoreleasepool {
+        SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
+        id<MTLDevice> device = win.device;
+        if (!device) return;
+        id<MTLTexture> tex = win.emojiTexture;
+        if (!tex || tex.width != w || tex.height != h || tex.arrayLength != layers) {
+            MTLTextureDescriptor* desc = [[MTLTextureDescriptor alloc] init];
+            desc.textureType = MTLTextureType2DArray;
+            desc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            desc.width = w;
+            desc.height = h;
+            desc.arrayLength = layers;
+            desc.mipmapLevelCount = 1;
+            desc.usage = MTLTextureUsageShaderRead;
+            tex = [device newTextureWithDescriptor:desc];
+            win.emojiTexture = tex;
+        }
+        if (!tex) return;
+        [tex replaceRegion:MTLRegionMake3D(0, 0, 0, w, h, layers)
+               mipmapLevel:0
+                     slice:0
+                 withBytes:pixels
+               bytesPerRow:(NSUInteger)w * 4
+             bytesPerImage:(NSUInteger)w * (NSUInteger)h * 4];
+    }
+}
+
 static int render_drawlist(
     SofuuMacWindow* win,
     id<MTLTexture> target,
@@ -1935,15 +2061,32 @@ static int render_drawlist(
 ) {
     if (!win || !target) return -1;
     @autoreleasepool {
-        if (clips_count > 0) win.clipBuf = ensure_upload_buffer(win.device, win.clipBuf, clips, (NSUInteger)clips_count * 16);
-        if (quads_count > 0) win.quadBuf = ensure_upload_buffer(win.device, win.quadBuf, quads, (NSUInteger)quads_count * 80);
-        if (ribbons_count > 0) win.ribbonBuf = ensure_upload_buffer(win.device, win.ribbonBuf, ribbons, (NSUInteger)ribbons_count * 48);
-        if (strokes_count > 0) win.strokeBuf = ensure_upload_buffer(win.device, win.strokeBuf, strokes, (NSUInteger)strokes_count * 48);
-        if (glyphs_count > 0) win.glyphBuf = ensure_upload_buffer(win.device, win.glyphBuf, glyphs, (NSUInteger)glyphs_count * 48);
-        if (icons_count > 0) win.iconBuf = ensure_upload_buffer(win.device, win.iconBuf, icons, (NSUInteger)icons_count * 48);
-        if (effects_count > 0) win.effectBuf = ensure_upload_buffer(win.device, win.effectBuf, effects, (NSUInteger)effects_count * 80);
-        if (particles_count > 0) win.particleBuf = ensure_upload_buffer(win.device, win.particleBuf, particles, (NSUInteger)particles_count * 32);
-        if (backdrops_count > 0) win.backdropBuf = ensure_upload_buffer(win.device, win.backdropBuf, backdrops, (NSUInteger)backdrops_count * 64);
+        /* Pick the upload slot for THIS frame, then make sure the command
+         * buffer that last owned it has completed before overwriting its
+         * bytes. Checking the 3-deep ring is a no-op in steady state (the
+         * GPU is typically 1-2 frames behind) but turns a would-be data race
+         * into a bounded wait under a stall. */
+        if (!win.uploadCommands) {
+            win.uploadCommands = [NSMutableArray arrayWithCapacity:3];
+            for (NSUInteger s = 0; s < 3; s++) [win.uploadCommands addObject:[NSNull null]];
+        }
+        NSUInteger slot = win.uploadSlot % 3;
+        win.uploadSlot = (slot + 1) % 3;
+        id prior = [win.uploadCommands objectAtIndex:slot];
+        if (prior != [NSNull null]) {
+            [prior waitUntilCompleted];
+        }
+        NSUInteger clipOff = 0, quadOff = 0, ribbonOff = 0, strokeOff = 0;
+        NSUInteger glyphOff = 0, iconOff = 0, effectOff = 0, particleOff = 0, backdropOff = 0;
+        if (clips_count > 0) win.clipBuf = ensure_upload_buffer(win.device, win.clipBuf, clips, (NSUInteger)clips_count * 16, slot, &clipOff);
+        if (quads_count > 0) win.quadBuf = ensure_upload_buffer(win.device, win.quadBuf, quads, (NSUInteger)quads_count * 80, slot, &quadOff);
+        if (ribbons_count > 0) win.ribbonBuf = ensure_upload_buffer(win.device, win.ribbonBuf, ribbons, (NSUInteger)ribbons_count * 48, slot, &ribbonOff);
+        if (strokes_count > 0) win.strokeBuf = ensure_upload_buffer(win.device, win.strokeBuf, strokes, (NSUInteger)strokes_count * 48, slot, &strokeOff);
+        if (glyphs_count > 0) win.glyphBuf = ensure_upload_buffer(win.device, win.glyphBuf, glyphs, (NSUInteger)glyphs_count * 48, slot, &glyphOff);
+        if (icons_count > 0) win.iconBuf = ensure_upload_buffer(win.device, win.iconBuf, icons, (NSUInteger)icons_count * 48, slot, &iconOff);
+        if (effects_count > 0) win.effectBuf = ensure_upload_buffer(win.device, win.effectBuf, effects, (NSUInteger)effects_count * 80, slot, &effectOff);
+        if (particles_count > 0) win.particleBuf = ensure_upload_buffer(win.device, win.particleBuf, particles, (NSUInteger)particles_count * 32, slot, &particleOff);
+        if (backdrops_count > 0) win.backdropBuf = ensure_upload_buffer(win.device, win.backdropBuf, backdrops, (NSUInteger)backdrops_count * 64, slot, &backdropOff);
 
         id<MTLBuffer> clipB = clips_count > 0 ? win.clipBuf : nil;
         id<MTLBuffer> quadB = quads_count > 0 ? win.quadBuf : nil;
@@ -1968,10 +2111,12 @@ static int render_drawlist(
             [e setVertexBytes:uniforms length:sizeof(SofuuFrameUniforms) atIndex:0];
             [e setFragmentBytes:uniforms length:sizeof(SofuuFrameUniforms) atIndex:0];
             if (clipB) {
-                [e setFragmentBuffer:clipB offset:0 atIndex:1];
+                [e setFragmentBuffer:clipB offset:clipOff atIndex:1];
             }
             [e setFragmentTexture:win.atlasTexture atIndex:0];
             [e setFragmentSamplerState:win.atlasSampler atIndex:0];
+            [e setFragmentTexture:win.emojiTexture atIndex:1];
+            [e setFragmentSamplerState:win.atlasSampler atIndex:1];
         };
         bind_common(enc);
 
@@ -2053,7 +2198,7 @@ static int render_drawlist(
                 bind_common(enc);
 
                 [enc setRenderPipelineState:win.backdropPipeline];
-                [enc setVertexBuffer:backdropB offset:(NSUInteger)dc.start * 64 atIndex:1];
+                [enc setVertexBuffer:backdropB offset:backdropOff + (NSUInteger)dc.start * 64 atIndex:1];
                 [enc setFragmentTexture:win.blurTextureA atIndex:0];
                 [enc setFragmentSamplerState:win.atlasSampler atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle
@@ -2071,43 +2216,43 @@ static int render_drawlist(
                     [enc setRenderPipelineState:win.effectPipeline];
                     last_kind = 5;
                 }
-                [enc setVertexBuffer:effectB offset:(NSUInteger)dc.start * 80 atIndex:1];
+                [enc setVertexBuffer:effectB offset:effectOff + (NSUInteger)dc.start * 80 atIndex:1];
             } else if (dc.kind == 6 && particleB) {
                 if (last_kind != 6) {
                     [enc setRenderPipelineState:win.particlePipeline];
                     last_kind = 6;
                 }
-                [enc setVertexBuffer:particleB offset:(NSUInteger)dc.start * 32 atIndex:1];
+                [enc setVertexBuffer:particleB offset:particleOff + (NSUInteger)dc.start * 32 atIndex:1];
             } else if (dc.kind == 0 && quadB) {
                 if (last_kind != 0) {
                     [enc setRenderPipelineState:win.quadPipeline];
                     last_kind = 0;
                 }
-                [enc setVertexBuffer:quadB offset:(NSUInteger)dc.start * 80 atIndex:1];
+                [enc setVertexBuffer:quadB offset:quadOff + (NSUInteger)dc.start * 80 atIndex:1];
             } else if (dc.kind == 1 && ribbonB) {
                 if (last_kind != 1) {
                     [enc setRenderPipelineState:win.ribbonPipeline];
                     last_kind = 1;
                 }
-                [enc setVertexBuffer:ribbonB offset:(NSUInteger)dc.start * 48 atIndex:1];
+                [enc setVertexBuffer:ribbonB offset:ribbonOff + (NSUInteger)dc.start * 48 atIndex:1];
             } else if (dc.kind == 2 && strokeB) {
                 if (last_kind != 2) {
                     [enc setRenderPipelineState:win.strokePipeline];
                     last_kind = 2;
                 }
-                [enc setVertexBuffer:strokeB offset:(NSUInteger)dc.start * 48 atIndex:1];
+                [enc setVertexBuffer:strokeB offset:strokeOff + (NSUInteger)dc.start * 48 atIndex:1];
             } else if (dc.kind == 3 && glyphB) {
                 if (last_kind != 3) {
                     [enc setRenderPipelineState:win.glyphPipeline];
                     last_kind = 3;
                 }
-                [enc setVertexBuffer:glyphB offset:(NSUInteger)dc.start * 48 atIndex:1];
+                [enc setVertexBuffer:glyphB offset:glyphOff + (NSUInteger)dc.start * 48 atIndex:1];
             } else if (dc.kind == 4 && iconB && win.iconTexture) {
                 if (last_kind != 4) {
                     [enc setRenderPipelineState:win.glyphPipeline];
                     last_kind = 4;
                 }
-                [enc setVertexBuffer:iconB offset:(NSUInteger)dc.start * 48 atIndex:1];
+                [enc setVertexBuffer:iconB offset:iconOff + (NSUInteger)dc.start * 48 atIndex:1];
                 if (!using_icons) {
                     [enc setFragmentTexture:win.iconTexture atIndex:0];
                     [enc setFragmentBytes:&iconUniforms
@@ -2143,6 +2288,9 @@ static int render_drawlist(
             [cmd presentDrawable:drawable];
         }
         [cmd commit];
+        /* Record ownership of this slot before returning, so the next reuse
+         * waits on exactly the submission that wrote those bytes. */
+        [win.uploadCommands replaceObjectAtIndex:slot withObject:cmd];
         if (wait_for_completion) {
             [cmd waitUntilCompleted];
             if (cmd.status == MTLCommandBufferStatusError) return -2;
@@ -2270,6 +2418,8 @@ void sofuu_macos_strip_render_panel(
 
 void* sofuu_macos_create_offscreen(
     const char* msl_source_utf8,
+    const uint8_t* msl_lib_bytes,
+    size_t msl_lib_len,
     const uint8_t* atlas_pixels,
     uint32_t atlas_w,
     uint32_t atlas_h,
@@ -2279,7 +2429,8 @@ void* sofuu_macos_create_offscreen(
 ) {
     @autoreleasepool {
         SofuuMacWindow* r = create_renderer(
-            msl_source_utf8, atlas_pixels, atlas_w, atlas_h,
+            msl_source_utf8, msl_lib_bytes, msl_lib_len,
+            atlas_pixels, atlas_w, atlas_h,
             icon_pixels, icon_w, icon_h);
         if (!r) return NULL;
         return (__bridge_retained void*)r;

@@ -1,0 +1,352 @@
+{
+  "name": "v2-chat-a4",
+  "description": "Drawer -> chat transcript -> HITL approval -> file attach -> typed send -> local reply -> back, with zero live audit errors.",
+  "steps": [
+    {
+      "do": "wait",
+      "wait": "settled",
+      "assert": {
+        "node": "starter_0",
+        "visible": true
+      },
+      "screenshot": {
+        "path": "out/v2_chat_01_home.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "tb_menu",
+      "wait": {
+        "ms": 150
+      },
+      "assert": [
+        {
+          "node": "drawer_chat",
+          "visible": true,
+          "min_touch": true
+        },
+        {
+          "node": "drawer_remote",
+          "visible": true
+        }
+      ],
+      "screenshot": {
+        "path": "out/v2_chat_02_drawer.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "drawer_chat",
+      "wait": {
+        "ms": 200
+      },
+      "assert": [
+        {
+          "node": "chat_list",
+          "visible": true
+        },
+        {
+          "node": "chat_msg_1_text",
+          "contains": "Metal and desktop GL"
+        },
+        {
+          "node": "chat_tool_approve",
+          "visible": true,
+          "min_touch": true
+        }
+      ],
+      "screenshot": {
+        "path": "out/v2_chat_03_transcript.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "chat_tool_approve",
+      "wait": {
+        "ms": 200
+      },
+      "assert": [
+        {
+          "node": "chat_tool_approve",
+          "exists": false
+        },
+        {
+          "node": "chat_msg_5_text",
+          "text": "Approved: run_ui_goldens (approved)"
+        }
+      ],
+      "screenshot": {
+        "path": "out/v2_chat_04_approved.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "chat_attach",
+      "wait": {
+        "ms": 250
+      },
+      "assert": {
+        "node": "composer_file_name",
+        "exists": true
+      },
+      "screenshot": {
+        "path": "out/v2_chat_05_attach.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "pointer",
+      "id": "chat_input",
+      "action": "down",
+      "wait": {
+        "ms": 40
+      }
+    },
+    {
+      "do": "pointer",
+      "id": "chat_input",
+      "action": "up",
+      "wait": {
+        "ms": 80
+      }
+    },
+    {
+      "do": "text",
+      "text": "Summarize the diff",
+      "wait": {
+        "ms": 120
+      }
+    },
+    {
+      "do": "pointer",
+      "id": "chat_send",
+      "action": "down",
+      "wait": {
+        "ms": 40
+      }
+    },
+    {
+      "do": "pointer",
+      "id": "chat_send",
+      "action": "up",
+      "wait": {
+        "ms": 800
+      }
+    },
+    {
+      "do": "tap",
+      "id": "route_back",
+      "wait": {
+        "ms": 150
+      },
+      "assert": {
+        "node": "starter_0",
+        "visible": true
+      },
+      "screenshot": {
+        "path": "out/v2_chat_07_back.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "tb_menu",
+      "wait": {
+        "ms": 150
+      },
+      "assert": {
+        "node": "drawer_chat",
+        "visible": true
+      }
+    },
+    {
+      "do": "tap",
+      "id": "drawer_chat",
+      "wait": {
+        "ms": 200
+      },
+      "assert": {
+        "node": "chat_list",
+        "visible": true
+      }
+    },
+    {
+      "do": "tap",
+      "id": "chat_mic",
+      "wait": {
+        "ms": 250
+      },
+      "assert": [
+        {
+          "node": "voice_sheet",
+          "visible": true
+        },
+        {
+          "node": "voice_status",
+          "contains": "Listening"
+        }
+      ],
+      "screenshot": {
+        "path": "out/v2_chat_08_mic.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "voice_stop_label",
+      "wait": {
+        "ms": 250
+      },
+      "assert": {
+        "node": "voice_sheet",
+        "exists": false
+      },
+      "screenshot": {
+        "path": "out/v2_chat_09_mic_stopped.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "chat_new",
+      "wait": {
+        "ms": 200
+      },
+      "assert": [
+        {
+          "node": "route_title",
+          "text": "New chat"
+        },
+        {
+          "node": "chat_list",
+          "visible": true
+        }
+      ],
+      "screenshot": {
+        "path": "out/v2_chat_10_new_session.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    },
+    {
+      "do": "tap",
+      "id": "route_back",
+      "wait": {
+        "ms": 200
+      },
+      "assert": {
+        "node": "starter_0",
+        "visible": true
+      }
+    },
+    {
+      "do": "tap",
+      "id": "tb_menu",
+      "wait": {
+        "ms": 150
+      },
+      "assert": {
+        "node": "drawer_settings",
+        "visible": true,
+        "min_touch": true
+      }
+    },
+    {
+      "do": "tap",
+      "id": "drawer_settings",
+      "wait": {
+        "ms": 200
+      },
+      "assert": [
+        {
+          "node": "settings_theme_title",
+          "visible": true
+        },
+        {
+          "node": "settings_notify",
+          "visible": true
+        }
+      ]
+    },
+    {
+      "do": "tap",
+      "id": "settings_theme",
+      "wait": {
+        "ms": 250
+      },
+      "assert": {
+        "node": "settings_theme_value",
+        "text": "Dark"
+      }
+    },
+    {
+      "do": "tap",
+      "id": "settings_notify",
+      "wait": {
+        "ms": 250
+      },
+      "assert": {
+        "node": "settings_notice",
+        "text": "Notification delivered"
+      }
+    },
+    {
+      "do": "tap",
+      "id": "route_back",
+      "wait": {
+        "ms": 200
+      },
+      "assert": {
+        "node": "starter_0",
+        "visible": true
+      },
+      "screenshot": {
+        "path": "out/v2_chat_11_home_again.png",
+        "mode": "clean",
+        "audit": true
+      },
+      "assert_audit": {
+        "errors": 0
+      }
+    }
+  ]
+}

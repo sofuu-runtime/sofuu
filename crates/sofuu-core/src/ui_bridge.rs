@@ -563,6 +563,8 @@ pub struct UiWindowSpec {
     /// Emulator-only design launch config (`--design*`), passed through to the
     /// GPU launcher verbatim. `None` keeps the app-only pipeline.
     pub design: Option<serde_json::Value>,
+    /// Brand accent override (`0xRRGGBBAA`), used by brand-transplant captures.
+    pub accent: Option<u32>,
 }
 
 /// Launch the native GPU UI window on Thread 0 and execute `worker` on Thread 1.
@@ -677,8 +679,11 @@ where
             "title": title,
             "width": spec.width,
             "height": spec.height,
-            "min_width": spec.width,
-            "min_height": spec.height,
+            // Screen-exact emulator windows keep the device size as the floor;
+            // plain app windows (the native desktop shell) stay resizable down
+            // to a usable minimum so the shared phone layout can be reached.
+            "min_width": if spec.strip { spec.width } else { 360.0f32.min(spec.width) },
+            "min_height": if spec.strip { spec.height } else { 280.0f32.min(spec.height) },
             "decorations": spec.decorations,
             "resizable": spec.resizable,
             "scale": spec.scale,
@@ -689,6 +694,7 @@ where
             "device": spec.device,
             "profiles_json": spec.profiles_json,
             "design": spec.design,
+            "accent": spec.accent,
         })
         .to_string();
         unsafe {
@@ -1280,6 +1286,38 @@ unsafe extern "C" fn js_ui_poll_event(
         Ok(Some(json)) => js_new_string(ctx, &json),
         _ => qjs::sofuu_js_null(),
     }
+}
+
+/// JS entry point for the U4 emulator host bridge. Registered as
+/// `__sofuu_android_invoke` only when `--host-bridge` opted in, so
+/// `bridge.js` keeps reporting `E_HOST_UNAVAILABLE` by default.
+unsafe extern "C" fn js_emu_host_invoke(
+    ctx: *mut JSContext,
+    _this: JSValueConst,
+    argc: c_int,
+    argv: *const JSValueConst,
+) -> JSValue {
+    let action = first_string(ctx, argc, argv).unwrap_or_default();
+    let args = if argc >= 2 {
+        let raw = unsafe { js_to_string(ctx, *argv.add(1)) };
+        raw.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+    /* Read the live runtime policy on every call: a `sofuu.policy.set()` from
+     * the app/tooling applies to the next host action without re-registering. */
+    let policy = crate::rt::policy::policy_json(ctx);
+    let out = crate::emu_host::invoke(&action, &args, Some(&policy));
+    js_new_string(ctx, &out.to_string())
+}
+
+/// Install `__sofuu_android_invoke` for an opted-in emulator session.
+///
+/// # Safety
+/// `ctx` must be the live QuickJS context owned by the emulator runtime.
+pub unsafe fn register_emu_host_global(ctx: *mut JSContext) {
+    register_global_fn(ctx, "__sofuu_android_invoke", js_emu_host_invoke);
 }
 
 pub unsafe fn mod_ui_register(ctx: *mut JSContext) {

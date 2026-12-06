@@ -50,6 +50,7 @@ Snapshot options:
   --out <path>                                   PNG path
   --audit-json <path>                            write the AuditReport JSON
   --scale <n>                                    cap the physical scale
+  --accent <#RRGGBB>                             brand accent override (captures)
   --title <text>                                 emulator window title
   --fail-on-error                                exit 2 when the audit has errors
   --json                                         print the capture JSON only
@@ -61,7 +62,17 @@ Emulator options:
   --report <path>                                write the journey report JSON
   --control <unix-socket>                        local JSON-lines control channel
   --control-stdio                                JSON-lines control on stdin/stdout
+  --policy <file>                                R7 policy inherited by the app and
+                                                 the host bridge (also SOFUU_POLICY)
   --headless                                     render one annotated snapshot
+  --host-bridge                                  install the deterministic OS-service
+                                                 bridge (__sofuu_android_invoke)
+  --host-fault <name>                            inject a fault (repeatable or comma
+                                                 separated: mic_denied, storage_denied,
+                                                 offline, http_401, sse_drop,
+                                                 ime_resize, low_memory)
+  --host-allow <action>                          restrict bridge actions (repeatable or
+                                                 comma separated; default: all)
   --design                                       start in Design mode (editing on)
   --design-doc <path>                            design document (default:
                                                  sibling <entry>.design.json)
@@ -95,6 +106,7 @@ struct UiOptions {
     out: Option<String>,
     audit_json: Option<String>,
     scale: Option<f32>,
+    accent: Option<u32>,
     title: Option<String>,
     fail_on_error: bool,
     json_only: bool,
@@ -108,6 +120,9 @@ struct UiOptions {
     design_autosave: bool,
     design_export: Option<String>,
     design_capture: Option<String>,
+    host_bridge: bool,
+    host_faults: Vec<String>,
+    host_allow: Vec<String>,
     name: String,
 }
 
@@ -134,6 +149,7 @@ impl Default for UiOptions {
             out: None,
             audit_json: None,
             scale: None,
+            accent: None,
             title: None,
             fail_on_error: false,
             json_only: false,
@@ -147,6 +163,9 @@ impl Default for UiOptions {
             design_autosave: false,
             design_export: None,
             design_capture: None,
+            host_bridge: false,
+            host_faults: Vec::new(),
+            host_allow: Vec::new(),
             name: "sofuu-ui-emu".to_string(),
         }
     }
@@ -279,11 +298,57 @@ fn parse_options(args: &[String], interactive: bool) -> Result<UiOptions, String
                         .map_err(|_| format!("--scale expects a number, got `{raw}`"))?,
                 );
             }
+            "--accent" => {
+                let raw = take(&mut i)?;
+                let hex = raw.trim().trim_start_matches('#');
+                let rgb = u32::from_str_radix(hex, 16)
+                    .map_err(|_| format!("--accent expects #RRGGBB, got `{raw}`"))?;
+                if hex.len() != 6 || rgb > 0x00FF_FFFF {
+                    return Err(format!("--accent expects #RRGGBB, got `{raw}`"));
+                }
+                let r = (rgb >> 16) & 0xff;
+                let g = (rgb >> 8) & 0xff;
+                let b = rgb & 0xff;
+                o.accent = Some(r | (g << 8) | (b << 16) | 0xFF00_0000);
+            }
             "--title" => o.title = Some(take(&mut i)?),
             "--fail-on-error" | "--fail" => o.fail_on_error = true,
             "--json" => o.json_only = true,
             "--watch" => o.watch = true,
             "--headless" => o.headless = true,
+            "--host-bridge" => o.host_bridge = true,
+            "--host-fault" => {
+                for fault in take(&mut i)?.split(',') {
+                    let fault = fault.trim();
+                    if fault.is_empty() {
+                        continue;
+                    }
+                    if !crate::emu_host::FAULTS.contains(&fault) {
+                        return Err(format!(
+                            "--host-fault expects one of {}; got `{fault}`",
+                            crate::emu_host::FAULTS.join(", ")
+                        ));
+                    }
+                    o.host_faults.push(fault.to_string());
+                }
+                o.host_bridge = true;
+            }
+            "--host-allow" => {
+                for action in take(&mut i)?.split(',') {
+                    let action = action.trim();
+                    if action.is_empty() {
+                        continue;
+                    }
+                    if !crate::emu_host::ACTIONS.contains(&action) {
+                        return Err(format!(
+                            "--host-allow expects one of {}; got `{action}`",
+                            crate::emu_host::ACTIONS.join(", ")
+                        ));
+                    }
+                    o.host_allow.push(action.to_string());
+                }
+                o.host_bridge = true;
+            }
             "--design" => o.design = true,
             "--design-doc" => o.design_doc = Some(take(&mut i)?),
             "--no-design-doc" => o.no_design_doc = true,
@@ -393,6 +458,21 @@ fn normalise_actions(value: &Value) -> Result<Vec<Value>, String> {
     }
 }
 
+/// Configure and register the U4 host bridge before the app evaluates.
+fn configure_host_bridge(o: &UiOptions, rt: &SofuuRuntime) -> Result<(), String> {
+    if !o.host_bridge {
+        return Ok(());
+    }
+    crate::emu_host::configure(true, &o.host_faults, &o.host_allow)?;
+    let ctx = rt.engine_ctx() as *mut sofuu_ffi::qjs::JSContext;
+    if ctx.is_null() {
+        return Err("host bridge: runtime context is not available".to_string());
+    }
+    // SAFETY: ctx is the live QuickJS context owned by this runtime.
+    unsafe { ui_bridge::register_emu_host_global(ctx) };
+    Ok(())
+}
+
 fn run_snapshot(rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
     let mut o = opts.clone();
     if let Err(e) = validate_options(&mut o) {
@@ -409,6 +489,11 @@ fn run_snapshot(rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
     let app = resolve_app_entry(&o);
     if !Path::new(&app).exists() {
         eprintln!("\x1b[31mError:\x1b[0m app entry not found: {app}");
+        return 2;
+    }
+
+    if let Err(e) = configure_host_bridge(&o, rt) {
+        eprintln!("\x1b[31mError:\x1b[0m {e}");
         return 2;
     }
 
@@ -469,6 +554,7 @@ fn run_snapshot(rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
             "keyboard_open": o.keyboard_open,
             "scenario": o.scenario,
             "title": o.title,
+            "accent": o.accent,
         },
         "patches": patches_json,
         "scrolls": scrolls,
@@ -515,6 +601,7 @@ fn run_snapshot(rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
                         "orientation": o.orientation,
                         "keyboard_open": o.keyboard_open,
                         "title": o.title,
+                        "accent": o.accent,
                     },
                     "app": empty_scene(&o),
                     "patches": patches_json.clone(),
@@ -1219,6 +1306,17 @@ fn run_interactive(_rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
     if o.keyboard_open {
         capture_args.push("--keyboard-open".to_string());
     }
+    if let Some(cap) = o.scale {
+        capture_args.push("--scale".to_string());
+        capture_args.push(cap.to_string());
+    }
+    if let Some(accent) = o.accent {
+        let r = accent & 0xFF;
+        let g = (accent >> 8) & 0xFF;
+        let b = (accent >> 16) & 0xFF;
+        capture_args.push("--accent".to_string());
+        capture_args.push(format!("#{r:02X}{g:02X}{b:02X}"));
+    }
     if let Some(scenario) = &o.scenario {
         capture_args.push("--scenario".to_string());
         capture_args.push(scenario.clone());
@@ -1229,6 +1327,17 @@ fn run_interactive(_rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
     }
     /* The toolbar snapshot is a fresh child, so mocked routes must travel with
      * it or a "Submit" capture would try the real network. */
+    if o.host_bridge {
+        capture_args.push("--host-bridge".to_string());
+        for fault in &o.host_faults {
+            capture_args.push("--host-fault".to_string());
+            capture_args.push(fault.clone());
+        }
+        for action in &o.host_allow {
+            capture_args.push("--host-allow".to_string());
+            capture_args.push(action.clone());
+        }
+    }
     if o.mock.enabled {
         capture_args.push("--mock".to_string());
         if o.mock.offline {
@@ -1256,6 +1365,14 @@ fn run_interactive(_rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
                 return 1;
             }
         };
+        if let Err(e) = crate::rt::policy::install_remembered(&rt) {
+            eprintln!("\x1b[31mError:\x1b[0m {e}");
+            return 2;
+        }
+        if let Err(e) = configure_host_bridge(&automation, &rt) {
+            eprintln!("\x1b[31mError:\x1b[0m {e}");
+            return 2;
+        }
         if rt.eval_string(&prelude, "<sofuu-emu-prelude>") != 0 {
             eprintln!("\x1b[31mError:\x1b[0m failed to install emulator globals");
             return 1;
@@ -1570,11 +1687,13 @@ fn run_interactive(_rt: &SofuuRuntime, opts: &UiOptions) -> i32 {
             &resolved,
             &profiles,
             design,
+            o.accent,
+            o.scale,
         );
         ui_bridge::run_with_ui_spec_headless(&title, Some(&spec), worker)
     } else {
         let design = design_launch_config(&o, &resolved, &app);
-        let spec = live_window_spec(&resolved, &o.platform, manifest, design);
+        let spec = live_window_spec(&resolved, &o.platform, manifest, design, o.accent);
         ui_bridge::run_with_ui_spec(&title, Some(&spec), worker)
     };
     let automation = EMU_AUTOMATION_EXIT.load(Ordering::Acquire);
@@ -1620,6 +1739,8 @@ fn headless_window_spec(
     resolved: &Value,
     profiles: &Value,
     design: Option<Value>,
+    accent: Option<u32>,
+    scale_cap: Option<f32>,
 ) -> ui_bridge::UiWindowSpec {
     let num = |key: &str| {
         metrics
@@ -1628,12 +1749,23 @@ fn headless_window_spec(
             .unwrap_or(0.0)
             .max(1.0) as f32
     };
+    // Headless captures are logical-pixel by default for deterministic audited
+    // coordinates. An explicit `--scale` opts into a physical backing scale,
+    // capped by the device preset (so `--scale 2` is 2x on a 2x phone).
+    let native_scale = resolved
+        .get("scale")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0) as f32;
+    let capture_scale = scale_cap
+        .map(|cap| native_scale.min(cap.max(1.0)))
+        .unwrap_or(1.0)
+        .max(1.0);
     ui_bridge::UiWindowSpec {
         width: num("screenWidth"),
         height: num("screenHeight"),
         decorations: false,
         resizable: false,
-        scale: Some(1.0),
+        scale: Some(capture_scale),
         corner_radius: 0.0,
         strip: false,
         reticle: false,
@@ -1645,6 +1777,7 @@ fn headless_window_spec(
             .to_string(),
         profiles_json: serde_json::to_string(profiles).unwrap_or_else(|_| "[]".to_string()),
         design,
+        accent,
     }
 }
 
@@ -1656,6 +1789,7 @@ fn live_window_spec(
     platform: &str,
     manifest: Option<&Value>,
     design: Option<Value>,
+    accent: Option<u32>,
 ) -> ui_bridge::UiWindowSpec {
     ui_bridge::UiWindowSpec {
         width: resolved
@@ -1686,6 +1820,7 @@ fn live_window_spec(
             .to_string(),
         profiles_json: manifest.map(|m| m.to_string()).unwrap_or_default(),
         design,
+        accent,
     }
 }
 
@@ -2096,6 +2231,41 @@ mod tests {
     }
 
     #[test]
+    fn accent_flag_accepts_hex_and_rejects_malformed_values() {
+        let args = vec!["ui".to_string(), "app.js".into(), "--accent".into(), "#D946EF".into()];
+        let o = parse_options(&args, false).expect("accent parses");
+        assert_eq!(o.accent, Some(0xFFEF_46D9));
+
+        let bad = vec!["ui".to_string(), "app.js".into(), "--accent".into(), "#12345".into()];
+        assert!(parse_options(&bad, false).is_err());
+        let bad = vec!["ui".to_string(), "app.js".into(), "--accent".into(), "magenta".into()];
+        assert!(parse_options(&bad, false).is_err());
+    }
+
+    #[test]
+    fn headless_scale_honours_explicit_cap_only() {
+        let metrics = json!({"screenWidth": 360.0, "screenHeight": 640.0});
+        let resolved = json!({"scale": 2.0, "device": "budget-small"});
+        let spec = |cap| {
+            headless_window_spec(
+                &metrics,
+                "android",
+                &resolved,
+                &json!([]),
+                None,
+                None,
+                cap,
+            )
+        };
+        assert_eq!(spec(None).scale, Some(1.0));
+        assert_eq!(spec(Some(1.0)).scale, Some(1.0));
+        assert_eq!(spec(Some(2.0)).scale, Some(2.0));
+        assert_eq!(spec(Some(3.0)).scale, Some(2.0));
+        assert_eq!(spec(None).width, 360.0);
+        assert_eq!(spec(None).height, 640.0);
+    }
+
+    #[test]
     fn device_metrics_export_app_viewport_and_safe_insets() {
         let manifest = json!({
             "profiles": [{
@@ -2184,7 +2354,7 @@ mod tests {
             }]
         });
         let resolved = resolve_live_profile(&manifest, "android", None, "portrait").unwrap();
-        let spec = live_window_spec(&resolved, "android", Some(&manifest), None);
+        let spec = live_window_spec(&resolved, "android", Some(&manifest), None, None);
         // Client area equals the device screen in points, not the app viewport.
         assert_eq!(spec.width, 411.43);
         assert_eq!(spec.height, 914.29);
@@ -2196,7 +2366,7 @@ mod tests {
         assert!(!spec.profiles_json.is_empty());
 
         let rotated = resolve_live_profile(&manifest, "android", None, "landscape").unwrap();
-        let spec = live_window_spec(&rotated, "android", Some(&manifest), None);
+        let spec = live_window_spec(&rotated, "android", Some(&manifest), None, None);
         assert_eq!(spec.width, 914.29);
         assert_eq!(spec.height, 411.43);
     }

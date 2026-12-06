@@ -17,6 +17,8 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "windows_uia.h"
+
 #define EV_POINTER_MOVE 1
 #define EV_POINTER_DOWN 2
 #define EV_POINTER_UP 3
@@ -69,6 +71,12 @@ typedef struct SofuuWindowsWindow {
     float scale;
     float min_w;
     float min_h;
+    DWORD style;
+    int borderless;
+    /// Width of the CPU/GPU-painted E6 strip in logical points (0 = no strip).
+    float strip_w;
+    /// UI Automation provider; created with the HWND and released on destroy.
+    void* uia;
     int closed;
     int context_lost;
     int minimized;
@@ -138,8 +146,8 @@ static void apply_client_size(SofuuWindowsWindow* w, float logical_w, float logi
         resolved = 1;
     }
     if (!adjust_for_dpi ||
-        !adjust_for_dpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, (UINT)(w->scale * 96.0f + 0.5f))) {
-        AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0);
+        !adjust_for_dpi(&rc, w->style, FALSE, 0, (UINT)(w->scale * 96.0f + 0.5f))) {
+        AdjustWindowRectEx(&rc, w->style, FALSE, 0);
     }
     SetWindowPos(w->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -245,6 +253,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (!w) w = g_window;
     switch (msg) {
+        case WM_GETOBJECT:
+            if (w && w->uia) return sofuu_uia_wm_getobject(w->uia, hwnd, wp, lp);
+            break;
         case WM_CLOSE:
             if (w) {
                 w->closed = 1;
@@ -292,6 +303,26 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 update_logical_size_ex(w, 1);
             }
             return 0;
+        case WM_NCHITTEST: {
+            /* A frameless emulator window needs one drag handle. The strip
+             * header (top 30 pt) is chrome, never an app pixel, so returning
+             * HTCAPTION there cannot steal an app gesture. */
+            if (w && w->borderless && w->strip_w > 0.5f) {
+                POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+                ScreenToClient(hwnd, &pt);
+                RECT rc;
+                if (GetClientRect(hwnd, &rc)) {
+                    float s = w->scale > 0.1f ? w->scale : 1.0f;
+                    float lx = (float)pt.x / s;
+                    float ly = (float)pt.y / s;
+                    float client_w = (float)(rc.right - rc.left) / s;
+                    if (lx >= client_w - w->strip_w - 2.0f && ly >= 0.0f && ly < 30.0f) {
+                        return HTCAPTION;
+                    }
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         case WM_GETMINMAXINFO:
             if (w) {
                 MINMAXINFO* mmi = (MINMAXINFO*)lp;
@@ -366,6 +397,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         default:
             return DefWindowProcW(hwnd, msg, wp, lp);
     }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 static int register_class(HINSTANCE instance) {
@@ -501,7 +533,8 @@ static int create_gl_context(SofuuWindowsWindow* w) {
 }
 
 void* sofuu_windows_create_window(const char* title_utf8, float width, float height,
-                                  float min_w, float min_h, SofuuEventCb cb, void* user_ctx) {
+                                  float min_w, float min_h, int decorations,
+                                  SofuuEventCb cb, void* user_ctx) {
     enable_dpi_awareness();
     SofuuWindowsWindow* w = (SofuuWindowsWindow*)calloc(1, sizeof(SofuuWindowsWindow));
     if (!w) return NULL;
@@ -512,6 +545,8 @@ void* sofuu_windows_create_window(const char* title_utf8, float width, float hei
     w->logical_h = height > 1.0f ? height : 680.0f;
     w->min_w = min_w > 1.0f ? min_w : 360.0f;
     w->min_h = min_h > 1.0f ? min_h : 280.0f;
+    w->borderless = decorations ? 0 : 1;
+    w->style = w->borderless ? (WS_POPUP | WS_VISIBLE) : WS_OVERLAPPEDWINDOW;
     // DPI awareness is enabled before the window exists, so the system DPI approximates the
     // monitor the window will open on. WM_DPICHANGED refines it after the window is placed.
     w->scale = current_system_scale();
@@ -534,7 +569,7 @@ void* sofuu_windows_create_window(const char* title_utf8, float width, float hei
     int pw = (int)(w->logical_w * w->scale);
     int ph = (int)(w->logical_h * w->scale);
     g_window = w;
-    w->hwnd = CreateWindowExW(0, kClassName, title_w, WS_OVERLAPPEDWINDOW,
+    w->hwnd = CreateWindowExW(0, kClassName, title_w, w->style,
                               CW_USEDEFAULT, CW_USEDEFAULT, pw, ph,
                               NULL, NULL, w->instance, w);
     if (!w->hwnd) {
@@ -542,6 +577,7 @@ void* sofuu_windows_create_window(const char* title_utf8, float width, float hei
         free(w);
         return NULL;
     }
+    w->uia = sofuu_uia_attach(w->hwnd);
     w->hdc = GetDC(w->hwnd);
     if (!w->hdc) {
         DestroyWindow(w->hwnd);
@@ -578,6 +614,8 @@ void sofuu_windows_destroy_window(void* handle) {
         wglMakeCurrent(NULL, NULL);
         wglDeleteContext(w->hglrc);
     }
+    if (w->uia) sofuu_uia_detach(w->uia);
+    w->uia = NULL;
     if (w->hdc && w->hwnd) ReleaseDC(w->hwnd, w->hdc);
     if (w->hwnd) DestroyWindow(w->hwnd);
     if (w->dwmapi) FreeLibrary(w->dwmapi);
@@ -718,6 +756,60 @@ void* sofuu_windows_display_handle(void* handle) {
 void* sofuu_windows_window_handle(void* handle) {
     SofuuWindowsWindow* w = (SofuuWindowsWindow*)handle;
     return w ? (void*)w->hwnd : NULL;
+}
+
+int sofuu_windows_set_client_size(void* handle, float logical_w, float logical_h) {
+    SofuuWindowsWindow* w = (SofuuWindowsWindow*)handle;
+    if (!w || !w->hwnd) return 0;
+    if (!(logical_w > 0.0f)) logical_w = 1.0f;
+    if (!(logical_h > 0.0f)) logical_h = 1.0f;
+    w->logical_w = logical_w;
+    w->logical_h = logical_h;
+    apply_client_size(w, logical_w, logical_h);
+    return 1;
+}
+
+void sofuu_windows_set_strip_width(void* handle, float logical_w) {
+    SofuuWindowsWindow* w = (SofuuWindowsWindow*)handle;
+    if (!w) return;
+    w->strip_w = logical_w > 0.0f ? logical_w : 0.0f;
+}
+
+/* Work area in logical points, top-left origin (y down). Returns 0 when the
+ * platform cannot report it. */
+int sofuu_windows_get_work_area(void* handle, float* out4) {
+    SofuuWindowsWindow* w = (SofuuWindowsWindow*)handle;
+    if (!w || !out4) return 0;
+    RECT rc;
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0)) return 0;
+    float s = w->scale > 0.1f ? w->scale : 1.0f;
+    out4[0] = (float)rc.left / s;
+    out4[1] = (float)rc.top / s;
+    out4[2] = (float)(rc.right - rc.left) / s;
+    out4[3] = (float)(rc.bottom - rc.top) / s;
+    return 1;
+}
+
+void sofuu_windows_a11y_update(void* handle, const SofuuUiaNode* nodes, int count) {
+    SofuuWindowsWindow* w = (SofuuWindowsWindow*)handle;
+    if (w && w->uia) sofuu_uia_update(w->uia, nodes, count);
+}
+
+int sofuu_windows_a11y_take_action(void* handle, float* out2) {
+    SofuuWindowsWindow* w = (SofuuWindowsWindow*)handle;
+    if (!w || !w->uia) return 0;
+    return sofuu_uia_take_action(w->uia, out2);
+}
+
+int sofuu_windows_get_window_origin(void* handle, float* out2) {
+    SofuuWindowsWindow* w = (SofuuWindowsWindow*)handle;
+    if (!w || !out2 || !w->hwnd) return 0;
+    POINT pt = {0, 0};
+    if (!ClientToScreen(w->hwnd, &pt)) return 0;
+    float s = w->scale > 0.1f ? w->scale : 1.0f;
+    out2[0] = (float)pt.x / s;
+    out2[1] = (float)pt.y / s;
+    return 1;
 }
 
 const char* sofuu_windows_last_error(void) {

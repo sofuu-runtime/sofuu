@@ -11,6 +11,11 @@ use serde_json::{json, Value};
 
 use crate::emu_driver::EmuDriver;
 
+/// One JSON-line request may carry a large screenshot path or a policy object,
+/// but never an unbounded stream. The cap bounds memory on a stalled/malicious
+/// local client.
+const MAX_CONTROL_LINE: usize = 64 * 1024;
+
 /// Execute one control request. Recognised commands are the driver surface
 /// plus raw `state`/`anchor`/`wait`/`capture`/`gesture` passthroughs.
 pub fn handle_request(driver: &EmuDriver, req: &Value) -> Value {
@@ -38,11 +43,15 @@ pub fn handle_request(driver: &EmuDriver, req: &Value) -> Value {
                 driver.tap_at(x, y)
             }
             "pointer" => {
-                let (x, y) = xy(req)?;
                 let action = req.get("action").and_then(Value::as_str).unwrap_or("move");
                 let button = req.get("button").and_then(Value::as_u64).unwrap_or(0) as u8;
                 let modifiers = req.get("modifiers").and_then(Value::as_u64).unwrap_or(0) as u32;
-                driver.pointer(action, x, y, button, modifiers)
+                if let Some(id) = req.get("id").and_then(Value::as_str) {
+                    driver.pointer_at(id, action, button, modifiers)
+                } else {
+                    let (x, y) = xy(req)?;
+                    driver.pointer(action, x, y, button, modifiers)
+                }
             }
             "drag" | "swipe" => {
                 let from = pair(req.get("from")).ok_or("drag needs from [x,y]")?;
@@ -96,6 +105,21 @@ pub fn handle_request(driver: &EmuDriver, req: &Value) -> Value {
             "assert" => {
                 driver.assert(req.get("assert").unwrap_or(req))?;
                 Ok(json!({ "passed": true }))
+            }
+            "host" => {
+                if let Some(fault) = req.get("fault").and_then(Value::as_str) {
+                    crate::emu_host::set_fault(fault)
+                } else if let Some(fault) = req.get("clear_fault").and_then(Value::as_str) {
+                    crate::emu_host::clear_fault(fault)
+                } else if let Some(action) = req.get("action").and_then(Value::as_str) {
+                    Ok(crate::emu_host::invoke(
+                        action,
+                        req.get("args").unwrap_or(&Value::Null),
+                        None,
+                    ))
+                } else {
+                    Ok(crate::emu_host::snapshot())
+                }
             }
             "design" => {
                 let action = req
@@ -157,13 +181,110 @@ fn pair(value: Option<&Value>) -> Option<[f32; 2]> {
     ])
 }
 
+/// Read one bounded UTF-8 line. `Ok(None)` is EOF; an overlong line is
+/// drained to its newline and reported so the caller can answer and continue
+/// instead of desynchronising the stream.
+fn read_control_line(reader: &mut impl BufRead) -> std::io::Result<Option<Result<String, String>>> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos > MAX_CONTROL_LINE {
+                reader.consume(pos + 1);
+                return Ok(Some(Err(format!(
+                    "control line exceeds {MAX_CONTROL_LINE} bytes"
+                ))));
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        if buf.len() + available.len() > MAX_CONTROL_LINE {
+            let take = available.len();
+            reader.consume(take);
+            // Drain the rest of this oversized line without allocating it.
+            loop {
+                let more = reader.fill_buf()?;
+                if more.is_empty() {
+                    break;
+                }
+                match more.iter().position(|&b| b == b'\n') {
+                    Some(pos) => {
+                        reader.consume(pos + 1);
+                        break;
+                    }
+                    None => {
+                        let n = more.len();
+                        reader.consume(n);
+                    }
+                }
+            }
+            return Ok(Some(Err(format!(
+                "control line exceeds {MAX_CONTROL_LINE} bytes"
+            ))));
+        }
+        let n = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(n);
+    }
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(Some(Ok(line))),
+        Err(_) => Ok(Some(Err("control line is not valid UTF-8".to_string()))),
+    }
+}
+
+/// The socket must live in an owner-only directory so another local user
+/// cannot connect or replace it. `/tmp` (mode 1777) is rejected by design.
+#[cfg(unix)]
+fn validate_socket_dir(path: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let meta = std::fs::metadata(parent)
+        .map_err(|e| format!("control socket directory {}: {e}", parent.display()))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "control socket parent {} is not a directory",
+            parent.display()
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "control socket directory {} must be owner-only (0700); mode is {:o}",
+            parent.display(),
+            mode
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub fn serve_socket(path: &str, driver: EmuDriver) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
 
-    if Path::new(path).exists() {
-        let _ = std::fs::remove_file(path);
+    validate_socket_dir(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            std::fs::remove_file(path)
+                .map_err(|e| format!("remove stale control socket {path}: {e}"))?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "refusing to replace {path}: it exists and is not a Unix socket"
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("inspect control socket {path}: {e}")),
     }
     let listener = UnixListener::bind(path).map_err(|e| format!("bind {path}: {e}"))?;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
@@ -177,8 +298,19 @@ pub fn serve_socket(path: &str, driver: EmuDriver) -> Result<(), String> {
                 Err(_) => return,
             });
             let mut writer = stream;
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
+            let mut reader = reader;
+            loop {
+                let line = match read_control_line(&mut reader) {
+                    Ok(Some(Ok(line))) => line,
+                    Ok(Some(Err(error))) => {
+                        let response = json!({ "ok": false, "error": error });
+                        let _ = writeln!(writer, "{response}");
+                        let _ = writer.flush();
+                        continue;
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                };
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -212,8 +344,19 @@ pub fn serve_stdio(driver: EmuDriver) -> Result<(), String> {
     eprintln!("\x1b[90m  control: stdio JSON-lines\x1b[0m");
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut reader = BufReader::new(stdin.lock());
+    loop {
+        let line = match read_control_line(&mut reader) {
+            Ok(Some(Ok(line))) => line,
+            Ok(Some(Err(error))) => {
+                let response = json!({ "ok": false, "error": error });
+                writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+                continue;
+            }
+            Ok(None) => break,
+            Err(e) => return Err(e.to_string()),
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -233,4 +376,49 @@ pub fn serve_stdio(driver: EmuDriver) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_reader_accepts_normal_lines_and_rejects_oversized_ones() {
+        let mut ok = Cursor::new(b"{\"cmd\":\"state\"}\n{\"cmd\":\"host\"}\n".to_vec());
+        let first = read_control_line(&mut ok).unwrap().unwrap().unwrap();
+        assert!(first.contains("state"));
+        let second = read_control_line(&mut ok).unwrap().unwrap().unwrap();
+        assert!(second.contains("host"));
+        assert!(read_control_line(&mut ok).unwrap().is_none());
+
+        let mut huge = Cursor::new(vec![b'x'; MAX_CONTROL_LINE + 10]);
+        let err = read_control_line(&mut huge).unwrap().unwrap().unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        // The oversized line was drained; the next call is clean EOF.
+        assert!(read_control_line(&mut huge).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_socket_directory_must_be_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "sofuu-ctl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.join("control.sock");
+        assert!(validate_socket_dir(&sock.to_string_lossy()).is_ok());
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = validate_socket_dir(&sock.to_string_lossy()).unwrap_err();
+        assert!(err.contains("0700"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

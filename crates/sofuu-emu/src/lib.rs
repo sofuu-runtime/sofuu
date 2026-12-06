@@ -19,11 +19,12 @@
 pub mod annotate;
 pub mod gpu;
 pub mod host;
-pub mod image;
 pub mod profiles;
-pub mod raster;
 pub mod scenarios;
 pub mod screenshot;
+
+// The software rasterizer is shared with `sofuu-gpu`'s headless fallback.
+pub use sofuu_raster::{image, raster};
 
 pub use host::{EmulatorConfig, EmulatorHost, ShellAction};
 pub use image::RgbaImage;

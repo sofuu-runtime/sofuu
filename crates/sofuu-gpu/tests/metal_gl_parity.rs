@@ -202,7 +202,7 @@ fn scenes(atlas: &GlyphAtlas) -> Vec<(&'static str, DrawList)> {
         color: rgba8(240, 240, 240, 255),
         px_range: atlas.px_range,
         clip_id: 0,
-        _pad: 0,
+        flags: 0,
     });
     out.push(("glyph_sdf", dl));
 
@@ -274,7 +274,7 @@ fn scenes(atlas: &GlyphAtlas) -> Vec<(&'static str, DrawList)> {
         color: rgba8(245, 245, 245, 255),
         px_range: atlas.px_range,
         clip_id: 0,
-        _pad: 0,
+        flags: 0,
     });
     dl.push_effect(EffectQuadInstance {
         rect: [18.0, 18.0, 92.0, 40.0],

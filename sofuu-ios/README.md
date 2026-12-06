@@ -24,7 +24,9 @@ sofuu-ios/
 │   │   ├── ConfigStore.swift    config.json + mobile.json + Keychain + UiPrefs
 │   │   └── AppStore.swift       @MainActor reducer + full slash surface
 │   ├── UI/
-│   │   ├── Shell.swift          topbar, drawer/sidebar, history, approvals
+│   │   ├── V2UiHost.swift       primary screen: shared v2 tree on GpuUiMetalView
+│   │   ├── V2HostBridge.swift   file/mic/notify/models/memory host actions
+│   │   ├── Shell.swift          native topbar, drawer/sidebar, history, approvals
 │   │   ├── CloudBackground.swift the procedural cloud + its tile fallback
 │   │   ├── Notifier.swift       UNUserNotificationCenter
 │   │   ├── ComposerSheets.swift model / effort / layers / mode / permissions
@@ -33,9 +35,38 @@ sofuu-ios/
 │   │   ├── settings/SettingsScreen.swift
 │   │   ├── components/Icons.swift
 │   │   └── theme/Color.swift    every design token, light + dark
-│   └── Shaders/SofuuCloud.metal the desktop cloud shader as MSL
+│   └── Shaders/
+│       ├── SofuuCloud.metal     the desktop cloud shader as MSL
+│       └── ui_shaders.metal     the GPU UI pipelines for GpuUiMetalView
 └── .devstub/                    stub `Sofuu` module for fast type-checking
 ```
+
+## Primary screen: the shared v2 GPU tree
+
+As of 2026-12-06 the app root is no longer the native chat Shell. Like
+`sofuu-android-v-2` and the native `sofuu-desktop` shell, iOS mounts the real
+`sofuu-android-v-2/app/src/main/assets/v2_ui` tree through
+[`UI/V2UiHost.swift`](SofuuApp/UI/V2UiHost.swift). `GpuUiMetalView` owns the
+`sofuu_ui_*` session; the host attaches it on the engine thread, seeds the
+`__v2` viewport contract, evaluates `v2_ui.bundle.js`, and remounts on
+rotation/size or theme changes. The post-build phase generates that bundle
+from the tracked assets with `scripts/v2_ui_bundle.js`, so there is one app
+tree rather than a SwiftUI reimplementation.
+
+The native SwiftUI Shell stays in the tree for host-owned surfaces that need
+Keychain or OS UI — settings, onboarding, notifications — and rides above the
+canvas instead of replacing it. `make ui-v2-host-check` runs the embedded C-ABI
+mount (attach, DrawList, accessibility, resize, host queue resolve) and
+type-checks both Apple apps without a GPU.
+
+The shared tree's host-action channel is native here too:
+[`UI/V2HostBridge.swift`](SofuuApp/UI/V2HostBridge.swift) drains the
+`bridge.js` polled queue and services `file.pick` (document picker),
+`mic.start`/`mic.stop` (`AVAudioEngine` levels), `notify`, `models.listLocal`
+(a GGUF scan of Documents/Application Support) and `memory.status`. Denied,
+cancelled and unknown actions return typed errors rather than success. The
+channel keeps its historical `SofuuAndroid` JS name so the tree stays one app;
+only the transport is host-specific.
 
 ## The one architectural difference: no JNI
 
@@ -108,7 +139,8 @@ Max-class iPhones in landscape). The rows, actions and order are identical
 
 ```bash
 # 1. Fast feedback — no engine required (~3s, needs only Xcode)
-make ios-typecheck        # swiftc -typecheck on all 19 files + compiles the .metal
+make ios-typecheck        # swiftc -typecheck on all 25 files + compiles the .metal
+make ui-v2-host-check     # v2 bundle mount through the C ABI + both Apple typechecks
 
 # 2. The engine framework
 make ios-engine           # scripts/dist/ios.sh all → dist/libsofuu.xcframework
@@ -130,7 +162,7 @@ links and never ships.
 
 The **app** is complete and verified:
 
-* All 19 Swift files type-check clean against the iOS 16 simulator SDK
+* All 26 Swift files type-check clean against the iOS 16 simulator SDK
   (Swift 6.2.3 / Xcode 26.2) — zero errors, zero warnings.
 * `Shaders/SofuuCloud.metal` compiles to AIR for iOS **and** renders
   correctly. It was rendered offscreen at 512×512 and inspected: the

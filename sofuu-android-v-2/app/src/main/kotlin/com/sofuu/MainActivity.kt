@@ -1,6 +1,10 @@
 package com.sofuu
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -12,10 +16,13 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.sofuu.engine.SofuuBridge
+import com.sofuu.render.AndroidBridge
 import com.sofuu.render.SofuuGpuSurfaceView
 import com.sofuu.render.SofuuUiNative
 import java.io.File
@@ -37,16 +44,52 @@ import kotlin.math.abs
  * eval, detach) happens on that same thread. The 20 Hz timer only ticks the
  * JS loop; it does not touch the renderer.
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), AndroidBridge.Host {
 
     private var bridge: SofuuBridge? = null
     private lateinit var canvas: SofuuGpuSurfaceView
+    private var hostBridge: AndroidBridge? = null
     private var scripts: String = ""
     private var mountedOnce = false
     private var insetsKnown = false
     private var topInsetDp = 0f
     private var bottomInsetDp = 0f
     private var workspaceName: String = "workspace"
+
+    private var pendingPick: ((Uri?) -> Unit)? = null
+    private var pendingCreate: ((Uri?) -> Unit)? = null
+    private var pendingMic: ((Boolean) -> Unit)? = null
+    private var pendingNotify: ((Boolean) -> Unit)? = null
+
+    private val openDocument =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            val cb = pendingPick
+            pendingPick = null
+            cb?.invoke(uri)
+        }
+
+    private val createDocument =
+        registerForActivityResult(
+            ActivityResultContracts.CreateDocument("application/octet-stream"),
+        ) { uri ->
+            val cb = pendingCreate
+            pendingCreate = null
+            cb?.invoke(uri)
+        }
+
+    private val micPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val cb = pendingMic
+            pendingMic = null
+            cb?.invoke(granted)
+        }
+
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val cb = pendingNotify
+            pendingNotify = null
+            cb?.invoke(granted)
+        }
 
     private val pumpHandler = Handler(Looper.getMainLooper())
     private val pump = object : Runnable {
@@ -55,6 +98,9 @@ class MainActivity : ComponentActivity() {
             // JS event pump (sofuu.ui, 16 ms interval) runs and can push
             // patches. An idle tick is one JSON envelope and nothing else.
             bridge?.evalNb("0")
+            // One batch of `sofuu.android.*` actions per tick. The drain is
+            // empty (one small eval) when the UI is idle.
+            hostBridge?.poll()
             pumpHandler.postDelayed(this, PUMP_MS)
         }
     }
@@ -85,9 +131,9 @@ class MainActivity : ComponentActivity() {
         bridge = rt
 
         canvas = SofuuGpuSurfaceView(this)
-        // The basic shell has no focusable text input yet; opening the IME on
-        // every tap would be a lie about where typing goes.
-        canvas.showKeyboardOnTap = false
+        // Raise the IME only when the tap focused an editable; the surface's
+        // ACTION_DOWN path checks the engine's caret rect first.
+        canvas.showKeyboardOnTap = true
 
         // A wrapper owns the insets listener: the view installs its own (it
         // forwards safe insets to the native session), so overriding it here
@@ -105,6 +151,10 @@ class MainActivity : ComponentActivity() {
         val rc = SofuuUiNative.nativeAttachRuntime(rt.handle(), canvas.uiSession)
         if (rc != 0) {
             Log.e(TAG, "sofuu_ui_attach_runtime failed rc=$rc")
+        }
+
+        hostBridge = AndroidBridge(this, rt, canvas, this) {
+            topInsetDp to bottomInsetDp
         }
 
         scripts = loadUiScripts()
@@ -176,6 +226,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         pumpHandler.removeCallbacksAndMessages(null)
+        hostBridge?.close()
+        hostBridge = null
         bridge?.let { rt ->
             // Detach before the view releases the session it owns.
             val rc = SofuuUiNative.nativeDetachRuntime(rt.handle())
@@ -197,7 +249,7 @@ class MainActivity : ComponentActivity() {
         val h = canvas.height / d
         val dark = isDark()
         val env = "globalThis.__v2={w:$w,h:$h,top:$topInsetDp,bottom:$bottomInsetDp,dark:$dark," +
-            "workspace:\"$workspaceName\"};"
+            "workspace:\"$workspaceName\",host:\"android\"};"
 
         if (initial) {
             // One eval for the whole bundle; `sofuu.v2.mount()` is called by
@@ -236,6 +288,43 @@ class MainActivity : ComponentActivity() {
         return out.contains("\"result\":true")
     }
 
+    // ── AndroidBridge.Host ──────────────────────────────────────────
+
+    override fun pickFile(mimeTypes: Array<String>, onResult: (Uri?) -> Unit) {
+        pendingPick?.invoke(null)
+        pendingPick = onResult
+        openDocument.launch(mimeTypes)
+    }
+
+    override fun createFile(name: String, mime: String, onResult: (Uri?) -> Unit) {
+        pendingCreate?.invoke(null)
+        pendingCreate = onResult
+        createDocument.launch(name)
+    }
+
+    override fun requestMicPermission(onResult: (Boolean) -> Unit) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            onResult(true)
+            return
+        }
+        pendingMic = onResult
+        micPermission.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    override fun requestNotificationPermission(onResult: (Boolean) -> Unit) {
+        if (Build.VERSION.SDK_INT < 33 ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            onResult(true)
+            return
+        }
+        pendingNotify = onResult
+        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     // ── Assets / theme ───────────────────────────────────────────────
 
     private fun loadUiScripts(): String {
@@ -243,7 +332,14 @@ class MainActivity : ComponentActivity() {
             "v2_ui/theme.js",
             "v2_ui/icons.js",
             "v2_ui/bridge.js",
+            "v2_ui/sessions.js",
+            "v2_ui/shell.js",
             "v2_ui/screens/home.js",
+            "v2_ui/screens/chat.js",
+            "v2_ui/screens/composer.js",
+            "v2_ui/screens/remote_host.js",
+            "v2_ui/screens/models.js",
+            "v2_ui/screens/settings.js",
             "v2_ui/app.js",
         )
         return files.joinToString("\n") { path ->

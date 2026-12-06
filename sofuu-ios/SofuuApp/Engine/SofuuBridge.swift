@@ -59,6 +59,18 @@ final class SofuuBridge {
         return result
     }
 
+    /// Evaluate JS with exactly ONE non-blocking loop tick. Used by the v2
+    /// host so attaching/mounting the UI never drains an in-flight chat turn;
+    /// the same primitive the macOS app uses for its pump.
+    func evalNb(_ source: String) -> String? {
+        var out: UnsafeMutablePointer<CChar>?
+        let rc = source.withCString { sofuu_rt_eval_nb(rtPtr, $0, &out) }
+        guard rc == 0, let out else { return nil }
+        let result = String(cString: out)
+        sofuu_free(out)
+        return result
+    }
+
     /// Call a funnel method (e.g. "ai.complete", "agent.run"). Returns the
     /// JSON envelope, or nil on failure.
     func call(_ method: String, _ argsJson: String? = nil) -> String? {

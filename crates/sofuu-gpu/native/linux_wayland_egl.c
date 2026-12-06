@@ -503,6 +503,7 @@ typedef struct {
     int (*connection_number)(Display*);
     int (*send_event)(Display*, Window, int, long, void*);
     int (*move_resize_window)(Display*, Window, int, int, unsigned, unsigned);
+    int (*resize_window)(Display*, Window, unsigned, unsigned);
     int (*display_width)(Display*, int);
     int (*display_height)(Display*, int);
     int (*destroy_window)(Display*, Window);
@@ -1482,6 +1483,7 @@ static int x11_init(SofuuLinuxWindow* w, const char* title, float width, float h
     SYM(connection_number, "XConnectionNumber");
     SYM(send_event, "XSendEvent");
     SYM(move_resize_window, "XMoveResizeWindow");
+    SYM(resize_window, "XResizeWindow");
     SYM(display_width, "XDisplayWidth");
     SYM(display_height, "XDisplayHeight");
     SYM(destroy_window, "XDestroyWindow");
@@ -1788,6 +1790,63 @@ void* sofuu_linux_window_handle(void* handle) {
     SofuuLinuxWindow* w = (SofuuLinuxWindow*)handle;
     if (!w) return NULL;
     return w->kind == 0 ? (void*)w->wl_surface : (void*)(uintptr_t)w->x11_window;
+}
+
+int sofuu_linux_set_client_size(void* handle, float width, float height) {
+    SofuuLinuxWindow* w = (SofuuLinuxWindow*)handle;
+    if (!w) return 0;
+    if (!(width > 0.0f)) width = 1.0f;
+    if (!(height > 0.0f)) height = 1.0f;
+    width = ceilf(width);
+    height = ceilf(height);
+    w->logical_w = width;
+    w->logical_h = height;
+    if (w->kind == 0 && w->wl_toplevel && w->wl.proxy_marshal_flags) {
+        int32_t iw = (int32_t)lroundf(width);
+        int32_t ih = (int32_t)lroundf(height);
+        /* xdg-shell has no imperative resize: pinning min and max to the same
+         * size asks the compositor for exactly that content size. Emulator
+         * windows are non-resizable, so this does not remove a user affordance. */
+        w->wl.proxy_marshal_flags((struct wl_proxy*)w->wl_toplevel, 7, NULL,
+            w->wl.proxy_get_version((struct wl_proxy*)w->wl_toplevel), 0, iw, ih);
+        w->wl.proxy_marshal_flags((struct wl_proxy*)w->wl_toplevel, 8, NULL,
+            w->wl.proxy_get_version((struct wl_proxy*)w->wl_toplevel), 0, iw, ih);
+        if (w->wl_egl_window && w->wl.egl_window_resize) {
+            w->wl.egl_window_resize(w->wl_egl_window,
+                (int)lroundf(width * w->scale), (int)lroundf(height * w->scale), 0, 0);
+            wayland_apply_scale(w);
+        }
+        if (w->wl.display_flush) w->wl.display_flush(w->wl_display);
+    } else if (w->kind == 1 && w->x11.resize_window) {
+        unsigned pw = (unsigned)lroundf(width * w->scale);
+        unsigned ph = (unsigned)lroundf(height * w->scale);
+        w->x11.resize_window(w->x11_display, w->x11_window, pw, ph);
+        if (w->x11.flush) w->x11.flush(w->x11_display);
+    } else {
+        return 0;
+    }
+    emit_event(EV_RESIZE, width, height, w->scale, 0, 0);
+    return 1;
+}
+
+/* Work area in logical points, top-left origin (y down). Wayland has no global
+ * work-area query, so it reports 0 and callers fall back to the window rect. */
+int sofuu_linux_get_work_area(void* handle, float* out4) {
+    SofuuLinuxWindow* w = (SofuuLinuxWindow*)handle;
+    if (!w || !out4) return 0;
+    if (w->kind == 1 && w->x11.display_width && w->x11.display_height) {
+        int sw = w->x11.display_width(w->x11_display, w->x11_screen);
+        int sh = w->x11.display_height(w->x11_display, w->x11_screen);
+        if (sw > 0 && sh > 0) {
+            float s = w->scale > 0.1f ? w->scale : 1.0f;
+            out4[0] = 0.0f;
+            out4[1] = 0.0f;
+            out4[2] = (float)sw / s;
+            out4[3] = (float)sh / s;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 const char* sofuu_linux_last_error(void) { return g_last_error; }

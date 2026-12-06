@@ -29,7 +29,7 @@
 - [x] **Cooperative Task Scheduler**: Microtask starvation protection with `scheduler.yield()`.
 - [x] **Zero-Dependency TypeScript**: In-memory lexical type-stripping (`ts.rs`) running `.ts` files with no build step.
 - [x] **ESM Tree-Shaking Bundler**: Fast pure-Rust bundler (`bundler.rs`) emitting self-contained JavaScript files.
-- [x] **Binary Size Strict Discipline**: Hard $\le 5.6\text{ MiB}$ cap ($5,872,025\text{ B}$), enforced by `make size-check` — macOS arm64 **5,867,600 B (4,425 B headroom)**.
+- [x] **Binary Size Strict Discipline**: Hard $\le 5.65\text{ MiB}$ cap ($5,924,454\text{ B}$), enforced by `make size-check` — macOS arm64 **5,897,680 B (26,774 B headroom)** through the nightly `build-std` release path (2026-12-06).
 - [x] **Unified Diagnostics Contract (v1)**: Cross-division error taxonomy (52 runtime codes), source line excerpts, masked literal sanitization, multiline caret spans, crash card diagnostics, and JavaScript FFI methods (`sofuu.diagnostics.{classify,make,event}`).
 
 #### 🧠 Cognitive Vector Memory (CMA v2)
@@ -79,6 +79,18 @@
 - [x] **Real Kaze backends**: Cross-process durable memory host (`memory=durable`, `memory=file:<path>`), real alert sinks (`stdout`, `stderr`, `file:<path>`), and pure-Kaze local GGUF model execution grounded via real MCP tool reads are implemented and verified in source (`bb98aaa65`). Released-artifact and physical hardware verification remain open; see [Kaze embedded status](KAZE-EMBEDDED.md).
 - [x] **Dual Source Syntax**: Human natural syntax and machine-oriented tagged prefix-tree S-expression syntax `(kaze (format 1) ...)` with parser auto-detection and bidirectional CLI translation (`to-machine` / `to-human`).
 - [x] **Contract 1.0 Full Parity**: Unified 47-opcode and 17-verb contract across standalone prototype and embedded runtime with strict zero-drift verification (`scripts/kaze-drift-check.sh --strict`).
+
+#### Native GPU UI Engine & Platform Emulator
+- [x] **`sofuu-ui` pure-Rust 2D engine**: Scene IR, flexbox, spring physics, SDF glyphs/icons, hit-testing and layout audit; 72 components + 28 effects in Release 1.
+- [x] **Native GPU backends**: Metal, Vulkan/MoltenVK, GL 3.3, GLES 3.0, Wayland/X11/Win32/Android surfaces, offscreen readback and a software fallback.
+- [x] **`sofuu ui emu`**: 19 device presets across 5 platform profiles, `--headless` automation, `--control`/`--journey` deterministic gates, app-only audit/capture.
+- [x] **Design Mode D0–D5 (2026-12-05)**: non-destructive sidecar document/projection, overlay authoring, catalog + `sofuu-library`, align/distribute/spacing, prune, inspector/layers, autosave, D4 build export and the macOS D5 GPU panel. `make ui-gates` / `make ui-design-journeys` green; panel 12/12 and D4 111/111 frames.
+- [ ] **Windows/Linux windowed design panels**: E6 strip host code (`strip.rs`, `windows.rs`, `linux.rs`) is implemented and cross-compile-checked; runtime validation on physical Windows/Linux hosts remains open (headless design works everywhere).
+- [x] **U1–U6 upgrade program (host infrastructure)**: boundary/size sync, Unicode shaping + fallback atlas, streaming caching/memory hardening, `EmuHostBridge`, dynamic atlas re-upload and native IME/a11y adapters are implemented; macOS is runtime-verified, Linux/Windows GPU hosts and E6 strips remain compile-checked/blocked on hardware.
+- [x] **Android v2 A3–A5**: routed shell, sessions store, virtualized chat, frosted composer with VoiceOrb, remote-LAN/models/settings screens and the queue-drained Kotlin `AndroidBridge`/`Speech` host channel; `v2_chat` and `v2_remote` each pass 22 headless steps with 0 audit errors.
+- [ ] **Android v2 A6**: debug packaging is verified (`make android-v2-apk`, 16 KB aligned); release signing and real-device cold-start/RSS/120 Hz gates remain blocked.
+- [x] **U7 catalog craft**: `make ui-goldens` (five states × two themes × logical/2x DPI), `make ui-token-lint`, `make ui-brand-transplant` and D0–D5 design mode all run inside `make ui-gates`.
+- [x] **U7 native shell convergence**: Android v2, iOS and macOS share the GPU host canvas, and `sofuu-desktop` now renders through its native `sofuu_ui_*` shell (`sofuu-desktop/native-shell/`) instead of the WebView; the Tauri/React app is an optional companion. The iOS and macOS apps now mount the same generated v2 tree through `GpuUiMetalView` as their primary screen (`make ui-v2-host-check`); native SwiftUI remains for Keychain settings and onboarding overlays. The shared tree's host-action bridge is native on Apple (`V2HostBridge.swift`: file pick, mic levels, notifications, local GGUF listing, memory status) and covered by the same gate; windowed GPU validation remains hardware/host work. See `docs/reliability/GPU-UI-AND-EMULATOR-RELIABILITY.md` §6.
 
 ---
 

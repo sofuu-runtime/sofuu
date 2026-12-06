@@ -85,6 +85,14 @@ public final class GpuUiMetalView: MTKView, MTKViewDelegate {
     /// Extra top clearance for a transparent titlebar host, in points.
     public var topInsetOverride: CGFloat = 0
 
+    /// Called on the UI thread whenever the logical viewport or its safe
+    /// insets change. The embedded v2 host uses this to remount the shared
+    /// `v2_ui` tree at the new size instead of leaving a stale scene.
+    public var onViewport: ((CGSize, CGFloat, CGFloat) -> Void)?
+    private var lastViewportSize: CGSize = .zero
+    private var lastViewportTop: CGFloat = -1
+    private var lastViewportBottom: CGFloat = -1
+
     // Metal state.
     private var commandQueue: MTLCommandQueue?
     private var quadPipeline: MTLRenderPipelineState?
@@ -92,6 +100,8 @@ public final class GpuUiMetalView: MTKView, MTKViewDelegate {
     private var strokePipeline: MTLRenderPipelineState?
     private var glyphPipeline: MTLRenderPipelineState?
     private var atlasTexture: MTLTexture?
+    private var emojiTexture: MTLTexture?
+    private var emojiRevision: UInt64 = 0
     private var atlasSampler: MTLSamplerState?
     private let quadRing = BufferRing()
     private let ribbonRing = BufferRing()
@@ -105,6 +115,19 @@ public final class GpuUiMetalView: MTKView, MTKViewDelegate {
     // Touch/drag state (iOS).
     #if os(iOS)
     private var lastTouchPoint: CGPoint?
+    #endif
+
+    #if os(macOS)
+    // NSTextInputClient composition state for CJK/IME keyboards.
+    private var markedText = NSMutableAttributedString()
+    private var markedSelectedRange = NSRange(location: 0, length: 0)
+    // Cached NSAccessibilityElements; rebuilt only when the a11y JSON changes.
+    private var a11yCacheJSON: String?
+    private var a11yCache: [SofuuA11yElement] = []
+    #else
+    // Cached UIAccessibilityElements; rebuilt only when the a11y JSON changes.
+    private var a11yCacheJSON: String?
+    private var a11yCache: [SofuuUIA11yElement] = []
     #endif
 
     // MARK: Init
@@ -232,6 +255,7 @@ public final class GpuUiMetalView: MTKView, MTKViewDelegate {
         atlasSampler = device.makeSamplerState(descriptor: sampler)
 
         makeAtlasTexture(device: device)
+        makeEmojiTexture(device: device)
     }
 
     private func makeAtlasTexture(device: MTLDevice) {
@@ -260,6 +284,55 @@ public final class GpuUiMetalView: MTKView, MTKViewDelegate {
             bytesPerRow: Int(width)
         )
         atlasTexture = texture
+    }
+
+    /// Upload the paged RGBA8 colour-emoji atlas (`flags` bit 0, page in bits
+    /// 8+). With no pages, a 1x1 transparent layer keeps sampler index 1
+    /// bound for every glyph draw.
+    private func makeEmojiTexture(device: MTLDevice) {
+        guard let session = uiSession else { return }
+        let revision = sofuu_ui_session_emoji_revision(session)
+        if revision == emojiRevision && emojiTexture != nil { return }
+        var pixels: UnsafePointer<UInt8>?
+        var width: UInt32 = 0
+        var height: UInt32 = 0
+        var layers: UInt32 = 0
+        let rc = sofuu_ui_session_get_emoji_atlas(session, &pixels, &width, &height, &layers)
+        guard rc == 0 else { return }
+        let page = max(1, Int(width))
+        let rows = max(1, Int(height))
+        let depth = max(1, Int(layers))
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type2DArray
+        descriptor.pixelFormat = .rgba8Unorm
+        descriptor.width = page
+        descriptor.height = rows
+        descriptor.arrayLength = depth
+        descriptor.mipmapLevelCount = 1
+        descriptor.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return }
+        if layers > 0, let pixels {
+            texture.replace(
+                region: MTLRegionMake3D(0, 0, 0, page, rows, depth),
+                mipmapLevel: 0,
+                slice: 0,
+                withBytes: pixels,
+                bytesPerRow: page * 4,
+                bytesPerImage: page * rows * 4
+            )
+        } else {
+            let blank = [UInt8](repeating: 0, count: page * rows * 4)
+            texture.replace(
+                region: MTLRegionMake3D(0, 0, 0, page, rows, 1),
+                mipmapLevel: 0,
+                slice: 0,
+                withBytes: blank,
+                bytesPerRow: page * 4,
+                bytesPerImage: page * rows * 4
+            )
+        }
+        emojiTexture = texture
+        emojiRevision = revision
     }
 
     // MARK: Runtime attachment
@@ -339,6 +412,14 @@ public final class GpuUiMetalView: MTKView, MTKViewDelegate {
         let bottom = safeAreaInsets.bottom
         #endif
         _ = sofuu_ui_session_set_safe_insets(session, Float(top), Float(bottom))
+        let size = bounds.size
+        if size.width > 1, size.height > 1,
+           size != lastViewportSize || top != lastViewportTop || bottom != lastViewportBottom {
+            lastViewportSize = size
+            lastViewportTop = top
+            lastViewportBottom = bottom
+            onViewport?(size, top, bottom)
+        }
         // The inset marks the scene dirty; resume a paused display link so
         // the reflow is actually compiled (keyboard/rotation while idle).
         resumeRendering()
@@ -349,6 +430,10 @@ public final class GpuUiMetalView: MTKView, MTKViewDelegate {
     }
 
     public func draw(in view: MTKView) {
+        if let session = uiSession, let device,
+           sofuu_ui_session_emoji_revision(session) != emojiRevision {
+            makeEmojiTexture(device: device)
+        }
         guard let session = uiSession,
               let device,
               let commandQueue,
@@ -357,6 +442,7 @@ public final class GpuUiMetalView: MTKView, MTKViewDelegate {
               let strokePipeline,
               let glyphPipeline,
               let atlasTexture,
+              let emojiTexture,
               let atlasSampler else {
             return
         }
@@ -412,6 +498,8 @@ public final class GpuUiMetalView: MTKView, MTKViewDelegate {
         }
         encoder.setFragmentTexture(atlasTexture, index: 0)
         encoder.setFragmentSamplerState(atlasSampler, index: 0)
+        encoder.setFragmentTexture(emojiTexture, index: 1)
+        encoder.setFragmentSamplerState(atlasSampler, index: 1)
 
         guard let cmds = drawList.cmds else { return }
         for index in 0..<Int(drawList.cmd_count) {
@@ -522,6 +610,19 @@ public final class GpuUiMetalView: MTKView, MTKViewDelegate {
         }
     }
 
+    private func dispatchPreedit(_ text: String, cursor: Int) {
+        guard let session = uiSession else { return }
+        text.withCString { pointer in
+            var event = SofuuUiInputEvent()
+            event.kind = UInt32(SOFUU_INPUT_PREEDIT)
+            event.text_utf8 = pointer
+            event.cursor = UInt32(max(0, min(cursor, text.utf8.count)))
+            event.scale_factor = uiScale
+            _ = sofuu_ui_dispatch_input(session, &event)
+        }
+        resumeRendering()
+    }
+
     private func dispatchKey(_ key: String, modifiers: UInt32 = 0) {
         guard let session = uiSession else { return }
         key.withCString { pointer in
@@ -630,22 +731,38 @@ public final class GpuUiMetalView: MTKView, MTKViewDelegate {
         case 126:
             dispatchKey("ArrowUp", modifiers: modifiers)
         default:
-            // Printable/IME text: the engine appends it only while an Input is
-            // focused, so non-focused keystrokes are harmless.
-            if let characters = event.characters,
-               !characters.isEmpty,
-               !event.modifierFlags.contains(.command),
-               !event.modifierFlags.contains(.control) {
-                dispatchText(characters)
-            } else {
+            // Route printable/IME input through AppKit's text input system so
+            // marked text (Japanese/Chinese/Korean composition) works. The
+            // engine appends commits only while an Input is focused.
+            if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
                 super.keyDown(with: event)
+            } else {
+                interpretKeyEvents([event])
             }
         }
     }
+
+    // ── macOS accessibility (NSAccessibility) ────────────────────────
+
+    public override func isAccessibilityElement() -> Bool { false }
+
+    public override func accessibilityRole() -> NSAccessibility.Role? { .group }
+
+    public override func accessibilityLabel() -> String? { uiTitle }
+
+    public override func accessibilityChildren() -> [Any]? { a11yChildren() }
+
+    // ── iOS accessibility (UIAccessibility) ──────────────────────────
+
     #else
     // ── iOS adapters ─────────────────────────────────────────────────
 
     public override var canBecomeFirstResponder: Bool { true }
+
+    public override var accessibilityElements: [Any]? {
+        get { uiA11yChildren() }
+        set { _ = newValue }
+    }
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first else { return }
@@ -696,6 +813,286 @@ extension GpuUiMetalView: UIKeyInput {
 
     public func deleteBackward() {
         dispatchKey("Backspace")
+    }
+}
+#endif
+
+// ── Accessibility tree (C ABI → native elements) ────────────────────
+
+/// Mirrors `sofuu_ui::a11y::A11yNode`. Rects are logical pixels with a
+/// top-left origin, matching the painted canvas.
+private struct SofuuA11yNode: Decodable {
+    let id: String
+    let role: String
+    let label: String
+    let value: String?
+    let hint: String?
+    let rect: [Double]
+    let inputType: String?
+    let enabled: Bool
+    let focusable: Bool
+    let focused: Bool
+    let caret: Int?
+    let selection: [Int]?
+    let preedit: String?
+    let secure: Bool
+    let children: [SofuuA11yNode]?
+
+    enum CodingKeys: String, CodingKey {
+        case id, role, label, value, hint, rect, enabled, focusable, focused
+        case caret, selection, preedit, secure, children
+        case inputType = "input_type"
+    }
+}
+
+private func sofuuA11yTree(_ session: OpaquePointer?) -> SofuuA11yNode? {
+    guard let session else { return nil }
+    var out: UnsafeMutablePointer<CChar>?
+    guard sofuu_ui_a11y_json(session, &out) == 0, let out else { return nil }
+    defer { sofuu_free(out) }
+    let json = String(cString: out)
+    guard let data = json.data(using: .utf8) else { return nil }
+    return try? JSONDecoder().decode(SofuuA11yNode.self, from: data)
+}
+
+private func sofuuA11yJSON(_ session: OpaquePointer?) -> String? {
+    guard let session else { return nil }
+    var out: UnsafeMutablePointer<CChar>?
+    guard sofuu_ui_a11y_json(session, &out) == 0, let out else { return nil }
+    defer { sofuu_free(out) }
+    return String(cString: out)
+}
+
+private func sofuuCaretRect(_ session: OpaquePointer?) -> [Float]? {
+    guard let session else { return nil }
+    var rect = [Float](repeating: 0, count: 4)
+    let rc = rect.withUnsafeMutableBufferPointer { buf in
+        sofuu_ui_focused_caret_rect(session, buf.baseAddress)
+    }
+    return rc == 0 ? rect : nil
+}
+
+private func flattenA11y(_ node: SofuuA11yNode, into out: inout [SofuuA11yNode]) {
+    out.append(node)
+    for child in node.children ?? [] { flattenA11y(child, into: &out) }
+}
+
+#if os(macOS)
+/// One screen-reader element backed by a Sofuu node. Press actions replay a
+/// pointer click inside the engine, so VoiceOver can activate the same code
+/// path a touch does without OS-wide event injection.
+private final class SofuuA11yElement: NSAccessibilityElement {
+    var onPress: (() -> Void)?
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let onPress else { return false }
+        onPress()
+        return true
+    }
+}
+
+private func sofuuA11yRole(_ role: String) -> NSAccessibility.Role {
+    switch role {
+    case "button": return .button
+    case "text_field": return .textField
+    case "text_area": return .textArea
+    case "slider": return .slider
+    case "image": return .image
+    case "static_text", "text": return .staticText
+    case "link": return .link
+    case "switch", "checkbox": return .checkBox
+    case "radio": return .radioButton
+    case "select", "dropdown": return .popUpButton
+    case "table": return .table
+    case "list": return .list
+    case "progress": return .progressIndicator
+    case "tab_group": return .tabGroup
+    default: return .group
+    }
+}
+
+extension GpuUiMetalView {
+    /// Screen coordinates for a top-left logical rect inside this view.
+    private func screenRect(_ r: [Double]) -> NSRect {
+        guard r.count >= 4 else { return .zero }
+        let local = NSRect(
+            x: CGFloat(r[0]),
+            y: bounds.height - CGFloat(r[1]) - CGFloat(r[3]),
+            width: CGFloat(r[2]),
+            height: CGFloat(r[3])
+        )
+        let inWindow = convert(local, to: nil)
+        return window?.convertToScreen(inWindow) ?? inWindow
+    }
+
+    func a11yChildren() -> [Any]? {
+        guard let session = uiSession, let json = sofuuA11yJSON(session) else { return nil }
+        if json != a11yCacheJSON, let tree = sofuuA11yTree(session) {
+            a11yCacheJSON = json
+            var nodes: [SofuuA11yNode] = []
+            flattenA11y(tree, into: &nodes)
+            a11yCache = nodes.filter { $0.role != "group" || $0.focusable }.map { node in
+                let element = SofuuA11yElement()
+                element.setAccessibilityRole(sofuuA11yRole(node.role))
+                element.setAccessibilityLabel(node.label.isEmpty ? node.id : node.label)
+                if let value = node.value, !value.isEmpty {
+                    element.setAccessibilityValue(value)
+                }
+                if let hint = node.hint, !hint.isEmpty {
+                    element.setAccessibilityHelp(hint)
+                }
+                element.setAccessibilityFrame(screenRect(node.rect))
+                element.setAccessibilityEnabled(node.enabled)
+                element.setAccessibilityFocused(node.focused)
+                element.setAccessibilityParent(self)
+                if node.focusable {
+                    element.onPress = { [weak self] in
+                        guard let self else { return }
+                        let x = CGFloat(node.rect[0] + node.rect[2] / 2)
+                        let y = CGFloat(node.rect[1] + node.rect[3] / 2)
+                        self.dispatchPointer(UInt32(SOFUU_INPUT_POINTER_DOWN), x: x, y: y)
+                        self.dispatchPointer(UInt32(SOFUU_INPUT_POINTER_UP), x: x, y: y)
+                        self.resumeRendering()
+                    }
+                }
+                return element
+            }
+        }
+        return a11yCache
+    }
+}
+
+// ── NSTextInputClient (macOS IME) ────────────────────────────────────
+
+extension GpuUiMetalView: NSTextInputClient {
+    public func insertText(_ string: Any, replacementRange: NSRange) {
+        let text = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        if hasMarkedText() {
+            markedText = NSMutableAttributedString()
+            markedSelectedRange = NSRange(location: 0, length: 0)
+            dispatchPreedit("", cursor: 0)
+        }
+        if !text.isEmpty { dispatchText(text) }
+    }
+
+    public func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let text = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        markedText = NSMutableAttributedString(string: text)
+        markedSelectedRange = selectedRange
+        dispatchPreedit(text, cursor: utf8Cursor(text, selectedRange.location))
+    }
+
+    public func unmarkText() {
+        markedText = NSMutableAttributedString()
+        markedSelectedRange = NSRange(location: 0, length: 0)
+        dispatchPreedit("", cursor: 0)
+    }
+
+    public func selectedRange() -> NSRange {
+        if hasMarkedText() { return markedSelectedRange }
+        guard let rect = sofuuCaretRect(uiSession) else { return NSRange(location: NSNotFound, length: 0) }
+        _ = rect
+        return NSRange(location: 0, length: 0)
+    }
+
+    public func markedRange() -> NSRange {
+        hasMarkedText()
+            ? NSRange(location: 0, length: markedText.length)
+            : NSRange(location: NSNotFound, length: 0)
+    }
+
+    public func hasMarkedText() -> Bool { markedText.length > 0 }
+
+    public func attributedSubstring(forProposedRange range: NSRange,
+                                     actualRange: NSRangePointer?) -> NSAttributedString? {
+        guard hasMarkedText(), range.location != NSNotFound else { return nil }
+        let clamped = NSIntersectionRange(range, NSRange(location: 0, length: markedText.length))
+        actualRange?.pointee = clamped
+        return markedText.attributedSubstring(from: clamped)
+    }
+
+    public func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+
+    public func firstRect(forCharacterRange range: NSRange,
+                          actualRange: NSRangePointer?) -> NSRect {
+        actualRange?.pointee = markedRange()
+        guard let r = sofuuCaretRect(uiSession) else { return .zero }
+        let caret = screenRect([Double(r[0]), Double(r[1]), Double(max(r[2], 1)), Double(max(r[3], 1))])
+        return caret
+    }
+
+    public func characterIndex(for point: NSPoint) -> Int { NSNotFound }
+
+    private func utf8Cursor(_ text: String, _ utf16Offset: Int) -> Int {
+        let units = Array(text.utf16)
+        let clamped = min(max(utf16Offset, 0), units.count)
+        return String(decoding: units[0..<clamped], as: UTF16.self).utf8.count
+    }
+}
+#else
+/// One VoiceOver element backed by a Sofuu node.
+private final class SofuuUIA11yElement: UIAccessibilityElement {
+    var onActivate: (() -> Void)?
+
+    override func accessibilityActivate() -> Bool {
+        guard let onActivate else { return false }
+        onActivate()
+        return true
+    }
+}
+
+extension GpuUiMetalView {
+    func uiA11yChildren() -> [Any]? {
+        guard let session = uiSession, let json = sofuuA11yJSON(session) else { return nil }
+        if json != a11yCacheJSON, let tree = sofuuA11yTree(session) {
+            a11yCacheJSON = json
+            var nodes: [SofuuA11yNode] = []
+            flattenA11y(tree, into: &nodes)
+            a11yCache = nodes.filter { $0.role != "group" || $0.focusable }.map { node in
+                let element = SofuuUIA11yElement(accessibilityContainer: self)
+                element.accessibilityLabel = node.label.isEmpty ? node.id : node.label
+                element.accessibilityFrameInContainerSpace = CGRect(
+                    x: node.rect[0],
+                    y: node.rect[1],
+                    width: node.rect[2],
+                    height: node.rect[3]
+                )
+                element.accessibilityValue = node.value
+                element.accessibilityHint = node.hint
+                element.accessibilityTraits = node.focusable ? .button : .staticText
+                if node.role == "text_field" || node.role == "text_area" {
+                    element.accessibilityTraits.insert(.updatesFrequently)
+                }
+                if node.focused { element.accessibilityTraits.insert(.selected) }
+                if node.focusable {
+                    element.onActivate = { [weak self] in
+                        guard let self else { return }
+                        let x = CGFloat(node.rect[0] + node.rect[2] / 2)
+                        let y = CGFloat(node.rect[1] + node.rect[3] / 2)
+                        self.dispatchPointer(UInt32(SOFUU_INPUT_POINTER_DOWN), x: x, y: y)
+                        self.dispatchPointer(UInt32(SOFUU_INPUT_POINTER_UP), x: x, y: y)
+                        self.resumeRendering()
+                    }
+                }
+                return element
+            }
+        }
+        return a11yCache
+    }
+}
+
+// ── UITextInput composition ──────────────────────────────────────────
+
+extension GpuUiMetalView {
+    func setMarkedText(_ text: String, selectedRange: NSRange) {
+        let units = Array(text.utf16)
+        let clamped = min(max(selectedRange.location, 0), units.count)
+        let cursor = String(decoding: units[0..<clamped], as: UTF16.self).utf8.count
+        dispatchPreedit(text, cursor: cursor)
+    }
+
+    func unmarkText() {
+        dispatchPreedit("", cursor: 0)
     }
 }
 #endif

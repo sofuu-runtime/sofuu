@@ -135,11 +135,16 @@
     return slot(42, 42, ui.icon('arrow-up', { size: 22.5, color: color }), 22.5);
   }
 
-  /** The composer send target: 42dp hit box, no disc in ghost mode. */
+  /** Compact back chevron for route bars (atlas has no chevron-left). */
+  function back(color) {
+    return slot(44, 44, glyph('<', 24, color, 44, 44), 24);
+  }
+
+  /** The composer send target: 48dp hit box (Android minimum), no disc. */
   function send(id, t, onClick) {
     return ui.col(id, [arrowUp(t.accent)], {
-      width: 42,
-      height: 42,
+      width: 48,
+      height: 48,
       align: 'center',
       gap: 0,
       onClick: onClick
@@ -164,6 +169,7 @@
     ring: ring,
     iconButton: iconButton,
     arrowUp: arrowUp,
+    back: back,
     send: send,
     radius4: radius4
   };

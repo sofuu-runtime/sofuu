@@ -89,6 +89,24 @@ targets:
         # that resource seal. Signing on copy produces a seal that matches
         # the framework as it actually lands in the .app.
         codeSign: true
+    postBuildScripts:
+      # The primary screen is the shared v2 `sofuu.ui` tree. Bundle the
+      # committed Android assets (plus the wide-window desktop layout) into
+      # the app's Resources so `Bundle.main` loads one generated script; the
+      # generator stays the tracked `scripts/v2_ui_bundle.js`.
+      - name: Bundle v2 UI
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          NODE="$(command -v node || true)"
+          if [ -z "$NODE" ]; then NODE="/opt/homebrew/bin/node"; fi
+          if [ ! -x "$NODE" ]; then
+            echo "error: node is required to bundle the v2 UI" >&2
+            exit 1
+          fi
+          "$NODE" "$SRCROOT/../scripts/v2_ui_bundle.js" \
+            --out "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/v2_ui.bundle.js" \
+            --desktop "$SRCROOT/../sofuu-desktop/native-shell/app/desktop.js"
 
 schemes:
   SofuuMac:

@@ -6,9 +6,9 @@
  * The bundle itself mounts once on load so a plain `sofuu eval` of these
  * assets (or sofuu-emu) shows the same scene without host help.
  *
- * There is no Compose fallback and no mock data: an unwired host action goes
- * through SofuuAndroid.invoke and comes back as a typed E_HOST_UNAVAILABLE
- * error the UI could render.
+ * Routes: home (v1 parity scene), chat, remote, models, settings and the
+ * shell drawer. Every route is a plain Scene IR tree; there is no Compose
+ * fallback and no fabricated host success.
  */
 (function () {
   'use strict';
@@ -40,24 +40,31 @@
 
   function build() {
     var e = env();
-    return V.home.build(e, tokens(e));
+    var t = tokens(e);
+    var route = (V.shell && V.shell.state) ? V.shell.state.route : 'home';
+    if (route === 'drawer') return V.shell.drawer(t);
+    if (route === 'chat') return V.chat.build(e, t);
+    if (route === 'remote') return V.remote.build(e, t);
+    if (route === 'models') {
+      V.models.probe();
+      return V.models.build(e, t);
+    }
+    if (route === 'settings') return V.settings.build(e, t);
+    return V.home.build(e, t);
   }
 
-  /**
-   * Build the scene and replace the mounted tree. Idempotent and cheap
-   * enough for inset-driven remounts; later phases turn the shell parts into
-   * patches (`set_children`) so state survives a resize.
-   */
   function mount() {
-    var e = env();
-    var scene = V.home.build(e, tokens(e));
+    /* The native desktop shell overrides `V.build` with its sidebar layout;
+     * Android leaves it as this function, so the route tree is identical. */
+    var scene = (typeof V.build === 'function') ? V.build() : build();
     if (!surface) surface = ui.surface('main', { title: scene.title, theme: scene.theme });
     surface.mount(scene);
     return scene;
   }
 
-  /** Back-navigation hook. The basic shell has no overlays/routes yet. */
+  /** Back-navigation hook: let the shell consume route/drawer state first. */
   function back() {
+    if (V.shell && typeof V.shell.back === 'function') return V.shell.back();
     return false;
   }
 
@@ -68,19 +75,17 @@
   V.back = back;
 
   /* The emulator strip toggles the shell theme at runtime; rebuild the app
-   * scene in the matching v2 palette instead of leaving the app light.
+   * scene in the matching palette instead of leaving the app light.
    * `SofuuV2` survives watch re-evaluation, so register only once. */
   if (ui.onThemeChange && !V._themeListener) {
     V._themeListener = function (mode) {
-      /* `env()` returns a snapshot; the renderer reads `__v2` on every mount,
-       * so the runtime toggle must write the shared object. Mutating the copy
-       * rebuilt the tree with the old light tokens and left the screen light. */
       if (g.__v2) g.__v2.dark = (mode === 'dark');
       mount();
     };
     ui.onThemeChange(V._themeListener);
   }
 
+  V.shell.sync = mount;
   mount();
   0;
 })();

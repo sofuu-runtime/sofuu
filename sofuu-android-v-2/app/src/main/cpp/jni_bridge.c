@@ -1012,6 +1012,67 @@ Java_com_sofuu_render_SofuuUiNative_nativeDispatchText(JNIEnv *env, jobject thiz
     return rc;
 }
 
+/* SofuuUiNative.nativeDispatchPreedit(session, text, cursor) → int
+ * cursor is a byte offset inside text (IME composing span). */
+JNIEXPORT jint JNICALL
+Java_com_sofuu_render_SofuuUiNative_nativeDispatchPreedit(JNIEnv *env, jobject thiz,
+                                                          jlong session, jstring text,
+                                                          jint cursor) {
+    (void)thiz;
+    if (session == 0) return SOFUU_ERR_INVALID_ARG;
+    const char *utf = text != NULL ? (*env)->GetStringUTFChars(env, text, NULL) : NULL;
+    if (text != NULL && utf == NULL) return SOFUU_ERR_PANIC;
+    SofuuUiInputEvent e;
+    memset(&e, 0, sizeof e);
+    e.kind = SOFUU_INPUT_PREEDIT;
+    e.text_utf8 = utf != NULL ? utf : "";
+    e.cursor = cursor > 0 ? (uint32_t)cursor : 0u;
+    int rc = sofuu_ui_dispatch_input((SofuuUiSession *)(intptr_t)session, &e);
+    if (utf != NULL) (*env)->ReleaseStringUTFChars(env, text, utf);
+    return rc;
+}
+
+/* SofuuUiNative.nativeA11yJson(session) → String? */
+JNIEXPORT jstring JNICALL
+Java_com_sofuu_render_SofuuUiNative_nativeA11yJson(JNIEnv *env, jobject thiz,
+                                                   jlong session) {
+    (void)thiz;
+    if (session == 0) return NULL;
+    char *json = NULL;
+    if (sofuu_ui_a11y_json((SofuuUiSession *)(intptr_t)session, &json) != SOFUU_OK ||
+        json == NULL) {
+        return NULL;
+    }
+    jstring out = (*env)->NewStringUTF(env, json);
+    sofuu_free(json);
+    return out;
+}
+
+/* SofuuUiNative.nativeFocusedCaretRect(session, out) → int
+ * out = [x, y, w, h] logical px; 0 = written, 1 = no caret. */
+JNIEXPORT jint JNICALL
+Java_com_sofuu_render_SofuuUiNative_nativeFocusedCaretRect(JNIEnv *env, jobject thiz,
+                                                           jlong session, jfloatArray out) {
+    (void)thiz;
+    if (session == 0 || out == NULL) return SOFUU_ERR_INVALID_ARG;
+    if ((*env)->GetArrayLength(env, out) < 4) return SOFUU_ERR_INVALID_ARG;
+    float rect[4] = {0, 0, 0, 0};
+    int rc = sofuu_ui_focused_caret_rect((SofuuUiSession *)(intptr_t)session, rect);
+    if (rc == SOFUU_OK) {
+        (*env)->SetFloatArrayRegion(env, out, 0, 4, rect);
+    }
+    return rc;
+}
+
+/* SofuuUiNative.nativeAtlasRevision(session) → long */
+JNIEXPORT jlong JNICALL
+Java_com_sofuu_render_SofuuUiNative_nativeAtlasRevision(JNIEnv *env, jobject thiz,
+                                                        jlong session) {
+    (void)env; (void)thiz;
+    if (session == 0) return 0;
+    return (jlong)sofuu_ui_session_atlas_revision((SofuuUiSession *)(intptr_t)session);
+}
+
 /* SofuuUiNative.nativeDispatchKey(session, key, modifiers) → int */
 JNIEXPORT jint JNICALL
 Java_com_sofuu_render_SofuuUiNative_nativeDispatchKey(JNIEnv *env, jobject thiz,

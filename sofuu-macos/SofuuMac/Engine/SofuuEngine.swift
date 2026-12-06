@@ -334,6 +334,121 @@ final class SofuuEngine: @unchecked Sendable {
         }
     }
 
+    // ── Shared v2 app host (PLAN-GPU-UI U7) ──────────────────────────
+    //
+    // The macOS/iOS canvas, like the Android and desktop shells, renders the
+    // real `sofuu-android-v-2/app/.../v2_ui` tree. `__v2` is the viewport
+    // contract those screens read; this host seeds it and evaluates the
+    // tracked bundle (plus the desktop layout for a wide macOS window) on the
+    // runtime thread, after `sofuu_ui_attach_runtime` has installed the
+    // `__sofuu_ui_*` globals.
+
+    /// Attach the canvas session and evaluate the v2 bundle once.
+    func mountV2Host(
+        session: OpaquePointer,
+        bundle: String,
+        width: CGFloat,
+        height: CGFloat,
+        top: CGFloat,
+        bottom: CGFloat,
+        dark: Bool,
+        workspace: String,
+        completion: @escaping (Bool, String?) -> Void
+    ) {
+        onEngine { [weak self] rt in
+            let rc = rt.attachUISession(session)
+            if rc != 0 {
+                self?.log("ui: v2 attach failed rc=\(rc)")
+                DispatchQueue.main.async { completion(false, "attach failed rc=\(rc)") }
+                return
+            }
+            _ = rt.evalNb(Self.v2SeedJS(
+                width: width, height: height, top: top, bottom: bottom,
+                dark: dark, workspace: workspace))
+            let result = rt.evalNb(bundle)
+            let ok = result != nil
+            if !ok { self?.log("ui: v2 bundle eval failed") }
+            DispatchQueue.main.async {
+                completion(ok, ok ? nil : "v2 bundle eval failed")
+            }
+        }
+    }
+
+    /// Resize/re-theme the mounted v2 tree. The bundle's `mount()` reads the
+    /// freshly seeded `__v2` and rebuilds the same route scene.
+    func updateV2Host(
+        width: CGFloat,
+        height: CGFloat,
+        top: CGFloat,
+        bottom: CGFloat,
+        dark: Bool,
+        workspace: String
+    ) {
+        onEngine { [weak self] rt in
+            _ = rt.evalNb(Self.v2SeedJS(
+                width: width, height: height, top: top, bottom: bottom,
+                dark: dark, workspace: workspace))
+            let result = rt.evalNb(
+                "(function(){ if (globalThis.SofuuV2 && typeof SofuuV2.mount === 'function') return SofuuV2.mount(); return null; })()")
+            if result == nil { self?.log("ui: v2 remount failed") }
+        }
+    }
+
+    private static func v2SeedJS(
+        width: CGFloat,
+        height: CGFloat,
+        top: CGFloat,
+        bottom: CGFloat,
+        dark: Bool,
+        workspace: String
+    ) -> String {
+        """
+        (function(){
+          var g = globalThis;
+          var v = g.__v2 || (g.__v2 = {});
+          v.w = \(width); v.h = \(height); v.top = \(top); v.bottom = \(bottom);
+          v.dark = \(dark ? "true" : "false");
+          v.keyboard = false; v.keyboardHeight = 0;
+          v.workspace = \(jsonQuote(workspace));
+          v.host = "macos";
+          v.hostBridge = "queue";
+          return v;
+        })()
+        """
+    }
+
+    // ── Shared v2 host-action bridge ────────────────────────────────
+    //
+    // `bridge.js` installs a polled queue when the host seeds
+    // `hostBridge: "queue"`; `V2HostBridge` services it and resolves each
+    // entry through `__sofuu_host_resolve`. These three helpers are the
+    // only crossings: the queue must be drained on the runtime thread.
+
+    /// Drain the v2 host queue as a JSON array of `{id, action, args}`.
+    func takeV2HostRequests(_ done: @escaping (String?) -> Void) {
+        onEngine { rt in
+            let raw = rt.evalNb(
+                "(function(){var g=globalThis;return (g.__sofuu_host_take?JSON.parse(g.__sofuu_host_take()):[]);})()")
+            DispatchQueue.main.async { done(raw) }
+        }
+    }
+
+    /// Resolve one pending host request with a JSON envelope.
+    func resolveV2HostRequest(id: String, envelopeJson: String) {
+        onEngine { rt in
+            _ = rt.evalNb(
+                "(function(){var g=globalThis;if(g.__sofuu_host_resolve)g.__sofuu_host_resolve(\(jsonQuote(id)),\(jsonQuote(envelopeJson)));})()")
+        }
+    }
+
+    /// Push a host event (`voice_amplitude`, …) into the shared tree.
+    func emitV2HostEvent(_ name: String, payloadJson: String) {
+        onEngine { rt in
+            _ = rt.evalNb(
+                "(function(){var g=globalThis;if(g.__sofuu_host_event)g.__sofuu_host_event(\(jsonQuote(name)),\(jsonQuote(payloadJson)));})()")
+        }
+    }
+
     // ── Event pump ───────────────────────────────────────────────────
 
     /// Drain both JS queues; deliver events to observers and complete pending

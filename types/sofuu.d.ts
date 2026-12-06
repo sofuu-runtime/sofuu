@@ -877,6 +877,14 @@ export interface SofuuAi {
   embedLocalSemantic(text: string): number[];
   /** JSON string describing the embedding backends and dimensions. */
   embedInfo(): string;
+  /**
+   * Drop a cached local model (and its KV cache) from the unified registry.
+   * With no argument, every cached model is released. Returns the number of
+   * registry entries unloaded; an in-flight run keeps its own reference
+   * until it finishes. See `SOFUU_MODEL_IDLE_TTL_SECS` and
+   * `SOFUU_MODEL_CACHE_MAX` for automatic eviction.
+   */
+  unloadModel(modelPath?: string): number;
   [extension: string]: unknown;
 }
 

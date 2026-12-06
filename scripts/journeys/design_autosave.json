@@ -28,7 +28,7 @@
       "dy": 0,
       "assert": {
         "node": "starter_0",
-        "rect": [32, 269.624, 363.43, 81.768],
+        "rect": [32, 266.624, 363.43, 81.768],
         "design": { "dirty": false, "autosave": true, "undo_depth": 1 }
       }
     },
@@ -39,7 +39,7 @@
       "dy": 0,
       "assert": {
         "node": "starter_0",
-        "rect": [40, 269.624, 363.43, 81.768],
+        "rect": [40, 266.624, 363.43, 81.768],
         "design": { "dirty": false, "undo_depth": 2 }
       }
     },
@@ -48,7 +48,7 @@
       "action": "undo",
       "assert": {
         "node": "starter_0",
-        "rect": [32, 269.624, 363.43, 81.768],
+        "rect": [32, 266.624, 363.43, 81.768],
         "design": { "dirty": false, "undo_depth": 1, "redo_depth": 1 }
       }
     }

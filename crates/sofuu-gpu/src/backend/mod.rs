@@ -45,7 +45,7 @@ pub(crate) fn sdf_icon_instances(dl: &sofuu_ui::DrawList) -> Vec<sofuu_ui::Glyph
                 color: s.tint,
                 px_range: sofuu_ui::icons::ICON_PX_RANGE,
                 clip_id: s.clip_id,
-                _pad: 0,
+                flags: 0,
             }
         })
         .collect()
@@ -131,9 +131,7 @@ impl WindowGeometry {
     }
 
     pub fn to_json(&self, gap: f32) -> serde_json::Value {
-        let rect = |r: &WindowRect| {
-            serde_json::json!({ "x": r.x, "y": r.y, "w": r.w, "h": r.h })
-        };
+        let rect = |r: &WindowRect| serde_json::json!({ "x": r.x, "y": r.y, "w": r.w, "h": r.h });
         serde_json::json!({
             "window": rect(&self.window),
             "screen": rect(&self.screen),
@@ -182,8 +180,26 @@ pub trait StripHost {
     fn set_collapsed(&mut self, _collapsed: bool) {}
 
     /// Push compact design-session state (the `state_json.design` object) to
-    /// the native design panel. Non-macOS strip hosts ignore it until E6.
+    /// the native design panel. GPU strip hosts ignore it: the panel is painted
+    /// from `sofuu-gpu::strip` and `UiEngine::design_panel_list`.
     fn set_design_json(&mut self, _json: &str) {}
+
+    /// Strip surface rect in window coordinates (logical points, top-left
+    /// origin). `None` when the strip is native chrome (macOS) or detached.
+    fn surface_rect(&self) -> Option<[f32; 4]> {
+        None
+    }
+}
+
+/// One logical region painted into the window surface during a single present.
+///
+/// `origin` is the region's top-left corner in logical window points.
+/// `uniforms.viewport_size` is the region's own logical size, so shader layout
+/// is identical to a standalone window of that size.
+pub struct RenderLayer<'a> {
+    pub origin: [f32; 2],
+    pub uniforms: FrameUniforms,
+    pub dl: &'a DrawList,
 }
 
 /// Window + swapchain plus input-event pumping contract implemented by every OS/GPU backend.
@@ -205,6 +221,17 @@ pub trait NativeWindowBackend {
 
     /// Upload the frame's [`DrawList`] slices and present the swapchain frame.
     fn render(&mut self, uniforms: &FrameUniforms, dl: &DrawList);
+
+    /// Re-upload the CPU glyph atlas after runtime fallback packing changed it.
+    ///
+    /// [`GlyphAtlas::atlas_revision`] is monotonic, so the loop only calls this
+    /// when the pixels (and possibly the texture height) actually changed. The
+    /// default is a no-op for backends that own no glyph texture.
+    fn update_atlas(&mut self, _atlas: &GlyphAtlas) {}
+
+    /// Re-upload the paged RGBA8 colour-emoji atlas after new pages were packed.
+    /// The default is a no-op for backends without an emoji texture.
+    fn update_emoji(&mut self, _atlas: &GlyphAtlas) {}
 
     /// Reserved top safe-area inset (macOS frameless traffic lights); `0.0` elsewhere.
     fn top_inset(&self) -> f32 {
@@ -243,6 +270,10 @@ pub trait NativeWindowBackend {
     /// Push compact design-session state to the embedded design panel.
     fn set_strip_design(&mut self, _json: &str) {}
 
+    /// Grow/shrink the GPU strip window when the design panel appears or
+    /// disappears. The app viewport itself never changes size.
+    fn set_strip_design_panel(&mut self, _visible: bool) {}
+
     /// D5: logical size of the GPU design panel surface, or `None` when the
     /// panel is hidden or the backend has no strip.
     fn strip_panel_size(&self) -> Option<[f32; 2]> {
@@ -252,6 +283,38 @@ pub trait NativeWindowBackend {
     /// D5: present the panel `DrawList` into the strip surface. The list is
     /// separate from the app list, so audits and captures never include it.
     fn render_strip_panel(&mut self, _uniforms: &FrameUniforms, _dl: &DrawList) {}
+
+    /// Publish the current semantic tree to the platform screen reader.
+    ///
+    /// Called after a compiled/layout frame. Backends without a native
+    /// accessibility bridge keep the default no-op.
+    fn a11y_update(&mut self, _root: &sofuu_ui::a11y::A11yNode) {}
+
+    /// Logical app-space points requested by the platform accessibility layer
+    /// (`Invoke`/`SetFocus`). The loop turns each one into a pointer press +
+    /// release so focus and activation keep flowing through normal hit-testing.
+    fn take_a11y_actions(&mut self) -> Vec<[f32; 2]> {
+        Vec::new()
+    }
+
+    /// Logical size of the GPU strip surface (app viewport + strip), or `None`
+    /// when the backend presents only the app viewport. Used with
+    /// [`Self::render_layers`] by GPU strip hosts (Windows/Linux).
+    fn surface_size(&self) -> Option<[f32; 2]> {
+        None
+    }
+
+    /// Paint several logical regions into one window present.
+    ///
+    /// The default implementation supports single-layer backends (macOS,
+    /// Android) and simply renders the first layer into the app viewport.
+    /// GL/GLES/Vulkan hosts override it with viewport + scissor passes so the
+    /// app pixels stay byte-identical to a screen-only window.
+    fn render_layers(&mut self, _surface: [f32; 2], layers: &[RenderLayer<'_>]) {
+        if let Some(first) = layers.first() {
+            self.render(&first.uniforms, first.dl);
+        }
+    }
 
     /// Bring this window to the front and activate the app (library pick/raise).
     fn activate_window(&mut self) {}

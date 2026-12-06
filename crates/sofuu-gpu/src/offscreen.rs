@@ -92,18 +92,23 @@ mod gl {
                 };
                 unsafe { (sys.get_proc)(ctx, cname.as_ptr()) }
             };
-            match GlesRenderer::new(loader, atlas, flavor) {
-                Ok(gles) => Ok(Self {
-                    sys,
-                    ctx,
-                    gles: Some(gles),
-                    target: None,
-                }),
+            let mut gles = match GlesRenderer::new(loader, atlas, flavor) {
+                Ok(gles) => gles,
                 Err(err) => {
                     unsafe { (sys.destroy)(ctx) };
-                    Err(err)
+                    return Err(err);
                 }
+            };
+            if let Err(err) = gles.update_emoji(atlas) {
+                unsafe { (sys.destroy)(ctx) };
+                return Err(err);
             }
+            Ok(Self {
+                sys,
+                ctx,
+                gles: Some(gles),
+                target: None,
+            })
         }
 
         pub fn backend_name(&self) -> &'static str {
@@ -418,6 +423,8 @@ mod macos {
     extern "C" {
         fn sofuu_macos_create_offscreen(
             msl_source_utf8: *const c_char,
+            msl_lib_bytes: *const u8,
+            msl_lib_len: usize,
             atlas_pixels: *const u8,
             atlas_w: u32,
             atlas_h: u32,
@@ -453,6 +460,13 @@ mod macos {
             out_rgba: *mut u8,
             out_len: usize,
         ) -> i32;
+        fn sofuu_macos_update_emoji(
+            win: Handle,
+            pixels: *const u8,
+            width: u32,
+            height: u32,
+            layers: u32,
+        );
     }
 
     pub struct Renderer {
@@ -469,6 +483,8 @@ mod macos {
             let handle = unsafe {
                 sofuu_macos_create_offscreen(
                     crate::backend::macos_metal::MSL_SOURCE.as_ptr() as *const c_char,
+                    crate::backend::macos_metal::MSL_LIB.as_ptr(),
+                    crate::backend::macos_metal::MSL_LIB.len(),
                     atlas.pixels.as_ptr(),
                     atlas.width,
                     atlas.height,
@@ -481,6 +497,18 @@ mod macos {
                 return Err(
                     "E_UI_NO_GPU: failed to create the Metal offscreen renderer".to_string(),
                 );
+            }
+            let layers = atlas.emoji_page_count();
+            if layers > 0 && !atlas.emoji_pixels().is_empty() {
+                unsafe {
+                    sofuu_macos_update_emoji(
+                        handle,
+                        atlas.emoji_pixels().as_ptr(),
+                        sofuu_ui::text::EMOJI_PAGE_SIZE,
+                        sofuu_ui::text::EMOJI_PAGE_SIZE,
+                        layers,
+                    );
+                }
             }
             Ok(Self { handle })
         }

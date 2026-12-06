@@ -44,39 +44,35 @@ private struct Root: View {
     @State private var badgeSub: AnyCancellable?
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                SofuuTheme(dark: store.resolvedDark(systemScheme == .dark)) {
-                    // FullBleed paints the app surface across the WHOLE window —
-                    // including the invisible title-bar band. Without it the
-                    // band shows the window's own (black) background above the
-                    // shell: the "dead strip". The GeometryReader's proposal is
-                    // the full window bounds because .ignoresSafeArea() below
-                    // lifts the safe-area insets.
-                    FullBleed {
-                        Shell(store: store)
-                            // The desktop's document zoom: the shell scales while
-                            // the container holds the unzoomed frame.
-                            .scaleEffect(store.state.zoom, anchor: .topLeading)
-                            .frame(
-                                width: geo.size.width / store.state.zoom,
-                                height: geo.size.height / store.state.zoom,
-                                alignment: .topLeading)
-                            .clipped()
-                    }
+        ZStack {
+            SofuuTheme(dark: store.resolvedDark(systemScheme == .dark)) {
+                // PLAN-GPU-UI U7: the primary window content is the shared
+                // `sofuu.ui` v2 app on the embedded Metal canvas, not the
+                // SwiftUI Shell. `topInset` clears the hidden titlebar's
+                // traffic-light band while the v2 tree owns the rest.
+                FullBleed {
+                    SofuuV2Root(
+                        store: store,
+                        dark: store.resolvedDark(systemScheme == .dark),
+                        topInset: 44)
                 }
-                // Platform overlays ride above the themed shell, outside the
-                // document zoom (they are chrome, not content). They get
-                // their own SofuuTheme — as siblings of the shell they'd
-                // miss its environment and fall back to light colors.
-                SofuuTheme(dark: store.resolvedDark(systemScheme == .dark)) {
-                    ZStack {
-                        if store.state.onboardingVisible {
-                            WelcomeCard(store: store)
-                        }
-                        if store.state.shortcutHelpVisible {
-                            ShortcutSheet(store: store)
-                        }
+            }
+            // Platform overlays ride above the app content. They get their
+            // own SofuuTheme — as siblings of the canvas they'd miss its
+            // environment and fall back to light colors.
+            SofuuTheme(dark: store.resolvedDark(systemScheme == .dark)) {
+                ZStack {
+                    // Searchable API keys / usage / brain settings remain the
+                    // native page: the v2 tree owns the app content, not the
+                    // host-owned Keychain and engine configuration surfaces.
+                    if store.state.settingsOpen {
+                        SettingsScreen(store: store) { store.openSettings(false) }
+                    }
+                    if store.state.onboardingVisible {
+                        WelcomeCard(store: store)
+                    }
+                    if store.state.shortcutHelpVisible {
+                        ShortcutSheet(store: store)
                     }
                 }
             }

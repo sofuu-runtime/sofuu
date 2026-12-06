@@ -1,0 +1,8 @@
+{
+  "net": {
+    "ssrf": false
+  },
+  "tools": {
+    "allow": ["host.*"]
+  }
+}

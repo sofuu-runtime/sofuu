@@ -460,6 +460,7 @@
       type: 'button',
       label: String(lbl || ''),
       tone: o.tone || 'neutral',
+      disabled: !!o.disabled,
     }, o);
   };
 

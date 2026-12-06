@@ -27,6 +27,23 @@ use crate::{CaptureMode, CaptureRequest, HostCommand, UiHandle, WindowConfig};
 /// Gap between the exact screen subview and the embedded strip (macOS E6).
 const STRIP_GAP: f32 = 2.0;
 
+/// Whether a drawable of logical size `w × h` is visible enough to present.
+///
+/// Minimized windows report a zero-sized drawable on every platform. The loop
+/// keeps polling in that state (so a restore resize wakes it) but skips the GPU
+/// present: a 0×0 frame is wasted work and some swapchains reject it.
+fn should_present(w: f32, h: f32) -> bool {
+    w >= 1.0 && h >= 1.0
+}
+
+/// Clamp a resize event to a drawable viewport and report visibility.
+///
+/// Layout/spring math stays finite at 1×1 while minimized, and the returned
+/// flag lets the loop skip presentation without losing the resize event.
+fn resize_viewport(w: f32, h: f32) -> ([f32; 2], bool) {
+    ([w.max(1.0), h.max(1.0)], should_present(w, h))
+}
+
 fn window_reply(geometry: Option<WindowGeometry>) -> String {
     match geometry {
         Some(g) => serde_json::json!({ "window": g.to_json(STRIP_GAP) }).to_string(),
@@ -201,11 +218,7 @@ fn ensure_design_session(engine: &mut UiEngine, config: &WindowConfig) {
 
 /// Apply one `design:*` or GPU-panel action from the native strip. Returns
 /// true when consumed by the design surface.
-fn apply_design_strip_action(
-    engine: &mut UiEngine,
-    config: &WindowConfig,
-    action: &str,
-) -> bool {
+fn apply_design_strip_action(engine: &mut UiEngine, config: &WindowConfig, action: &str) -> bool {
     if let Some(rest) = action.strip_prefix("panel:click:") {
         let mut parts = rest.split(':');
         if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
@@ -265,6 +278,60 @@ fn sync_strip_design(
     }
 }
 
+/// Route one pointer hit inside the GPU strip (Linux/Windows E6).
+///
+/// Design verbs stay inside the engine; app verbs are forwarded to the worker
+/// through the same `EmuAction` event the macOS AppKit strip emits. Window
+/// chrome verbs (`collapse`/`expand`) are applied here and never reach the app.
+fn route_strip_hit(
+    engine: &mut UiEngine,
+    config: &WindowConfig,
+    backend: &mut dyn backend::NativeWindowBackend,
+    events: &mpsc::Sender<UIEvent>,
+    state: &mut crate::strip::StripState,
+    collapsed: &mut bool,
+    hit: crate::strip::StripHit,
+) {
+    match hit {
+        crate::strip::StripHit::Panel { x, y } => {
+            if engine.design_panel_click(x, y, 0).is_err() {
+                engine.mark_dirty();
+            }
+        }
+        crate::strip::StripHit::Action(action) => {
+            if apply_design_strip_action(engine, config, &action) {
+                return;
+            }
+            match action.as_str() {
+                "collapse" | "strip:collapse" => {
+                    backend.set_strip_collapsed(true);
+                    *collapsed = true;
+                    return;
+                }
+                "expand" | "strip:expand" => {
+                    backend.set_strip_collapsed(false);
+                    *collapsed = false;
+                    return;
+                }
+                "keyboard:toggle" => state.keyboard = !state.keyboard,
+                _ => {}
+            }
+            let _ = events.send(UIEvent::EmuAction { action });
+        }
+    }
+}
+
+/// Pointer position of an app-level input event, if it carries one.
+fn pointer_position(event: &InputEvent) -> Option<(f32, f32)> {
+    match event {
+        InputEvent::PointerMove { x, y }
+        | InputEvent::PointerDown { x, y, .. }
+        | InputEvent::PointerUp { x, y, .. }
+        | InputEvent::Scroll { x, y, .. } => Some((*x, *y)),
+        _ => None,
+    }
+}
+
 /// Compile and present frames until the native window closes.
 pub fn run<F>(config: WindowConfig, initial_scene: Scene, on_ready: F) -> Result<(), String>
 where
@@ -274,15 +341,27 @@ where
         initial_scene,
         [config.width.max(1.0), config.height.max(1.0)],
     );
+    if let Some(accent) = config.accent {
+        engine.set_accent(accent);
+    }
     install_design(&mut engine, &config);
     let mut backend = backend::create_window(&config, &engine.atlas)?;
 
     let (w, h, mut scale) = backend.metrics();
     scale = scale.max(1.0);
+    // Metrics are clamped by every backend; a minimized window still reports a
+    // zero-size resize event, which flips this back to false below.
+    let mut drawable = should_present(w, h);
+    // Fallback glyph packing bumps the atlas revision; re-upload exactly once
+    // per revision (and unconditionally after a context rebuild).
+    let mut atlas_rev = engine.atlas.atlas_revision();
+    let mut emoji_rev = engine.atlas.emoji_revision();
     engine.set_top_inset(backend.top_inset());
     engine.set_touch_reticle(config.reticle);
     if let Some(emu) = &config.emulator {
-        engine.set_scroll_physics(sofuu_ui::hit_test::ScrollPhysics::for_platform(&emu.platform));
+        engine.set_scroll_physics(sofuu_ui::hit_test::ScrollPhysics::for_platform(
+            &emu.platform,
+        ));
     }
     let _ = engine.handle_input(InputEvent::Resize {
         width: w.max(1.0),
@@ -312,6 +391,16 @@ where
         None;
     let mut draw_list = DrawList::new();
     let mut present_list = DrawList::new();
+    let mut strip_dl = DrawList::new();
+    let mut strip_collapsed = false;
+    let mut strip_pressed = false;
+    let mut strip_dirty = false;
+    let mut last_strip_design = engine.design_enabled();
+    let mut strip_state = crate::strip::StripState::default();
+    if let Some(emu) = &config.emulator {
+        strip_state.platform = emu.platform.clone();
+        strip_state.device = emu.device.clone();
+    }
     let mut last_dark: Option<bool> = None;
     let mut last_design: Option<String> = None;
     let mut last_design_poll = Instant::now();
@@ -354,7 +443,8 @@ where
                     };
                     let deadline = Instant::now()
                         + std::time::Duration::from_millis(timeout_ms.clamp(1, 120_000));
-                    if let Some((_, _, _, old)) = pending_wait.replace((spec, target, deadline, reply))
+                    if let Some((_, _, _, old)) =
+                        pending_wait.replace((spec, target, deadline, reply))
                     {
                         let settled = !draw_list.needs_next_frame && scheduled.is_empty();
                         let _ = old.send(engine.state_json(settled).to_string());
@@ -383,10 +473,15 @@ where
                     };
                     let _ = reply.send(out);
                 }
-                HostCommand::Design { action, args, reply } => {
+                HostCommand::Design {
+                    action,
+                    args,
+                    reply,
+                } => {
                     let out = match engine.design_command(&action, &args) {
-                        Ok(v) => serde_json::to_string(&v)
-                            .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()}).to_string()),
+                        Ok(v) => serde_json::to_string(&v).unwrap_or_else(|e| {
+                            serde_json::json!({"ok": false, "error": e.to_string()}).to_string()
+                        }),
                         Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
                     };
                     engine.mark_dirty();
@@ -398,16 +493,24 @@ where
                      * app's host-action pump intentionally ignores them. */
                     let mut forward = true;
                     if let UIEvent::EmuAction { action } = &event {
+                        if action == "keyboard:toggle" {
+                            strip_state.keyboard = !strip_state.keyboard;
+                            strip_dirty = true;
+                        }
                         if apply_design_strip_action(&mut engine, &config, action) {
                             forward = false;
                         }
                         match action.as_str() {
                             "collapse" | "strip:collapse" => {
                                 backend.set_strip_collapsed(true);
+                                strip_collapsed = true;
+                                strip_dirty = true;
                                 forward = false;
                             }
                             "expand" | "strip:expand" => {
                                 backend.set_strip_collapsed(false);
+                                strip_collapsed = false;
+                                strip_dirty = true;
                                 forward = false;
                             }
                             _ => {}
@@ -444,20 +547,92 @@ where
             }
         }
 
-
         let mut scale_changed = false;
+        // Screen-reader Invoke/SetFocus requests become normal pointer presses
+        // so focus and activation keep flowing through engine hit-testing.
+        for point in backend.take_a11y_actions() {
+            raw_events.push(InputEvent::PointerDown {
+                x: point[0],
+                y: point[1],
+                button: 0,
+                modifiers: 0,
+            });
+            raw_events.push(InputEvent::PointerUp {
+                x: point[0],
+                y: point[1],
+                button: 0,
+            });
+        }
         // Synthetic input from Thread 1 (on-screen keyboard, agent gestures)
         // joins the native event stream before it is dispatched.
         while let Ok(ev) = input_rx.try_recv() {
             raw_events.push(ev);
         }
-        for ev in raw_events.drain(..) {
+        for mut ev in raw_events.drain(..) {
             // DPI changes (Windows WM_DPICHANGED, Wayland fractional-scale events) arrive as
             // Resize; track the latest scale so FrameUniforms and the render viewport stay sharp.
-            if let InputEvent::Resize { scale_factor, .. } = &ev {
+            if let InputEvent::Resize {
+                width,
+                height,
+                scale_factor,
+            } = &mut ev
+            {
                 let next = (*scale_factor).max(1.0);
                 scale_changed |= (next - scale).abs() > 1e-3;
                 scale = next;
+                // A minimize reports 0×0: keep layout finite but stop presenting.
+                let (viewport, visible) = resize_viewport(*width, *height);
+                *width = viewport[0];
+                *height = viewport[1];
+                drawable = visible;
+            }
+            /* E6 GPU strip (Linux/Windows): the strip band is chrome, not an
+             * app pixel. Pointer events outside the exact app viewport are
+             * resolved against the strip layout and never reach the engine. */
+            if backend.surface_size().is_some() {
+                if let Some((x, y)) = pointer_position(&ev) {
+                    let vp = engine.viewport();
+                    let in_app = x >= 0.0 && y >= 0.0 && x < vp[0] && y < vp[1];
+                    if !in_app {
+                        if matches!(ev, InputEvent::PointerDown { .. }) {
+                            strip_pressed = true;
+                            strip_dirty = true;
+                            let win_h = backend.surface_size().map(|s| s[1]).unwrap_or(vp[1]);
+                            let rect = crate::strip::chrome_rect_for(vp[0], win_h, strip_collapsed);
+                            /* Chrome state can change between paints (collapse,
+                             * design toggle); hit-test against the live state. */
+                            strip_state.collapsed = strip_collapsed;
+                            strip_state.design = engine.design_enabled();
+                            let layout = crate::strip::layout(rect[2], rect[3], &strip_state);
+                            if x >= rect[0] && y >= 0.0 && y <= rect[3] {
+                                if let Some(hit) = layout.hit_test(x - rect[0], y - rect[1]) {
+                                    route_strip_hit(
+                                        &mut engine,
+                                        &config,
+                                        &mut *backend,
+                                        &ui_ev_tx,
+                                        &mut strip_state,
+                                        &mut strip_collapsed,
+                                        hit,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if matches!(ev, InputEvent::PointerUp { .. }) {
+                            if strip_pressed {
+                                strip_pressed = false;
+                                continue;
+                            }
+                            // A press that began on the screen still needs its release.
+                        } else if matches!(
+                            ev,
+                            InputEvent::PointerMove { .. } | InputEvent::Scroll { .. }
+                        ) {
+                            continue;
+                        }
+                    }
+                }
             }
             for ui_ev in engine.handle_input(ev) {
                 let _ = ui_ev_tx.send(ui_ev);
@@ -483,6 +658,12 @@ where
                 }
                 continue;
             }
+            // A rebuilt context loses GPU-side textures; re-upload even when the
+            // atlas revision itself did not change.
+            backend.update_atlas(&engine.atlas);
+            atlas_rev = engine.atlas.atlas_revision();
+            backend.update_emoji(&engine.atlas);
+            emoji_rev = engine.atlas.emoji_revision();
             engine.mark_dirty();
         }
 
@@ -513,9 +694,29 @@ where
 
         engine.set_show_bounds(BOUNDS.load(Ordering::Acquire));
         let status = engine.tick_with_elapsed(dt, elapsed, &mut draw_list);
-
         if status.compiled {
-            let dark = matches!(engine.theme.mode, ThemeMode::Dark);
+            let tree =
+                sofuu_ui::a11y::scene_tree(&engine.scene, &engine.layout, &engine.interaction);
+            backend.a11y_update(&tree);
+        }
+
+        // Fallback packing can grow (and rescale UVs in) the atlas during compile.
+        // Upload it before the draw list that references the new texels is rendered.
+        let rev = engine.atlas.atlas_revision();
+        if rev != atlas_rev {
+            backend.update_atlas(&engine.atlas);
+            atlas_rev = rev;
+        }
+        let emoji = engine.atlas.emoji_revision();
+        if emoji != emoji_rev {
+            backend.update_emoji(&engine.atlas);
+            emoji_rev = emoji;
+        }
+
+        let dark = matches!(engine.theme.mode, ThemeMode::Dark);
+        /* A strip-only change (keyboard toggle, collapse tab) must repaint even
+         * when the app scene is settled; it never touches app layout. */
+        if (status.compiled || strip_dirty) && drawable {
             if last_dark != Some(dark) {
                 backend.set_theme_dark(dark);
                 last_dark = Some(dark);
@@ -528,33 +729,92 @@ where
                 time_sec: (now - start).as_secs_f32(),
                 _pad: [0.0; 2],
             };
-            if engine.design_enabled() {
+            let app_dl: &DrawList = if engine.design_enabled() {
                 present_list.reset(vp);
                 present_list.append(&draw_list);
                 present_list.append(engine.design_overlay_list());
-                backend.render(&uniforms, &present_list);
+                &present_list
             } else {
-                backend.render(&uniforms, &draw_list);
-            }
+                &draw_list
+            };
 
-            /* D5: the GPU design panel is a second surface. It reuses the app
-             * pipelines but never enters the app draw list, audit or capture. */
-            if let Some(size) = backend.strip_panel_size() {
-                engine.set_design_panel_viewport(size);
-                engine.design_panel_refresh();
-                engine.design_panel_tick(dt);
-                if let Some(panel) = engine.design_panel_list() {
-                    let panel_uniforms = FrameUniforms {
-                        viewport_size: size,
-                        scale_factor: scale,
-                        ..uniforms
-                    };
-                    backend.render_strip_panel(&panel_uniforms, panel);
+            let design_on = engine.design_enabled();
+            if design_on != last_strip_design {
+                backend.set_strip_design_panel(design_on);
+                last_strip_design = design_on;
+                strip_dirty = true;
+            }
+            if let Some(surface) = backend.surface_size() {
+                /* E6 GPU strip host (Linux/Windows): the app keeps its exact
+                 * viewport and the strip is painted as a second GPU layer. */
+                strip_state.collapsed = strip_collapsed;
+                strip_state.design = engine.design_enabled();
+                strip_state.dark = dark;
+                strip_state.paused = PAUSED.load(Ordering::Acquire);
+                strip_state.bounds = BOUNDS.load(Ordering::Acquire);
+                let rect = crate::strip::chrome_rect_for(vp[0], surface[1], strip_collapsed);
+                let layout = crate::strip::paint_sized(
+                    &engine.atlas,
+                    &mut strip_dl,
+                    &strip_state,
+                    rect[2],
+                    rect[3],
+                );
+                if let Some(size) = layout.panel_size() {
+                    engine.set_design_panel_viewport(size);
+                    engine.design_panel_refresh();
+                    engine.design_panel_tick(dt);
+                    if let Some(panel) = engine.design_panel_list() {
+                        let origin = layout.panel_origin().unwrap_or([0.0, 0.0]);
+                        strip_dl.append_cached(panel, origin[0], origin[1]);
+                    }
+                }
+                let strip_uniforms = FrameUniforms {
+                    viewport_size: [rect[2], rect[3]],
+                    ..uniforms
+                };
+                let layers = [
+                    backend::RenderLayer {
+                        origin: [0.0, 0.0],
+                        uniforms,
+                        dl: app_dl,
+                    },
+                    backend::RenderLayer {
+                        origin: [rect[0], rect[1]],
+                        uniforms: strip_uniforms,
+                        dl: &strip_dl,
+                    },
+                ];
+                backend.render_layers(surface, &layers);
+            } else {
+                backend.render(&uniforms, app_dl);
+
+                /* D5: the GPU design panel is a second surface. It reuses the app
+                 * pipelines but never enters the app draw list, audit or capture. */
+                if let Some(size) = backend.strip_panel_size() {
+                    engine.set_design_panel_viewport(size);
+                    engine.design_panel_refresh();
+                    engine.design_panel_tick(dt);
+                    if let Some(panel) = engine.design_panel_list() {
+                        let panel_uniforms = FrameUniforms {
+                            viewport_size: size,
+                            scale_factor: scale,
+                            ..uniforms
+                        };
+                        backend.render_strip_panel(&panel_uniforms, panel);
+                    }
                 }
             }
+            strip_dirty = false;
 
             if backend.context_lost() {
                 backend.recover_context();
+                if !backend.context_lost() {
+                    backend.update_atlas(&engine.atlas);
+                    atlas_rev = engine.atlas.atlas_revision();
+                    backend.update_emoji(&engine.atlas);
+                    emoji_rev = engine.atlas.emoji_revision();
+                }
                 // A surface/context rebuild invalidates GPU-side text/layout uploads.
                 engine.mark_dirty();
             }
@@ -596,8 +856,7 @@ where
         let wake_s = draw_list
             .next_wake_s
             .map(|due| (due - engine.now_s).max(0.0));
-        let mut wait_forever =
-            PAUSED.load(Ordering::Acquire) || !draw_list.needs_next_frame;
+        let mut wait_forever = PAUSED.load(Ordering::Acquire) || !draw_list.needs_next_frame;
         let mut timeout = wake_s
             .map(|s| s.clamp(1.0 / 1000.0, 1.0))
             .unwrap_or(1.0 / 120.0);
@@ -685,8 +944,7 @@ impl HeadlessCore<'_> {
                     crate::WaitSpec::Ms(ms) => Some(self.engine.now_s + ms.max(0.0) / 1000.0),
                     crate::WaitSpec::Settled => None,
                 };
-                let deadline =
-                    Instant::now() + Duration::from_millis(timeout_ms.clamp(1, 120_000));
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(1, 120_000));
                 if let Some((_, _, _, old)) =
                     self.pending_wait.replace((spec, target, deadline, reply))
                 {
@@ -717,10 +975,15 @@ impl HeadlessCore<'_> {
                 };
                 let _ = reply.send(out);
             }
-            HostCommand::Design { action, args, reply } => {
+            HostCommand::Design {
+                action,
+                args,
+                reply,
+            } => {
                 let out = match self.engine.design_command(&action, &args) {
-                    Ok(v) => serde_json::to_string(&v)
-                        .unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()}).to_string()),
+                    Ok(v) => serde_json::to_string(&v).unwrap_or_else(|e| {
+                        serde_json::json!({"ok": false, "error": e.to_string()}).to_string()
+                    }),
                     Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
                 };
                 self.engine.mark_dirty();
@@ -760,7 +1023,9 @@ where
     install_design(&mut engine, &config);
     let scale = config.scale.unwrap_or(1.0).max(1.0);
     if let Some(emu) = &config.emulator {
-        engine.set_scroll_physics(sofuu_ui::hit_test::ScrollPhysics::for_platform(&emu.platform));
+        engine.set_scroll_physics(sofuu_ui::hit_test::ScrollPhysics::for_platform(
+            &emu.platform,
+        ));
     }
     let _ = engine.handle_input(InputEvent::Resize {
         width,
@@ -812,8 +1077,7 @@ where
         /* Commands observe a compiled frame even when the patch and the
          * command arrived in the same wake. */
         if work {
-            core.engine
-                .tick_with_elapsed(0.0, 0.0, core.draw_list);
+            core.engine.tick_with_elapsed(0.0, 0.0, core.draw_list);
         }
 
         while let Ok(cmd) = command_rx.try_recv() {
@@ -858,8 +1122,7 @@ where
             || work
             || core.engine.is_dirty_or_animating();
         if animating {
-            core.engine
-                .tick_with_elapsed(dt, elapsed, core.draw_list);
+            core.engine.tick_with_elapsed(dt, elapsed, core.draw_list);
         }
 
         if let Some((spec, target, deadline, _)) = &*core.pending_wait {
@@ -920,6 +1183,21 @@ where
     Ok(())
 }
 
+/// `SOFUU_GPU_SOFTWARE_CAPTURE=1` (or `SOFUU_EMU_RENDERER=software|cpu`) routes
+/// headless captures through the deterministic CPU rasterizer instead of
+/// creating a GPU context. Explicit opt-in keeps production captures from
+/// silently changing backend after a transient driver fault.
+fn software_capture_requested() -> bool {
+    fn wants_software(value: Option<String>) -> bool {
+        matches!(
+            value.as_deref().map(str::trim),
+            Some("1") | Some("true") | Some("yes") | Some("software") | Some("cpu")
+        )
+    }
+    wants_software(std::env::var("SOFUU_GPU_SOFTWARE_CAPTURE").ok())
+        || wants_software(std::env::var("SOFUU_EMU_RENDERER").ok())
+}
+
 /// Render the current frame through the offscreen backend, write the PNG and
 /// audit the same `DrawList` (E9.2). Runs on Thread 0.
 fn capture_frame(
@@ -946,7 +1224,6 @@ fn capture_frame(
         time_sec: engine.now_s as f32,
         _pad: [0.0; 2],
     };
-    let mut renderer = crate::offscreen::OffscreenRenderer::new(&engine.atlas)?;
     let composed;
     let frame = if request.overlay {
         let mut merged = annotated.clone().unwrap_or_else(|| draw_list.clone());
@@ -956,7 +1233,19 @@ fn capture_frame(
     } else {
         annotated.as_ref().unwrap_or(draw_list)
     };
-    let rgba = renderer.render(&uniforms, frame, physical_w, physical_h)?;
+    // A host with no working GPU compiler should still be able to run the
+    // behavioural gates (journeys, design panels) on the deterministic CPU
+    // reference rasterizer. Opt in: production captures keep failing loudly
+    // rather than silently changing backend.
+    let (rgba, renderer_name) = if software_capture_requested() {
+        let background = sofuu_ui::draw::unpack_rgba8(engine.theme.bg);
+        let (img, _) = sofuu_raster::rasterize(frame, &engine.atlas, viewport, scale, background);
+        (img.pixels, "software".to_string())
+    } else {
+        let mut renderer = crate::offscreen::OffscreenRenderer::new(&engine.atlas)?;
+        let rgba = renderer.render(&uniforms, frame, physical_w, physical_h)?;
+        (rgba, renderer.backend_name().to_string())
+    };
     write_png(&request.path, physical_w, physical_h, &rgba)?;
 
     report.capture_png = Some(request.path.clone());
@@ -972,13 +1261,16 @@ fn capture_frame(
         ThemeMode::Light => "light".to_string(),
     };
     report.settled = !draw_list.needs_next_frame;
-    report.renderer = renderer.backend_name().to_string();
+    report.renderer = renderer_name;
     if let Some(path) = &request.audit_path {
         if let Some(dir) = Path::new(path).parent() {
             fs::create_dir_all(dir).map_err(|e| format!("create {dir:?}: {e}"))?;
         }
-        fs::write(path, serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("write {path}: {e}"))?;
+        fs::write(
+            path,
+            serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("write {path}: {e}"))?;
     }
 
     Ok(serde_json::json!({
@@ -994,7 +1286,11 @@ fn capture_frame(
 
 /// Draw audit rects and interactive bounds into a cloned list so annotated
 /// captures are rasterized by the same GPU pass as the frame.
-fn annotate(draw_list: &DrawList, report: &sofuu_ui::audit::AuditReport, atlas: &sofuu_ui::text::GlyphAtlas) -> DrawList {
+fn annotate(
+    draw_list: &DrawList,
+    report: &sofuu_ui::audit::AuditReport,
+    atlas: &sofuu_ui::text::GlyphAtlas,
+) -> DrawList {
     use sofuu_ui::audit::Severity;
     use sofuu_ui::draw::rgba8;
 
@@ -1032,7 +1328,16 @@ fn annotate(draw_list: &DrawList, report: &sofuu_ui::audit::AuditReport, atlas: 
                 clip_id: 0,
                 _pad: [0; 3],
             });
-            atlas.layout_dl(&label, x + 3.0, py + 1.0, 10.0, rgba8(255, 255, 255, 255), false, None, &mut dl);
+            atlas.layout_dl(
+                &label,
+                x + 3.0,
+                py + 1.0,
+                10.0,
+                rgba8(255, 255, 255, 255),
+                false,
+                None,
+                &mut dl,
+            );
         }
     }
     dl
@@ -1064,4 +1369,26 @@ fn write_png(path: &str, width: u32, height: u32, rgba: &[u8]) -> Result<(), Str
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
     writer.write_image_data(rgba).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimized_drawables_are_not_presented() {
+        assert!(!should_present(0.0, 0.0));
+        assert!(!should_present(0.0, 720.0));
+        assert!(!should_present(1280.0, 0.0));
+        assert!(!should_present(0.5, 0.5));
+        assert!(should_present(1.0, 1.0));
+        assert!(should_present(1280.0, 720.0));
+    }
+
+    #[test]
+    fn resize_events_clamp_to_one_pixel_while_hidden() {
+        assert_eq!(resize_viewport(0.0, 0.0), ([1.0, 1.0], false));
+        assert_eq!(resize_viewport(0.0, 720.0), ([1.0, 720.0], false));
+        assert_eq!(resize_viewport(800.0, 600.0), ([800.0, 600.0], true));
+    }
 }

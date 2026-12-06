@@ -16,12 +16,14 @@ pub use sofuu_ui::{InputEvent, Scene, ScenePatch, UIEvent};
 /// were built for. Bump this in the same change that bumps
 /// [`sofuu_ui::draw::SOFUU_DRAW_ABI_VERSION`]; the assertion below turns a
 /// mismatch into a `cargo check` failure instead of corrupted GPU geometry.
-pub const EXPECTED_GPU_DRAW_ABI_VERSION: u32 = 1;
+pub const EXPECTED_GPU_DRAW_ABI_VERSION: u32 = 2;
 const _: () = assert!(sofuu_ui::draw::SOFUU_DRAW_ABI_VERSION == EXPECTED_GPU_DRAW_ABI_VERSION);
 
+pub mod a11y;
 pub mod backend;
 pub mod ffi;
 pub mod offscreen;
+pub mod strip;
 mod loop_core;
 
 #[derive(Clone, Debug)]
@@ -60,6 +62,8 @@ pub struct WindowConfig {
     pub emulator: Option<EmulatorWindow>,
     /// Emulator-only design-mode launch config. `None` keeps app-only pixels.
     pub design: Option<sofuu_ui::design::DesignConfig>,
+    /// Brand accent override (`0xRRGGBBAA`) for brand-transplant captures.
+    pub accent: Option<u32>,
 }
 
 impl Default for WindowConfig {
@@ -78,6 +82,7 @@ impl Default for WindowConfig {
             reticle: false,
             emulator: None,
             design: None,
+            accent: None,
         }
     }
 }

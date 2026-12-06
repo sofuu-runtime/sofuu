@@ -1,0 +1,91 @@
+{
+  "name": "host-bridge",
+  "description": "U4 full-backend host bridge: clipboard/file/mic/notify/HTTP succeed, then every deterministic fault (mic_denied, storage_denied, offline, http_401, sse_drop, ime_resize, low_memory) is injected and observed by the app through __sofuu_android_invoke.",
+  "skip_screenshots": true,
+  "steps": [
+    { "do": "wait", "wait": "settled" },
+    { "do": "assert", "node": "host_probe", "contains": "read:hello" },
+    { "do": "assert", "node": "host_probe", "contains": "mic:ok" },
+    { "do": "assert", "node": "host_probe", "contains": "notify:ok" },
+    { "do": "assert", "node": "host_probe", "contains": "http:ok" },
+    {
+      "do": "host",
+      "fault": "mic_denied"
+    },
+    { "do": "tap", "id": "probe_mic" },
+    { "do": "wait", "wait": "settled" },
+    { "do": "assert", "node": "host_probe", "contains": "mic:E_MIC_DENIED" },
+    {
+      "do": "host",
+      "clear_fault": "mic_denied"
+    },
+    {
+      "do": "host",
+      "fault": "storage_denied"
+    },
+    { "do": "tap", "id": "probe_file" },
+    { "do": "wait", "wait": "settled" },
+    { "do": "assert", "node": "host_probe", "contains": "file:E_STORAGE_DENIED" },
+    {
+      "do": "host",
+      "clear_fault": "storage_denied"
+    },
+    {
+      "do": "host",
+      "fault": "offline"
+    },
+    { "do": "tap", "id": "probe_http" },
+    { "do": "wait", "wait": "settled" },
+    { "do": "assert", "node": "host_probe", "contains": "http:E_EMU_OFFLINE" },
+    {
+      "do": "host",
+      "clear_fault": "offline"
+    },
+    {
+      "do": "host",
+      "fault": "http_401"
+    },
+    { "do": "tap", "id": "probe_http" },
+    { "do": "wait", "wait": "settled" },
+    { "do": "assert", "node": "host_probe", "contains": "http:E_HTTP_401" },
+    {
+      "do": "host",
+      "clear_fault": "http_401"
+    },
+    {
+      "do": "host",
+      "fault": "sse_drop"
+    },
+    { "do": "tap", "id": "probe_sse" },
+    { "do": "wait", "wait": "settled" },
+    { "do": "assert", "node": "host_probe", "contains": "sse:E_SSE_DROP" },
+    {
+      "do": "host",
+      "clear_fault": "sse_drop"
+    },
+    {
+      "do": "host",
+      "fault": "ime_resize"
+    },
+    { "do": "tap", "id": "probe_ime" },
+    { "do": "wait", "wait": "settled" },
+    { "do": "assert", "node": "host_probe", "contains": "ime:ok(h=360)" },
+    {
+      "do": "host",
+      "clear_fault": "ime_resize"
+    },
+    {
+      "do": "host",
+      "fault": "low_memory"
+    },
+    { "do": "tap", "id": "probe_mem" },
+    { "do": "wait", "wait": "settled" },
+    { "do": "assert", "node": "host_probe", "contains": "mem:ok(low=true)" },
+    {
+      "do": "host",
+      "clear_fault": "low_memory"
+    },
+    { "do": "host" },
+    { "do": "assert", "node": "host_probe", "contains": "mem:ok(low=true)" }
+  ]
+}

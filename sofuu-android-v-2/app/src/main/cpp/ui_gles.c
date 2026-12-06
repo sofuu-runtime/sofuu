@@ -49,6 +49,10 @@ typedef struct {
     GLuint corner_vbo;
     GLuint clip_ubo;
     GLuint atlas_tex;
+    uint64_t atlas_revision;
+    GLuint emoji_tex;
+    uint64_t emoji_revision;
+    uint32_t emoji_layers;
     GLint loc_viewport[4];
     GLint loc_atlas[4];
     GLint loc_scale[4];
@@ -58,6 +62,68 @@ typedef struct {
 } UiGles;
 
 static UiGles *g_gles = NULL;
+
+/* (Re)upload the R8 SDF atlas. OS fallback text grows the texture and bumps
+ * the revision, so the GL thread compares revisions every frame and resizes
+ * with glTexImage2D instead of sampling freed/stale rows. */
+static void ui_gles_upload_atlas(UiGles *st, jlong session) {
+    const uint8_t *pixels = NULL;
+    uint32_t width = 0, height = 0;
+    float px_range = 0.0f;
+    if (sofuu_ui_session_get_atlas((SofuuUiSession *)(intptr_t)session,
+                                   &pixels, &width, &height, &px_range) != 0 ||
+        pixels == NULL || width == 0 || height == 0) {
+        return;
+    }
+    if (st->atlas_tex == 0) {
+        glGenTextures(1, &st->atlas_tex);
+    }
+    glBindTexture(GL_TEXTURE_2D, st->atlas_tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, (GLsizei)width, (GLsizei)height, 0,
+                 GL_RED, GL_UNSIGNED_BYTE, pixels);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    st->atlas_revision = sofuu_ui_session_atlas_revision((SofuuUiSession *)(intptr_t)session);
+}
+
+/* (Re)upload the paged RGBA8 colour-emoji atlas as a texture2d_array.
+ * With no pages yet, keep a 1x1 transparent dummy so the glyph sampler is
+ * always bound; emoji glyphs set `flags` bit 0 and the page in bits 8+. */
+static void ui_gles_upload_emoji(UiGles *st, jlong session) {
+    const uint8_t *pixels = NULL;
+    uint32_t width = 0, height = 0, layers = 0;
+    if (sofuu_ui_session_get_emoji_atlas((SofuuUiSession *)(intptr_t)session,
+                                         &pixels, &width, &height, &layers) != 0) {
+        return;
+    }
+    if (st->emoji_tex == 0) {
+        glGenTextures(1, &st->emoji_tex);
+    }
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, st->emoji_tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    if (layers == 0 || pixels == NULL) {
+        static const uint8_t blank[4] = {0, 0, 0, 0};
+        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 1, 1, 1, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, blank);
+        st->emoji_layers = 0;
+    } else {
+        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8,
+                     (GLsizei)width, (GLsizei)height, (GLsizei)layers, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        st->emoji_layers = layers;
+    }
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glActiveTexture(GL_TEXTURE0);
+    st->emoji_revision =
+        sofuu_ui_session_emoji_revision((SofuuUiSession *)(intptr_t)session);
+}
 
 static const char *const kPipelineNames[4] = {"QUAD", "RIBBON", "STROKE", "GLYPH"};
 
@@ -182,6 +248,8 @@ static GLuint build_program(const char *source, const char *pipeline, int kind, 
     glUseProgram(program);
     GLint atlas = glGetUniformLocation(program, "u_atlas");
     if (atlas >= 0) glUniform1i(atlas, 0);
+    GLint emoji = glGetUniformLocation(program, "u_emoji");
+    if (emoji >= 0) glUniform1i(emoji, 1);
     return program;
 }
 
@@ -242,11 +310,14 @@ static void configure_attributes(int kind, size_t offset) {
             glVertexAttribPointer(4, 1, GL_FLOAT, GL_FALSE, stride, P(36));
             glEnableVertexAttribArray(5);
             glVertexAttribIPointer(5, 1, GL_UNSIGNED_INT, stride, P(40));
+            glEnableVertexAttribArray(6);
+            glVertexAttribIPointer(6, 1, GL_UNSIGNED_INT, stride, P(44));
             glVertexAttribDivisor(1, 1);
             glVertexAttribDivisor(2, 1);
             glVertexAttribDivisor(3, 1);
             glVertexAttribDivisor(4, 1);
             glVertexAttribDivisor(5, 1);
+            glVertexAttribDivisor(6, 1);
             break;
     }
 #undef P
@@ -270,6 +341,7 @@ static void ui_gles_free(UiGles *st, int delete_gl) {
         if (st->corner_vbo) glDeleteBuffers(1, &st->corner_vbo);
         if (st->clip_ubo) glDeleteBuffers(1, &st->clip_ubo);
         if (st->atlas_tex) glDeleteTextures(1, &st->atlas_tex);
+        if (st->emoji_tex) glDeleteTextures(1, &st->emoji_tex);
     }
     for (int i = 0; i < 4; i++) free(st->scratch[i]);
     free(st);
@@ -402,22 +474,9 @@ Java_com_sofuu_render_SofuuUiNative_nativeGlesCreate(JNIEnv *env, jobject thiz,
     glBufferData(GL_UNIFORM_BUFFER, MAX_CLIPS * 16, NULL, GL_STREAM_DRAW);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, st->clip_ubo);
 
-    const uint8_t *pixels = NULL;
-    uint32_t width = 0, height = 0;
-    float px_range = 0.0f;
-    if (sofuu_ui_session_get_atlas((SofuuUiSession *)(intptr_t)session,
-                                   &pixels, &width, &height, &px_range) == 0 &&
-        pixels != NULL && width > 0 && height > 0) {
-        glGenTextures(1, &st->atlas_tex);
-        glBindTexture(GL_TEXTURE_2D, st->atlas_tex);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, (GLsizei)width, (GLsizei)height, 0,
-                     GL_RED, GL_UNSIGNED_BYTE, pixels);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    } else {
+    ui_gles_upload_atlas(st, session);
+    ui_gles_upload_emoji(st, session);
+    if (st->atlas_tex == 0) {
         __android_log_print(ANDROID_LOG_WARN, TAG, "glyph atlas unavailable");
     }
 
@@ -501,6 +560,16 @@ Java_com_sofuu_render_SofuuUiNative_nativeGlesDraw(JNIEnv *env, jobject thiz,
         }
     }
 
+    if (sofuu_ui_session_atlas_revision((SofuuUiSession *)(intptr_t)session) !=
+        st->atlas_revision) {
+        ui_gles_upload_atlas(st, session);
+    }
+    if (sofuu_ui_session_emoji_revision((SofuuUiSession *)(intptr_t)session) !=
+        st->emoji_revision) {
+        ui_gles_upload_emoji(st, session);
+    }
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, st->emoji_tex);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, st->atlas_tex);
     glEnable(GL_BLEND);

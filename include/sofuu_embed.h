@@ -402,7 +402,7 @@ int sofuu_voice_speak(SofuuRuntime *rt, const char *text,
 /* Wire version of the SofuuUi* draw structs and the bundled shaders.
  * Must equal sofuu_ui::draw::SOFUU_DRAW_ABI_VERSION; the Rust side pins the
  * match at compile time. */
-#define SOFUU_UI_DRAW_ABI_VERSION 1u
+#define SOFUU_UI_DRAW_ABI_VERSION 2u
 
 typedef struct {
     float viewport_size[2];
@@ -469,7 +469,8 @@ typedef struct {
     uint32_t color;
     float    px_range;
     uint32_t clip_id;
-    uint32_t _pad;
+    /* bit 0 = colour-emoji RGBA8 atlas, bits 8+ = emoji page index. */
+    uint32_t flags;
 } SofuuUiGlyphInstance; /* 48 bytes */
 
 /* Textured sprite: images (`tex_id >= 1`) or SDF icons (`tex_id == 0`).
@@ -521,6 +522,7 @@ typedef struct {
 #define SOFUU_INPUT_TEXT_INPUT      6u
 #define SOFUU_INPUT_RESIZE          7u
 #define SOFUU_INPUT_CLOSE_REQUESTED 8u
+#define SOFUU_INPUT_PREEDIT        9u
 
 #define SOFUU_MOD_SHIFT (1u << 0)
 #define SOFUU_MOD_CTRL  (1u << 1)
@@ -539,7 +541,8 @@ typedef struct {
     float       scale_factor; /* display DPI factor on RESIZE */
     uint32_t    button;       /* pointer button index (0 = primary/touch) */
     uint32_t    modifiers;    /* SOFUU_MOD_* bitmask */
-    const char* text_utf8;    /* key name (KEY_DOWN) or UTF-8 string (TEXT_INPUT), else NULL */
+    const char* text_utf8;    /* key name (KEY_DOWN), text (TEXT_INPUT/PREEDIT), else NULL */
+    uint32_t    cursor;       /* PREEDIT: byte offset inside text_utf8 */
 } SofuuUiInputEvent;
 
 /* ── Session handle & function surface ──────────────────────────── */
@@ -576,14 +579,30 @@ int sofuu_ui_session_set_safe_insets(SofuuUiSession *ui,
                                      float top_px, float bottom_px);
 
 /* Font atlas descriptor: a single-channel R8 signed-distance atlas to upload
- * once as an R8Unorm GPU texture. *out_pixels_r8 borrows session memory and
- * is valid until sofuu_ui_session_free() (the atlas never changes). Any out
- * pointer may be NULL. */
+ * as an R8Unorm GPU texture. *out_pixels_r8 borrows session memory; it stays
+ * valid until the next atlas mutation or session free. Compare
+ * sofuu_ui_session_atlas_revision() each frame (and after a GPU context loss)
+ * and re-query + re-upload when it changes: OS font fallback (CJK, Arabic,
+ * emoji) grows the texture. Any out pointer may be NULL. */
 int sofuu_ui_session_get_atlas(SofuuUiSession *ui,
                                const uint8_t **out_pixels_r8,
                                uint32_t *out_width,
                                uint32_t *out_height,
                                float *out_px_range);
+uint64_t sofuu_ui_session_atlas_revision(SofuuUiSession *ui);
+
+/* Colour-emoji atlas descriptor: page-major premultiplied RGBA8 layers, each
+ * 1024x1024 (`EMOJI_PAGE_SIZE`). `glyphs[i].flags` bit 0 selects this texture
+ * and bits 8+ name the layer. `*out_layers == 0` means keep a 1x1 transparent
+ * dummy bound. Re-query when sofuu_ui_session_emoji_revision() changes. Any
+ * out pointer may be NULL; the pixel pointer stays valid until the next atlas
+ * mutation or session free. */
+int sofuu_ui_session_get_emoji_atlas(SofuuUiSession *ui,
+                                     const uint8_t **out_pixels_rgba8,
+                                     uint32_t *out_width,
+                                     uint32_t *out_height,
+                                     uint32_t *out_layers);
+uint64_t sofuu_ui_session_emoji_revision(SofuuUiSession *ui);
 
 /* Icon atlas descriptor: the same R8 SDF format, sampled by sprites whose
  * `tex_id == 0`. Valid until sofuu_ui_session_free(). */
@@ -610,6 +629,11 @@ int sofuu_ui_set_image_rgba(SofuuUiSession *ui, const char *src,
 
 /* Accessibility semantic tree as a malloc'd JSON object (`sofuu_free` it). */
 int sofuu_ui_a11y_json(SofuuUiSession *ui, char **out_json);
+
+/* Caret rect [x, y, w, h] of the focused editable in logical pixels.
+ * Returns 0 when written, 1 when no caret exists, negative on error. Native
+ * IME candidate windows anchor here; pair with SOFUU_INPUT_PREEDIT. */
+int sofuu_ui_focused_caret_rect(SofuuUiSession *ui, float *out_xywh);
 
 /* Soft-keyboard hint for the focused editable field, or SOFUU_KEYBOARD_NONE. */
 #define SOFUU_KEYBOARD_NONE    (-1)

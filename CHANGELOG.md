@@ -4,6 +4,39 @@ All notable changes to the `sofuu` runtime are documented here.
 Versions follow the Cargo crate (`0.3.0-beta` line); npm and the CLI banner
 carry the same version (checked by `scripts/verify-dist.sh`).
 
+## iOS/macOS v2 GPU host convergence — 2026-12-06 (unreleased)
+
+- **Plan:** `docs/plans/PLAN-GPU-UI-AND-EMULATOR-UPGRADES.md` U7 (native app
+  convergence). The iOS and macOS apps now render the same
+  `sofuu-android-v-2/.../v2_ui` tree as Android and the native desktop shell.
+- **Host:** `sofuu-{macos,ios}/.../UI/V2UiHost.swift` (identical copies) attaches
+  the `GpuUiMetalView` session on the engine thread, seeds `__v2`, evaluates
+  the generated bundle, and remounts on viewport/theme changes.
+  `GpuUiMetalView` exposes an `onViewport` callback; the iOS bridge gains
+  `evalNb` so mounting does not drain a streaming turn. The macOS root also
+  gets the wide-window sidebar bundle via `app/desktop.js`.
+- **Bundle:** `project.yml` post-build phases run the tracked
+  `scripts/v2_ui_bundle.js` into each app's Resources; no generated bundle is
+  checked in or duplicated.
+- **Host actions:** `V2HostBridge.swift` (identical copies) drains the shared
+  `bridge.js` polled queue and services `file.pick` (open panel / document
+  picker), `mic.start`/`mic.stop` (`AVAudioEngine` tap → `voice_amplitude`),
+  `notify` (`UNUserNotificationCenter`), `models.listLocal` (GGUF scan) and
+  `memory.status`. `__v2.host` is `macos`/`ios`, so `sessions.js` starts an
+  empty real store and sends turns through `sofuu.agent.run` instead of the
+  emulator fixture. Denied, cancelled and unknown actions return typed errors.
+- **Gates:** `make ui-v2-host-check` passes — the C ABI smoke reports
+  `ui_v2_host_smoke: OK (desktop + phone mount, resize, a11y, host bridge)`,
+  exercises the queue/resolve ABI for all four actions plus the amplitude
+  event, the emulator audits show `desktop_nav_home`/`tb_menu` on macOS and
+  `tb_menu` without the sidebar on iOS, and both Apple typechecks are clean.
+  Full `xcodebuild` is host-blocked before build setup, and live windowed
+  app verification remains open (headless Metal, `metal_gl_parity`,
+  `ui-goldens`, and Vulkan offscreen suites pass cleanly).
+- **Limits:** host-owned Keychain/settings pages remain native. Actions still
+  owned by the Android host (`file.save`, clipboard, HTTP/LAN, `settings.*`,
+  `device.*`) answer `E_HOST_UNKNOWN` on Apple until ported.
+
 ## Emulator Design Mode D0–D5 — 2026-12-05 (unreleased)
 
 - **Plan:** `docs/plans/PLAN-EMULATOR-DESIGN-MODE.md` (D4/D5 status and gates).
@@ -13,7 +46,7 @@ carry the same version (checked by `scripts/verify-dist.sh`).
   scene and writes an id-addressed `.js` module or `.json` build input
   (offsets, size, hidden, paint order, effects, inserted instances, final
   frames). The `.js` module wraps `sofuu.ui.surface(...).mount` and is loaded
-  after `emu_env.js` and before `app.js`; `build/v2_ui_bundle.js --design`
+  after `emu_env.js` and before `app.js`; `scripts/v2_ui_bundle.js --design`
   performs the same insertion. Missing/auto ids become warnings, not failures.
 - **D5 — GPU design panel.** macOS replaces the native strip design controls
   with a `sofuu-ui` scene rendered into a second `CAMetalLayer` in the strip

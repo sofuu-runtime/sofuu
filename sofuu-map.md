@@ -300,6 +300,7 @@ Every division operates under strict architectural boundaries to guarantee that 
 * **Mission**: Deliver 120 FPS hardware-accelerated 2D UI layout, typography, spring physics, and visual effects directly to GPU surfaces with zero browser/WebView dependencies. Owns the cross-platform platform emulator (`sofuu-emu`) and coordinates with the standalone [`sofuu-ui`](https://github.com/sofuu-runtime/sofuu-ui) crate.
 * **Owned Files**:
   * `sofuu-ui/` (Core UI compiler, Scene IR, flexbox solver, spring bank, SDF glyphs, hit testing, layout audit)
+  * `sofuu-ui/src/design/` (Emulator design document/projection/session, overlay, catalog, library, export and GPU panel)
   * `crates/sofuu-gpu/` (OS GPU surface backends: Metal, Vulkan, GLES 3.0, GL 3.3, Win32/GL, Wayland, Android EGL, offscreen rendering)
   * `crates/sofuu-emu/` (Zero-OS platform emulator shell, device profiles, software rasterizer, annotated AI screenshot capture)
   * `sofuu-ui/` (Standalone Rust crate & repo at `https://github.com/sofuu-runtime/sofuu-ui` with modular component/effect feature flags and MIT license)
@@ -316,6 +317,12 @@ Every division operates under strict architectural boundaries to guarantee that 
   - [x] **PLAN-GPU-PLATFORM-UI-EMULATOR**: Zero-OS emulator with 19 device presets across 5 platform profiles, offscreen GPU readback, and AI visual audit.
   - [x] **PLAN-SOFUU-ANDROID-V2-GPU-REWRITE**: Project structure for pure GPU Android rewrite (`sofuu-android-v-2`).
   - [x] **PLAN-SPLIT-UI-EFFECTS-EXTERNAL-REPO**: Establish standalone `sofuu-ui` repository ([https://github.com/sofuu-runtime/sofuu-ui](https://github.com/sofuu-runtime/sofuu-ui)) with fine-grained Cargo feature flags and MIT license credited to `haruhito`.
+  - [x] **PLAN-EMULATOR-DESIGN-MODE**: Emulator design mode D0–D5 — sidecar document/projection, overlay authoring, catalog + `sofuu-library`, align/distribute/spacing, prune, inspector/layers, autosave, D4 id-addressed export and the D5 GPU panel. Gates: `make ui-gates` / `make ui-design-journeys` (panel 12/12, D4 111/111 frames). The Windows/Linux E6 strip hosts now ship and share the same `design:*` routes; physical hardware validation remains blocked.
+  - [x] **PLAN-GPU-UI-AND-EMULATOR-UPGRADES (U1–U6 host infrastructure)**: boundary/size sync, Unicode shaping + fallback atlas, streaming cache/memory hardening, `EmuHostBridge`, dynamic atlas re-upload, native IME/a11y adapters and the Win32/Wayland E6 strip hosts are implemented; Linux/Windows hardware parity remains compile-checked/hardware-blocked.
+  - [x] **PLAN-SOFUU-ANDROID-V2-GPU-REWRITE (A3–A5)**: bridge service, chat/composer, remote-LAN/models/settings screens and two 22-step headless journeys ship.
+  - [ ] **PLAN-SOFUU-ANDROID-V2-GPU-REWRITE (A6)**: debug APK + 16 KB alignment verified; release signing and real-device perf/RSS gates remain blocked.
+  - [x] **PLAN-GPU-UI-AND-EMULATOR-UPGRADES (U7 catalog craft)**: per-state goldens, token lint, brand transplant and D0–D5 design mode run inside `make ui-gates`.
+  - [x] **PLAN-GPU-UI-AND-EMULATOR-UPGRADES (U7 shell convergence)**: Android v2, iOS and macOS render the same `sofuu.ui` tree through the GPU host canvas, with the iOS/macOS roots mounting it via `V2UiHost` (`make ui-v2-host-check`); `sofuu-desktop` uses its native `sofuu_ui_*` shell and the Tauri/React app is an optional companion. Native SwiftUI remains for host-owned settings/onboarding overlays; `V2HostBridge` services file pick, mic, notifications, local GGUF listing and memory status, while windowed GPU validation remains hardware/host work.
 
 
 ---

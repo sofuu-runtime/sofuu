@@ -15,6 +15,8 @@ fn main() {
     println!("cargo:rerun-if-changed=native/linux_wayland_egl.c");
     println!("cargo:rerun-if-changed=native/egl_offscreen.c");
     println!("cargo:rerun-if-changed=native/windows_win32_gl.c");
+    println!("cargo:rerun-if-changed=native/windows_uia.c");
+    println!("cargo:rerun-if-changed=native/windows_uia.h");
     println!("cargo:rerun-if-changed=native/android_egl.c");
     // Canonical shader sources live in `sofuu-ui` and are compiled into that
     // crate with `include_str!`, so rustc's dep-info already rebuilds us when
@@ -89,11 +91,16 @@ fn build_windows() {
     build.flag_if_supported("-Wno-cast-function-type");
     build
         .file("native/windows_win32_gl.c")
+        .file("native/windows_uia.c")
+        .include("native")
         .compile("sofuu_gpu_windows");
 
     println!("cargo:rustc-link-lib=user32");
     println!("cargo:rustc-link-lib=gdi32");
     println!("cargo:rustc-link-lib=opengl32");
+    println!("cargo:rustc-link-lib=uiautomationcore");
+    println!("cargo:rustc-link-lib=oleaut32");
+    println!("cargo:rustc-link-lib=ole32");
 }
 
 fn build_android() {

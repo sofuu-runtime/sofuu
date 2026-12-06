@@ -99,7 +99,9 @@ extern "C" fn on_native_event(ctx: *mut c_void, kind: u32, x: f32, y: f32, a: f3
         EV_POINTER_DOWN => state.raw_events.push(InputEvent::PointerDown {
             x,
             y,
-            button: u as u8, modifiers: 0 }),
+            button: u as u8,
+            modifiers: 0,
+        }),
         EV_POINTER_UP => state.raw_events.push(InputEvent::PointerUp {
             x,
             y,
@@ -296,6 +298,44 @@ impl NativeWindowBackend for AndroidBackend {
             Presenter::Vulkan(vk) => {
                 if let Err(err) = vk.render(uniforms, dl) {
                     eprintln!("sofuu-gpu: Vulkan render error: {err}");
+                }
+            }
+        }
+    }
+
+    fn update_atlas(&mut self, atlas: &GlyphAtlas) {
+        match self.presenter.as_mut().unwrap() {
+            Presenter::Gles(renderer) => {
+                if unsafe { sofuu_android_context_lost(self.win) } != 0 {
+                    return;
+                }
+                let _ = unsafe { sofuu_android_make_current(self.win) };
+                if let Err(err) = renderer.update_atlas(atlas) {
+                    eprintln!("sofuu-gpu: GLES atlas upload error: {err}");
+                }
+            }
+            Presenter::Vulkan(vk) => {
+                if let Err(err) = vk.update_atlas(atlas) {
+                    eprintln!("sofuu-gpu: Vulkan atlas upload error: {err}");
+                }
+            }
+        }
+    }
+
+    fn update_emoji(&mut self, atlas: &GlyphAtlas) {
+        match self.presenter.as_mut().unwrap() {
+            Presenter::Gles(renderer) => {
+                if unsafe { sofuu_android_context_lost(self.win) } != 0 {
+                    return;
+                }
+                let _ = unsafe { sofuu_android_make_current(self.win) };
+                if let Err(err) = renderer.update_emoji(atlas) {
+                    eprintln!("sofuu-gpu: GLES emoji atlas upload error: {err}");
+                }
+            }
+            Presenter::Vulkan(vk) => {
+                if let Err(err) = vk.update_emoji(atlas) {
+                    eprintln!("sofuu-gpu: Vulkan emoji atlas upload error: {err}");
                 }
             }
         }

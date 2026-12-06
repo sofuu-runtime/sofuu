@@ -2,20 +2,27 @@ package com.sofuu.render
 
 import android.content.Context
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.opengl.GLSurfaceView
+import android.os.Bundle
+import android.os.SystemClock
 import android.text.InputType
 import android.util.AttributeSet
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.accessibility.AccessibilityEvent
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import androidx.customview.widget.ExploreByTouchHelper
 import java.io.IOException
+import org.json.JSONObject
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
@@ -72,6 +79,10 @@ class SofuuGpuSurfaceView @JvmOverloads constructor(
     private var shaderSource: String? = null
     private var lastFrameNanos = 0L
     private var lastTouchY = 0f
+    private var a11yHelper: SofuuA11yTouchHelper? = null
+    @Volatile private var a11yJsonCache: String? = null
+    @Volatile private var a11yNodes: List<A11yNode> = emptyList()
+    private var lastA11yRefreshMs = 0L
 
     @Volatile
     private var rendererStarted = false
@@ -126,6 +137,11 @@ class SofuuGpuSurfaceView @JvmOverloads constructor(
                 // Springs / kinetic scroll are live: keep the GL thread warm.
                 requestRender()
             }
+            val nowMs = SystemClock.uptimeMillis()
+            if (nowMs - lastA11yRefreshMs >= 100L) {
+                lastA11yRefreshMs = nowMs
+                refreshA11yAndNotify()
+            }
         }
     }
 
@@ -138,6 +154,9 @@ class SofuuGpuSurfaceView @JvmOverloads constructor(
         isFocusableInTouchMode = true
         setRenderer(renderer)
         renderMode = RENDERMODE_WHEN_DIRTY
+        val helper = SofuuA11yTouchHelper(this)
+        a11yHelper = helper
+        ViewCompat.setAccessibilityDelegate(this, helper)
 
         if (uiSession == 0L) {
             Log.e(TAG, "sofuu_ui_session_new failed")
@@ -274,7 +293,9 @@ class SofuuGpuSurfaceView @JvmOverloads constructor(
             MotionEvent.ACTION_DOWN -> {
                 lastTouchY = y
                 dispatchPointer(INPUT_POINTER_DOWN, x, y)
-                if (showKeyboardOnTap) showKeyboard()
+                // Only raise the IME when the tap actually focused an editable;
+                // opening it for every button tap hides half the scene.
+                if (showKeyboardOnTap && focusedCaretRect() != null) showKeyboard()
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -346,6 +367,23 @@ class SofuuGpuSurfaceView @JvmOverloads constructor(
                 return true
             }
 
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                if (text != null) {
+                    val utf16 = (text.length + newCursorPosition - 1).coerceIn(0, text.length)
+                    SofuuUiNative.nativeDispatchPreedit(
+                        uiSession,
+                        text.toString(),
+                        byteOffsetOf(text, utf16),
+                    )
+                }
+                return true
+            }
+
+            override fun finishComposingText(): Boolean {
+                SofuuUiNative.nativeDispatchPreedit(uiSession, "", 0)
+                return true
+            }
+
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
                 repeat(beforeLength) {
                     SofuuUiNative.nativeDispatchKey(uiSession, "Backspace", 0)
@@ -364,6 +402,15 @@ class SofuuGpuSurfaceView @JvmOverloads constructor(
         requestFocus()
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    /** Host bridge: `ime.show` / `ime.resize`. */
+    fun showIme() = showKeyboard()
+
+    /** Host bridge: `ime.hide`. */
+    fun hideIme() {
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(windowToken, 0)
     }
 
     private fun modifiersOf(event: KeyEvent): Int {
@@ -399,6 +446,184 @@ class SofuuGpuSurfaceView @JvmOverloads constructor(
         }
     }
 
+    /** Caret rect [x, y, w, h] in logical px, or null when no editable is focused. */
+    fun focusedCaretRect(): FloatArray? {
+        if (uiSession == 0L) return null
+        val out = FloatArray(4)
+        return if (SofuuUiNative.nativeFocusedCaretRect(uiSession, out) == 0) out else null
+    }
+
+    /** Monotonic glyph-atlas revision; re-upload when it changes. */
+    fun atlasRevision(): Long =
+        if (uiSession == 0L) 0L else SofuuUiNative.nativeAtlasRevision(uiSession)
+
+    private fun byteOffsetOf(text: CharSequence, utf16: Int): Int =
+        text.subSequence(0, utf16.coerceIn(0, text.length)).toString().toByteArray(Charsets.UTF_8).size
+
+    private data class A11yNode(
+        val id: String,
+        val role: String,
+        val label: String,
+        val value: String?,
+        val hint: String?,
+        val rect: FloatArray,
+        val enabled: Boolean,
+        val focusable: Boolean,
+        val focused: Boolean,
+    )
+
+    /** Refresh the cached accessibility tree; returns true when it changed. */
+    private fun refreshA11y(): Boolean {
+        val session = uiSession
+        if (session == 0L) return false
+        val json = SofuuUiNative.nativeA11yJson(session) ?: return false
+        if (json == a11yJsonCache) return false
+        a11yJsonCache = json
+        a11yNodes = try {
+            val root = JSONObject(json)
+            val out = ArrayList<A11yNode>()
+            flattenA11y(root, out)
+            out
+        } catch (e: Exception) {
+            Log.w(TAG, "a11y JSON parse failed", e)
+            emptyList()
+        }
+        return true
+    }
+
+    private fun flattenA11y(node: JSONObject, out: MutableList<A11yNode>) {
+        val rect = node.optJSONArray("rect")
+        if (rect != null && rect.length() >= 4) {
+            out.add(
+                A11yNode(
+                    id = node.optString("id"),
+                    role = node.optString("role", "group"),
+                    label = node.optString("label"),
+                    value = node.optString("value").ifEmpty { null },
+                    hint = node.optString("hint").ifEmpty { null },
+                    rect = floatArrayOf(
+                        rect.optDouble(0).toFloat(),
+                        rect.optDouble(1).toFloat(),
+                        rect.optDouble(2).toFloat(),
+                        rect.optDouble(3).toFloat(),
+                    ),
+                    enabled = node.optBoolean("enabled", true),
+                    focusable = node.optBoolean("focusable", false),
+                    focused = node.optBoolean("focused", false),
+                )
+            )
+        }
+        val children = node.optJSONArray("children") ?: return
+        for (i in 0 until children.length()) {
+            children.optJSONObject(i)?.let { flattenA11y(it, out) }
+        }
+    }
+
+    private fun refreshA11yAndNotify() {
+        if (refreshA11y()) {
+            post { a11yHelper?.invalidateRoot() }
+        }
+    }
+
+    /** ExploreByTouchHelper-powered TalkBack tree over the GPU canvas. */
+    private inner class SofuuA11yTouchHelper(host: View) : ExploreByTouchHelper(host) {
+        private fun physical(node: A11yNode): Rect = Rect(
+            (node.rect[0] * density).toInt(),
+            (node.rect[1] * density).toInt(),
+            ((node.rect[0] + node.rect[2]) * density).toInt(),
+            ((node.rect[1] + node.rect[3]) * density).toInt(),
+        )
+
+        override fun getVirtualViewAt(x: Float, y: Float): Int {
+            refreshA11y()
+            for (i in a11yNodes.indices.reversed()) {
+                val node = a11yNodes[i]
+                if (node.rect[2] <= 0f || node.rect[3] <= 0f) continue
+                if (physical(node).contains(x.toInt(), y.toInt())) return i
+            }
+            return HOST_ID
+        }
+
+        override fun getVisibleVirtualViews(virtualViewIds: MutableList<Int>) {
+            refreshA11y()
+            for (i in a11yNodes.indices) {
+                if (a11yNodes[i].rect[2] > 0f && a11yNodes[i].rect[3] > 0f) {
+                    virtualViewIds.add(i)
+                }
+            }
+        }
+
+        override fun onPopulateNodeForVirtualView(
+            virtualViewId: Int,
+            node: AccessibilityNodeInfoCompat,
+        ) {
+            refreshA11y()
+            val data = a11yNodes.getOrNull(virtualViewId)
+            if (data == null) {
+                node.contentDescription = "Sofuu"
+                node.setBoundsInParent(Rect(0, 0, 1, 1))
+                return
+            }
+            val label = data.label.ifEmpty { data.id }
+            node.contentDescription = if (data.value != null) "${data.label}: ${data.value}" else label
+            node.text = data.value ?: label
+            node.className = when (data.role) {
+                "button" -> "android.widget.Button"
+                "text_field", "text_area" -> "android.widget.EditText"
+                "slider" -> "android.widget.SeekBar"
+                "switch", "checkbox" -> "android.widget.CheckBox"
+                "image" -> "android.widget.ImageView"
+                "link" -> "android.widget.TextView"
+                else -> "android.view.View"
+            }
+            node.isEnabled = data.enabled
+            node.isFocusable = data.focusable || data.role == "text_field" || data.role == "text_area"
+            node.isClickable = data.focusable
+            node.isEditable = data.role == "text_field" || data.role == "text_area"
+            node.isSelected = data.focused
+            node.setBoundsInParent(physical(data))
+            if (data.hint != null) node.hintText = data.hint
+            if (data.focusable) {
+                node.addAction(AccessibilityNodeInfoCompat.ACTION_CLICK)
+                node.isClickable = true
+            }
+            if (data.focused) {
+                node.addAction(AccessibilityNodeInfoCompat.ACTION_ACCESSIBILITY_FOCUS)
+            }
+        }
+
+        override fun onPopulateEventForVirtualView(
+            virtualViewId: Int,
+            event: AccessibilityEvent,
+        ) {
+            val data = a11yNodes.getOrNull(virtualViewId)
+            event.contentDescription = data?.let { it.value ?: it.label.ifEmpty { it.id } } ?: "Sofuu"
+        }
+
+        override fun onPerformActionForVirtualView(
+            virtualViewId: Int,
+            action: Int,
+            arguments: Bundle?,
+        ): Boolean {
+            refreshA11y()
+            val data = a11yNodes.getOrNull(virtualViewId) ?: return false
+            if (action != AccessibilityNodeInfoCompat.ACTION_CLICK || !data.focusable) {
+                return false
+            }
+            val x = data.rect[0] + data.rect[2] / 2f
+            val y = data.rect[1] + data.rect[3] / 2f
+            SofuuUiNative.nativeDispatchPointer(
+                uiSession, INPUT_POINTER_DOWN, x, y, 0f, 0f, density, 0, 0,
+            )
+            SofuuUiNative.nativeDispatchPointer(
+                uiSession, INPUT_POINTER_UP, x, y, 0f, 0f, density, 0, 0,
+            )
+            requestRender()
+            sendEventForVirtualView(virtualViewId, AccessibilityEvent.TYPE_VIEW_CLICKED)
+            return true
+        }
+    }
+
     companion object {
         private const val TAG = "SofuuGpuSurfaceView"
         private const val SHADER_ASSET = "ui_shaders_es3.glsl"
@@ -413,6 +638,7 @@ class SofuuGpuSurfaceView @JvmOverloads constructor(
         const val INPUT_TEXT_INPUT = 6
         const val INPUT_RESIZE = 7
         const val INPUT_CLOSE_REQUESTED = 8
+        const val INPUT_PREEDIT = 9
         const val MOD_SHIFT = 1
         const val MOD_CTRL = 2
         const val MOD_ALT = 4
@@ -461,6 +687,10 @@ internal object SofuuUiNative {
     ): Int
     external fun nativeDispatchText(session: Long, text: String?): Int
     external fun nativeDispatchKey(session: Long, key: String?, modifiers: Int): Int
+    external fun nativeDispatchPreedit(session: Long, text: String?, cursor: Int): Int
+    external fun nativeA11yJson(session: Long): String?
+    external fun nativeFocusedCaretRect(session: Long, out: FloatArray): Int
+    external fun nativeAtlasRevision(session: Long): Long
     external fun nativePollEventJson(session: Long): String?
     external fun nativeGlesCreate(session: Long, shaderSource: String?): Int
     external fun nativeGlesResize(widthLogical: Float, heightLogical: Float, scale: Float)

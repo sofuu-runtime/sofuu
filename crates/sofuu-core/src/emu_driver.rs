@@ -164,6 +164,23 @@ impl EmuDriver {
         Ok(json!({ "action": action, "x": x, "y": y }))
     }
 
+    /// Pointer transition at a node id's compiled hit-region centre.
+    pub fn pointer_at(
+        &self,
+        id: &str,
+        action: &str,
+        button: u8,
+        modifiers: u32,
+    ) -> Result<Value, String> {
+        let rect = self.anchor(id)?;
+        let x = rect[0] + rect[2] * 0.5;
+        let y = rect[1] + rect[3] * 0.5;
+        let mut out = self.pointer(action, x, y, button, modifiers)?;
+        out["id"] = json!(id);
+        out["rect"] = json!(rect);
+        Ok(out)
+    }
+
     /// Press, interpolate `steps` moves and release.
     pub fn drag(
         &self,
@@ -1038,12 +1055,16 @@ pub fn run_journey(
                     }
                 }
                 "pointer" => {
-                    let (x, y) = point(step)?;
                     let action = step.get("action").and_then(Value::as_str).unwrap_or("move");
                     let button = step.get("button").and_then(Value::as_u64).unwrap_or(0) as u8;
                     let modifiers =
                         step.get("modifiers").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    record["result"] = driver.pointer(action, x, y, button, modifiers)?;
+                    record["result"] = if let Some(id) = step.get("id").and_then(Value::as_str) {
+                        driver.pointer_at(id, action, button, modifiers)?
+                    } else {
+                        let (x, y) = point(step)?;
+                        driver.pointer(action, x, y, button, modifiers)?
+                    };
                 }
                 "drag" | "swipe" => {
                     let from = pair(step.get("from")).ok_or("drag needs from [x,y]")?;
@@ -1101,6 +1122,23 @@ pub fn run_journey(
                         .ok_or("strip needs an action")?;
                     record["result"] = driver.strip_action(action)?;
                     driver.wait_settled(10_000)?;
+                }
+                "host" => {
+                    if let Some(fault) = step.get("fault").and_then(Value::as_str) {
+                        record["result"] = crate::emu_host::set_fault(fault)?;
+                    } else if let Some(fault) = step.get("clear_fault").and_then(Value::as_str) {
+                        record["result"] = crate::emu_host::clear_fault(fault)?;
+                    } else if let Some(action) = step.get("action").and_then(Value::as_str) {
+                        let args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+                        let out = crate::emu_host::invoke(action, &args, None);
+                        let ok = out.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                        record["result"] = out;
+                        if step.get("strict").and_then(Value::as_bool) == Some(true) && !ok {
+                            return Err(format!("host action `{action}` failed"));
+                        }
+                    } else {
+                        record["result"] = crate::emu_host::snapshot();
+                    }
                 }
                 "design" => {
                     let action = step
@@ -1186,6 +1224,7 @@ pub fn run_journey(
         "ok": ok,
         "steps": records,
         "error": failure,
+        "host": crate::emu_host::snapshot(),
     }))
 }
 

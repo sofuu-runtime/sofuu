@@ -25,7 +25,7 @@ fn rust_structs_match_sofuu_ui_draw_layout() {
     // Instance structs are type aliases of sofuu-ui::draw, so these also prove
     // the public Rust types and the C typedefs describe the same bytes.
     // The extern header macro and the Rust constant are one contract.
-    assert_eq!(sofuu_capi::ui::SOFUU_DRAW_ABI_VERSION, 1);
+    assert_eq!(sofuu_capi::ui::SOFUU_DRAW_ABI_VERSION, 2);
     assert_eq!(size_of::<SofuuUiFrameUniforms>(), 32);
     assert_eq!(size_of::<SofuuUiClipRect>(), 16);
     assert_eq!(size_of::<SofuuUiDrawCmd>(), 16);
@@ -56,12 +56,13 @@ fn rust_structs_match_sofuu_ui_draw_layout() {
     assert_eq!(offset_of!(SofuuUiGlyphInstance, color), 32);
     assert_eq!(offset_of!(SofuuUiGlyphInstance, px_range), 36);
     assert_eq!(offset_of!(SofuuUiGlyphInstance, clip_id), 40);
+    assert_eq!(offset_of!(SofuuUiGlyphInstance, flags), 44);
 
     // Self-describing frame header. The exact pointer offsets depend on the
     // host word size; both tables are pinned so CI on either width is honest.
     assert_eq!(offset_of!(SofuuUiDrawList, uniforms), 0);
     if size_of::<usize>() == 8 {
-        assert_eq!(size_of::<SofuuUiDrawList>(), 128);
+        assert_eq!(size_of::<SofuuUiDrawList>(), 144);
         assert_eq!(align_of::<SofuuUiDrawList>(), 8);
         assert_eq!(offset_of!(SofuuUiDrawList, quads), 32);
         assert_eq!(offset_of!(SofuuUiDrawList, quad_count), 40);
@@ -75,18 +76,24 @@ fn rust_structs_match_sofuu_ui_draw_layout() {
         assert_eq!(offset_of!(SofuuUiDrawList, cmd_count), 104);
         assert_eq!(offset_of!(SofuuUiDrawList, clips), 112);
         assert_eq!(offset_of!(SofuuUiDrawList, clip_count), 120);
-        assert_eq!(offset_of!(SofuuUiDrawList, recompiled), 124);
-        assert_eq!(offset_of!(SofuuUiDrawList, needs_next_frame), 125);
-        assert_eq!(offset_of!(SofuuUiDrawList, theme_is_dark), 126);
-        assert_eq!(offset_of!(SofuuUiDrawList, _reserved), 127);
+        assert_eq!(offset_of!(SofuuUiDrawList, sprites), 128);
+        assert_eq!(offset_of!(SofuuUiDrawList, sprite_count), 136);
+        assert_eq!(offset_of!(SofuuUiDrawList, recompiled), 140);
+        assert_eq!(offset_of!(SofuuUiDrawList, needs_next_frame), 141);
+        assert_eq!(offset_of!(SofuuUiDrawList, theme_is_dark), 142);
+        assert_eq!(offset_of!(SofuuUiDrawList, _reserved), 143);
     } else {
-        assert_eq!(size_of::<SofuuUiDrawList>(), 84);
+        assert_eq!(size_of::<SofuuUiDrawList>(), 92);
         assert_eq!(align_of::<SofuuUiDrawList>(), 4);
         assert_eq!(offset_of!(SofuuUiDrawList, quads), 32);
         assert_eq!(offset_of!(SofuuUiDrawList, quad_count), 36);
         assert_eq!(offset_of!(SofuuUiDrawList, clips), 72);
         assert_eq!(offset_of!(SofuuUiDrawList, clip_count), 76);
-        assert_eq!(offset_of!(SofuuUiDrawList, recompiled), 80);
+        assert_eq!(offset_of!(SofuuUiDrawList, sprites), 80);
+        assert_eq!(offset_of!(SofuuUiDrawList, sprite_count), 84);
+        assert_eq!(offset_of!(SofuuUiDrawList, recompiled), 88);
+        assert_eq!(offset_of!(SofuuUiDrawList, theme_is_dark), 90);
+        assert_eq!(offset_of!(SofuuUiDrawList, _reserved), 91);
     }
 
     // Input event: six f32/u32 lanes, then the borrowed text pointer.
@@ -96,7 +103,8 @@ fn rust_structs_match_sofuu_ui_draw_layout() {
     assert_eq!(offset_of!(SofuuUiInputEvent, button), 24);
     assert_eq!(offset_of!(SofuuUiInputEvent, modifiers), 28);
     assert_eq!(offset_of!(SofuuUiInputEvent, text_utf8), 32);
-    assert_eq!(size_of::<SofuuUiInputEvent>(), if size_of::<usize>() == 8 { 40 } else { 36 });
+    assert_eq!(offset_of!(SofuuUiInputEvent, cursor), 40);
+    assert_eq!(size_of::<SofuuUiInputEvent>(), if size_of::<usize>() == 8 { 48 } else { 40 });
 }
 
 #[test]
@@ -117,7 +125,7 @@ fn c_header_compiles_and_static_asserts_the_same_layout() {
 
 #define SOFUU_SA(cond, msg) _Static_assert((cond), msg)
 
-SOFUU_SA(SOFUU_UI_DRAW_ABI_VERSION == 1u, "draw-abi");
+SOFUU_SA(SOFUU_UI_DRAW_ABI_VERSION == 2u, "draw-abi");
 SOFUU_SA(sizeof(SofuuUiFrameUniforms) == 32, "uniforms");
 SOFUU_SA(sizeof(SofuuUiClipRect) == 16, "clip");
 SOFUU_SA(sizeof(SofuuUiDrawCmd) == 16, "cmd");
@@ -140,9 +148,10 @@ SOFUU_SA(offsetof(SofuuUiStrokeInstance, color) == 32, "stroke.color");
 SOFUU_SA(offsetof(SofuuUiGlyphInstance, uv) == 16, "glyph.uv");
 SOFUU_SA(offsetof(SofuuUiGlyphInstance, px_range) == 36, "glyph.px_range");
 SOFUU_SA(offsetof(SofuuUiGlyphInstance, clip_id) == 40, "glyph.clip_id");
+SOFUU_SA(offsetof(SofuuUiGlyphInstance, flags) == 44, "glyph.flags");
 
 #if UINTPTR_MAX == 0xffffffffffffffffULL
-SOFUU_SA(sizeof(SofuuUiDrawList) == 128, "drawlist-64");
+SOFUU_SA(sizeof(SofuuUiDrawList) == 144, "drawlist-64");
 SOFUU_SA(offsetof(SofuuUiDrawList, quads) == 32, "dl.quads");
 SOFUU_SA(offsetof(SofuuUiDrawList, quad_count) == 40, "dl.quad_count");
 SOFUU_SA(offsetof(SofuuUiDrawList, ribbons) == 48, "dl.ribbons");
@@ -150,16 +159,20 @@ SOFUU_SA(offsetof(SofuuUiDrawList, strokes) == 64, "dl.strokes");
 SOFUU_SA(offsetof(SofuuUiDrawList, glyphs) == 80, "dl.glyphs");
 SOFUU_SA(offsetof(SofuuUiDrawList, cmds) == 96, "dl.cmds");
 SOFUU_SA(offsetof(SofuuUiDrawList, clips) == 112, "dl.clips");
-SOFUU_SA(offsetof(SofuuUiDrawList, recompiled) == 124, "dl.recompiled");
-SOFUU_SA(offsetof(SofuuUiDrawList, needs_next_frame) == 125, "dl.needs");
-SOFUU_SA(sizeof(SofuuUiInputEvent) == 40, "input-64");
+SOFUU_SA(offsetof(SofuuUiDrawList, sprites) == 128, "dl.sprites");
+SOFUU_SA(offsetof(SofuuUiDrawList, sprite_count) == 136, "dl.sprite_count");
+SOFUU_SA(offsetof(SofuuUiDrawList, recompiled) == 140, "dl.recompiled");
+SOFUU_SA(offsetof(SofuuUiDrawList, needs_next_frame) == 141, "dl.needs");
+SOFUU_SA(offsetof(SofuuUiInputEvent, cursor) == 40, "input.cursor");
+SOFUU_SA(sizeof(SofuuUiInputEvent) == 48, "input-64");
 #else
-SOFUU_SA(sizeof(SofuuUiDrawList) == 84, "drawlist-32");
+SOFUU_SA(sizeof(SofuuUiDrawList) == 92, "drawlist-32");
 SOFUU_SA(offsetof(SofuuUiDrawList, quads) == 32, "dl.quads32");
 SOFUU_SA(offsetof(SofuuUiDrawList, quad_count) == 36, "dl.quad_count32");
 SOFUU_SA(offsetof(SofuuUiDrawList, clips) == 72, "dl.clips32");
 SOFUU_SA(offsetof(SofuuUiDrawList, recompiled) == 80, "dl.recompiled32");
-SOFUU_SA(sizeof(SofuuUiInputEvent) == 36, "input-32");
+SOFUU_SA(offsetof(SofuuUiInputEvent, cursor) == 36, "input.cursor32");
+SOFUU_SA(sizeof(SofuuUiInputEvent) == 40, "input-32");
 #endif
 
 /* Compile every prototype: a signature drift is a C compile error. */

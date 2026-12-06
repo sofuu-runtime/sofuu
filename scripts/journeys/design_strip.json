@@ -68,7 +68,7 @@
       "action": "design:nudge:0:-1",
       "assert": {
         "node": "starter_0",
-        "rect": [32, 276.62, 363.43, 81.77]
+        "rect": [32, 273.62, 363.43, 81.77]
       }
     },
     {
@@ -76,7 +76,7 @@
       "action": "design:undo",
       "assert": {
         "node": "starter_0",
-        "rect": [32, 277.62, 363.43, 81.77]
+        "rect": [32, 274.62, 363.43, 81.77]
       }
     },
     {

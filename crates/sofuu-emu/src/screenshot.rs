@@ -260,6 +260,9 @@ pub fn render_frame_actions(
     let app_size = host.app_size(false);
     let rules = host.audit_rules(host.keyboard_open);
     let mut app_engine = UiEngine::new(app.clone(), app_size);
+    if let Some(accent) = host.config.accent {
+        app_engine.set_accent(accent);
+    }
     // Platform-exact edge behaviour: iOS/macOS rubber band, Android stretch,
     // desktop clamp + scrollbar.
     app_engine.set_scroll_physics(ScrollPhysics::for_platform(&host.profile.id));
@@ -290,6 +293,9 @@ pub fn render_frame_actions(
     let final_app = app_engine.scene.clone();
     let device_scene = host.wrap_device_scene(final_app, false);
     let mut device_engine = UiEngine::new(device_scene, [g.width, g.height]);
+    if let Some(accent) = host.config.accent {
+        device_engine.set_accent(accent);
+    }
     device_engine.set_scroll_physics(ScrollPhysics::for_platform(&host.profile.id));
     if !scrolls.is_empty() {
         // The pixel engine is a fresh `UiEngine`, so it does not inherit the
@@ -826,6 +832,7 @@ mod tests {
                 NodeKind::Button {
                     label: "Submit".to_string(),
                     tone: sofuu_ui::Tone::Info,
+                    disabled: false,
                 },
             )
             .with_size(SizeSpec::Fill(1.0), SizeSpec::Px(48.0)),
@@ -980,6 +987,7 @@ mod tests {
                     NodeKind::Button {
                         label: format!("Row {i}"),
                         tone: sofuu_ui::Tone::Neutral,
+                        disabled: false,
                     },
                 )
                 .with_size(SizeSpec::Fill(1.0), SizeSpec::Px(48.0))
@@ -1031,6 +1039,61 @@ mod tests {
         assert_ne!(
             before.image.pixels, after.image.pixels,
             "a scroll action must change the composited PNG, not only audit geometry"
+        );
+    }
+
+    #[test]
+    fn warm_headless_context_captures_a_frame_under_ten_ms() {
+        let host = EmulatorHost::new(EmulatorConfig {
+            platform: "android".to_string(),
+            device: Some("sofuu-phone-411".to_string()),
+            theme: ThemeMode::Light,
+            ..EmulatorConfig::default()
+        })
+        .unwrap();
+        let g = host.geometry();
+        // A warm 120 Hz host keeps ONE UiEngine and asks it for the next
+        // frame. Cold capture (fresh engines, shader compile, glyph packing)
+        // is a separate path; the gate is the steady-state stream.
+        let mut engine = UiEngine::new(
+            host.wrap_device_scene(app_scene(), false),
+            [g.width, g.height],
+        );
+        let mut dl = DrawList::new();
+        let (warm_frames, settled) = settle(&mut engine, &mut dl);
+        assert!(settled, "device scene must settle after {warm_frames} frames");
+        let background = unpack(engine.theme.bg);
+        let mut samples = Vec::with_capacity(11);
+        let mut stats = RasterStats::default();
+        for i in 0..11 {
+            let t = Instant::now();
+            let _ = engine.tick_and_compile(1.0 / 120.0, &mut dl);
+            let (img, frame_stats) = crate::raster::rasterize(
+                &dl,
+                &engine.atlas,
+                [g.width, g.height],
+                1.0,
+                background,
+            );
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            if i > 0 {
+                samples.push(ms);
+                stats = frame_stats;
+            }
+            assert_eq!(img.width, g.width.round() as u32);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = samples[samples.len() / 2];
+        eprintln!(
+            "warm headless frame (software): median={median:.3} ms, min={:.3} ms, max={:.3} ms,              quads={} glyphs={}",
+            samples[0],
+            samples[samples.len() - 1],
+            stats.quads,
+            stats.glyphs
+        );
+        assert!(
+            median < 10.0,
+            "warm headless frame must stay under 10 ms (median {median:.3} ms)"
         );
     }
 

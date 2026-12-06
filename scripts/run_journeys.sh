@@ -14,6 +14,8 @@ BUNDLE="$ROOT/build/v2_ui.bundle.js"
 JOURNEY="$ROOT/scripts/journeys/v2_interactive.json"
 WINDOW_JOURNEY="$ROOT/scripts/journeys/v2_window.json"
 FAIL_FIXTURE="$ROOT/scripts/journeys/failing_assert.json"
+HOST_APP="$ROOT/scripts/journeys/host_bridge_app.js"
+HOST_JOURNEY="$ROOT/scripts/journeys/host_bridge.json"
 OUT="${JOURNEY_OUT:-$ROOT/target/journeys}"
 SHOT_DIR="$ROOT/scripts/journeys/out"
 WINDOWED=0
@@ -28,7 +30,7 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
-node "$ROOT/build/v2_ui_bundle.js" --out "$BUNDLE" >/dev/null
+node "$ROOT/scripts/v2_ui_bundle.js" --out "$BUNDLE" >/dev/null
 mkdir -p "$OUT"
 
 check_report() {
@@ -83,11 +85,55 @@ run_case() {
   archive_shots "$name"
 }
 
+run_v2_app() {
+  local name="$1"
+  local journey="$2"
+  shift 2
+  local report="$OUT/$name/report.json"
+  mkdir -p "$OUT/$name"
+  echo "== $name =="
+  if ! "$SOFUU_BIN" ui emu "$BUNDLE" --headless "$@" \
+      --journey "$journey" --report "$report" >"$OUT/$name/stdout.log" 2>&1; then
+    cat "$OUT/$name/stdout.log"
+    exit 1
+  fi
+  check_report "$report" "$name"
+  archive_shots "$name"
+}
+
 run_case android-phone --platform android --device sofuu-phone-411 --theme light
 run_case ios-phone --platform ios --theme light
 run_case macos-desktop --platform macos --theme light
 run_case windows-desktop --platform windows --theme light
 run_case linux-desktop --platform linux --theme light
+
+echo "== v2 app slices (A3-A5) =="
+run_v2_app v2-chat "$ROOT/scripts/journeys/v2_chat.json" \
+  --host-bridge --platform android --device sofuu-phone-411 --theme light
+run_v2_app v2-remote "$ROOT/scripts/journeys/v2_remote.json" \
+  --host-bridge --policy "$ROOT/scripts/journeys/v2_lan_policy.json" \
+  --platform android --device sofuu-phone-411 --theme light
+
+echo "== U4 host bridge faults =="
+mkdir -p "$OUT/host_bridge"
+if ! "$SOFUU_BIN" ui emu "$HOST_APP" --headless --host-bridge \
+    --journey "$HOST_JOURNEY" --report "$OUT/host_bridge/report.json" \
+    >"$OUT/host_bridge/stdout.log" 2>&1; then
+  cat "$OUT/host_bridge/stdout.log"
+  exit 1
+fi
+check_report "$OUT/host_bridge/report.json" "host-bridge"
+python3 - "$OUT/host_bridge/report.json" <<'PYJ'
+import json
+import sys
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+host = report.get("host") or {}
+if host.get("enabled") is not True:
+    sys.exit("host bridge report is not enabled")
+if host.get("faults"):
+    sys.exit(f"host bridge left faults set: {host.get('faults')}")
+print(f"  host bridge: {host.get('journal', 0)} envelopes, 0 faults left")
+PYJ
 
 echo "== failing fixture (must exit non-zero) =="
 mkdir -p "$OUT/failing"

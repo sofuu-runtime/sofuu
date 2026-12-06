@@ -176,6 +176,8 @@ pub struct SofuuUiInputEvent {
     pub button: u32,
     pub modifiers: u32,
     pub text_utf8: *const c_char,
+    /// Byte offset inside `text_utf8` for `SOFUU_INPUT_PREEDIT`.
+    pub cursor: u32,
 }
 
 pub const SOFUU_INPUT_POINTER_MOVE: u32 = 1;
@@ -186,6 +188,7 @@ pub const SOFUU_INPUT_KEY_DOWN: u32 = 5;
 pub const SOFUU_INPUT_TEXT_INPUT: u32 = 6;
 pub const SOFUU_INPUT_RESIZE: u32 = 7;
 pub const SOFUU_INPUT_CLOSE_REQUESTED: u32 = 8;
+const SOFUU_INPUT_PREEDIT: u32 = 9;
 
 /// Host wake hook (`sofuu_ui_wake_cb`).
 pub type SofuuUiWakeCb = extern "C" fn(*mut c_void);
@@ -588,6 +591,107 @@ pub unsafe extern "C" fn sofuu_ui_session_get_atlas(
             *out_px_range = atlas.px_range;
         }
         OK
+    })
+}
+
+/// Borrow the paged RGBA8 colour-emoji atlas.
+///
+/// Pages are page-major, premultiplied `RGBA8`, each `EMOJI_PAGE_SIZE²`.
+/// `*out_layers == 0` means no emoji page is allocated yet; hosts keep a
+/// 1×1 transparent dummy bound until then. The pointer stays valid until the
+/// next emoji-atlas mutation or session free.
+///
+/// # Safety
+/// `ui` must be a live session; each out pointer may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_ui_session_get_emoji_atlas(
+    ui: *mut SofuuUiSession,
+    out_pixels_rgba8: *mut *const u8,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_layers: *mut u32,
+) -> c_int {
+    guarded(|| {
+        if ui.is_null() {
+            return ERR_INVALID_ARG;
+        }
+        let inner = &(*ui).inner;
+        let render = lock(&inner.render);
+        let atlas = &render.engine.atlas;
+        if !out_pixels_rgba8.is_null() {
+            *out_pixels_rgba8 = atlas.emoji_pixels().as_ptr();
+        }
+        if !out_width.is_null() {
+            *out_width = sofuu_ui::text::EMOJI_PAGE_SIZE;
+        }
+        if !out_height.is_null() {
+            *out_height = sofuu_ui::text::EMOJI_PAGE_SIZE;
+        }
+        if !out_layers.is_null() {
+            *out_layers = atlas.emoji_page_count();
+        }
+        OK
+    })
+}
+
+/// Monotonic colour-emoji atlas revision. New pages or glyphs bump it;
+/// hosts re-query `sofuu_ui_session_get_emoji_atlas` and re-upload.
+///
+/// # Safety
+/// `ui` must be a live session or null (null returns 0).
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_ui_session_emoji_revision(ui: *mut SofuuUiSession) -> u64 {
+    if ui.is_null() {
+        return 0;
+    }
+    let inner = &(*ui).inner;
+    let render = lock(&inner.render);
+    render.engine.atlas.emoji_revision()
+}
+
+/// Monotonic glyph-atlas revision. Fallback glyph packing grows the shared
+/// R8 texture and bumps this value; hosts re-query `sofuu_ui_session_get_atlas`
+/// and re-upload when it changes (also after a GPU context loss).
+///
+/// # Safety
+/// `ui` must be a live session or null (null returns 0).
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_ui_session_atlas_revision(ui: *mut SofuuUiSession) -> u64 {
+    if ui.is_null() {
+        return 0;
+    }
+    let inner = &(*ui).inner;
+    let render = lock(&inner.render);
+    render.engine.atlas.atlas_revision()
+}
+
+/// Caret rect `[x, y, w, h]` of the focused editable in logical pixels.
+/// Returns `0` and writes `out_xywh` when a caret exists, `1` when no
+/// editable owns focus or the field was not painted, or a negative error.
+/// Native IMEs anchor candidate windows here.
+///
+/// # Safety
+/// `ui` must be a live session; `out_xywh` must point to four writable floats.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_ui_focused_caret_rect(
+    ui: *mut SofuuUiSession,
+    out_xywh: *mut f32,
+) -> c_int {
+    guarded(|| {
+        if ui.is_null() || out_xywh.is_null() {
+            return ERR_INVALID_ARG;
+        }
+        let inner = &(*ui).inner;
+        let render = lock(&inner.render);
+        match render.engine.focused_caret_rect() {
+            Some(rect) => {
+                for (i, v) in rect.iter().enumerate() {
+                    *out_xywh.add(i) = *v;
+                }
+                OK
+            }
+            None => 1,
+        }
     })
 }
 
@@ -1452,6 +1556,10 @@ pub unsafe extern "C" fn sofuu_ui_dispatch_input(
             SOFUU_INPUT_TEXT_INPUT => InputEvent::TextInput {
                 text: text.unwrap_or_default(),
             },
+            SOFUU_INPUT_PREEDIT => InputEvent::Preedit {
+                text: text.unwrap_or_default(),
+                cursor: evt.cursor as usize,
+            },
             SOFUU_INPUT_RESIZE => InputEvent::Resize {
                 width: evt.dx,
                 height: evt.dy,
@@ -1851,6 +1959,7 @@ mod tests {
                 button: 0,
                 modifiers: 0,
                 text_utf8: ptr::null(),
+                cursor: 0,
             };
             let up = SofuuUiInputEvent {
                 kind: SOFUU_INPUT_POINTER_UP,
@@ -1927,6 +2036,117 @@ mod tests {
             assert_eq!(rect.len(), 4);
             assert!(rect[2].as_f64().unwrap_or(0.0) > 0.0);
 
+            sofuu_ui_session_free(ui);
+        }
+    }
+
+    #[test]
+    fn caret_rect_preedit_and_secure_redaction_cross_the_c_abi() {
+        unsafe {
+            let ui = sofuu_ui_session_new(ptr::null(), ptr::null_mut());
+            assert!(!ui.is_null());
+            let scene = kit::app("IME")
+                .add(kit::input("field", "Name"))
+                .build();
+            let patch = serde_json::to_string(&ScenePatch::ReplaceScene(scene)).unwrap();
+            assert_eq!(
+                sofuu_ui_push_patch_json(ui, patch.as_ptr() as *const c_char, patch.len()),
+                OK
+            );
+            let mut dl = SofuuUiDrawList::default();
+            assert_eq!(
+                sofuu_ui_poll_draw_list(ui, 1.0 / 60.0, 800.0, 600.0, 2.0, &mut dl),
+                OK
+            );
+
+            let mut caret = [0.0f32; 4];
+            assert_eq!(sofuu_ui_focused_caret_rect(ui, caret.as_mut_ptr()), 1);
+
+            let mut probe = UiEngine::new(kit::app("IME").add(kit::input("field", "Name")).build(), [800.0, 600.0]);
+            let mut probe_dl = DrawList::new();
+            probe.tick_and_compile(1.0 / 60.0, &mut probe_dl);
+            let rect = probe.layout.get("field").expect("input laid out");
+            let (x, y) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+            let down = SofuuUiInputEvent {
+                kind: SOFUU_INPUT_POINTER_DOWN,
+                x,
+                y,
+                dx: 0.0,
+                dy: 0.0,
+                scale_factor: 1.0,
+                button: 0,
+                modifiers: 0,
+                text_utf8: ptr::null(),
+                cursor: 0,
+            };
+            assert_eq!(sofuu_ui_dispatch_input(ui, &down), OK);
+            let up = SofuuUiInputEvent { kind: SOFUU_INPUT_POINTER_UP, ..down };
+            assert_eq!(sofuu_ui_dispatch_input(ui, &up), OK);
+            assert_eq!(
+                sofuu_ui_poll_draw_list(ui, 1.0 / 60.0, 800.0, 600.0, 2.0, &mut dl),
+                OK
+            );
+            assert_eq!(sofuu_ui_focused_caret_rect(ui, caret.as_mut_ptr()), OK);
+            assert!(caret.iter().all(|v| v.is_finite()), "{caret:?}");
+            assert!(caret[2] > 0.0 && caret[3] > 0.0, "{caret:?}");
+
+            let text = std::ffi::CString::new("かな").unwrap();
+            let preedit = SofuuUiInputEvent {
+                kind: SOFUU_INPUT_PREEDIT,
+                text_utf8: text.as_ptr(),
+                cursor: 3,
+                ..down
+            };
+            assert_eq!(sofuu_ui_dispatch_input(ui, &preedit), OK);
+            assert_eq!(
+                sofuu_ui_poll_draw_list(ui, 1.0 / 60.0, 800.0, 600.0, 2.0, &mut dl),
+                OK
+            );
+            let mut out: *mut c_char = ptr::null_mut();
+            assert_eq!(sofuu_ui_a11y_json(ui, &mut out), OK);
+            let tree = CStr::from_ptr(out).to_string_lossy().into_owned();
+            crate::sofuu_free(out as *mut c_void);
+            assert!(tree.contains("\"preedit\":\"かな\""), "{tree}");
+
+            // A password field never leaks plaintext into the a11y tree.
+            let secure = sofuu_ui::ir::Node::new(
+                "secret",
+                sofuu_ui::ir::NodeKind::TextArea(sofuu_ui::ir::TextAreaData {
+                    value: "hunter2".into(),
+                    placeholder: "Secret".into(),
+                    rows: 2,
+                    tone: sofuu_ui::theme::Tone::Neutral,
+                    secure: true,
+                    max_len: 0,
+                    keyboard: sofuu_ui::ir::KeyboardHint::Password,
+                }),
+            );
+            let scene = kit::app("Secure").add(secure).build();
+            let patch = serde_json::to_string(&ScenePatch::ReplaceScene(scene)).unwrap();
+            assert_eq!(
+                sofuu_ui_push_patch_json(ui, patch.as_ptr() as *const c_char, patch.len()),
+                OK
+            );
+            assert_eq!(
+                sofuu_ui_poll_draw_list(ui, 1.0 / 60.0, 800.0, 600.0, 2.0, &mut dl),
+                OK
+            );
+            let mut out: *mut c_char = ptr::null_mut();
+            assert_eq!(sofuu_ui_a11y_json(ui, &mut out), OK);
+            let tree = CStr::from_ptr(out).to_string_lossy().into_owned();
+            crate::sofuu_free(out as *mut c_void);
+            assert!(!tree.contains("hunter2"), "{tree}");
+            assert!(tree.contains("\"secure\":true"), "{tree}");
+
+            let rev = sofuu_ui_session_atlas_revision(ui);
+            let mut pixels: *const u8 = ptr::null();
+            let (mut w, mut h, mut range) = (0u32, 0u32, 0.0f32);
+            assert_eq!(
+                sofuu_ui_session_get_atlas(ui, &mut pixels, &mut w, &mut h, &mut range),
+                OK
+            );
+            assert!(!pixels.is_null() && w > 0 && h > 0);
+            assert!(rev > 0);
             sofuu_ui_session_free(ui);
         }
     }

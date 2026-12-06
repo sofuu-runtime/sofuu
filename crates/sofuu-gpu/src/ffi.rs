@@ -208,6 +208,7 @@ unsafe fn launch_ex(
             .get("design")
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok()),
+        accent: cfg.get("accent").and_then(|v| v.as_u64()).map(|v| v as u32),
     };
 
     let user_ctx_addr = user_ctx as usize;

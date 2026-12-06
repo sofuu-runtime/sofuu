@@ -118,7 +118,7 @@ pub async fn list_sessions(engine: State<'_, EngineHandle>) -> Result<Value, Str
     let mirror = sessions::list_sessions(std::path::Path::new(&project_dir())).map_err(|e| {
         format!(
             "session list unavailable — engine: {}; registry: {e}",
-            engine_error.unwrap_or_else(|| "unavailable".into())
+            engine_error.as_deref().unwrap_or("unavailable")
         )
     })?;
     Ok(json!({

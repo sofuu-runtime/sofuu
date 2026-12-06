@@ -109,7 +109,7 @@ sofuu ui emu app.js --design-doc app.design.json --design-export build/design.js
 ```
 
 Ship it at `assets/v2_ui/design.js` and evaluate it after `bridge.js`/screens
-and before `app.js` — the same order `build/v2_ui_bundle.js --design` uses for
+and before `app.js` — the same order `scripts/v2_ui_bundle.js --design` uses for
 emulator bundles. The module patches runtime ids before
 `sofuu.ui.surface(...).mount`, so no app source is rewritten; an export with no
 document is an inert zero-override install. Add the asset to

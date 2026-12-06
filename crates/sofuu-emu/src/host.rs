@@ -56,6 +56,9 @@ pub struct EmulatorConfig {
     pub scale_limit: Option<f32>,
     #[serde(default)]
     pub title: Option<String>,
+    /// Brand accent override (`0xRRGGBBAA`), used by brand-transplant captures.
+    #[serde(default)]
+    pub accent: Option<u32>,
 }
 
 fn default_platform() -> String {
@@ -86,6 +89,7 @@ impl Default for EmulatorConfig {
             mock: false,
             scale_limit: None,
             title: None,
+            accent: None,
         }
     }
 }
@@ -1042,7 +1046,7 @@ fn android_signal(dark: bool, ink: u32, dim: u32) -> Node {
 }
 
 /// Green charging pill with a lightning bolt overlapping its right edge.
-fn android_battery(dark: bool, ink: u32, green: u32, screen_bg: u32) -> Node {
+fn android_battery(_dark: bool, ink: u32, green: u32, screen_bg: u32) -> Node {
     let body = Node::new(
         "emu_battery_body",
         NodeKind::Surface {
@@ -1089,6 +1093,7 @@ fn button(id: &str, label: &str) -> Node {
         NodeKind::Button {
             label: label.to_string(),
             tone: Tone::Neutral,
+            disabled: false,
         },
     )
 }

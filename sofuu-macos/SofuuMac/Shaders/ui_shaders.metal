@@ -73,7 +73,7 @@ struct GlyphInstance {
     uint color;
     float px_range;
     uint clip_id;
-    uint _pad;
+    uint flags;
 };
 
 inline float4 unpack_rgba8(uint c) {
@@ -350,6 +350,7 @@ struct GlyphOut {
     float4 color;
     float px_range;
     uint clip_id [[flat]];
+    uint flags [[flat]];
 };
 
 vertex GlyphOut glyph_vert(
@@ -373,6 +374,7 @@ vertex GlyphOut glyph_vert(
     out.color = unpack_rgba8(g.color);
     out.px_range = g.px_range;
     out.clip_id = g.clip_id;
+    out.flags = g.flags;
     return out;
 }
 
@@ -381,10 +383,20 @@ fragment float4 glyph_frag(
     constant FrameUniforms& u [[buffer(0)]],
     constant ClipRect* clips [[buffer(1)]],
     texture2d<float> atlas [[texture(0)]],
-    sampler atlas_sampler [[sampler(0)]]
+    sampler atlas_sampler [[sampler(0)]],
+    texture2d_array<float> emoji_atlas [[texture(1)]],
+    sampler emoji_sampler [[sampler(1)]]
 ) {
     if (clip_discard(in.logical_pos, clips, in.clip_id)) {
         discard_fragment();
+    }
+    if ((in.flags & 1u) != 0u) {
+        float4 emoji = emoji_atlas.sample(emoji_sampler, in.uv, in.flags >> 8u);
+        float a = emoji.a * in.color.a;
+        if (a <= 0.002) {
+            discard_fragment();
+        }
+        return float4(emoji.rgb * in.color.a, a);
     }
     float sd = atlas.sample(atlas_sampler, in.uv).r - 0.5;
     float2 unit_range = float2(in.px_range) / max(u.atlas_size, float2(1.0));

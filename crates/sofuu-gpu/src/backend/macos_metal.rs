@@ -162,6 +162,11 @@ extern "C" {
         height: u32,
         layers: u32,
     );
+    fn sofuu_macos_blur_cache_stats(
+        win: *mut SofuuMacWindow,
+        hits_out: *mut u64,
+        misses_out: *mut u64,
+    );
     fn sofuu_macos_strip_set_collapsed(collapsed: libc::c_int);
     fn sofuu_macos_strip_set_design(json_utf8: *const libc::c_char);
     fn sofuu_macos_window_activate(win: *mut SofuuMacWindow);
@@ -184,17 +189,23 @@ extern "C" fn on_native_event(ctx: *mut c_void, kind: u32, x: f32, y: f32, a: f3
     }
     let state = unsafe { &mut *(ctx as *mut EventCollector) };
     match kind {
-        EV_POINTER_MOVE => state.raw_events.push(InputEvent::PointerMove { x, y }),
+        EV_POINTER_MOVE => state.raw_events.push(InputEvent::PointerMove {
+            x,
+            y,
+            pointer_id: 0,
+        }),
         EV_POINTER_DOWN => state.raw_events.push(InputEvent::PointerDown {
             x,
             y,
             button: (u & 0x01) as u8,
             modifiers: u >> 1,
+            pointer_id: 0,
         }),
         EV_POINTER_UP => state.raw_events.push(InputEvent::PointerUp {
             x,
             y,
             button: u as u8,
+            pointer_id: 0,
         }),
         EV_SCROLL => state.raw_events.push(InputEvent::Scroll {
             x,
@@ -504,6 +515,30 @@ impl NativeWindowBackend for MacosMetalBackend {
 /// Destroy an offscreen renderer handle (same allocation shape as a window).
 pub(crate) unsafe fn destroy_raw(handle: *mut std::ffi::c_void) {
     sofuu_macos_destroy_window(handle.cast());
+}
+
+/// Upload the emoji pages for a raw offscreen handle.
+///
+/// The offscreen renderer stores the same opaque window/renderer pointer the
+/// windowed backend uses; this wrapper keeps the C signature in one place
+/// instead of redeclaring it in `offscreen.rs` with a different pointer type.
+pub(crate) unsafe fn update_emoji_raw(
+    handle: *mut std::ffi::c_void,
+    pixels: *const u8,
+    width: u32,
+    height: u32,
+    layers: u32,
+) {
+    sofuu_macos_update_emoji(handle.cast(), pixels, width, height, layers);
+}
+
+/// Read the static-backdrop blur cache counters for a raw offscreen handle.
+pub(crate) unsafe fn blur_cache_stats_raw(
+    handle: *mut std::ffi::c_void,
+    hits_out: *mut u64,
+    misses_out: *mut u64,
+) {
+    sofuu_macos_blur_cache_stats(handle.cast(), hits_out, misses_out);
 }
 
 pub fn wake_main_loop() {

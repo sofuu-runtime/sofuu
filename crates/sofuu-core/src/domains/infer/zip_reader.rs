@@ -264,7 +264,7 @@ impl<'a> ZipArchive<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod hardening {
     use super::*;
 

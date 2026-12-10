@@ -23,6 +23,8 @@
 use std::collections::BinaryHeap;
 use std::cmp::Ordering;
 
+use crate::domains::memory::hnsw_dist::{sq_l2, sq_l2_q12, sq_l2_q12_q12};
+
 pub const HNSW_MAX_LEVELS: usize = 16;
 /// W4.3: M = 16 outbound links per node above level 0.
 pub const HNSW_MAX_M: usize = 16;
@@ -186,21 +188,578 @@ impl Ord for Cand {
     }
 }
 
+/// MS2.6: resident coordinates are kept exact (`f32`) only up to
+/// `HNSW_SMALL_GRAPH` nodes — the same threshold below which search is
+/// exhaustive, so every pinned small-graph fixture keeps bit-identical
+/// vectors and rankings. Above it the store promotes to 12-bit scalar
+/// quantization: signed codes packed two per 3 bytes, plus a per-row
+/// midpoint and scale (`x ≈ mid + code · scale`). At 50k×64 that is 4.8 MB
+/// of codes instead of 12.8 MB of f32 payload; 4096 levels across the row's
+/// range keep the reconstruction error far below the neighbour gap, so the
+/// large-graph recall fixtures stay pinned. Distances dequantize on the fly.
+enum VectorStore {
+    F32 {
+        data: Vec<f32>,
+    },
+    Q12 {
+        codes: Vec<u8>,
+        /// Per-row midpoint of the row's value range.
+        mid: Vec<f32>,
+        /// Per-row step: `(max - min) / 4094`, or 1.0 for a constant row.
+        scale: Vec<f32>,
+    },
+    /// MS2.7 / W3.3 paging: the Q12 payload lives in the graph snapshot's
+    /// `mmap`. Search reads codes through the mapping (the OS faults a page
+    /// on first touch), so a 50k brain no longer copies 4.8 MB of codes onto
+    /// the heap at open. The first mutation copies the mapping into the
+    /// owned `Q12` variant — a paged index is read-only until it is written.
+    MappedQ12 {
+        back: std::sync::Arc<SnapshotBytes>,
+        codes_off: usize,
+        mid_off: usize,
+        scale_off: usize,
+    },
+}
+
+/// Packed bytes per row: two 12-bit codes in three bytes.
+#[inline]
+fn q12_stride(dim: usize) -> usize {
+    dim.div_ceil(2) * 3
+}
+
+#[inline]
+fn q12_quant(x: f32, mid: f32, scale: f32) -> i32 {
+    (((x - mid) / scale).round()).clamp(-2047.0, 2047.0) as i32
+}
+
+#[inline]
+fn q12_pack(c0: i32, c1: i32, out: &mut Vec<u8>) {
+    let w = ((c0 as u32) & 0x0FFF) | (((c1 as u32) & 0x0FFF) << 12);
+    out.push(w as u8);
+    out.push((w >> 8) as u8);
+    out.push((w >> 16) as u8);
+}
+
+#[inline]
+fn q12_unpack(chunk: &[u8]) -> (i32, i32) {
+    let w = chunk[0] as u32 | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16);
+    let sign = |v: u32| (((v & 0x0FFF) as i32) << 20) >> 20;
+    (sign(w), sign(w >> 12))
+}
+
+/// Read one little-endian f32 from a mapped payload. Calling this on a
+/// shorter slice is impossible on a validated snapshot; the zero is a
+/// defensive value, not a reachable format.
+#[inline]
+fn read_f32_le(bytes: &[u8]) -> f32 {
+    let Some(b) = bytes.get(..4) else {
+        return 0.0;
+    };
+    f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+impl VectorStore {
+    fn empty() -> Self {
+        VectorStore::F32 { data: Vec::new() }
+    }
+
+    /// The variant a fresh store of `count` rows should use.
+    fn for_count(count: usize) -> Self {
+        if count > HNSW_SMALL_GRAPH {
+            VectorStore::Q12 {
+                codes: Vec::new(),
+                mid: Vec::new(),
+                scale: Vec::new(),
+            }
+        } else {
+            Self::empty()
+        }
+    }
+
+    fn is_f32(&self) -> bool {
+        matches!(self, VectorStore::F32 { .. })
+    }
+
+    /// Copy a mapped snapshot payload into the owned Q12 arena. No-op for
+    /// every other variant; the first write is the only caller.
+    fn make_owned(&mut self) {
+        let VectorStore::MappedQ12 {
+            back,
+            codes_off,
+            mid_off,
+            scale_off,
+        } = self
+        else {
+            return;
+        };
+        let bytes = back.bytes();
+        let rows = scale_off.saturating_sub(*mid_off) / 4;
+        let codes_len = mid_off.saturating_sub(*codes_off);
+        let mid: Vec<f32> = (0..rows)
+            .map(|i| read_f32_le(&bytes[*mid_off + i * 4..]))
+            .collect();
+        let scale: Vec<f32> = (0..rows)
+            .map(|i| read_f32_le(&bytes[*scale_off + i * 4..]))
+            .collect();
+        *self = VectorStore::Q12 {
+            codes: bytes[*codes_off..*codes_off + codes_len].to_vec(),
+            mid,
+            scale,
+        };
+    }
+
+    fn reserve(&mut self, target_rows: usize, dim: usize) {
+        self.make_owned();
+        match self {
+            VectorStore::F32 { data } => {
+                let need = target_rows.saturating_mul(dim);
+                if need > data.len() {
+                    data.reserve_exact(need - data.len());
+                }
+            }
+            VectorStore::Q12 { codes, mid, scale } => {
+                let need = target_rows.saturating_mul(q12_stride(dim));
+                if need > codes.len() {
+                    codes.reserve_exact(need - codes.len());
+                }
+                if target_rows > mid.len() {
+                    mid.reserve_exact(target_rows - mid.len());
+                    scale.reserve_exact(target_rows - scale.len());
+                }
+            }
+            VectorStore::MappedQ12 { .. } => unreachable!("make_owned"),
+        }
+    }
+
+    /// Quantization parameters for one row (midpoint + step). A constant
+    /// row stores all-zero codes and dequantizes exactly to its value.
+    fn params(v: &[f32]) -> (f32, f32) {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &x in v {
+            if x < lo {
+                lo = x;
+            }
+            if x > hi {
+                hi = x;
+            }
+        }
+        if !(hi > lo) {
+            return (if hi.is_finite() { hi } else { 0.0 }, 1.0);
+        }
+        let mid = (lo + hi) * 0.5;
+        let scale = (hi - lo) / 4094.0;
+        if scale > 0.0 {
+            (mid, scale)
+        } else {
+            (mid, 1.0)
+        }
+    }
+
+    fn push(&mut self, v: &[f32]) {
+        self.make_owned();
+        match self {
+            VectorStore::F32 { data } => data.extend_from_slice(v),
+            VectorStore::Q12 { codes, mid, scale } => {
+                let (m, s) = Self::params(v);
+                for pair in v.chunks(2) {
+                    let c0 = q12_quant(pair[0], m, s);
+                    let c1 = if pair.len() > 1 {
+                        q12_quant(pair[1], m, s)
+                    } else {
+                        0
+                    };
+                    q12_pack(c0, c1, codes);
+                }
+                mid.push(m);
+                scale.push(s);
+            }
+            VectorStore::MappedQ12 { .. } => unreachable!("make_owned"),
+        }
+    }
+
+    /// Replace row `id` (no-op when out of range).
+    fn set(&mut self, id: u32, v: &[f32], dim: usize) {
+        if v.len() != dim {
+            return;
+        }
+        self.make_owned();
+        match self {
+            VectorStore::F32 { data } => {
+                let base = id as usize * dim;
+                if let Some(dst) = data.get_mut(base..base + dim) {
+                    dst.copy_from_slice(v);
+                }
+            }
+            VectorStore::Q12 { codes, mid, scale } => {
+                let base = id as usize * q12_stride(dim);
+                let (m, s) = Self::params(v);
+                if let Some(dst) = codes.get_mut(base..base + q12_stride(dim)) {
+                    for (pair, out) in v.chunks(2).zip(dst.chunks_exact_mut(3)) {
+                        let c0 = q12_quant(pair[0], m, s);
+                        let c1 = if pair.len() > 1 {
+                            q12_quant(pair[1], m, s)
+                        } else {
+                            0
+                        };
+                        let w = ((c0 as u32) & 0x0FFF) | (((c1 as u32) & 0x0FFF) << 12);
+                        out[0] = w as u8;
+                        out[1] = (w >> 8) as u8;
+                        out[2] = (w >> 16) as u8;
+                    }
+                    if let Some(m_slot) = mid.get_mut(id as usize) {
+                        *m_slot = m;
+                    }
+                    if let Some(s_slot) = scale.get_mut(id as usize) {
+                        *s_slot = s;
+                    }
+                }
+            }
+            VectorStore::MappedQ12 { .. } => unreachable!("make_owned"),
+        }
+    }
+
+    /// Convert every f32 row to Q12 in place. Idempotent when already Q12.
+    fn promote(&mut self, dim: usize) {
+        self.make_owned();
+        let VectorStore::F32 { data } = self else {
+            return;
+        };
+        let rows = if dim == 0 { 0 } else { data.len() / dim };
+        let mut out = VectorStore::Q12 {
+            codes: Vec::with_capacity(rows * q12_stride(dim)),
+            mid: Vec::with_capacity(rows),
+            scale: Vec::with_capacity(rows),
+        };
+        for row in data.chunks_exact(dim) {
+            out.push(row);
+        }
+        *self = out;
+    }
+
+    #[inline]
+    fn f32_row(&self, id: u32, dim: usize) -> Option<&[f32]> {
+        match self {
+            VectorStore::F32 { data } => {
+                let base = (id as usize).checked_mul(dim)?;
+                data.get(base..base.checked_add(dim)?)
+            }
+            VectorStore::Q12 { .. } | VectorStore::MappedQ12 { .. } => None,
+        }
+    }
+
+    /// Packed-code row, midpoint and step (None when not quantized / out
+    /// of range).
+    #[inline]
+    fn q12_row(&self, id: u32, dim: usize) -> Option<(&[u8], f32, f32)> {
+        match self {
+            VectorStore::Q12 { codes, mid, scale } => {
+                let i = id as usize;
+                let stride = q12_stride(dim);
+                let base = i.checked_mul(stride)?;
+                let row = codes.get(base..base.checked_add(stride)?)?;
+                Some((row, *mid.get(i)?, *scale.get(i)?))
+            }
+            VectorStore::MappedQ12 {
+                back,
+                codes_off,
+                mid_off,
+                scale_off,
+            } => {
+                let i = id as usize;
+                let stride = q12_stride(dim);
+                let base = codes_off.checked_add(i.checked_mul(stride)?)?;
+                let bytes = back.bytes();
+                let row = bytes.get(base..base.checked_add(stride)?)?;
+                let m = read_f32_le(bytes.get(mid_off.checked_add(i.checked_mul(4)?)?..)?);
+                let s = read_f32_le(bytes.get(scale_off.checked_add(i.checked_mul(4)?)?..)?);
+                Some((row, m, s))
+            }
+            VectorStore::F32 { .. } => None,
+        }
+    }
+
+    fn dist(&self, a: u32, b: u32, dim: usize) -> f32 {
+        match self {
+            VectorStore::F32 { data } => {
+                let base_a = (a as usize).checked_mul(dim).unwrap_or(usize::MAX);
+                let base_b = (b as usize).checked_mul(dim).unwrap_or(usize::MAX);
+                let Some(va) = data.get(base_a..base_a.saturating_add(dim)) else {
+                    return f32::MAX;
+                };
+                let Some(vb) = data.get(base_b..base_b.saturating_add(dim)) else {
+                    return f32::MAX;
+                };
+                sq_l2(va, vb)
+            }
+            VectorStore::Q12 { .. } | VectorStore::MappedQ12 { .. } => {
+                let (Some((ca, ma, sa)), Some((cb, mb, sb))) =
+                    (self.q12_row(a, dim), self.q12_row(b, dim))
+                else {
+                    return f32::MAX;
+                };
+                sq_l2_q12_q12(ca, ma, sa, cb, mb, sb, dim)
+            }
+        }
+    }
+
+    fn dist_query(&self, q: &[f32], b: u32, dim: usize) -> f32 {
+        match self {
+            VectorStore::F32 { data } => {
+                if q.len() != dim {
+                    return f32::MAX;
+                }
+                let base = (b as usize).checked_mul(dim).unwrap_or(usize::MAX);
+                let Some(vb) = data.get(base..base.saturating_add(dim)) else {
+                    return f32::MAX;
+                };
+                sq_l2(q, vb)
+            }
+            VectorStore::Q12 { .. } | VectorStore::MappedQ12 { .. } => {
+                if q.len() != dim {
+                    return f32::MAX;
+                }
+                let Some((cb, mb, sb)) = self.q12_row(b, dim) else {
+                    return f32::MAX;
+                };
+                sq_l2_q12(q, cb, mb, sb)
+            }
+        }
+    }
+
+    /// Dequantized (or exact, for the f32 variant) row.
+    fn to_vec(&self, id: u32, dim: usize) -> Vec<f32> {
+        match self {
+            VectorStore::F32 { .. } => self
+                .f32_row(id, dim)
+                .map(<[f32]>::to_vec)
+                .unwrap_or_default(),
+            VectorStore::Q12 { .. } | VectorStore::MappedQ12 { .. } => match self.q12_row(id, dim) {
+                Some((codes, mid, scale)) => {
+                    let mut out = Vec::with_capacity(dim);
+                    for chunk in codes.chunks_exact(3) {
+                        let (c0, c1) = q12_unpack(chunk);
+                        out.push(mid + c0 as f32 * scale);
+                        if out.len() == dim {
+                            break;
+                        }
+                        out.push(mid + c1 as f32 * scale);
+                        if out.len() == dim {
+                            break;
+                        }
+                    }
+                    out
+                }
+                None => Vec::new(),
+            },
+        }
+    }
+
+    fn is_hydrated(&self, nodes: usize, dim: usize) -> bool {
+        if nodes == 0 {
+            return true;
+        }
+        match self {
+            VectorStore::F32 { data } => data.len() == nodes.saturating_mul(dim),
+            VectorStore::Q12 { codes, mid, .. } => {
+                codes.len() == nodes.saturating_mul(q12_stride(dim)) && mid.len() == nodes
+            }
+            VectorStore::MappedQ12 {
+                back,
+                codes_off,
+                mid_off,
+                scale_off,
+            } => {
+                let bytes = back.bytes().len();
+                let codes = nodes.saturating_mul(q12_stride(dim));
+                codes_off
+                    .checked_add(codes)
+                    .is_some_and(|end| end <= bytes)
+                    && mid_off
+                        .checked_add(nodes.saturating_mul(4))
+                        .is_some_and(|end| end <= bytes)
+                    && scale_off
+                        .checked_add(nodes.saturating_mul(4))
+                        .is_some_and(|end| end <= bytes)
+            }
+        }
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        match self {
+            VectorStore::F32 { data } => data.capacity() * std::mem::size_of::<f32>(),
+            VectorStore::Q12 { codes, mid, scale } => {
+                codes.capacity()
+                    + mid.capacity() * std::mem::size_of::<f32>()
+                    + scale.capacity() * std::mem::size_of::<f32>()
+            }
+            /* The payload is the snapshot mapping, not this allocator's
+             * heap; `resident_bytes` must not count it twice. */
+            VectorStore::MappedQ12 { .. } => 0,
+        }
+    }
+}
+
+/// A node's out-links copied into a fixed-capacity row, so the arena can be
+/// `u16` (MS2.6) without every caller handling the width. At most `M0`
+/// entries, i.e. no allocation on the search path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LinkRow {
+    buf: [u32; HNSW_MAX_M0],
+    len: u8,
+}
+
+impl LinkRow {
+    fn empty() -> Self {
+        LinkRow {
+            buf: [0; HNSW_MAX_M0],
+            len: 0,
+        }
+    }
+    pub fn as_slice(&self) -> &[u32] {
+        &self.buf[..self.len as usize]
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+}
+
+impl std::ops::Deref for LinkRow {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+/// MS2.6: link arenas are `u16` while every node id fits (the 50k gate
+/// and every practical brain), and promote to `u32` exactly once if a graph
+/// crosses 65,536 nodes. Both the fixed-stride level-0 table and the
+/// upper-level CSR pool use this, so the narrow form halves every link
+/// byte — 32 × 2 bytes per node at level 0 instead of 32 × 4.
+enum LinkArena {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl LinkArena {
+    fn new() -> Self {
+        LinkArena::U16(Vec::new())
+    }
+
+    fn is_narrow(&self) -> bool {
+        matches!(self, LinkArena::U16(_))
+    }
+
+    /// Promote to u32. Called once, before the first id that cannot fit in
+    /// a u16 is written into the arena.
+    fn promote(&mut self) {
+        let LinkArena::U16(narrow) = self else {
+            return;
+        };
+        let mut wide = Vec::with_capacity(narrow.capacity().max(narrow.len()));
+        wide.extend(narrow.iter().map(|&v| v as u32));
+        *self = LinkArena::U32(wide);
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            LinkArena::U16(v) => v.len(),
+            LinkArena::U32(v) => v.len(),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            LinkArena::U16(v) => v.capacity(),
+            LinkArena::U32(v) => v.capacity(),
+        }
+    }
+
+    fn reserve_exact(&mut self, additional: usize) {
+        match self {
+            LinkArena::U16(v) => v.reserve_exact(additional),
+            LinkArena::U32(v) => v.reserve_exact(additional),
+        }
+    }
+
+    fn resize(&mut self, target: usize, value: u64) {
+        let v = value as u32;
+        match self {
+            LinkArena::U16(v16) => v16.resize(target, v as u16),
+            LinkArena::U32(v32) => v32.resize(target, v),
+        }
+    }
+
+    fn get(&self, idx: usize) -> u32 {
+        match self {
+            LinkArena::U16(v) => v.get(idx).copied().unwrap_or(0) as u32,
+            LinkArena::U32(v) => v.get(idx).copied().unwrap_or(0),
+        }
+    }
+
+    fn set(&mut self, idx: usize, value: u32) {
+        match self {
+            LinkArena::U16(v) => {
+                if let Some(slot) = v.get_mut(idx) {
+                    *slot = value as u16;
+                }
+            }
+            LinkArena::U32(v) => {
+                if let Some(slot) = v.get_mut(idx) {
+                    *slot = value;
+                }
+            }
+        }
+    }
+
+    fn copy_from_slice(&mut self, base: usize, list: &[u32]) {
+        match self {
+            LinkArena::U16(v) => {
+                for (slot, &src) in v[base..base + list.len()].iter_mut().zip(list) {
+                    *slot = src as u16;
+                }
+            }
+            LinkArena::U32(v) => v[base..base + list.len()].copy_from_slice(list),
+        }
+    }
+
+    fn row(&self, base: usize, n: usize) -> LinkRow {
+        let mut out = LinkRow::empty();
+        let n = n.min(HNSW_MAX_M0);
+        for (i, slot) in out.buf.iter_mut().take(n).enumerate() {
+            *slot = self.get(base + i);
+        }
+        out.len = n as u8;
+        out
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        match self {
+            LinkArena::U16(v) => v.capacity() * std::mem::size_of::<u16>(),
+            LinkArena::U32(v) => v.capacity() * std::mem::size_of::<u32>(),
+        }
+    }
+}
+
 /// HNSW index over one contiguous vector arena plus flat link arenas.
 pub struct Hnsw {
-    /// MS2.1: one contiguous `nodes.len() * vec_dim` arena instead of N
-    /// separately heap-allocated `Vec<f32>` rows. Empty for a topology-only
-    /// snapshot until `hydrate_vectors`.
-    vecs: Vec<f32>,
+    /// MS2.6: exact `f32` rows for small graphs, 8-bit scalar-quantized
+    /// rows above `HNSW_SMALL_GRAPH`. Empty for a topology-only snapshot
+    /// until `hydrate_vectors`.
+    vectors: VectorStore,
     vec_dim: usize,
     nodes: Vec<Node>,
-    /// MS2.1: level-0 neighbour table, fixed `HNSW_MAX_M0` stride per node.
-    links_l0: Vec<u32>,
+    /// MS2.6: level-0 neighbour table, fixed `HNSW_MAX_M0` stride per node.
+    /// `u16` while ids fit (half the bytes); promoted to `u32` past 65,536.
+    links_l0: LinkArena,
     /// Level-0 degree parallel to `nodes` (0..=HNSW_MAX_M0).
     l0_len: Vec<u8>,
     /// MS2.1: upper-level neighbour CSR pool (`level * HNSW_MAX_M` slots per
-    /// node) and its per-level lengths.
-    upper_links: Vec<u32>,
+    /// node) and its per-level lengths. MS2.6: u16 while ids fit.
+    upper_links: LinkArena,
     upper_lens: Vec<u8>,
     enter_node: u32,
     max_level: u8,
@@ -253,12 +812,12 @@ impl Hnsw {
     /// and the diversity tests' counterfactual (`Nearest`).
     pub fn new_with_policy(vec_dim: usize, policy: SelectPolicy) -> Self {
         Self {
-            vecs: Vec::new(),
+            vectors: VectorStore::empty(),
             vec_dim,
             nodes: Vec::new(),
-            links_l0: Vec::new(),
+            links_l0: LinkArena::new(),
             l0_len: Vec::new(),
-            upper_links: Vec::new(),
+            upper_links: LinkArena::new(),
             upper_lens: Vec::new(),
             enter_node: 0,
             max_level: 0,
@@ -285,14 +844,30 @@ impl Hnsw {
             "Hnsw::add_vector on a topology-only snapshot: call hydrate_vectors() first"
         );
         debug_assert_eq!(v.len(), self.vec_dim);
+        let id = self.nodes.len() as u32;
+        /* MS2.6: the first id that does not fit in a u16 forces the one-way
+         * promotion of the level-0 arena, BEFORE it is written. */
+        if id > u16::MAX as u32 {
+            if self.links_l0.is_narrow() {
+                self.links_l0.promote();
+            }
+            if self.upper_links.is_narrow() {
+                self.upper_links.promote();
+            }
+        }
+        /* MS2.6: cross the compression threshold exactly once. Existing
+         * exact rows are quantized in place; every later row is pushed
+         * straight to Q12. */
+        if self.nodes.len() == HNSW_SMALL_GRAPH && self.vectors.is_f32() {
+            self.vectors.promote(self.vec_dim);
+        }
         /* MS2.1: grow every arena by a bounded chunk with reserve_exact.
          * Vec's normal doubling would hold up to 2x the payload resident
          * (measured: a 1,200-node graph used 873 KB flat vs 649 KB even for
          * the old vec-of-vecs estimate), which breaks the footprint gate.
          * Chunked exact growth keeps the slack under one chunk per arena. */
         self.grow_arenas_for_new_node();
-        self.vecs.extend_from_slice(v);
-        let id = self.nodes.len() as u32;
+        self.vectors.push(v);
         self.add_node(id);
         id
     }
@@ -311,19 +886,18 @@ impl Hnsw {
     /// W3.1: true when the coordinates are attached — false only between
     /// `load_from` and `hydrate_vectors` (`load_with_vectors` does both).
     pub fn is_hydrated(&self) -> bool {
-        self.nodes.is_empty() || self.vecs.len() == self.nodes.len() * self.vec_dim
+        self.vectors.is_hydrated(self.nodes.len(), self.vec_dim)
     }
 
     /// Resident heap bytes this index owns, counting the CAPACITY of every
     /// arena (what the allocator actually holds, not just `len`). This is
     /// the figure the heavy-load footprint gate measures after MS2.1.
     pub fn resident_bytes(&self) -> usize {
-        let vec = std::mem::size_of::<f32>();
-        self.vecs.capacity() * vec
+        self.vectors.capacity_bytes()
             + self.nodes.capacity() * std::mem::size_of::<Node>()
-            + self.links_l0.capacity() * std::mem::size_of::<u32>()
+            + self.links_l0.capacity_bytes()
             + self.l0_len.capacity()
-            + self.upper_links.capacity() * std::mem::size_of::<u32>()
+            + self.upper_links.capacity_bytes()
             + self.upper_lens.capacity()
             + self.deleted.capacity() * std::mem::size_of::<bool>()
             + self.in_l0.capacity() * std::mem::size_of::<u32>()
@@ -365,18 +939,6 @@ impl Hnsw {
         self.nodes.is_empty()
     }
 
-    /// MS2.1: contiguous vector row for `id` (None for a topology-only graph
-    /// or an out-of-range id).
-    #[inline]
-    fn vec_row(&self, id: u32) -> Option<&[f32]> {
-        if !self.is_hydrated() {
-            return None;
-        }
-        let base = (id as usize).checked_mul(self.vec_dim)?;
-        let end = base.checked_add(self.vec_dim)?;
-        self.vecs.get(base..end)
-    }
-
     // ── MS2.1 flat link arenas ────────────────────────────────────────
 
     #[inline]
@@ -386,26 +948,26 @@ impl Hnsw {
 
     /// Level-0 links of `id` (empty when out of range).
     #[inline]
-    fn l0_links(&self, id: u32) -> &[u32] {
+    fn l0_links(&self, id: u32) -> LinkRow {
         if id as usize >= self.nodes.len() {
-            return &[];
+            return LinkRow::empty();
         }
         let base = self.l0_base(id);
         let n = self.l0_len[id as usize] as usize;
-        self.links_l0.get(base..base + n).unwrap_or(&[])
+        self.links_l0.row(base, n)
     }
 
     /// Out-links of `id` at `level` (empty when absent).
     #[inline]
-    fn links(&self, id: u32, level: usize) -> &[u32] {
+    fn links(&self, id: u32, level: usize) -> LinkRow {
         if level == 0 {
             return self.l0_links(id);
         }
         let Some(node) = self.nodes.get(id as usize) else {
-            return &[];
+            return LinkRow::empty();
         };
         if level > node.upper_cap as usize {
-            return &[];
+            return LinkRow::empty();
         }
         let base = node.upper_off as usize + (level - 1) * HNSW_MAX_M;
         let n = self
@@ -413,7 +975,13 @@ impl Hnsw {
             .get(node.upper_off as usize / HNSW_MAX_M + (level - 1))
             .copied()
             .unwrap_or(0) as usize;
-        self.upper_links.get(base..base + n).unwrap_or(&[])
+        let mut out = LinkRow::empty();
+        let n = n.min(HNSW_MAX_M0);
+        for (i, slot) in out.buf.iter_mut().take(n).enumerate() {
+            *slot = self.upper_links.get(base + i);
+        }
+        out.len = n as u8;
+        out
     }
 
     #[inline]
@@ -427,7 +995,7 @@ impl Hnsw {
             let base = self.l0_base(id);
             let n = self.l0_len[id as usize] as usize;
             if n < HNSW_MAX_M0 {
-                self.links_l0[base + n] = nid;
+                self.links_l0.set(base + n, nid);
                 self.l0_len[id as usize] = (n + 1) as u8;
             }
             return;
@@ -440,7 +1008,7 @@ impl Hnsw {
         let len_idx = node.upper_off as usize / HNSW_MAX_M + (level - 1);
         let n = self.upper_lens[len_idx] as usize;
         if n < HNSW_MAX_M {
-            self.upper_links[off + n] = nid;
+            self.upper_links.set(off + n, nid);
             self.upper_lens[len_idx] = (n + 1) as u8;
         }
     }
@@ -450,7 +1018,7 @@ impl Hnsw {
         if level == 0 {
             let base = self.l0_base(id);
             if idx < HNSW_MAX_M0 {
-                self.links_l0[base + idx] = nid;
+                self.links_l0.set(base + idx, nid);
             }
             return;
         }
@@ -460,7 +1028,7 @@ impl Hnsw {
         }
         let off = node.upper_off as usize + (level - 1) * HNSW_MAX_M + idx;
         if idx < HNSW_MAX_M {
-            self.upper_links[off] = nid;
+            self.upper_links.set(off, nid);
         }
     }
 
@@ -471,7 +1039,7 @@ impl Hnsw {
         if level == 0 {
             let base = self.l0_base(id);
             let n = list.len().min(HNSW_MAX_M0);
-            self.links_l0[base..base + n].copy_from_slice(&list[..n]);
+            self.links_l0.copy_from_slice(base, &list[..n]);
             self.l0_len[id as usize] = n as u8;
             return;
         }
@@ -482,7 +1050,7 @@ impl Hnsw {
         let off = node.upper_off as usize + (level - 1) * HNSW_MAX_M;
         let len_idx = node.upper_off as usize / HNSW_MAX_M + (level - 1);
         let n = list.len().min(HNSW_MAX_M);
-        self.upper_links[off..off + n].copy_from_slice(&list[..n]);
+        self.upper_links.copy_from_slice(off, &list[..n]);
         self.upper_lens[len_idx] = n as u8;
     }
 
@@ -539,7 +1107,7 @@ impl Hnsw {
             if self.deleted[id] {
                 continue;
             }
-            let new_id = rebuilt.add_vector(self.vector(id as u32));
+            let new_id = rebuilt.add_vector(&self.vector(id as u32));
             remap[id] = new_id;
             out.push((id as u32, new_id));
         }
@@ -565,14 +1133,20 @@ impl Hnsw {
     /// Stored coordinates for a record id (as returned by add_vector).
     /// The HNSW store IS the single vector store — Cma.vectors was folded
     /// into it (AUDIT-2026-09-07 ml-5).
-    pub fn vector(&self, id: u32) -> &[f32] {
-        self.vec_row(id).unwrap_or(&[])
+    ///
+    /// MS2.6: above `HNSW_SMALL_GRAPH` the resident row is 8-bit quantized,
+    /// so the coordinates are materialized (dequantized) into a fresh Vec
+    /// rather than borrowed. The approximation error is at most half a
+    /// quantization step per dimension; the graph ranks with the same
+    /// dequantized values, so a self-query is still exactly 0.
+    pub fn vector(&self, id: u32) -> Vec<f32> {
+        self.vectors.to_vec(id, self.vec_dim)
     }
 
     /// The level-0 out-links of `id` (empty for an out-of-range id). Read
     /// only: the W4.5 harness and the graph-structure tests measure
     /// out-degree and reverse-edge coverage through it.
-    pub fn neighbors_l0(&self, id: u32) -> &[u32] {
+    pub fn neighbors_l0(&self, id: u32) -> LinkRow {
         self.l0_links(id)
     }
 
@@ -589,32 +1163,15 @@ impl Hnsw {
         if !self.is_hydrated() {
             return;
         }
-        let base = id as usize * self.vec_dim;
-        if let Some(dst) = self.vecs.get_mut(base..base + self.vec_dim) {
-            if v.len() == self.vec_dim {
-                dst.copy_from_slice(v);
-            }
-        }
+        self.vectors.set(id, v, self.vec_dim);
     }
 
     fn dist(&self, a: u32, b: u32) -> f32 {
-        let (Some(va), Some(vb)) = (self.vec_row(a), self.vec_row(b)) else {
-            /* W3.1: a topology-only graph has no coordinates; an unreachable
-             * distance keeps every ordering total instead of panicking. */
-            return f32::MAX;
-        };
-        /* H-07: slice iteration instead of indexed bounds-checked loads —
-         * same arithmetic, vectorizes (this is the inner loop of every
-         * search and every insert). MS2.2: this is also the kernel the
-         * `sofuu-kernels` crate compiles at opt-level 3. */
-        crate::domains::memory::hnsw_dist::sq_l2(va, vb)
+        self.vectors.dist(a, b, self.vec_dim)
     }
 
     fn dist_query(&self, q: &[f32], b: u32) -> f32 {
-        let Some(vb) = self.vec_row(b) else {
-            return f32::MAX;
-        };
-        crate::domains::memory::hnsw_dist::sq_l2(q, vb)
+        self.vectors.dist_query(q, b, self.vec_dim)
     }
 
     fn random_level(&self) -> u8 {
@@ -852,11 +1409,13 @@ impl Hnsw {
         }
         let target = n + CHUNK;
         self.nodes.reserve_exact(target - n);
-        self.vecs
-            .reserve_exact(target * self.vec_dim - self.vecs.len());
+        self.vectors.reserve(target, self.vec_dim);
         /* Level 0 is a fixed stride, so its size is exact. */
-        self.links_l0
-            .reserve_exact(target * HNSW_MAX_M0 - self.links_l0.len());
+        let l0_need = target * HNSW_MAX_M0;
+        if l0_need > self.links_l0.len() {
+            self.links_l0
+                .reserve_exact(l0_need - self.links_l0.len());
+        }
         self.l0_len.reserve_exact(target - self.l0_len.len());
         self.deleted.reserve_exact(target - self.deleted.len());
         self.in_l0.reserve_exact(target - self.in_l0.len());
@@ -898,15 +1457,18 @@ impl Hnsw {
         }
 
         // Greedy search from the enter point down to `level`.
-        let q = self.vec_row(id).unwrap_or(&[]);
+        /* MS2.6: the new row may be quantized, so the query is materialized
+         * once (dequantized) and reused for the descent and the per-level
+         * construction walks. */
+        let q = self.vector(id);
         let mut ep = self.enter_node;
         let mut top_level = self.max_level;
         while top_level > level {
             // Search one level, move to closest neighbor.
             let mut best = ep;
-            let mut best_dist = self.dist_query(q, ep);
-            for &nb in self.links(ep, top_level as usize) {
-                let d = self.dist_query(q, nb);
+            let mut best_dist = self.dist_query(&q, ep);
+            for &nb in self.links(ep, top_level as usize).as_slice() {
+                let d = self.dist_query(&q, nb);
                 if d < best_dist {
                     best_dist = d;
                     best = nb;
@@ -964,8 +1526,7 @@ impl Hnsw {
             } else {
                 HNSW_EF_CONSTRUCTION.max(m)
             };
-            let q = self.vec_row(id).unwrap_or(&[]);
-            let candidates = self.search_layer(q, ep, ef, l, usize::MAX);
+            let candidates = self.search_layer(&q, ep, ef, l, usize::MAX);
             let nid = id;
             /* W4.1: diversify the new node's own links, not just the
              * closest m (the pre-W4 path took `search_layer`'s order
@@ -1053,7 +1614,7 @@ impl Hnsw {
             /* H-07: borrow the link list instead of cloning it. MS2.1: the
              * OS page containing the row is the unit of fetch now, so the
              * old per-node Vec indirection (and its cache miss) is gone. */
-            for &nb in self.links(c.id, level as usize) {
+            for &nb in self.links(c.id, level as usize).as_slice() {
                 if visited.contains(&nb) {
                     continue;
                 }
@@ -1199,7 +1760,14 @@ impl Hnsw {
 pub const HNSW_SNAPSHOT_MAGIC: &[u8; 8] = b"SFUHNSW\x01";
 /// Bump on any layout change: an older build must refuse a newer file (and
 /// rebuild) rather than misparse it.
-pub const HNSW_SNAPSHOT_VERSION: u32 = 1;
+/// V2 adds the vector payload after the topology (the MS2.7 paging half):
+/// the snapshot is self-contained, so a query can traverse without decoding
+/// any QTSQ segment tensor. V1 snapshots still load (topology-only).
+pub const HNSW_SNAPSHOT_VERSION: u32 = 2;
+const HNSW_SNAPSHOT_MIN_VERSION: u32 = 1;
+const SNAP_VEC_NONE: u8 = 0;
+const SNAP_VEC_F32: u8 = 1;
+const SNAP_VEC_Q12: u8 = 2;
 /// Trailing digest width (SHA-256).
 pub const HNSW_SNAPSHOT_DIGEST: usize = 32;
 
@@ -1400,6 +1968,18 @@ impl<'a> SnapReader<'a> {
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
         ]))
     }
+    /// Skip zero padding until `at` is a multiple of `align`. Non-zero
+    /// padding means the writer and reader disagree: refuse instead of
+    /// silently shifting the vector payload.
+    fn align(&mut self, align: usize) -> Result<(), SnapshotError> {
+        while self.at % align != 0 {
+            if self.b.get(self.at) != Some(&0) {
+                return Err(SnapshotError::Corrupt("non-zero snapshot padding"));
+            }
+            self.at += 1;
+        }
+        Ok(())
+    }
     /// How many bytes are left — the budget every count is checked against.
     fn remaining(&self) -> usize {
         self.b.len().saturating_sub(self.at)
@@ -1483,7 +2063,7 @@ impl Hnsw {
                  * per level. Only the in-memory representation is flat. */
                 let links = self.links(n.id, l);
                 push_u32(&mut out, links.len() as u32);
-                for &id in links {
+                for &id in links.as_slice() {
                     push_u32(&mut out, id);
                 }
             }
@@ -1505,6 +2085,55 @@ impl Hnsw {
         for &id in &self.orphans {
             push_u32(&mut out, id);
         }
+        /* Vector payload (V2). Align to 8 bytes so a mapped f32/Q12 block
+         * never starts at a misaligned address.
+         *
+         * Below the small-graph threshold the payload is deliberately NONE:
+         * those stores rebuild in a few milliseconds, exact `f32` is the
+         * pinned contract, and duplicating 300×128×4 B beside the segments
+         * would break the W3.4 disk-amplification gate for no open-time win.
+         * Above it the Q12 codes are 3/8 of the f32 size and are what make a
+         * 50k open metadata-only. A store that was never hydrated also
+         * writes NONE, so a topology-only inspection save cannot manufacture
+         * zeros. */
+        while out.len() % 8 != 0 {
+            out.push(0);
+        }
+        if !self.is_hydrated() || count == 0 || count <= HNSW_SMALL_GRAPH {
+            out.push(SNAP_VEC_NONE);
+        } else {
+            match &self.vectors {
+                VectorStore::F32 { data } => {
+                    out.push(SNAP_VEC_F32);
+                    for v in data {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                VectorStore::Q12 { codes, mid, scale } => {
+                    out.push(SNAP_VEC_Q12);
+                    out.extend_from_slice(codes);
+                    for v in mid {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                    for v in scale {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                VectorStore::MappedQ12 {
+                    back,
+                    codes_off,
+                    mid_off,
+                    scale_off,
+                } => {
+                    out.push(SNAP_VEC_Q12);
+                    let bytes = back.bytes();
+                    let codes_len = count * q12_stride(self.vec_dim);
+                    out.extend_from_slice(&bytes[*codes_off..*codes_off + codes_len]);
+                    out.extend_from_slice(&bytes[*mid_off..*mid_off + count * 4]);
+                    out.extend_from_slice(&bytes[*scale_off..*scale_off + count * 4]);
+                }
+            }
+        }
         let digest = snapshot_digest(&out);
         out.extend_from_slice(&digest);
         Ok(out)
@@ -1517,6 +2146,8 @@ impl Hnsw {
     /// disagrees is a `Mismatch` — the caller rebuilds.
     fn parse_snapshot(
         bytes: &[u8],
+        map: Option<&std::sync::Arc<SnapshotBytes>>,
+        keep_vectors: bool,
         expect_dim: Option<usize>,
         expect_count: Option<usize>,
     ) -> Result<Hnsw, SnapshotError> {
@@ -1537,7 +2168,7 @@ impl Hnsw {
         let mut r = SnapReader::new(&bytes[..body_end]);
         r.need(HNSW_SNAPSHOT_MAGIC.len())?;
         let version = r.u32()?;
-        if version != HNSW_SNAPSHOT_VERSION {
+        if !(HNSW_SNAPSHOT_MIN_VERSION..=HNSW_SNAPSHOT_VERSION).contains(&version) {
             return Err(SnapshotError::UnsupportedVersion(version));
         }
         let dim = r.u32()? as usize;
@@ -1598,9 +2229,16 @@ impl Hnsw {
         /* MS2.1: decode straight into the flat arenas the runtime uses, so
          * a loaded 50k-node graph never materialises the old 3N–4N small
          * Vec allocations even transiently. */
-        let mut links_l0 = vec![0u32; count * HNSW_MAX_M0];
+        let mut links_l0 = if count > u16::MAX as usize + 1 {
+            LinkArena::U32(vec![0u32; count * HNSW_MAX_M0])
+        } else {
+            LinkArena::U16(vec![0u16; count * HNSW_MAX_M0])
+        };
         let mut l0_len = vec![0u8; count];
-        let mut upper_links: Vec<u32> = Vec::new();
+        let mut upper_links = LinkArena::new();
+        if count > u16::MAX as usize + 1 {
+            upper_links.promote();
+        }
         let mut upper_lens: Vec<u8> = Vec::new();
         for id in 0..count {
             let level = r.u8()?;
@@ -1628,12 +2266,12 @@ impl Hnsw {
                 }
                 if l == 0 {
                     let base = id * HNSW_MAX_M0;
-                    links_l0[base..base + n].copy_from_slice(&list);
+                    links_l0.copy_from_slice(base, &list);
                     l0_len[id] = n as u8;
                 } else {
                     let base = upper_off + (l - 1) * HNSW_MAX_M;
                     upper_links.resize(base + HNSW_MAX_M, 0);
-                    upper_links[base..base + n].copy_from_slice(&list);
+                    upper_links.copy_from_slice(base, &list);
                     upper_lens.push(n as u8);
                 }
             }
@@ -1671,12 +2309,66 @@ impl Hnsw {
             }
             orphans.push(id);
         }
+        let mut vectors = VectorStore::empty();
+        if version >= 2 {
+            r.align(8)?;
+            let kind = r.u8()?;
+            match kind {
+                SNAP_VEC_NONE => {}
+                SNAP_VEC_F32 => {
+                    let need = count
+                        .checked_mul(dim)
+                        .and_then(|n| n.checked_mul(4))
+                        .ok_or(SnapshotError::Corrupt("vector payload overflows"))?;
+                    let payload = r.need(need)?;
+                    if keep_vectors {
+                        let mut data = Vec::with_capacity(count * dim);
+                        for c in payload.chunks_exact(4) {
+                            data.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                        }
+                        vectors = VectorStore::F32 { data };
+                    }
+                }
+                SNAP_VEC_Q12 => {
+                    let stride = q12_stride(dim);
+                    let codes = count
+                        .checked_mul(stride)
+                        .ok_or(SnapshotError::Corrupt("q12 payload overflows"))?;
+                    r.need(codes)?;
+                    let mid_off = r.at;
+                    r.need(count * 4)?;
+                    let scale_off = r.at;
+                    r.need(count * 4)?;
+                    if keep_vectors {
+                        if let Some(map) = map {
+                            vectors = VectorStore::MappedQ12 {
+                                back: std::sync::Arc::clone(map),
+                                codes_off: mid_off - codes,
+                                mid_off,
+                                scale_off,
+                            };
+                        } else {
+                            let all = &bytes[..body_end];
+                            let code_off = mid_off - codes;
+                            let codes = all[code_off..mid_off].to_vec();
+                            let mid = (0..count)
+                                .map(|i| read_f32_le(&all[mid_off + i * 4..]))
+                                .collect();
+                            let scale = (0..count)
+                                .map(|i| read_f32_le(&all[scale_off + i * 4..]))
+                                .collect();
+                            vectors = VectorStore::Q12 { codes, mid, scale };
+                        }
+                    }
+                }
+                _ => return Err(SnapshotError::Corrupt("unknown vector payload kind")),
+            }
+        }
         if r.remaining() != 0 {
             return Err(SnapshotError::Corrupt("trailing bytes before the digest"));
         }
         Ok(Hnsw {
-            /* Hydrated separately: the coordinates live in the store. */
-            vecs: Vec::new(),
+            vectors,
             vec_dim: dim,
             nodes,
             links_l0,
@@ -1712,8 +2404,27 @@ impl Hnsw {
     /// missing data). `load_with_vectors` does both in one call, which is
     /// what the store's open path uses.
     pub fn load_from(path: &str) -> Result<Hnsw, SnapshotError> {
-        let map = SnapshotBytes::open(path)?;
-        Self::parse_snapshot(map.bytes(), None, None)
+        let map = std::sync::Arc::new(SnapshotBytes::open(path)?);
+        Self::parse_snapshot(map.bytes(), Some(&map), false, None, None)
+    }
+
+    /// MS2.7: load the snapshot WITH its embedded coordinates. A V2 snapshot
+    /// keeps its Q12 payload in the `mmap` (zero-copy), so an open reads the
+    /// topology and faults vector pages only as a search touches them. A V1
+    /// snapshot returns a topology-only graph, exactly as before.
+    pub fn load_paged(path: &str) -> Result<Hnsw, SnapshotError> {
+        let map = std::sync::Arc::new(SnapshotBytes::open(path)?);
+        Self::parse_snapshot(map.bytes(), Some(&map), true, None, None)
+    }
+
+    /// True when the graph carries coordinates from the snapshot itself.
+    pub fn has_embedded_vectors(&self) -> bool {
+        self.nodes.is_empty() || self.vectors.is_hydrated(self.nodes.len(), self.vec_dim)
+    }
+
+    /// The record dimension this graph was built for.
+    pub fn dim(&self) -> usize {
+        self.vec_dim
     }
 
     /// Load a snapshot for a store whose records are `vectors` (in record
@@ -1729,8 +2440,8 @@ impl Hnsw {
     ) -> Result<Hnsw, SnapshotError> {
         let expect_dim = vectors.first().map(|v| v.len());
         let expect_count = Some(vectors.len());
-        let map = SnapshotBytes::open(path)?;
-        let mut graph = Self::parse_snapshot(map.bytes(), expect_dim, expect_count)?;
+        let map = std::sync::Arc::new(SnapshotBytes::open(path)?);
+        let mut graph = Self::parse_snapshot(map.bytes(), Some(&map), false, expect_dim, expect_count)?;
         graph.hydrate_vectors(vectors)?;
         Ok(graph)
     }
@@ -1755,12 +2466,15 @@ impl Hnsw {
                 self.vec_dim
             )));
         }
-        /* MS2.1: flatten the record rows into one arena on hydration. */
-        let mut flat = Vec::with_capacity(vectors.len() * self.vec_dim);
+        /* MS2.6: hydrate straight into the resident representation. Above
+         * `HNSW_SMALL_GRAPH` that is the quantized store, so a 50k brain
+         * never materializes a 12.8 MB f32 arena on the way in. */
+        let mut store = VectorStore::for_count(vectors.len());
+        store.reserve(vectors.len(), self.vec_dim);
         for v in &vectors {
-            flat.extend_from_slice(v);
+            store.push(v);
         }
-        self.vecs = flat;
+        self.vectors = store;
         Ok(())
     }
 
@@ -1788,7 +2502,7 @@ impl Hnsw {
         let mut r = SnapReader::new(&bytes[..body_end]);
         r.need(HNSW_SNAPSHOT_MAGIC.len())?;
         let version = r.u32()?;
-        if version != HNSW_SNAPSHOT_VERSION {
+        if !(HNSW_SNAPSHOT_MIN_VERSION..=HNSW_SNAPSHOT_VERSION).contains(&version) {
             return Err(SnapshotError::UnsupportedVersion(version));
         }
         let snap_dim = r.u32()? as usize;
@@ -2220,7 +2934,7 @@ mod tests {
             if h.is_tombstoned(node.id) {
                 continue;
             }
-            for &nb in h.neighbors_l0(node.id) {
+            for &nb in h.neighbors_l0(node.id).as_slice() {
                 if h.is_tombstoned(nb) {
                     continue;
                 }
@@ -2424,6 +3138,92 @@ mod tests {
         );
     }
 
+    #[test]
+    fn q12_round_trip_is_accurate_and_self_similar() {
+        let dim = 8usize;
+        let n = 1100usize;
+        let mut h = Hnsw::new_with_policy(dim, SelectPolicy::Heuristic);
+        let mut original: Vec<Vec<f32>> = Vec::new();
+        let mut v = vec![0.0f32; dim];
+        for i in 0..n {
+            for (d, slot) in v.iter_mut().enumerate() {
+                *slot = (((i * 31 + d * 17) % 1009) as f32) / 1009.0;
+            }
+            original.push(v.clone());
+            h.add_vector(&v);
+        }
+        assert!(!h.vectors.is_f32(), "n={n} must cross the compression threshold");
+        let mut max_err = 0.0f32;
+        let mut worst = 0usize;
+        for (i, want) in original.iter().enumerate() {
+            let got = h.vector(i as u32);
+            assert_eq!(got.len(), dim);
+            for (a, b) in want.iter().zip(&got) {
+                if (a - b).abs() > max_err {
+                    max_err = (a - b).abs();
+                    worst = i;
+                }
+            }
+            assert_eq!(h.dist(i as u32, i as u32), 0.0, "self distance must be 0");
+        }
+        eprintln!("q12 max reconstruction error: {max_err} at row {worst}");
+        eprintln!("  want {:?}", original[worst]);
+        eprintln!("  got  {:?}", h.vector(worst as u32));
+        assert!(max_err < 0.001, "q12 error {max_err} is too large");
+        let mut top1 = 0usize;
+        for (i, want) in original.iter().enumerate().skip(200).take(100) {
+            let hits = h.search(want, 1);
+            if hits.first().map(|x| x.0) == Some(i as u32) {
+                top1 += 1;
+            }
+        }
+        assert_eq!(top1, 100, "own-vector top-1 must survive quantization");
+    }
+
+    /// Regression for the odd-dimension padding lane: the packed stride
+    /// rounds up to a pair, so the kernel must stop at `dim` instead of
+    /// counting the synthetic second code (which dequantizes to the row's
+    /// midpoint, not to a real coordinate). Before the fix every second
+    /// odd-dimensional distance carried a `(mid_a - mid_b)^2` bias.
+    #[test]
+    fn q12_odd_dimension_stops_before_the_padding_lane() {
+        let dim = 5usize;
+        /* Wide-separation rows: the two midpoints are ~2,000 apart, so
+         * including the synthetic padding code adds `(mid_a - mid_b)^2` ≈
+         * 4,000,000 to the distance — impossible to confuse with the ~10
+         * of quantization noise. */
+        let va = [1000.0f32, 1001.0, 1002.0, 1003.0, 1004.0];
+        let vb = [-1000.0f32, -999.0, -998.0, -997.0, -996.0];
+        let (ma, sa) = VectorStore::params(&va);
+        let (mb, sb) = VectorStore::params(&vb);
+        let pack = |v: &[f32], m: f32, s: f32| {
+            let mut out = Vec::new();
+            for pair in v.chunks(2) {
+                let c0 = q12_quant(pair[0], m, s);
+                let c1 = if pair.len() > 1 {
+                    q12_quant(pair[1], m, s)
+                } else {
+                    0
+                };
+                q12_pack(c0, c1, &mut out);
+            }
+            out
+        };
+        let ca = pack(&va, ma, sa);
+        let cb = pack(&vb, mb, sb);
+        let want: f32 = va.iter().zip(&vb).map(|(a, b)| (a - b) * (a - b)).sum();
+        let got = sq_l2_q12_q12(&ca, ma, sa, &cb, mb, sb, dim);
+        assert!(
+            (got - want).abs() < 100.0,
+            "odd-dim q12 distance {got} != {want}"
+        );
+        let got_q = sq_l2_q12(&va, &cb, mb, sb);
+        assert!(
+            (got_q - want).abs() < 100.0,
+            "odd-dim query distance {got_q} != {want}"
+        );
+    }
+
     /// W4.5 (CI): the plan's **98.5% recall@10 gate**, on the fixture where
     /// that number is meaningful — a realistic clustered embedding
     /// distribution: 40 blobs x 50 members, +-0.1 uniform noise in all 128
@@ -2491,7 +3291,7 @@ mod tests {
                 h.add_vector(v);
                 let mut truth = vec![0usize; h.nodes.len()];
                 for nd in &h.nodes {
-                    for &nb in h.neighbors_l0(nd.id) {
+                    for &nb in h.neighbors_l0(nd.id).as_slice() {
                         truth[nb as usize] += 1;
                     }
                 }
@@ -2945,21 +3745,54 @@ mod tests {
         for q in &queries {
             assert_eq!(loaded.search(q, 5), built.search(q, 5));
         }
-        /* The topology must stay small in ABSOLUTE terms, per record.
+        /* The image must stay O(M0 + quantized row) per record.
          *
-         * It is tempting to compare it with the vector payload, but that
-         * ratio depends on dim: level 0 holds at most M0 neighbour ids of
-         * 4 bytes, i.e. 32*4 = 128 B per record, while dim=64 vectors are
-         * only 256 B — so "under half the vectors" is unachievable at low
-         * dim by construction, not a regression. The real invariant is
-         * that the snapshot is O(M0) per record and does not scale with
-         * dim: M0*4 bytes of links + a small per-record header. */
-        let per_record_bound = (n as u64) * (32u64 * 4 + 48);
+         * V2 is self-contained: M0*4 bytes of links + a small per-record
+         * header + the Q12 codes and their two parameters. It still does not
+         * scale with dim beyond the quantized row, which is the invariant
+         * that keeps a 50k/100k brain openable without a segment decode. */
+        let vector_bytes = (q12_stride(dim) + 8) as u64;
+        let per_record_bound = (n as u64) * (32u64 * 4 + 48 + vector_bytes);
         assert!(
             graph_bytes <= per_record_bound,
-            "the snapshot ({graph_bytes} B, {:.1} B/record) must stay within M0*4+48 = 176 B/record ({per_record_bound} B)",
-            graph_bytes as f64 / n as f64
+            "the snapshot ({graph_bytes} B, {:.1} B/record) must stay within M0*4+48+Q12 = {} B/record ({per_record_bound} B)",
+            graph_bytes as f64 / n as f64,
+            32u64 * 4 + 48 + vector_bytes
         );
+    }
+
+    /// MS2.7: a V2 snapshot carries the quantized coordinates, so a paged
+    /// open answers queries without touching a segment tensor. The first
+    /// mutation copies the mapping into the owned arena (a paged index is
+    /// read-only until it is written).
+    #[test]
+    fn ms2_7_a_v2_snapshot_answers_from_its_embedded_q12_payload() {
+        let dim = 16usize;
+        let n = 1_400usize;
+        let (vecs, queries) = clustered_fixture(17, n, dim, 12, 0.25, 3);
+        let built = build(&vecs, dim, SelectPolicy::Heuristic);
+        let dir = snapdir("paged");
+        let file = dir.join("graph-000009.bin").to_string_lossy().to_string();
+        built.save_to(&file).expect("save");
+
+        let paged = Hnsw::load_paged(&file).expect("paged load");
+        assert_eq!(paged.len(), n);
+        assert!(paged.has_embedded_vectors(), "V2 must carry coordinates");
+        assert!(paged.is_hydrated(), "a paged graph answers without hydration");
+        for q in &queries {
+            assert_eq!(
+                paged.search(q, 8),
+                built.search(q, 8),
+                "the mapped Q12 payload must rank exactly like the resident one"
+            );
+        }
+        assert_eq!(paged.vector(7), built.vector(7));
+
+        let mut paged = paged;
+        let id = paged.add_vector(&vecs[0]);
+        assert_eq!(id as usize, n);
+        assert_eq!(paged.len(), n + 1);
+        assert!(paged.is_hydrated(), "the first write copies the mapping");
     }
 
     /// The topology-only loader is usable for inspection, refuses to answer

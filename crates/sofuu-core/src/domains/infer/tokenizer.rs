@@ -725,7 +725,7 @@ fn gpt2_byte_to_char(b: u8) -> char {
     table[b as usize]
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod tests {
     use super::*;
 

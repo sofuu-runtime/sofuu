@@ -352,6 +352,7 @@ fn renderer(
 /// mode with no GPU). An explicit `SOFUU_EMU_RENDERER=metal|egl|wgl|vulkan`
 /// that cannot run returns `Err`, so a requested backend never silently
 /// degrades to a different one.
+#[allow(clippy::type_complexity)]
 pub fn render(
     dl: &DrawList,
     atlas: &GlyphAtlas,

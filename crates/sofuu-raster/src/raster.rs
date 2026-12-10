@@ -11,9 +11,9 @@
 //! callers can tell which path produced the pixels.
 
 use sofuu_ui::draw::{
-    unpack_rgba8, DrawList, GlyphInstance, QuadInstance, RibbonInstance, SpriteInstance,
-    StrokeInstance, DRAW_KIND_GLYPH, DRAW_KIND_QUAD, DRAW_KIND_RIBBON, DRAW_KIND_SPRITE,
-    DRAW_KIND_STROKE, SPRITE_FLAG_SDF,
+    unpack_rgba8, BackdropRegion, DrawList, GlyphInstance, QuadInstance, RibbonInstance,
+    SpriteInstance, StrokeInstance, DRAW_KIND_BACKDROP, DRAW_KIND_GLYPH, DRAW_KIND_QUAD,
+    DRAW_KIND_RIBBON, DRAW_KIND_SPRITE, DRAW_KIND_STROKE, SPRITE_FLAG_SDF,
 };
 use sofuu_ui::icons::IconAtlas;
 use sofuu_ui::text::GlyphAtlas;
@@ -27,6 +27,7 @@ pub struct RasterStats {
     pub strokes: usize,
     pub glyphs: usize,
     pub sprites: usize,
+    pub backdrops: usize,
     pub render_ms: f64,
 }
 
@@ -116,6 +117,12 @@ pub fn rasterize_into(
                     stats.sprites += 1;
                 }
             }
+            DRAW_KIND_BACKDROP => {
+                for bd in dl.backdrops.get(a..b).unwrap_or(&[]) {
+                    draw_backdrop(img, dl, bd, xf);
+                    stats.backdrops += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -139,6 +146,10 @@ pub fn rasterize_into(
         for sp in &dl.sprites {
             draw_sprite(img, dl, sp, xf);
             stats.sprites += 1;
+        }
+        for bd in &dl.backdrops {
+            draw_backdrop(img, dl, bd, xf);
+            stats.backdrops += 1;
         }
     }
     stats.render_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -187,16 +198,8 @@ fn pix_range(
 ) -> (u32, u32, u32, u32) {
     let x0 = xf.px(x, 0).floor().max(0.0) as u32;
     let y0 = xf.px(y, 1).floor().max(0.0) as u32;
-    let x1 = xf
-        .px(x + w, 0)
-        .ceil()
-        .min(img.width as f32)
-        .max(0.0) as u32;
-    let y1 = xf
-        .px(y + h, 1)
-        .ceil()
-        .min(img.height as f32)
-        .max(0.0) as u32;
+    let x1 = xf.px(x + w, 0).ceil().min(img.width as f32).max(0.0) as u32;
+    let y1 = xf.px(y + h, 1).ceil().min(img.height as f32).max(0.0) as u32;
     (x0.min(img.width), y0.min(img.height), x1, y1)
 }
 
@@ -267,9 +270,9 @@ fn draw_quad(img: &mut RgbaImage, dl: &DrawList, q: &QuadInstance, xf: Transform
                 continue;
             }
             row_rgba = [
-                ((full[0] as f32 * (1.0 - t) + full_b[0] as f32 * t)).round() as u8,
-                ((full[1] as f32 * (1.0 - t) + full_b[1] as f32 * t)).round() as u8,
-                ((full[2] as f32 * (1.0 - t) + full_b[2] as f32 * t)).round() as u8,
+                (full[0] as f32 * (1.0 - t) + full_b[0] as f32 * t).round() as u8,
+                (full[1] as f32 * (1.0 - t) + full_b[1] as f32 * t).round() as u8,
+                (full[2] as f32 * (1.0 - t) + full_b[2] as f32 * t).round() as u8,
                 (a * 255.0).round() as u8,
             ];
             span0 = (xf.px(ix0, 0).max(0.0) as u32).max(x0);
@@ -295,10 +298,8 @@ fn draw_quad(img: &mut RgbaImage, dl: &DrawList, q: &QuadInstance, xf: Transform
                     let sa = row_rgba[3] as u32;
                     let ia = 255 - sa;
                     for ch in 0..3 {
-                        dst[ch] = ((row_rgba[ch] as u32 * sa
-                            + dst[ch] as u32 * ia
-                            + 127)
-                            / 255) as u8;
+                        dst[ch] =
+                            ((row_rgba[ch] as u32 * sa + dst[ch] as u32 * ia + 127) / 255) as u8;
                     }
                     dst[3] = ((sa * 255 + dst[3] as u32 * ia + 127) / 255) as u8;
                 }
@@ -385,8 +386,7 @@ fn draw_ribbon(img: &mut RgbaImage, dl: &DrawList, r: &RibbonInstance, xf: Trans
             let yt = r.y0_top + (r.y1_top - r.y0_top) * t;
             let yb = r.y0_bot + (r.y1_bot - r.y0_bot) * t;
             let (lo, hi) = if yt < yb { (yt, yb) } else { (yb, yt) };
-            let edge = smoothstep(lo - aa, lo + aa, ly)
-                * (1.0 - smoothstep(hi - aa, hi + aa, ly));
+            let edge = smoothstep(lo - aa, lo + aa, ly) * (1.0 - smoothstep(hi - aa, hi + aa, ly));
             if edge <= 0.001 {
                 continue;
             }
@@ -491,10 +491,8 @@ fn draw_glyph(
             if !clip_ok(dl, g.clip_id, lx, ly) {
                 continue;
             }
-            let u = g.uv[0]
-                + (g.uv[2] - g.uv[0]) * ((lx - g.pos[0]) / g.size[0]).clamp(0.0, 1.0);
-            let v = g.uv[1]
-                + (g.uv[3] - g.uv[1]) * ((ly - g.pos[1]) / g.size[1]).clamp(0.0, 1.0);
+            let u = g.uv[0] + (g.uv[2] - g.uv[0]) * ((lx - g.pos[0]) / g.size[0]).clamp(0.0, 1.0);
+            let v = g.uv[1] + (g.uv[3] - g.uv[1]) * ((ly - g.pos[1]) / g.size[1]).clamp(0.0, 1.0);
             if colour {
                 // The emoji atlas is premultiplied RGBA8; `blend` takes straight
                 // colours, so un-premultiply before compositing.
@@ -505,11 +503,7 @@ fn draw_glyph(
                     img.blend(
                         px,
                         py,
-                        [
-                            (r * inv).min(1.0),
-                            (gch * inv).min(1.0),
-                            (b * inv).min(1.0),
-                        ],
+                        [(r * inv).min(1.0), (gch * inv).min(1.0), (b * inv).min(1.0)],
                         a,
                     );
                 }
@@ -607,10 +601,8 @@ fn draw_sprite(img: &mut RgbaImage, dl: &DrawList, s: &SpriteInstance, xf: Trans
             if shape <= 0.001 {
                 continue;
             }
-            let u = s.uv[0]
-                + (s.uv[2] - s.uv[0]) * ((lx - s.rect[0]) / s.rect[2]).clamp(0.0, 1.0);
-            let v = s.uv[1]
-                + (s.uv[3] - s.uv[1]) * ((ly - s.rect[1]) / s.rect[3]).clamp(0.0, 1.0);
+            let u = s.uv[0] + (s.uv[2] - s.uv[0]) * ((lx - s.rect[0]) / s.rect[2]).clamp(0.0, 1.0);
+            let v = s.uv[1] + (s.uv[3] - s.uv[1]) * ((ly - s.rect[1]) / s.rect[3]).clamp(0.0, 1.0);
             let sd = sample_icon(&atlas, u, v) / 255.0 - 0.5;
             let cov = smoothstep(-0.48, 0.44, sd * range) * shape;
             let a = tint[3] as f32 / 255.0 * cov;
@@ -626,6 +618,204 @@ fn draw_sprite(img: &mut RgbaImage, dl: &DrawList, s: &SpriteInstance, xf: Trans
                     a,
                 );
             }
+        }
+    }
+}
+
+/// Premultiplied RGBA scratch image used by the software backdrop blur.
+#[derive(Clone)]
+struct BlurImage {
+    width: u32,
+    height: u32,
+    pixels: Vec<[f32; 4]>,
+}
+
+impl BlurImage {
+    fn from_rgba(img: &RgbaImage) -> Self {
+        let mut pixels = Vec::with_capacity(img.pixels.len() / 4);
+        for px in img.pixels.chunks_exact(4) {
+            let a = px[3] as f32 / 255.0;
+            pixels.push([
+                px[0] as f32 / 255.0 * a,
+                px[1] as f32 / 255.0 * a,
+                px[2] as f32 / 255.0 * a,
+                a,
+            ]);
+        }
+        Self {
+            width: img.width.max(1),
+            height: img.height.max(1),
+            pixels,
+        }
+    }
+
+    /// Bilinear sample, matching the GPU's clamped linear sampler.
+    fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let x = (u.clamp(0.0, 1.0) * w - 0.5).max(0.0);
+        let y = (v.clamp(0.0, 1.0) * h - 0.5).max(0.0);
+        let x0 = x.floor() as u32;
+        let y0 = y.floor() as u32;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let fx = x - x0 as f32;
+        let fy = y - y0 as f32;
+        let at = |xx: u32, yy: u32| self.pixels[(yy * self.width + xx) as usize];
+        let p00 = at(x0.min(self.width - 1), y0.min(self.height - 1));
+        let p10 = at(x1, y0.min(self.height - 1));
+        let p01 = at(x0.min(self.width - 1), y1);
+        let p11 = at(x1, y1);
+        let mut out = [0.0f32; 4];
+        for c in 0..4 {
+            let a = p00[c] * (1.0 - fx) + p10[c] * fx;
+            let b = p01[c] * (1.0 - fx) + p11[c] * fx;
+            out[c] = a * (1.0 - fy) + b * fy;
+        }
+        out
+    }
+
+    /// One half-res 4-tap Kawase pass. `radius` is in source texels, exactly
+    /// like the 0.5/1.5/2.5 offsets the Metal and GLSL blur shaders use.
+    fn kawase(&self, width: u32, height: u32, radius: f32) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let du = radius / self.width as f32;
+        let dv = radius / self.height as f32;
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            let v = (y as f32 + 0.5) / height as f32;
+            for x in 0..width {
+                let u = (x as f32 + 0.5) / width as f32;
+                let a = self.sample(u - du, v - dv);
+                let b = self.sample(u + du, v - dv);
+                let c = self.sample(u - du, v + dv);
+                let d = self.sample(u + du, v + dv);
+                pixels.push([
+                    (a[0] + b[0] + c[0] + d[0]) * 0.25,
+                    (a[1] + b[1] + c[1] + d[1]) * 0.25,
+                    (a[2] + b[2] + c[2] + d[2]) * 0.25,
+                    (a[3] + b[3] + c[3] + d[3]) * 0.25,
+                ]);
+            }
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+}
+
+#[inline]
+fn hash21(p: [f32; 2]) -> f32 {
+    fn fract(x: f32) -> f32 {
+        x - x.floor()
+    }
+    let mut q = [fract(p[0] * 123.34), fract(p[1] * 456.21)];
+    let d = q[0] * (q[0] + 45.32) + q[1] * (q[1] + 45.32);
+    q = [q[0] + d, q[1] + d];
+    fract(q[0] * q[1])
+}
+
+/// Snapshot the painter-position framebuffer, run the same three half-res
+/// Kawase passes as the GPU backends, and composite the SDF-clipped frosted
+/// pane. This is the deterministic software twin of `BackdropBlur`.
+fn draw_backdrop(img: &mut RgbaImage, dl: &DrawList, b: &BackdropRegion, xf: Transform) {
+    let opacity = b.params[3].clamp(0.0, 1.0);
+    if opacity <= 0.0 || b.rect[2] <= 0.0 || b.rect[3] <= 0.0 {
+        return;
+    }
+    if img.width == 0 || img.height == 0 {
+        return;
+    }
+    let viewport = dl
+        .clips
+        .first()
+        .map(|c| [c.w.max(1.0), c.h.max(1.0)])
+        .unwrap_or([
+            img.width as f32 / xf.scale.max(0.25),
+            img.height as f32 / xf.scale.max(0.25),
+        ]);
+    let blur_scale = (b.params[0] / 18.0).clamp(0.5, 3.0);
+    let half_w = img.width.div_ceil(2);
+    let half_h = img.height.div_ceil(2);
+    let full = BlurImage::from_rgba(img);
+    let pass1 = full.kawase(half_w, half_h, 0.5 * blur_scale);
+    let pass2 = pass1.kawase(half_w, half_h, 1.5 * blur_scale);
+    let blurred = pass2.kawase(half_w, half_h, 2.5 * blur_scale);
+
+    let tint = unpack_rgba8(b.tint);
+    let rim = unpack_rgba8(b.rim);
+    let tint_a = tint[3] as f32 / 255.0;
+    let rim_a = rim[3] as f32 / 255.0;
+    let tint_rgb = [
+        tint[0] as f32 / 255.0,
+        tint[1] as f32 / 255.0,
+        tint[2] as f32 / 255.0,
+    ];
+    let rim_rgb = [
+        rim[0] as f32 / 255.0,
+        rim[1] as f32 / 255.0,
+        rim[2] as f32 / 255.0,
+    ];
+    let half = [b.rect[2] * 0.5, b.rect[3] * 0.5];
+    let center = [b.rect[0] + half[0], b.rect[1] + half[1]];
+    let aa = 0.5 / xf.scale.max(1.0);
+    let rim_w = b.params[1].max(1.0);
+
+    let (x0, y0, x1, y1) = pix_range(
+        b.rect[0] - 1.0,
+        b.rect[1] - 1.0,
+        b.rect[2] + 2.0,
+        b.rect[3] + 2.0,
+        xf,
+        img,
+    );
+    for py in y0..y1 {
+        let ly = xf.logical(py as f32 + 0.5, 1);
+        for px in x0..x1 {
+            let lx = xf.logical(px as f32 + 0.5, 0);
+            if !clip_ok(dl, b.clip_id, lx, ly) {
+                continue;
+            }
+            let dist = sd_rounded_box([lx - center[0], ly - center[1]], half, b.radii);
+            let cov = 1.0 - smoothstep(-aa, aa, dist);
+            if cov <= 0.001 {
+                continue;
+            }
+            let blur = blurred.sample(lx / viewport[0], ly / viewport[1]);
+            let mut rgb = [
+                tint_rgb[0] * tint_a + blur[0] * (1.0 - tint_a),
+                tint_rgb[1] * tint_a + blur[1] * (1.0 - tint_a),
+                tint_rgb[2] * tint_a + blur[2] * (1.0 - tint_a),
+            ];
+            let alpha = tint_a + blur[3] * (1.0 - tint_a);
+            let grain = (hash21([(lx * 1.5).floor(), (ly * 1.5).floor()]) - 0.5) * b.params[2];
+            for c in rgb.iter_mut() {
+                *c += grain;
+            }
+            let rim_mask = 1.0 - smoothstep(0.0, rim_w, dist.abs());
+            for c in 0..3 {
+                rgb[c] = rgb[c] * (1.0 - rim_a * rim_mask) + rim_rgb[c] * rim_a * rim_mask;
+            }
+            let a = cov * opacity * (alpha + tint_a * 0.35).clamp(0.0, 1.0);
+            if a <= 0.001 {
+                continue;
+            }
+            let inv = 1.0 - a;
+            let src = if alpha > 0.001 {
+                [rgb[0] / alpha, rgb[1] / alpha, rgb[2] / alpha]
+            } else {
+                [0.0; 3]
+            };
+            let i = img.idx(px, py);
+            for (c, src_c) in src.iter().enumerate() {
+                let dst = img.pixels[i + c] as f32 / 255.0;
+                img.pixels[i + c] = ((src_c.clamp(0.0, 1.0) * a + dst * inv) * 255.0).round() as u8;
+            }
+            let da = img.pixels[i + 3] as f32 / 255.0;
+            img.pixels[i + 3] = ((a + da * inv) * 255.0).round() as u8;
         }
     }
 }
@@ -668,7 +858,7 @@ fn sample_atlas(atlas: &GlyphAtlas, u: f32, v: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sofuu_ui::draw::{hex_rgba, ClipRect, DrawCmd, DRAW_KIND_QUAD};
+    use sofuu_ui::draw::{hex_rgba, BackdropRegion, ClipRect, DrawCmd, DRAW_KIND_QUAD};
 
     fn dl_with_quad() -> (DrawList, GlyphAtlas) {
         let mut dl = DrawList::new();
@@ -698,6 +888,43 @@ mod tests {
         assert!(center[2] > 200 && center[0] < 80, "center={center:?}");
         let corner = img.get(22, 22);
         assert!(corner[2] < 40, "corner={corner:?}");
+    }
+
+    #[test]
+    fn backdrop_blurs_tints_and_stays_deterministic() {
+        let mut dl = DrawList::new();
+        dl.reset([100.0, 60.0]);
+        dl.push_quad(QuadInstance {
+            rect: [0.0, 0.0, 100.0, 60.0],
+            radii: [0.0; 4],
+            color_top: hex_rgba(0x204060, 255),
+            color_bottom: hex_rgba(0x804020, 255),
+            border_color: 0,
+            shadow_color: 0,
+            params: [0.0, 0.0, 0.0, 1.0],
+            clip_id: 0,
+            _pad: [0; 3],
+        });
+        dl.push_backdrop(BackdropRegion {
+            rect: [20.0, 10.0, 60.0, 40.0],
+            radii: [8.0; 4],
+            tint: hex_rgba(0xFFFFFF, 64),
+            rim: hex_rgba(0xFFFFFF, 32),
+            params: [18.0, 1.0, 0.0, 1.0],
+            clip_id: 0,
+            _pad: 0,
+        });
+        let atlas = GlyphAtlas::builtin();
+        let (img, stats) = rasterize(&dl, &atlas, [100.0, 60.0], 1.0, [0, 0, 0, 255]);
+        assert_eq!(stats.backdrops, 1);
+        let center = img.get(50, 30);
+        let outside = img.get(4, 4);
+        assert_ne!(center, outside, "backdrop must composite over the scene");
+        let (again, _) = rasterize(&dl, &atlas, [100.0, 60.0], 1.0, [0, 0, 0, 255]);
+        assert_eq!(
+            img.pixels, again.pixels,
+            "software backdrop must be deterministic"
+        );
     }
 
     #[test]

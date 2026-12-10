@@ -20,14 +20,22 @@
   if (!d || !(d.width > 0) || !(d.height > 0)) return;
   var o = g.__sofuu_emu_options || {};
   var p = g.__sofuu_emu_props || {};
-  g.__v2 = {
-    w: d.width,
-    h: d.height,
-    top: 0,
-    bottom: 0,
-    dark: o.theme === 'dark',
-    keyboard: !!o.keyboardOpen,
-    keyboardHeight: Number(d.keyboardHeight) || 0,
-    workspace: (p && p.workspace) ? String(p.workspace) : ''
-  };
+  /* Preserve host identity/bridge opt-in seeded before the bundle ran. The
+   * desktop shell and the Apple hosts set `hostBridge`/`host` first; without
+   * this carry-over `emu_env` would erase the queue contract. */
+  var prev = (g.__v2 && typeof g.__v2 === 'object') ? g.__v2 : {};
+  var next = {};
+  for (var key in prev) {
+    if (Object.prototype.hasOwnProperty.call(prev, key)) next[key] = prev[key];
+  }
+  next.w = d.width;
+  next.h = d.height;
+  next.top = 0;
+  next.bottom = 0;
+  next.dark = o.theme === 'dark';
+  next.keyboard = !!o.keyboardOpen;
+  next.keyboardHeight = Number(d.keyboardHeight) || 0;
+  next.workspace = (p && p.workspace) ? String(p.workspace) : '';
+  if (!next.host && o.platform) next.host = String(o.platform);
+  g.__v2 = next;
 })();

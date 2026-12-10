@@ -71,8 +71,10 @@ impl ScenarioSet {
 
     /// Generic states every UI can exercise without a backend.
     pub fn builtin() -> Self {
-        let mut out = ScenarioSet::default();
-        out.title = Some("Preview".to_string());
+        let mut out = ScenarioSet {
+            title: Some("Preview".to_string()),
+            ..ScenarioSet::default()
+        };
         for (name, props) in [
             ("Loaded", serde_json::json!({ "status": "ready" })),
             ("Empty", serde_json::json!({ "status": "empty", "items": [] })),

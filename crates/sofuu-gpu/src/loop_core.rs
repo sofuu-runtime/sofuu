@@ -324,7 +324,11 @@ fn route_strip_hit(
 /// Pointer position of an app-level input event, if it carries one.
 fn pointer_position(event: &InputEvent) -> Option<(f32, f32)> {
     match event {
-        InputEvent::PointerMove { x, y }
+        InputEvent::PointerMove {
+            x,
+            y,
+            pointer_id: 0,
+        }
         | InputEvent::PointerDown { x, y, .. }
         | InputEvent::PointerUp { x, y, .. }
         | InputEvent::Scroll { x, y, .. } => Some((*x, *y)),
@@ -556,11 +560,13 @@ where
                 y: point[1],
                 button: 0,
                 modifiers: 0,
+                pointer_id: 0,
             });
             raw_events.push(InputEvent::PointerUp {
                 x: point[0],
                 y: point[1],
                 button: 0,
+                pointer_id: 0,
             });
         }
         // Synthetic input from Thread 1 (on-screen keyboard, agent gestures)
@@ -742,7 +748,6 @@ where
             if design_on != last_strip_design {
                 backend.set_strip_design_panel(design_on);
                 last_strip_design = design_on;
-                strip_dirty = true;
             }
             if let Some(surface) = backend.surface_size() {
                 /* E6 GPU strip host (Linux/Windows): the app keeps its exact
@@ -992,9 +997,9 @@ impl HeadlessCore<'_> {
             HostCommand::Event(event) => {
                 let mut forward = true;
                 if let UIEvent::EmuAction { action } = &event {
-                    if action == "design:library" {
-                        forward = false;
-                    } else if apply_design_strip_action(self.engine, self.config, action) {
+                    if action == "design:library"
+                        || apply_design_strip_action(self.engine, self.config, action)
+                    {
                         forward = false;
                     }
                 }

@@ -5,7 +5,7 @@
 //! Re-exported here so the graph code keeps a single import path and the
 //! snapshot/tests can call the same function.
 
-pub use sofuu_kernels::sq_l2;
+pub use sofuu_kernels::{sq_l2, sq_l2_q12, sq_l2_q12_q12};
 
 #[cfg(test)]
 mod tests {

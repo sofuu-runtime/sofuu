@@ -486,7 +486,7 @@ pub fn validate_attn_prefill(
 
 /// One reader for SOFUU_CUDA_DEBUG: the loader owns it, this asks. Two parsers
 /// of one flag is two behaviours waiting to disagree.
-#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+#[cfg(any(target_os = "linux", all(test, feature = "infer-tests", target_os = "macos")))]
 fn debug_on() -> bool {
     // SAFETY: takes no arguments and returns an int; the loader only reads the
     // environment, so this is safe before any driver is opened.
@@ -494,7 +494,7 @@ fn debug_on() -> bool {
 }
 
 /// Platforms that never link the loader have no CUDA to trace.
-#[cfg(not(any(target_os = "linux", all(test, target_os = "macos"))))]
+#[cfg(not(any(target_os = "linux", all(test, feature = "infer-tests", target_os = "macos"))))]
 fn debug_on() -> bool {
     false
 }
@@ -519,7 +519,7 @@ fn debug(msg: impl std::fmt::Display) {
 // The loader is linked on Linux in every build, and on macOS only in test
 // binaries (a macOS release has no CUDA consumer, so the object stays out of
 // the binary and the 5.5 MiB budget is unchanged).
-#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+#[cfg(any(target_os = "linux", all(test, feature = "infer-tests", target_os = "macos")))]
 mod sys {
     use super::*;
 
@@ -612,7 +612,7 @@ mod sys {
 
 pub use imp::CudaEngine;
 
-#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+#[cfg(any(target_os = "linux", all(test, feature = "infer-tests", target_os = "macos")))]
 mod imp {
     use super::*;
     use std::collections::HashMap;
@@ -2572,7 +2572,7 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", all(test, target_os = "macos"))))]
+#[cfg(not(any(target_os = "linux", all(test, feature = "infer-tests", target_os = "macos"))))]
 mod imp {
     use super::*;
 
@@ -3070,7 +3070,7 @@ pub fn probe() -> Option<DeviceInfo> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod tests {
     use super::*;
 
@@ -3084,7 +3084,7 @@ mod tests {
         assert!(CudaEngine::try_init().is_none());
     }
 
-    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+    #[cfg(any(target_os = "linux", all(test, feature = "infer-tests", target_os = "macos")))]
     #[test]
     fn loader_reports_missing_driver_cleanly() {
         let p = unsafe { sys::sofuu_cuda_driver_open(ptr::null()) };
@@ -3100,7 +3100,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+    #[cfg(any(target_os = "linux", all(test, feature = "infer-tests", target_os = "macos")))]
     #[test]
     fn loader_rejects_a_bogus_library_path() {
         let bogus = CString::new("/nonexistent/sofuu-libcuda.so.1").unwrap();

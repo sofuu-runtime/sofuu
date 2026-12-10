@@ -742,7 +742,13 @@ static bool nibble_planes_auto(size_t rows, size_t cols) {
 // Output is bit-identical to the SDOT kernel (int32 MACs are exact; the scale
 // apply runs the same per-element op sequence, only lane-permuted) — gated by
 // sofuu_test_gemm_q4_K_i8mm. Same size/budget shape as the plane tiles.
+// The definition lives inside the `extern "C"` implementation block below,
+// so the forward declaration must carry the same linkage; GCC rejects a
+// C-linkage definition that follows a C++-linkage declaration (Clang only
+// warns, which is why this only surfaced on the Raspberry Pi build).
+extern "C" {
 static bool sofuu_cpu_has_i8mm(void);
+}
 
 static bool nibble_i8mm_enabled() {
     static const bool v = [] {

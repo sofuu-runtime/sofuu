@@ -44,6 +44,14 @@ pub const AGENT_JS: &str = include_str!("../../../src/js/agent.js");
 #[cfg(not(debug_assertions))]
 pub const AGENT_JS: &str = "";
 pub const AGENT_BC: &[u8] = include_bytes!("../../../src/js/agent.bc.gz");
+/// MS3: the optional half of the agent driver — durable execution, OTel,
+/// workflows and the evaluation harness. Deferred until an opt-in needs it
+/// (see `agent_extras.js` and `js_agent_extras_load`).
+#[cfg(debug_assertions)]
+pub const AGENT_EXTRAS_JS: &str = include_str!("../../../src/js/agent_extras.js");
+#[cfg(not(debug_assertions))]
+pub const AGENT_EXTRAS_JS: &str = "";
+pub const AGENT_EXTRAS_BC: &[u8] = include_bytes!("../../../src/js/agent_extras.bc.gz");
 /// The web-search driver — single source of truth is src/js/web.js.
 #[cfg(debug_assertions)]
 pub const WEB_JS: &str = include_str!("../../../src/js/web.js");
@@ -477,10 +485,10 @@ pub unsafe fn eval_shipped_with_bytecode(
     src: &str,
     bytecode: Option<&[u8]>,
     name: &str,
-) {
+) -> bool {
     if let Some(bc) = bytecode {
         if !bc.is_empty() && eval_bytecode(ctx, bc, name) {
-            return;
+            return true;
         }
     }
     if src.is_empty() {
@@ -488,9 +496,10 @@ pub unsafe fn eval_shipped_with_bytecode(
         // starting without the driver (the old failure mode was a log line
         // from eval_shipped that looked like a user-script error).
         eprintln!("[sofuu] {name} unavailable: bytecode load failed and this build carries no source fallback (run `make bc-check`)");
-        return;
+        return false;
     }
     eval_shipped(ctx, src, name);
+    true
 }
 
 #[cfg(test)]
@@ -541,6 +550,15 @@ mod tests {
         // the exported API surface the CLI + chat rely on
         assert!(AGENT_JS.contains("A.run = run"));
         assert!(AGENT_JS.contains("A.mapContext = mapContext"));
+        // MS3: the optional engine is physically separate. The core keeps
+        // forwarding wrappers (and the loader call); the extras snapshot
+        // owns the workflow/effects/OTel/eval bodies.
+        assert!(!AGENT_JS.contains("function workflowValidate"));
+        assert!(!AGENT_JS.contains("function effectsAppend"));
+        assert!(AGENT_JS.contains("__sofuu_agent_extras_load"));
+        assert!(AGENT_EXTRAS_JS.contains("function workflowValidate"));
+        assert!(AGENT_EXTRAS_JS.contains("function effectsAppend"));
+        assert!(AGENT_EXTRAS_JS.contains("A._extras_loaded = true"));
         assert!(WEB_JS.contains("sofuu.web"));
         assert!(WEB_JS.contains("web_search"));
         // the chat turn engine's exported API surface (desktop consumes it)
@@ -559,6 +577,7 @@ mod tests {
         // Verify each shipped driver compiles cleanly to QuickJS bytecode
         for (name, src) in [
             ("agent.js", AGENT_JS),
+            ("agent_extras.js", AGENT_EXTRAS_JS),
             ("web.js", WEB_JS),
             ("tools.js", TOOLS_JS),
             ("extractor.js", EXTRACTOR_JS),

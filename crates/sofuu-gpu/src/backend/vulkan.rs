@@ -18,6 +18,8 @@ use std::ptr;
 
 use sofuu_ui::{ClipRect, DrawList, FrameUniforms, GlyphAtlas, GlyphInstance};
 
+use crate::backend::MAX_CACHED_BACKDROPS;
+
 // ── Handles ────────────────────────────────────────────────────────────────────────────────
 // Dispatchable Vulkan handles are pointers; non-dispatchable handles are pointer-sized values.
 // `usize` is ABI-compatible with both `uint64_t` (64-bit) and the pointer form (32-bit).
@@ -119,6 +121,7 @@ const VK_IMAGE_VIEW_TYPE_2D: u32 = 1;
 const VK_IMAGE_VIEW_TYPE_2D_ARRAY: u32 = 5;
 const VK_SAMPLE_COUNT_1_BIT: u32 = 1;
 const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
+const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
 const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
 const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
 const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
@@ -127,13 +130,17 @@ const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 1;
 const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x800;
 const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000;
 const VK_ACCESS_SHADER_READ_BIT: u32 = 0x20;
+const VK_ACCESS_COLOR_ATTACHMENT_READ_BIT: u32 = 0x80;
 const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 0x100;
 const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x1000;
 const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 0x400;
 const VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT: u32 = 0x80;
 const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x1;
+const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 0x2000;
 const VK_SUBPASS_EXTERNAL: u32 = 0xFFFFFFFF;
+const VK_ATTACHMENT_LOAD_OP_LOAD: u32 = 0;
 const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
+const VK_ATTACHMENT_LOAD_OP_DONT_CARE: u32 = 2;
 const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
 const VK_ATTACHMENT_STORE_OP_DONT_CARE: u32 = 1;
 const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
@@ -445,6 +452,15 @@ struct VkImageSubresourceLayers {
     mipLevel: u32,
     baseArrayLayer: u32,
     layerCount: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkImageCopy {
+    srcSubresource: VkImageSubresourceLayers,
+    srcOffset: VkOffset3D,
+    dstSubresource: VkImageSubresourceLayers,
+    dstOffset: VkOffset3D,
+    extent: VkExtent3D,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1025,6 +1041,7 @@ vk_struct!(VkDeviceFns {
     fn vkCmdSetScissor(cmd: VkCommandBuffer, first: u32, count: u32, scissors: *const VkRect2D) -> ();
     fn vkCmdDraw(cmd: VkCommandBuffer, vertexCount: u32, instanceCount: u32, firstVertex: u32, firstInstance: u32) -> ();
     fn vkCmdCopyBufferToImage(cmd: VkCommandBuffer, buffer: VkBuffer, image: VkImage, layout: u32, count: u32, regions: *const VkBufferImageCopy) -> ();
+    fn vkCmdCopyImage(cmd: VkCommandBuffer, src: VkImage, srcLayout: u32, dst: VkImage, dstLayout: u32, count: u32, regions: *const VkImageCopy) -> ();
     fn vkCmdCopyImageToBuffer(cmd: VkCommandBuffer, image: VkImage, layout: u32, buffer: VkBuffer, count: u32, regions: *const VkBufferImageCopy) -> ();
     fn vkCmdPipelineBarrier(cmd: VkCommandBuffer, srcStage: u32, dstStage: u32, flags: u32, memoryBarrierCount: u32, memoryBarriers: *const c_void, bufferBarrierCount: u32, bufferBarriers: *const c_void, imageBarrierCount: u32, imageBarriers: *const VkImageMemoryBarrier) -> ();
     fn vkQueueSubmit(queue: VkQueue, count: u32, submits: *const VkSubmitInfo, fence: VkFence) -> VkResult;
@@ -1112,6 +1129,10 @@ const SHADER_EFFECT_VERT: &[u8] = include_bytes!("../shaders/spirv/effect.vert.s
 const SHADER_EFFECT_FRAG: &[u8] = include_bytes!("../shaders/spirv/effect.frag.spv");
 const SHADER_PARTICLE_VERT: &[u8] = include_bytes!("../shaders/spirv/particle.vert.spv");
 const SHADER_PARTICLE_FRAG: &[u8] = include_bytes!("../shaders/spirv/particle.frag.spv");
+const SHADER_BACKDROP_VERT: &[u8] = include_bytes!("../shaders/spirv/backdrop.vert.spv");
+const SHADER_BACKDROP_FRAG: &[u8] = include_bytes!("../shaders/spirv/backdrop.frag.spv");
+const SHADER_BLUR_VERT: &[u8] = include_bytes!("../shaders/spirv/blur.vert.spv");
+const SHADER_BLUR_FRAG: &[u8] = include_bytes!("../shaders/spirv/blur.frag.spv");
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1124,6 +1145,66 @@ struct PushConstants {
     /// First instance for this draw. The shader indexes `instances[base + gl_InstanceIndex]`
     /// instead of relying on `firstInstance`/`shaderDrawParameters`.
     base_instance: u32,
+}
+
+/// 32-byte block used by the backdrop composite and the Kawase blur pass. The
+/// fields not relevant to a pass are simply ignored by its shader.
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct PostPush {
+    viewport: [f32; 2],
+    texel: [f32; 2],
+    scale: f32,
+    blur_offset: f32,
+    clip_count: u32,
+    first_instance: u32,
+}
+
+/// One renderable scratch image (attachment + optional sampling source).
+struct BlurImage {
+    image: VkImage,
+    memory: VkDeviceMemory,
+    view: VkImageView,
+    framebuffer: VkFramebuffer,
+    extent: VkExtent2D,
+    layout: u32,
+}
+
+/// A cache slot: full-res snapshot plus the half-res Kawase ping-pong pair.
+struct BackdropSlot {
+    snapshot: BlurImage,
+    blur_a: BlurImage,
+    blur_b: BlurImage,
+    /// One descriptor row per frame-in-flight so a slot can be recorded while a
+    /// previous frame is still executing. Sets are immutable after creation.
+    blur_sets: [[VkDescriptorSet; 3]; FRAMES_IN_FLIGHT],
+    /// Row 0 samples the app layer's backdrop buffer, row 1 the E6 strip's.
+    composite_sets: [[VkDescriptorSet; 2]; FRAMES_IN_FLIGHT],
+    key: Option<u64>,
+    last_used: u64,
+}
+
+/// Lazily created backdrop/blur resources for one target extent + format.
+struct BackdropSupport {
+    extent: VkExtent2D,
+    target_format: u32,
+    slots: Vec<BackdropSlot>,
+    blur_pass: VkRenderPass,
+    resume_pass: VkRenderPass,
+    descriptor_layout: VkDescriptorSetLayout,
+    pipeline_layout: VkPipelineLayout,
+    descriptor_pool: VkDescriptorPool,
+    backdrop_pipeline: VkPipeline,
+    blur_pipeline: VkPipeline,
+    sampler: VkSampler,
+    clock: u64,
+}
+
+/// Per-frame counters shared by `blur_cache_stats`.
+#[derive(Default, Clone, Copy)]
+struct BlurCacheStats {
+    hits: u64,
+    misses: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1146,11 +1227,14 @@ struct Atlas {
 
 struct Swapchain {
     handle: VkSwapchainKHR,
-    _images: Vec<VkImage>,
+    images: Vec<VkImage>,
     views: Vec<VkImageView>,
     framebuffers: Vec<VkFramebuffer>,
     extent: VkExtent2D,
     format: u32,
+    /// The surface advertises `TRANSFER_SRC`, so the drawable can be copied
+    /// into the backdrop snapshot.
+    backdrop_capable: bool,
 }
 
 /// Surface-free render target used by the headless emulator path.
@@ -1173,6 +1257,7 @@ struct FrameResources {
     icons: HostBuffer,
     effects: HostBuffer,
     particles: HostBuffer,
+    backdrops: HostBuffer,
     clips: HostBuffer,
 }
 
@@ -1186,6 +1271,7 @@ impl FrameResources {
             icons: HostBuffer::empty(),
             effects: HostBuffer::empty(),
             particles: HostBuffer::empty(),
+            backdrops: HostBuffer::empty(),
             clips: HostBuffer::empty(),
         }
     }
@@ -1368,6 +1454,12 @@ pub struct VulkanRenderer {
     extent: VkExtent2D,
     context_lost: bool,
     initialized: bool,
+    /// Lazily created backdrop/blur scratch, rebuilt when the target changes.
+    backdrop: Option<BackdropSupport>,
+    blur_stats: BlurCacheStats,
+    /// Bumped whenever the glyph/emoji atlases change so cached blur targets
+    /// keyed on text content are invalidated.
+    atlas_revision: u64,
 }
 
 impl VulkanRenderer {
@@ -1386,6 +1478,11 @@ impl VulkanRenderer {
     /// Uses the same instance/device, buffers, pipelines and atlas upload as the windowed
     /// backend, but renders into a `TRANSFER_SRC` image and reads it back through a
     /// host-visible buffer. No window, surface, swapchain or WSI extension is created.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure the Vulkan loader/ICD is present and that no other thread
+    /// concurrently creates or destroys a device through the same dispatch table.
     pub unsafe fn new_offscreen(atlas: &GlyphAtlas) -> Result<Self, String> {
         Self::new_internal(None, atlas, Some((1, 1)))
     }
@@ -1636,6 +1733,9 @@ impl VulkanRenderer {
             },
             context_lost: false,
             initialized: false,
+            backdrop: None,
+            blur_stats: BlurCacheStats::default(),
+            atlas_revision: 0,
         };
 
         renderer.initialize_objects(atlas, offscreen_size)?;
@@ -2085,8 +2185,8 @@ impl VulkanRenderer {
             let mut writes: Vec<VkWriteDescriptorSet> = Vec::with_capacity(7 * 4);
             // Sets 0..=5 mirror the six pipelines (quads, ribbons, strokes, glyphs, effects,
             // particles). Set 6 is the sprite variant: glyph instances sampling the icon atlas.
-            for set_index in 0..7 {
-                let set = sets[set_index];
+            for (set_index, set) in sets.iter().enumerate().take(7) {
+                let set = *set;
                 let instance_index = if set_index == 6 { 4 } else { set_index };
                 let sampler_info = if set_index == 6 {
                     &icon_image_info
@@ -2150,6 +2250,7 @@ impl VulkanRenderer {
                 ptr::null(),
             );
         }
+        self.write_backdrop_frame_descriptors(frame);
     }
 
     /// Create the `TRANSFER_SRC` color image and its readback buffer. The framebuffer is
@@ -2361,6 +2462,16 @@ impl VulkanRenderer {
         // zero-area one; `render` skips presentation until the compositor reports a real size.
         extent.width = extent.width.max(1);
         extent.height = extent.height.max(1);
+        // Backdrops copy the drawable into a snapshot before blurring it. Only
+        // request TRANSFER_SRC when the surface advertises it; otherwise the
+        // backend ignores kind-7 markers instead of failing swapchain creation.
+        let backdrop_capable = caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT != 0;
+        let image_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+            | if backdrop_capable {
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+            } else {
+                0
+            };
         let mut image_count = caps.minImageCount + 1;
         if caps.maxImageCount > 0 && image_count > caps.maxImageCount {
             image_count = caps.maxImageCount;
@@ -2385,7 +2496,7 @@ impl VulkanRenderer {
             imageColorSpace: format.colorSpace,
             imageExtent: extent,
             imageArrayLayers: 1,
-            imageUsage: 0x10, // VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+            imageUsage: image_usage,
             imageSharingMode: VK_SHARING_MODE_EXCLUSIVE,
             queueFamilyIndexCount: 0,
             pQueueFamilyIndices: ptr::null(),
@@ -2453,11 +2564,12 @@ impl VulkanRenderer {
         self.present_semaphores = present_semaphores;
         self.swapchain = Some(Swapchain {
             handle,
-            _images: images,
+            images,
             views,
             framebuffers: Vec::new(),
             extent,
             format: format.format,
+            backdrop_capable,
         });
         self.extent = extent;
         Ok(())
@@ -2519,13 +2631,13 @@ impl VulkanRenderer {
     }
 
     unsafe fn create_render_pass(&mut self) -> Result<(), String> {
-        let (format, final_layout) = if let Some(target) = &self.offscreen {
-            (target.format, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        // The pass always leaves the target in COLOR_ATTACHMENT_OPTIMAL: a
+        // backdrop marker may end and resume rendering mid-command-buffer, and
+        // the final present/copy transition is issued explicitly afterwards.
+        let format = if let Some(target) = &self.offscreen {
+            target.format
         } else {
-            (
-                self.swapchain.as_ref().unwrap().format,
-                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            )
+            self.swapchain.as_ref().unwrap().format
         };
         let attachment = VkAttachmentDescription {
             flags: 0,
@@ -2536,7 +2648,7 @@ impl VulkanRenderer {
             stencilLoadOp: VK_ATTACHMENT_LOAD_OP_CLEAR,
             stencilStoreOp: VK_ATTACHMENT_STORE_OP_DONT_CARE,
             initialLayout: VK_IMAGE_LAYOUT_UNDEFINED,
-            finalLayout: final_layout,
+            finalLayout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         };
         let color_ref = VkAttachmentReference {
             attachment: 0,
@@ -2559,8 +2671,12 @@ impl VulkanRenderer {
             dstSubpass: 0,
             srcStageMask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             dstStageMask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            srcAccessMask: 0,
-            dstAccessMask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            // Keep this dependency identical to `post_render_pass` so a
+            // framebuffer created against the main pass stays compatible with
+            // the `LOAD` resume pass used after a backdrop snapshot.
+            srcAccessMask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            dstAccessMask: VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             dependencyFlags: 0,
         };
         let info = VkRenderPassCreateInfo {
@@ -2799,6 +2915,1190 @@ impl VulkanRenderer {
             (f.vkDestroyShaderModule)(dev, frag_module, ptr::null());
             vk_check(result, "vkCreateGraphicsPipelines")?;
         }
+        Ok(())
+    }
+
+    // ── Backdrop blur (REM2) ───────────────────────────────────────────────
+
+    /// Cache hits vs. misses for static-background backdrop reuse.
+    pub fn blur_cache_stats(&self) -> (u64, u64) {
+        (self.blur_stats.hits, self.blur_stats.misses)
+    }
+
+    /// A single-attachment pass used for the half-res Kawase targets and for
+    /// resuming the main target after a snapshot.
+    unsafe fn post_render_pass(&self, format: u32, load: u32) -> Result<VkRenderPass, String> {
+        let attachment = VkAttachmentDescription {
+            flags: 0,
+            format,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+            loadOp: load,
+            storeOp: VK_ATTACHMENT_STORE_OP_STORE,
+            stencilLoadOp: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencilStoreOp: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initialLayout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            finalLayout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        };
+        let color_ref = VkAttachmentReference {
+            attachment: 0,
+            layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        };
+        let subpass = VkSubpassDescription {
+            flags: 0,
+            pipelineBindPoint: VK_PIPELINE_BIND_POINT_GRAPHICS,
+            inputAttachmentCount: 0,
+            pInputAttachments: ptr::null(),
+            colorAttachmentCount: 1,
+            pColorAttachments: &color_ref,
+            pResolveAttachments: ptr::null(),
+            pDepthStencilAttachment: ptr::null(),
+            preserveAttachmentCount: 0,
+            pPreserveAttachments: ptr::null(),
+        };
+        let dependency = VkSubpassDependency {
+            srcSubpass: VK_SUBPASS_EXTERNAL,
+            dstSubpass: 0,
+            srcStageMask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            dstStageMask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            // Must match `create_render_pass` for render-pass/framebuffer
+            // compatibility. `load` still selects the attachment loadOp.
+            srcAccessMask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            dstAccessMask: VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            dependencyFlags: 0,
+        };
+        let info = VkRenderPassCreateInfo {
+            sType: VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            attachmentCount: 1,
+            pAttachments: &attachment,
+            subpassCount: 1,
+            pSubpasses: &subpass,
+            dependencyCount: 1,
+            pDependencies: &dependency,
+        };
+        let mut pass = VK_NULL_HANDLE;
+        vk_check(
+            (self.device_fns.vkCreateRenderPass)(self.device, &info, ptr::null(), &mut pass),
+            "vkCreateRenderPass(post)",
+        )?;
+        Ok(pass)
+    }
+
+    unsafe fn create_blur_image(
+        &self,
+        width: u32,
+        height: u32,
+        format: u32,
+        usage: u32,
+        render_pass: VkRenderPass,
+    ) -> Result<BlurImage, String> {
+        let f = self.device_fns;
+        let dev = self.device;
+        let width = width.max(1);
+        let height = height.max(1);
+        let image_info = VkImageCreateInfo {
+            sType: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            imageType: VK_IMAGE_TYPE_2D,
+            format,
+            extent: VkExtent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            mipLevels: 1,
+            arrayLayers: 1,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+            tiling: VK_IMAGE_TILING_OPTIMAL,
+            usage,
+            sharingMode: VK_SHARING_MODE_EXCLUSIVE,
+            queueFamilyIndexCount: 0,
+            pQueueFamilyIndices: ptr::null(),
+            initialLayout: VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        let mut image: VkImage = VK_NULL_HANDLE;
+        vk_check(
+            (f.vkCreateImage)(dev, &image_info, ptr::null(), &mut image),
+            "vkCreateImage(blur)",
+        )?;
+        let mut req: VkMemoryRequirements = std::mem::zeroed();
+        (f.vkGetImageMemoryRequirements)(dev, image, &mut req);
+        let ty = find_memory_type(
+            &self.memory_props,
+            req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        )
+        .ok_or_else(|| "E_UI_VULKAN: no device-local memory type for a blur target".to_string())?;
+        let alloc = VkMemoryAllocateInfo {
+            sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            pNext: ptr::null(),
+            allocationSize: req.size,
+            memoryTypeIndex: ty,
+        };
+        let mut memory: VkDeviceMemory = VK_NULL_HANDLE;
+        if let Err(err) = vk_check(
+            (f.vkAllocateMemory)(dev, &alloc, ptr::null(), &mut memory),
+            "vkAllocateMemory(blur)",
+        ) {
+            (f.vkDestroyImage)(dev, image, ptr::null());
+            return Err(err);
+        }
+        if let Err(err) = vk_check(
+            (f.vkBindImageMemory)(dev, image, memory, 0),
+            "vkBindImageMemory(blur)",
+        ) {
+            (f.vkFreeMemory)(dev, memory, ptr::null());
+            (f.vkDestroyImage)(dev, image, ptr::null());
+            return Err(err);
+        }
+        let view_info = VkImageViewCreateInfo {
+            sType: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            image,
+            viewType: VK_IMAGE_VIEW_TYPE_2D,
+            format,
+            components: [0, 0, 0, 0],
+            subresourceRange: VkImageSubresourceRange {
+                aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+                baseMipLevel: 0,
+                levelCount: 1,
+                baseArrayLayer: 0,
+                layerCount: 1,
+            },
+        };
+        let mut view: VkImageView = VK_NULL_HANDLE;
+        if let Err(err) = vk_check(
+            (f.vkCreateImageView)(dev, &view_info, ptr::null(), &mut view),
+            "vkCreateImageView(blur)",
+        ) {
+            (f.vkFreeMemory)(dev, memory, ptr::null());
+            (f.vkDestroyImage)(dev, image, ptr::null());
+            return Err(err);
+        }
+        let mut framebuffer: VkFramebuffer = VK_NULL_HANDLE;
+        if render_pass != VK_NULL_HANDLE {
+            let fb_info = VkFramebufferCreateInfo {
+                sType: VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                renderPass: render_pass,
+                attachmentCount: 1,
+                pAttachments: &view,
+                width,
+                height,
+                layers: 1,
+            };
+            if let Err(err) = vk_check(
+                (f.vkCreateFramebuffer)(dev, &fb_info, ptr::null(), &mut framebuffer),
+                "vkCreateFramebuffer(blur)",
+            ) {
+                (f.vkDestroyImageView)(dev, view, ptr::null());
+                (f.vkFreeMemory)(dev, memory, ptr::null());
+                (f.vkDestroyImage)(dev, image, ptr::null());
+                return Err(err);
+            }
+        }
+        Ok(BlurImage {
+            image,
+            memory,
+            view,
+            framebuffer,
+            extent: VkExtent2D { width, height },
+            layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        })
+    }
+
+    unsafe fn destroy_blur_image(&self, img: &mut BlurImage) {
+        let f = self.device_fns;
+        let dev = self.device;
+        if img.framebuffer != VK_NULL_HANDLE {
+            (f.vkDestroyFramebuffer)(dev, img.framebuffer, ptr::null());
+            img.framebuffer = VK_NULL_HANDLE;
+        }
+        if img.view != VK_NULL_HANDLE {
+            (f.vkDestroyImageView)(dev, img.view, ptr::null());
+            img.view = VK_NULL_HANDLE;
+        }
+        if img.image != VK_NULL_HANDLE {
+            (f.vkDestroyImage)(dev, img.image, ptr::null());
+            img.image = VK_NULL_HANDLE;
+        }
+        if img.memory != VK_NULL_HANDLE {
+            (f.vkFreeMemory)(dev, img.memory, ptr::null());
+            img.memory = VK_NULL_HANDLE;
+        }
+    }
+
+    unsafe fn destroy_backdrop_support(&mut self) {
+        let Some(mut support) = self.backdrop.take() else {
+            return;
+        };
+        let f = self.device_fns;
+        let dev = self.device;
+        for slot in &mut support.slots {
+            self.destroy_blur_image(&mut slot.snapshot);
+            self.destroy_blur_image(&mut slot.blur_a);
+            self.destroy_blur_image(&mut slot.blur_b);
+        }
+        if support.backdrop_pipeline != VK_NULL_HANDLE {
+            (f.vkDestroyPipeline)(dev, support.backdrop_pipeline, ptr::null());
+        }
+        if support.blur_pipeline != VK_NULL_HANDLE {
+            (f.vkDestroyPipeline)(dev, support.blur_pipeline, ptr::null());
+        }
+        if support.sampler != VK_NULL_HANDLE {
+            (f.vkDestroySampler)(dev, support.sampler, ptr::null());
+        }
+        if support.descriptor_pool != VK_NULL_HANDLE {
+            (f.vkDestroyDescriptorPool)(dev, support.descriptor_pool, ptr::null());
+        }
+        if support.pipeline_layout != VK_NULL_HANDLE {
+            (f.vkDestroyPipelineLayout)(dev, support.pipeline_layout, ptr::null());
+        }
+        if support.descriptor_layout != VK_NULL_HANDLE {
+            (f.vkDestroyDescriptorSetLayout)(dev, support.descriptor_layout, ptr::null());
+        }
+        if support.resume_pass != VK_NULL_HANDLE {
+            (f.vkDestroyRenderPass)(dev, support.resume_pass, ptr::null());
+        }
+        if support.blur_pass != VK_NULL_HANDLE {
+            (f.vkDestroyRenderPass)(dev, support.blur_pass, ptr::null());
+        }
+    }
+
+    /// Allocate the snapshot + half-res pairs, descriptor sets, render passes
+    /// and both post pipelines for the current target extent/format.
+    unsafe fn ensure_backdrop_support(&mut self, format: u32) -> Result<(), String> {
+        let extent = self.extent;
+        if let Some(b) = &self.backdrop {
+            if b.extent.width == extent.width
+                && b.extent.height == extent.height
+                && b.target_format == format
+            {
+                return Ok(());
+            }
+        }
+        self.destroy_backdrop_support();
+
+        let f = self.device_fns;
+        let dev = self.device;
+        let blur_pass =
+            self.post_render_pass(VK_FORMAT_R8G8B8A8_UNORM, VK_ATTACHMENT_LOAD_OP_DONT_CARE)?;
+        let resume_pass = self.post_render_pass(format, VK_ATTACHMENT_LOAD_OP_LOAD)?;
+
+        // Post descriptor layout: instance/clip SSBOs + one sampled image.
+        let bindings = [
+            VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptorCount: 1,
+                stageFlags: VK_SHADER_STAGE_VERTEX_BIT,
+                pImmutableSamplers: ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptorCount: 1,
+                stageFlags: VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                pImmutableSamplers: ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 2,
+                descriptorType: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                descriptorCount: 1,
+                stageFlags: VK_SHADER_STAGE_FRAGMENT_BIT,
+                pImmutableSamplers: ptr::null(),
+            },
+        ];
+        let layout_info = VkDescriptorSetLayoutCreateInfo {
+            sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            bindingCount: bindings.len() as u32,
+            pBindings: bindings.as_ptr(),
+        };
+        let mut descriptor_layout = VK_NULL_HANDLE;
+        vk_check(
+            (f.vkCreateDescriptorSetLayout)(dev, &layout_info, ptr::null(), &mut descriptor_layout),
+            "vkCreateDescriptorSetLayout(post)",
+        )?;
+
+        let sets_per_frame = MAX_CACHED_BACKDROPS * 5;
+        let pool_sizes = [
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptorCount: (FRAMES_IN_FLIGHT * sets_per_frame * 2) as u32,
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                descriptorCount: (FRAMES_IN_FLIGHT * sets_per_frame) as u32,
+            },
+        ];
+        let pool_info = VkDescriptorPoolCreateInfo {
+            sType: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            maxSets: (FRAMES_IN_FLIGHT * sets_per_frame) as u32,
+            poolSizeCount: pool_sizes.len() as u32,
+            pPoolSizes: pool_sizes.as_ptr(),
+        };
+        let mut descriptor_pool = VK_NULL_HANDLE;
+        vk_check(
+            (f.vkCreateDescriptorPool)(dev, &pool_info, ptr::null(), &mut descriptor_pool),
+            "vkCreateDescriptorPool(post)",
+        )?;
+
+        let push = VkPushConstantRange {
+            stageFlags: VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            offset: 0,
+            size: std::mem::size_of::<PostPush>() as u32,
+        };
+        let pipeline_layout_info = VkPipelineLayoutCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            setLayoutCount: 1,
+            pSetLayouts: &descriptor_layout,
+            pushConstantRangeCount: 1,
+            pPushConstantRanges: &push,
+        };
+        let mut pipeline_layout = VK_NULL_HANDLE;
+        vk_check(
+            (f.vkCreatePipelineLayout)(
+                dev,
+                &pipeline_layout_info,
+                ptr::null(),
+                &mut pipeline_layout,
+            ),
+            "vkCreatePipelineLayout(post)",
+        )?;
+
+        let sampler_info = VkSamplerCreateInfo {
+            sType: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            magFilter: VK_FILTER_LINEAR,
+            minFilter: VK_FILTER_LINEAR,
+            mipmapMode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            addressModeU: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            addressModeV: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            addressModeW: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            mipLodBias: 0.0,
+            anisotropyEnable: 0,
+            maxAnisotropy: 1.0,
+            compareEnable: 0,
+            compareOp: VK_COMPARE_OP_NEVER,
+            minLod: 0.0,
+            maxLod: 0.0,
+            borderColor: VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+            unnormalizedCoordinates: 0,
+        };
+        let mut sampler = VK_NULL_HANDLE;
+        vk_check(
+            (f.vkCreateSampler)(dev, &sampler_info, ptr::null(), &mut sampler),
+            "vkCreateSampler(blur)",
+        )?;
+
+        let mut slots = Vec::with_capacity(MAX_CACHED_BACKDROPS);
+        let hw = extent.width.div_ceil(2).max(1);
+        let hh = extent.height.div_ceil(2).max(1);
+        for _ in 0..MAX_CACHED_BACKDROPS {
+            let snapshot = self.create_blur_image(
+                extent.width,
+                extent.height,
+                format,
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                VK_NULL_HANDLE,
+            )?;
+            let blur_a = self.create_blur_image(
+                hw,
+                hh,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                blur_pass,
+            )?;
+            let blur_b = self.create_blur_image(
+                hw,
+                hh,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                blur_pass,
+            )?;
+            slots.push(BackdropSlot {
+                snapshot,
+                blur_a,
+                blur_b,
+                blur_sets: [[VK_NULL_HANDLE; 3]; FRAMES_IN_FLIGHT],
+                composite_sets: [[VK_NULL_HANDLE; 2]; FRAMES_IN_FLIGHT],
+                key: None,
+                last_used: 0,
+            });
+        }
+
+        let set_count = FRAMES_IN_FLIGHT * sets_per_frame;
+        let layouts = vec![descriptor_layout; set_count];
+        let alloc_info = VkDescriptorSetAllocateInfo {
+            sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            pNext: ptr::null(),
+            descriptorPool: descriptor_pool,
+            descriptorSetCount: set_count as u32,
+            pSetLayouts: layouts.as_ptr(),
+        };
+        let mut sets = vec![VK_NULL_HANDLE; set_count];
+        vk_check(
+            (f.vkAllocateDescriptorSets)(dev, &alloc_info, sets.as_mut_ptr()),
+            "vkAllocateDescriptorSets(post)",
+        )?;
+        for frame in 0..FRAMES_IN_FLIGHT {
+            for (slot_index, slot) in slots.iter_mut().enumerate() {
+                let base = (frame * MAX_CACHED_BACKDROPS + slot_index) * 5;
+                slot.blur_sets[frame] = [sets[base], sets[base + 1], sets[base + 2]];
+                slot.composite_sets[frame] = [sets[base + 3], sets[base + 4]];
+            }
+        }
+
+        // Both pipelines share the vertex-input/raster/blend scaffolding.
+        let dynamic_states = [VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR];
+        let dynamic = VkPipelineDynamicStateCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            dynamicStateCount: dynamic_states.len() as u32,
+            pDynamicStates: dynamic_states.as_ptr(),
+        };
+        let vertex_input = VkPipelineVertexInputStateCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            vertexBindingDescriptionCount: 0,
+            pVertexBindingDescriptions: ptr::null(),
+            vertexAttributeDescriptionCount: 0,
+            pVertexAttributeDescriptions: ptr::null(),
+        };
+        let input_assembly = VkPipelineInputAssemblyStateCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+            primitiveRestartEnable: 0,
+        };
+        let viewport_state = VkPipelineViewportStateCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            viewportCount: 1,
+            pViewports: ptr::null(),
+            scissorCount: 1,
+            pScissors: ptr::null(),
+        };
+        let raster = VkPipelineRasterizationStateCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            depthClampEnable: 0,
+            rasterizerDiscardEnable: 0,
+            polygonMode: VK_POLYGON_MODE_FILL,
+            cullMode: VK_CULL_MODE_NONE,
+            frontFace: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+            depthBiasEnable: 0,
+            depthBiasConstantFactor: 0.0,
+            depthBiasClamp: 0.0,
+            depthBiasSlopeFactor: 0.0,
+            lineWidth: 1.0,
+        };
+        let multisample = VkPipelineMultisampleStateCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            rasterizationSamples: VK_SAMPLE_COUNT_1_BIT,
+            sampleShadingEnable: 0,
+            minSampleShading: 1.0,
+            pSampleMask: ptr::null(),
+            alphaToCoverageEnable: 0,
+            alphaToOneEnable: 0,
+        };
+        let blend = VkPipelineColorBlendStateCreateInfo {
+            sType: VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            pNext: ptr::null(),
+            flags: 0,
+            logicOpEnable: 0,
+            logicOp: 0,
+            attachmentCount: 1,
+            pAttachments: ptr::null(),
+            blendConstants: [0.0; 4],
+        };
+        let premultiplied = VkPipelineColorBlendAttachmentState {
+            blendEnable: 1,
+            srcColorBlendFactor: VK_BLEND_FACTOR_ONE,
+            dstColorBlendFactor: VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            colorBlendOp: VK_BLEND_OP_ADD,
+            srcAlphaBlendFactor: VK_BLEND_FACTOR_ONE,
+            dstAlphaBlendFactor: VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            alphaBlendOp: VK_BLEND_OP_ADD,
+            colorWriteMask: VK_COLOR_COMPONENT_RGBA_BIT,
+        };
+        let overwrite = VkPipelineColorBlendAttachmentState {
+            blendEnable: 0,
+            ..premultiplied
+        };
+        let entry = CString::new("main").unwrap();
+        let build = |vert: &[u8],
+                     frag: &[u8],
+                     pass: VkRenderPass,
+                     attachment: &VkPipelineColorBlendAttachmentState,
+                     target: &mut VkPipeline|
+         -> Result<(), String> {
+            let vert_module = self.create_shader_module(vert)?;
+            let frag_module = self.create_shader_module(frag)?;
+            let stages = [
+                VkPipelineShaderStageCreateInfo {
+                    sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    pNext: ptr::null(),
+                    flags: 0,
+                    stage: VK_SHADER_STAGE_VERTEX_BIT,
+                    module: vert_module,
+                    pName: entry.as_ptr(),
+                    pSpecializationInfo: ptr::null(),
+                },
+                VkPipelineShaderStageCreateInfo {
+                    sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    pNext: ptr::null(),
+                    flags: 0,
+                    stage: VK_SHADER_STAGE_FRAGMENT_BIT,
+                    module: frag_module,
+                    pName: entry.as_ptr(),
+                    pSpecializationInfo: ptr::null(),
+                },
+            ];
+            let blend_state = VkPipelineColorBlendStateCreateInfo {
+                attachmentCount: 1,
+                pAttachments: attachment,
+                ..blend
+            };
+            let info = VkGraphicsPipelineCreateInfo {
+                sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                stageCount: 2,
+                pStages: stages.as_ptr(),
+                pVertexInputState: &vertex_input,
+                pInputAssemblyState: &input_assembly,
+                pTessellationState: ptr::null(),
+                pViewportState: &viewport_state,
+                pRasterizationState: &raster,
+                pMultisampleState: &multisample,
+                pDepthStencilState: ptr::null(),
+                pColorBlendState: &blend_state,
+                pDynamicState: &dynamic,
+                layout: pipeline_layout,
+                renderPass: pass,
+                subpass: 0,
+                basePipelineHandle: VK_NULL_HANDLE,
+                basePipelineIndex: -1,
+            };
+            let result =
+                (f.vkCreateGraphicsPipelines)(dev, VK_NULL_HANDLE, 1, &info, ptr::null(), target);
+            (f.vkDestroyShaderModule)(dev, vert_module, ptr::null());
+            (f.vkDestroyShaderModule)(dev, frag_module, ptr::null());
+            vk_check(result, "vkCreateGraphicsPipelines(post)")
+        };
+
+        let mut backdrop_pipeline = VK_NULL_HANDLE;
+        build(
+            SHADER_BACKDROP_VERT,
+            SHADER_BACKDROP_FRAG,
+            resume_pass,
+            &premultiplied,
+            &mut backdrop_pipeline,
+        )?;
+        let mut blur_pipeline = VK_NULL_HANDLE;
+        build(
+            SHADER_BLUR_VERT,
+            SHADER_BLUR_FRAG,
+            blur_pass,
+            &overwrite,
+            &mut blur_pipeline,
+        )?;
+
+        self.backdrop = Some(BackdropSupport {
+            extent,
+            target_format: format,
+            slots,
+            blur_pass,
+            resume_pass,
+            descriptor_layout,
+            pipeline_layout,
+            descriptor_pool,
+            backdrop_pipeline,
+            blur_pipeline,
+            sampler,
+            clock: 0,
+        });
+        for frame in 0..FRAMES_IN_FLIGHT {
+            self.write_backdrop_frame_descriptors(frame);
+        }
+        Ok(())
+    }
+
+    unsafe fn write_backdrop_frame_descriptors(&mut self, frame: usize) {
+        let Some(support) = &self.backdrop else {
+            return;
+        };
+        if support.slots.is_empty() {
+            return;
+        }
+        let app = self.frames[frame];
+        let strip = self.strip_frames[frame];
+        // Stable storage: every `VkWriteDescriptorSet` below holds a pointer into
+        // this vector until `vkUpdateDescriptorSets` runs.
+        let buffer_infos = [
+            // The blur shader's binding 0 is a deliberately unused
+            // `BlurDummy` array. Bind the always-present clip buffer rather
+            // than the lazily allocated particle buffer, whose handle can be
+            // VK_NULL_HANDLE on a frame with no particles.
+            VkDescriptorBufferInfo {
+                buffer: app.clips.handle,
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+            VkDescriptorBufferInfo {
+                buffer: app.clips.handle,
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+            VkDescriptorBufferInfo {
+                buffer: app.backdrops.handle,
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+            VkDescriptorBufferInfo {
+                buffer: strip.backdrops.handle,
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+            VkDescriptorBufferInfo {
+                buffer: strip.clips.handle,
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+        ];
+        let mut writes: Vec<VkWriteDescriptorSet> = Vec::new();
+        // Descriptor writes borrow image info until `vkUpdateDescriptorSets`
+        // runs. Keep every `VkDescriptorImageInfo` in one allocation built up
+        // front; per-iteration locals dangle once the loop advances and the
+        // driver then reads whatever the stack slot was reused for.
+        let mut image_infos: Vec<VkDescriptorImageInfo> =
+            Vec::with_capacity(support.slots.len() * 4);
+        for slot in &support.slots {
+            for image in [&slot.snapshot, &slot.blur_a, &slot.blur_b] {
+                image_infos.push(VkDescriptorImageInfo {
+                    sampler: support.sampler,
+                    imageView: image.view,
+                    imageLayout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                });
+            }
+            image_infos.push(VkDescriptorImageInfo {
+                sampler: support.sampler,
+                imageView: slot.blur_a.view,
+                imageLayout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            });
+        }
+        for (slot_index, slot) in support.slots.iter().enumerate() {
+            let slot_base = slot_index * 4;
+            for pass in 0..3 {
+                let set = slot.blur_sets[frame][pass];
+                for (binding, buffer_info) in buffer_infos[..2].iter().enumerate() {
+                    writes.push(VkWriteDescriptorSet {
+                        sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        pNext: ptr::null(),
+                        dstSet: set,
+                        dstBinding: binding as u32,
+                        dstArrayElement: 0,
+                        descriptorCount: 1,
+                        descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        pImageInfo: ptr::null(),
+                        pBufferInfo: buffer_info,
+                        pTexelBufferView: ptr::null(),
+                    });
+                }
+                writes.push(VkWriteDescriptorSet {
+                    sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    pNext: ptr::null(),
+                    dstSet: set,
+                    dstBinding: 2,
+                    dstArrayElement: 0,
+                    descriptorCount: 1,
+                    descriptorType: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    pImageInfo: &image_infos[slot_base + pass],
+                    pBufferInfo: ptr::null(),
+                    pTexelBufferView: ptr::null(),
+                });
+            }
+            let composite_image = &image_infos[slot_base + 3];
+            // Row 0 = app layer (backdrops + clips), row 1 = E6 strip layer.
+            // The strip buffers are allocated lazily; never update a descriptor
+            // set with a null handle for a layer that is not present.
+            for (row, indices) in [(0usize, [2usize, 1usize]), (1, [3, 4])] {
+                let set = slot.composite_sets[frame][row];
+                if buffer_infos[indices[0]].buffer == VK_NULL_HANDLE
+                    || buffer_infos[indices[1]].buffer == VK_NULL_HANDLE
+                {
+                    continue;
+                }
+                for (binding, index) in indices.iter().enumerate() {
+                    writes.push(VkWriteDescriptorSet {
+                        sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        pNext: ptr::null(),
+                        dstSet: set,
+                        dstBinding: binding as u32,
+                        dstArrayElement: 0,
+                        descriptorCount: 1,
+                        descriptorType: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        pImageInfo: ptr::null(),
+                        pBufferInfo: &buffer_infos[*index],
+                        pTexelBufferView: ptr::null(),
+                    });
+                }
+                writes.push(VkWriteDescriptorSet {
+                    sType: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    pNext: ptr::null(),
+                    dstSet: set,
+                    dstBinding: 2,
+                    dstArrayElement: 0,
+                    descriptorCount: 1,
+                    descriptorType: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    pImageInfo: composite_image,
+                    pBufferInfo: ptr::null(),
+                    pTexelBufferView: ptr::null(),
+                });
+            }
+        }
+        (self.device_fns.vkUpdateDescriptorSets)(
+            self.device,
+            writes.len() as u32,
+            writes.as_ptr(),
+            0,
+            ptr::null(),
+        );
+    }
+
+    /// Transition one image between layouts with matching stage/access masks.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn barrier_image(
+        &self,
+        cb: VkCommandBuffer,
+        image: VkImage,
+        old: u32,
+        new: u32,
+        src_stage: u32,
+        dst_stage: u32,
+        src_access: u32,
+        dst_access: u32,
+    ) {
+        let range = VkImageSubresourceRange {
+            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+            baseMipLevel: 0,
+            levelCount: 1,
+            baseArrayLayer: 0,
+            layerCount: 1,
+        };
+        let barrier = VkImageMemoryBarrier {
+            sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            pNext: ptr::null(),
+            srcAccessMask: src_access,
+            dstAccessMask: dst_access,
+            oldLayout: old,
+            newLayout: new,
+            srcQueueFamilyIndex: u32::MAX,
+            dstQueueFamilyIndex: u32::MAX,
+            image,
+            subresourceRange: range,
+        };
+        (self.device_fns.vkCmdPipelineBarrier)(
+            cb,
+            src_stage,
+            dst_stage,
+            0,
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+            1,
+            &barrier,
+        );
+    }
+
+    /// Snapshot the target, run the three half-res Kawase passes and leave the
+    /// result in `slot.blur_a` in `SHADER_READ_ONLY_OPTIMAL`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn record_blur_chain(
+        &self,
+        cb: VkCommandBuffer,
+        slot: &mut BackdropSlot,
+        blur_pass: VkRenderPass,
+        blur_pipeline: VkPipeline,
+        pipeline_layout: VkPipelineLayout,
+        target_image: VkImage,
+        full: VkExtent2D,
+        blur_scale: f32,
+        sets: [VkDescriptorSet; 3],
+    ) -> Result<(), String> {
+        let f = self.device_fns;
+        let snapshot = &mut slot.snapshot;
+        let blur_a = &mut slot.blur_a;
+        let (hw, hh) = (blur_a.extent.width, blur_a.extent.height);
+
+        // Copy the drawable into the full-res snapshot.
+        let snap_old = snapshot.layout;
+        let (snap_src_stage, snap_src_access) = if snap_old == VK_IMAGE_LAYOUT_UNDEFINED {
+            (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0)
+        } else {
+            (
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_SHADER_READ_BIT,
+            )
+        };
+        self.barrier_image(
+            cb,
+            snapshot.image,
+            snap_old,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            snap_src_stage,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            snap_src_access,
+            VK_ACCESS_TRANSFER_WRITE_BIT,
+        );
+        snapshot.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        self.barrier_image(
+            cb,
+            target_image,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT,
+        );
+        let layers = VkImageSubresourceLayers {
+            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
+            mipLevel: 0,
+            baseArrayLayer: 0,
+            layerCount: 1,
+        };
+        let region = VkImageCopy {
+            srcSubresource: layers,
+            srcOffset: VkOffset3D { x: 0, y: 0, z: 0 },
+            dstSubresource: layers,
+            dstOffset: VkOffset3D { x: 0, y: 0, z: 0 },
+            extent: VkExtent3D {
+                width: full.width,
+                height: full.height,
+                depth: 1,
+            },
+        };
+        (f.vkCmdCopyImage)(
+            cb,
+            target_image,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            snapshot.image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1,
+            &region,
+        );
+        self.barrier_image(
+            cb,
+            snapshot.image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT,
+        );
+        snapshot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        self.barrier_image(
+            cb,
+            target_image,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        );
+
+        let viewport = VkViewport {
+            x: 0.0,
+            y: 0.0,
+            width: hw as f32,
+            height: hh as f32,
+            minDepth: 0.0,
+            maxDepth: 1.0,
+        };
+        let scissor = VkRect2D {
+            offset: VkOffset2D { x: 0, y: 0 },
+            extent: VkExtent2D {
+                width: hw,
+                height: hh,
+            },
+        };
+        let passes: [(usize, f32, VkExtent2D); 3] = [
+            (0, 0.5 * blur_scale, full),
+            (
+                1,
+                1.5 * blur_scale,
+                VkExtent2D {
+                    width: hw,
+                    height: hh,
+                },
+            ),
+            (
+                2,
+                2.5 * blur_scale,
+                VkExtent2D {
+                    width: hw,
+                    height: hh,
+                },
+            ),
+        ];
+        for (pass, offset, src_extent) in passes {
+            let dst = if pass == 1 {
+                &mut slot.blur_b
+            } else {
+                &mut slot.blur_a
+            };
+            let old = dst.layout;
+            let (src_stage, src_access) = if old == VK_IMAGE_LAYOUT_UNDEFINED {
+                (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0)
+            } else {
+                (
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT,
+                )
+            };
+            self.barrier_image(
+                cb,
+                dst.image,
+                old,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                src_stage,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                src_access,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            );
+            dst.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+            let begin = VkRenderPassBeginInfo {
+                sType: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                pNext: ptr::null(),
+                renderPass: blur_pass,
+                framebuffer: dst.framebuffer,
+                renderArea: scissor,
+                clearValueCount: 0,
+                pClearValues: ptr::null(),
+            };
+            (f.vkCmdBeginRenderPass)(cb, &begin, 0);
+            (f.vkCmdSetViewport)(cb, 0, 1, &viewport);
+            (f.vkCmdSetScissor)(cb, 0, 1, &scissor);
+            (f.vkCmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blur_pipeline);
+            (f.vkCmdBindDescriptorSets)(
+                cb,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                pipeline_layout,
+                0,
+                1,
+                &sets[pass],
+                0,
+                ptr::null(),
+            );
+            let push = PostPush {
+                viewport: [full.width as f32, full.height as f32],
+                texel: [
+                    1.0 / src_extent.width.max(1) as f32,
+                    1.0 / src_extent.height.max(1) as f32,
+                ],
+                scale: 1.0,
+                blur_offset: offset,
+                clip_count: 1,
+                first_instance: 0,
+            };
+            (f.vkCmdPushConstants)(
+                cb,
+                pipeline_layout,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                std::mem::size_of::<PostPush>() as u32,
+                &push as *const PostPush as *const c_void,
+            );
+            (f.vkCmdDraw)(cb, 4, 1, 0, 0);
+            (f.vkCmdEndRenderPass)(cb);
+
+            self.barrier_image(
+                cb,
+                dst.image,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT,
+            );
+            dst.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+        Ok(())
+    }
+
+    /// End the active pass, blur the drawable, resume it with `LOAD` and draw
+    /// the frosted pane through the backpack pipeline.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn record_backdrop(
+        &mut self,
+        cb: VkCommandBuffer,
+        support: &mut BackdropSupport,
+        target_image: VkImage,
+        framebuffer: VkFramebuffer,
+        frame: usize,
+        origin: [i32; 2],
+        extent: VkExtent2D,
+        uniforms: &FrameUniforms,
+        dl: &DrawList,
+        icons: &[GlyphInstance],
+        cmd_index: usize,
+        strip: bool,
+    ) -> Result<(), String> {
+        let cmd = dl.cmds[cmd_index];
+        let first = cmd.start as usize;
+        let Some(region) = dl.backdrops.get(first) else {
+            return Ok(());
+        };
+        let blur_scale = (region.params[0] / 18.0).clamp(0.5, 3.0);
+        let key = crate::backend::backdrop_cache_key(
+            uniforms,
+            dl,
+            icons,
+            cmd_index,
+            self.extent.width,
+            self.extent.height,
+            self.atlas_revision,
+            blur_scale,
+            origin,
+        );
+        // The backdrop command runs inside the app's main render pass. The
+        // blur chain copies the drawable and begins its own passes, so the
+        // main pass must be ended first; a `resume_pass` (loadOp=LOAD) is
+        // started below before the frosted pane is drawn.
+        let f = self.device_fns;
+        (f.vkCmdEndRenderPass)(cb);
+        support.clock += 1;
+        let now = support.clock;
+        let mut slot_index = support.slots.iter().position(|s| s.key == Some(key));
+        if let Some(index) = slot_index {
+            self.blur_stats.hits += 1;
+            support.slots[index].last_used = now;
+        } else {
+            self.blur_stats.misses += 1;
+            let index = support
+                .slots
+                .iter()
+                .position(|s| s.key.is_none())
+                .or_else(|| {
+                    support
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, s)| s.last_used)
+                        .map(|(i, _)| i)
+                })
+                .unwrap_or(0);
+            let sets = support.slots[index].blur_sets[frame];
+            let blur_pass = support.blur_pass;
+            let blur_pipeline = support.blur_pipeline;
+            let pipeline_layout = support.pipeline_layout;
+            self.record_blur_chain(
+                cb,
+                &mut support.slots[index],
+                blur_pass,
+                blur_pipeline,
+                pipeline_layout,
+                target_image,
+                self.extent,
+                blur_scale,
+                sets,
+            )?;
+            support.slots[index].key = Some(key);
+            support.slots[index].last_used = now;
+            slot_index = Some(index);
+        }
+        let index = slot_index.unwrap_or(0);
+        let row = usize::from(strip);
+        let set = support.slots[index].composite_sets[frame][row];
+        let resume_pass = support.resume_pass;
+        let pipeline = support.backdrop_pipeline;
+        let pipeline_layout = support.pipeline_layout;
+
+        let area = VkRect2D {
+            offset: VkOffset2D { x: 0, y: 0 },
+            extent,
+        };
+        let begin = VkRenderPassBeginInfo {
+            sType: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            pNext: ptr::null(),
+            renderPass: resume_pass,
+            framebuffer,
+            renderArea: area,
+            clearValueCount: 0,
+            pClearValues: ptr::null(),
+        };
+        (f.vkCmdBeginRenderPass)(cb, &begin, 0);
+        let viewport = VkViewport {
+            x: origin[0] as f32,
+            y: origin[1] as f32,
+            width: extent.width as f32,
+            height: extent.height as f32,
+            minDepth: 0.0,
+            maxDepth: 1.0,
+        };
+        let scissor = VkRect2D {
+            offset: VkOffset2D {
+                x: origin[0],
+                y: origin[1],
+            },
+            extent,
+        };
+        (f.vkCmdSetViewport)(cb, 0, 1, &viewport);
+        (f.vkCmdSetScissor)(cb, 0, 1, &scissor);
+        (f.vkCmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        (f.vkCmdBindDescriptorSets)(
+            cb,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            pipeline_layout,
+            0,
+            1,
+            &set,
+            0,
+            ptr::null(),
+        );
+        let push = PostPush {
+            viewport: uniforms.viewport_size,
+            texel: [0.0; 2],
+            scale: uniforms.scale_factor,
+            blur_offset: 0.0,
+            clip_count: dl.clips.len().max(1) as u32,
+            first_instance: cmd.start,
+        };
+        (f.vkCmdPushConstants)(
+            cb,
+            pipeline_layout,
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            0,
+            std::mem::size_of::<PostPush>() as u32,
+            &push as *const PostPush as *const c_void,
+        );
+        (f.vkCmdDraw)(cb, 4, 1, 0, 0);
         Ok(())
     }
 
@@ -3272,6 +4572,7 @@ impl VulkanRenderer {
                 .as_ref()
                 .map(|a| a.width == width && a.height == height)
                 .unwrap_or(false);
+            self.atlas_revision = self.atlas_revision.wrapping_add(1);
             if same {
                 let existing = self.atlas.as_ref().unwrap();
                 self.upload_atlas_pixels(existing, &atlas.pixels, 1)?;
@@ -3433,6 +4734,7 @@ impl VulkanRenderer {
             );
         }
         let _ = (self.device_fns.vkDeviceWaitIdle)(self.device);
+        self.destroy_backdrop_support();
         self.destroy_swapchain();
         self.reset_frame_sync()?;
         if self.render_pass != VK_NULL_HANDLE {
@@ -3476,6 +4778,7 @@ impl VulkanRenderer {
             icon_glyphs.len() * 48,
             dl.effects.len() * 80,
             dl.particles.len() * 32,
+            dl.backdrops.len().max(1) * std::mem::size_of::<sofuu_ui::BackdropRegion>(),
             dl.clips.len().max(1) * std::mem::size_of::<ClipRect>(),
         ];
         // Only the selected row is reallocated below. `render` already waited on
@@ -3497,7 +4800,8 @@ impl VulkanRenderer {
             changed |= grow_host_buffer(&f, dev, &mem, &mut bufs.icons, needed[4])?;
             changed |= grow_host_buffer(&f, dev, &mem, &mut bufs.effects, needed[5])?;
             changed |= grow_host_buffer(&f, dev, &mem, &mut bufs.particles, needed[6])?;
-            changed |= grow_host_buffer(&f, dev, &mem, &mut bufs.clips, needed[7])?;
+            changed |= grow_host_buffer(&f, dev, &mem, &mut bufs.backdrops, needed[7])?;
+            changed |= grow_host_buffer(&f, dev, &mem, &mut bufs.clips, needed[8])?;
             changed
         };
         if changed {
@@ -3515,6 +4819,7 @@ impl VulkanRenderer {
         upload_host_buffer(&bufs.icons, bytes_of(icon_glyphs))?;
         upload_host_buffer(&bufs.effects, bytes_of(&dl.effects))?;
         upload_host_buffer(&bufs.particles, bytes_of(&dl.particles))?;
+        upload_host_buffer(&bufs.backdrops, bytes_of(&dl.backdrops))?;
         let mut clip_floats: Vec<f32> = Vec::with_capacity(dl.clips.len().max(1) * 4);
         for c in &dl.clips {
             clip_floats.extend_from_slice(&[c.x, c.y, c.w, c.h]);
@@ -3555,17 +4860,39 @@ impl VulkanRenderer {
 
     /// Record one logical layer at `origin` (physical pixels, top-left origin)
     /// inside the already-begun render pass.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn record_layer(
-        &self,
+        &mut self,
         cb: VkCommandBuffer,
+        target_image: VkImage,
+        framebuffer: VkFramebuffer,
         frame: usize,
         origin: [i32; 2],
         extent: VkExtent2D,
         uniforms: &FrameUniforms,
         dl: &DrawList,
-        icon_count: usize,
+        icons: &[GlyphInstance],
         strip: bool,
-    ) {
+    ) -> Result<(), String> {
+        let icon_count = icons.len();
+        let format = if let Some(target) = &self.offscreen {
+            target.format
+        } else {
+            self.swapchain.as_ref().map(|s| s.format).unwrap_or(0)
+        };
+        let backdrop_capable = self.offscreen.is_some()
+            || self
+                .swapchain
+                .as_ref()
+                .map(|s| s.backdrop_capable)
+                .unwrap_or(false);
+        let mut support = if backdrop_capable && dl.cmds.iter().any(|c| c.kind == 7 && c.count > 0)
+        {
+            self.ensure_backdrop_support(format)?;
+            self.backdrop.take()
+        } else {
+            None
+        };
         let f = self.device_fns;
         let viewport = VkViewport {
             x: origin[0] as f32,
@@ -3599,10 +4926,10 @@ impl VulkanRenderer {
                 .map(|a| a.height as f32)
                 .unwrap_or(1.0),
         );
-        let sets = if strip {
-            &self.strip_descriptor_sets[frame]
+        let sets: [VkDescriptorSet; 7] = if strip {
+            self.strip_descriptor_sets[frame]
         } else {
-            &self.descriptor_sets[frame]
+            self.descriptor_sets[frame]
         };
         let mut push = PushConstants {
             viewport: uniforms.viewport_size,
@@ -3612,13 +4939,39 @@ impl VulkanRenderer {
             clip_count: dl.clips.len().max(1) as u32,
             base_instance: 0,
         };
-        for cmd in &dl.cmds {
+        for (cmd_index, cmd) in dl.cmds.iter().enumerate() {
             let kind = cmd.kind as usize;
-            // Backdrop compositing (kind 7) is still owned by Metal/GLES. Sprites (kind 4)
-            // reuse the glyph pipeline and the icon atlas descriptor set.
-            if (kind > 6) || cmd.count == 0 {
+            if cmd.count == 0 {
                 continue;
             }
+            if kind == 7 {
+                if let Some(support) = support.as_mut() {
+                    self.record_backdrop(
+                        cb,
+                        support,
+                        target_image,
+                        framebuffer,
+                        frame,
+                        origin,
+                        extent,
+                        uniforms,
+                        dl,
+                        icons,
+                        cmd_index,
+                        strip,
+                    )?;
+                    // `record_backdrop` resumes the pass; restore this layer's
+                    // dynamic state for the commands that follow.
+                    (f.vkCmdSetViewport)(cb, 0, 1, &viewport);
+                    (f.vkCmdSetScissor)(cb, 0, 1, &scissor);
+                }
+                continue;
+            }
+            if kind > 7 {
+                continue;
+            }
+            // Sprites (kind 4) reuse the glyph pipeline and the icon atlas
+            // descriptor set.
             let (slot, set_index, max_len) = match kind {
                 0 => (0, 0, dl.quads.len()),
                 1 => (1, 1, dl.ribbons.len()),
@@ -3659,23 +5012,39 @@ impl VulkanRenderer {
             );
             (f.vkCmdDraw)(cb, 4, cmd.count, 0, 0);
         }
+        self.backdrop = support;
+        Ok(())
     }
 
     /// Single-layer compatibility path used by offscreen captures and backends
     /// without an E6 strip. Presents one full-surface layer.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn record_draws(
-        &self,
+        &mut self,
         cb: VkCommandBuffer,
+        target_image: VkImage,
         extent: VkExtent2D,
         framebuffer: VkFramebuffer,
         frame: usize,
         uniforms: &FrameUniforms,
         dl: &DrawList,
-        icon_count: usize,
-    ) {
+        icons: &[GlyphInstance],
+    ) -> Result<(), String> {
         self.begin_pass(cb, extent, framebuffer);
-        self.record_layer(cb, frame, [0, 0], extent, uniforms, dl, icon_count, false);
+        self.record_layer(
+            cb,
+            target_image,
+            framebuffer,
+            frame,
+            [0, 0],
+            extent,
+            uniforms,
+            dl,
+            icons,
+            false,
+        )?;
         (self.device_fns.vkCmdEndRenderPass)(cb);
+        Ok(())
     }
 
     pub fn render(&mut self, uniforms: &FrameUniforms, dl: &DrawList) -> Result<(), String> {
@@ -3760,14 +5129,30 @@ impl VulkanRenderer {
             let cb = self.command_buffers[frame];
             vk_check((f.vkBeginCommandBuffer)(cb, &begin), "vkBeginCommandBuffer")?;
             let sc = self.swapchain.as_ref().unwrap();
+            let target_image = sc.images[image_index as usize];
+            let target_framebuffer = sc.framebuffers[image_index as usize];
+            let target_extent = sc.extent;
             self.record_draws(
                 cb,
-                sc.extent,
-                sc.framebuffers[image_index as usize],
+                target_image,
+                target_extent,
+                target_framebuffer,
                 frame,
                 uniforms,
                 dl,
-                icon_glyphs.len(),
+                &icon_glyphs,
+            )?;
+            // The shared render pass leaves the drawable in COLOR_ATTACHMENT_OPTIMAL
+            // so a backdrop can resume it; presentation needs PRESENT_SRC.
+            self.barrier_image(
+                cb,
+                target_image,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                0,
             );
             vk_check((f.vkEndCommandBuffer)(cb), "vkEndCommandBuffer")?;
 
@@ -3908,20 +5293,24 @@ impl VulkanRenderer {
             vk_check((f.vkBeginCommandBuffer)(cb, &begin), "vkBeginCommandBuffer")?;
             let sc = self.swapchain.as_ref().unwrap();
             self.begin_pass(cb, sc.extent, sc.framebuffers[image_index as usize]);
+            let target_image = sc.images[image_index as usize];
+            let target_framebuffer = sc.framebuffers[image_index as usize];
             let app_extent = VkExtent2D {
                 width: (app.uniforms.viewport_size[0] * scale).round().max(1.0) as u32,
                 height: (app.uniforms.viewport_size[1] * scale).round().max(1.0) as u32,
             };
             self.record_layer(
                 cb,
+                target_image,
+                target_framebuffer,
                 frame,
                 [0, 0],
                 app_extent,
                 &app.uniforms,
                 app.dl,
-                app_icons.len(),
+                &app_icons,
                 false,
-            );
+            )?;
             if let (Some(strip), Some(icons)) = (strip, strip_icons.as_ref()) {
                 let strip_extent = VkExtent2D {
                     width: (strip.uniforms.viewport_size[0] * scale).round().max(1.0) as u32,
@@ -3929,6 +5318,8 @@ impl VulkanRenderer {
                 };
                 self.record_layer(
                     cb,
+                    target_image,
+                    target_framebuffer,
                     frame,
                     [
                         (strip.origin[0] * scale).round() as i32,
@@ -3937,11 +5328,21 @@ impl VulkanRenderer {
                     strip_extent,
                     &strip.uniforms,
                     strip.dl,
-                    icons.len(),
+                    icons,
                     true,
-                );
+                )?;
             }
             (f.vkCmdEndRenderPass)(cb);
+            self.barrier_image(
+                cb,
+                target_image,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                0,
+            );
             vk_check((f.vkEndCommandBuffer)(cb), "vkEndCommandBuffer")?;
 
             vk_check(
@@ -4058,14 +5459,27 @@ impl VulkanRenderer {
             );
             self.record_draws(
                 cb,
+                image,
                 extent,
                 framebuffer,
                 frame,
                 uniforms,
                 dl,
-                icon_glyphs.len(),
-            );
+                &icon_glyphs,
+            )?;
 
+            // The shared pass leaves the target in COLOR_ATTACHMENT_OPTIMAL; the
+            // readback copy needs TRANSFER_SRC_OPTIMAL.
+            self.barrier_image(
+                cb,
+                image,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT,
+            );
             let range = VkImageSubresourceRange {
                 aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
                 baseMipLevel: 0,
@@ -4163,6 +5577,7 @@ impl Drop for VulkanRenderer {
                 return;
             }
             let _ = (self.device_fns.vkDeviceWaitIdle)(self.device);
+            self.destroy_backdrop_support();
             self.destroy_swapchain();
             self.destroy_offscreen_target();
             if self.render_pass != VK_NULL_HANDLE {
@@ -4203,6 +5618,7 @@ impl Drop for VulkanRenderer {
                 destroy_host_buffer(&f, dev, &mut frame.icons);
                 destroy_host_buffer(&f, dev, &mut frame.effects);
                 destroy_host_buffer(&f, dev, &mut frame.particles);
+                destroy_host_buffer(&f, dev, &mut frame.backdrops);
                 destroy_host_buffer(&f, dev, &mut frame.clips);
             }
             for frame in &mut self.strip_frames {
@@ -4213,6 +5629,7 @@ impl Drop for VulkanRenderer {
                 destroy_host_buffer(&f, dev, &mut frame.icons);
                 destroy_host_buffer(&f, dev, &mut frame.effects);
                 destroy_host_buffer(&f, dev, &mut frame.particles);
+                destroy_host_buffer(&f, dev, &mut frame.backdrops);
                 destroy_host_buffer(&f, dev, &mut frame.clips);
             }
             if self.descriptor_pool != VK_NULL_HANDLE {
@@ -4257,7 +5674,7 @@ impl Drop for VulkanRenderer {
 mod tests {
     use super::*;
 
-    const SHADERS: [(&str, &[u8], bool); 8] = [
+    const SHADERS: [(&str, &[u8], bool); 16] = [
         ("quad.vert.spv", SHADER_QUAD_VERT, true),
         ("quad.frag.spv", SHADER_QUAD_FRAG, false),
         ("ribbon.vert.spv", SHADER_RIBBON_VERT, true),
@@ -4266,6 +5683,14 @@ mod tests {
         ("stroke.frag.spv", SHADER_STROKE_FRAG, false),
         ("glyph.vert.spv", SHADER_GLYPH_VERT, true),
         ("glyph.frag.spv", SHADER_GLYPH_FRAG, false),
+        ("effect.vert.spv", SHADER_EFFECT_VERT, true),
+        ("effect.frag.spv", SHADER_EFFECT_FRAG, false),
+        ("particle.vert.spv", SHADER_PARTICLE_VERT, true),
+        ("particle.frag.spv", SHADER_PARTICLE_FRAG, false),
+        ("backdrop.vert.spv", SHADER_BACKDROP_VERT, true),
+        ("backdrop.frag.spv", SHADER_BACKDROP_FRAG, false),
+        ("blur.vert.spv", SHADER_BLUR_VERT, true),
+        ("blur.frag.spv", SHADER_BLUR_FRAG, false),
     ];
 
     const SPV_MAGIC: u32 = 0x0723_0203;
@@ -4418,6 +5843,69 @@ mod tests {
     }
 
     #[test]
+    fn vulkan_offscreen_backdrop_blurs_caches_and_stays_deterministic() {
+        use sofuu_ui::draw::{rgba8, BackdropRegion, QuadInstance};
+
+        let atlas = GlyphAtlas::builtin();
+        let mut renderer =
+            unsafe { VulkanRenderer::new_offscreen(&atlas) }.expect("vulkan offscreen context");
+        let mut dl = DrawList::new();
+        dl.reset([64.0, 64.0]);
+        dl.push_quad(QuadInstance {
+            rect: [0.0, 0.0, 64.0, 64.0],
+            color_top: rgba8(200, 40, 40, 255),
+            color_bottom: rgba8(200, 40, 40, 255),
+            ..Default::default()
+        });
+        dl.push_backdrop(BackdropRegion {
+            rect: [16.0, 16.0, 32.0, 32.0],
+            radii: [8.0; 4],
+            tint: rgba8(255, 255, 255, 128),
+            rim: rgba8(255, 255, 255, 0),
+            params: [18.0, 1.0, 0.0, 1.0],
+            clip_id: 0,
+            _pad: 0,
+        });
+        let uniforms = FrameUniforms {
+            viewport_size: [64.0, 64.0],
+            atlas_size: [atlas.width as f32, atlas.height as f32],
+            scale_factor: 1.0,
+            time_sec: 0.0,
+            _pad: [0.0; 2],
+        };
+        let first = renderer
+            .render_offscreen(&uniforms, &dl, 64, 64)
+            .expect("vulkan offscreen backdrop");
+        assert_eq!(first.len(), 64 * 64 * 4);
+        let center = (32 * 64 + 32) * 4;
+        let outside = (4 * 64 + 4) * 4;
+        assert!(
+            first[center + 1] > first[outside + 1] + 40,
+            "frosted tint did not brighten the pane: {:?} vs {:?}",
+            &first[center..center + 4],
+            &first[outside..outside + 4]
+        );
+        assert!(first[outside + 1] < 80, "outside pixel must stay red");
+
+        let second = renderer
+            .render_offscreen(&uniforms, &dl, 64, 64)
+            .expect("vulkan offscreen backdrop (cached)");
+        assert_eq!(first, second, "backdrop compositing must be deterministic");
+        assert_eq!(
+            renderer.blur_cache_stats(),
+            (1, 1),
+            "second identical frame must reuse the cached blur target"
+        );
+
+        // A different blur radius keys a fresh slot.
+        dl.backdrops[0].params[0] = 36.0;
+        let _ = renderer
+            .render_offscreen(&uniforms, &dl, 64, 64)
+            .expect("vulkan offscreen backdrop (radius change)");
+        assert_eq!(renderer.blur_cache_stats(), (1, 2));
+    }
+
+    #[test]
     fn present_mode_prefers_mailbox_and_falls_back_to_fifo() {
         assert_eq!(
             choose_present_mode(&[VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR]),
@@ -4463,6 +5951,10 @@ mod tests {
     #[test]
     fn every_module_declares_the_base_instance_push_member() {
         for (name, bytes, _) in SHADERS {
+            if name.starts_with("backdrop.") || name.starts_with("blur.") {
+                // Post pipelines use the `PostPush` block (`first_instance`).
+                continue;
+            }
             let module = words(bytes);
             let module_names: Vec<String> = instructions(&module)
                 .into_iter()
@@ -4530,6 +6022,42 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PushConstants, time), 20);
         assert_eq!(std::mem::offset_of!(PushConstants, clip_count), 24);
         assert_eq!(std::mem::offset_of!(PushConstants, base_instance), 28);
+        // The backdrop/blur pipelines share the same push-constant size.
+        assert_eq!(std::mem::size_of::<PostPush>(), 32);
+        assert_eq!(std::mem::offset_of!(PostPush, viewport), 0);
+        assert_eq!(std::mem::offset_of!(PostPush, texel), 8);
+        assert_eq!(std::mem::offset_of!(PostPush, scale), 16);
+        assert_eq!(std::mem::offset_of!(PostPush, blur_offset), 20);
+        assert_eq!(std::mem::offset_of!(PostPush, clip_count), 24);
+        assert_eq!(std::mem::offset_of!(PostPush, first_instance), 28);
+    }
+
+    #[test]
+    fn backdrop_blur_modules_declare_the_post_bindings() {
+        for (name, bytes) in [
+            ("backdrop.vert.spv", SHADER_BACKDROP_VERT),
+            ("backdrop.frag.spv", SHADER_BACKDROP_FRAG),
+            ("blur.vert.spv", SHADER_BLUR_VERT),
+            ("blur.frag.spv", SHADER_BLUR_FRAG),
+        ] {
+            let module = words(bytes);
+            let mut sets = Vec::new();
+            let mut bindings = Vec::new();
+            for (op, inst) in instructions(&module) {
+                if op != SPV_OP_DECORATE || inst.len() < 4 {
+                    continue;
+                }
+                match inst[2] {
+                    SPV_DECORATION_DESCRIPTOR_SET => sets.push(inst[3]),
+                    SPV_DECORATION_BINDING => bindings.push(inst[3]),
+                    _ => {}
+                }
+            }
+            assert!(sets.iter().all(|s| *s == 0), "{name} uses a non-zero set");
+            assert!(bindings.contains(&0), "{name} missing instance SSBO");
+            assert!(bindings.contains(&1), "{name} missing clip SSBO");
+            assert!(bindings.contains(&2), "{name} missing blur sampler");
+        }
     }
 
     #[test]
@@ -4544,6 +6072,34 @@ mod tests {
         assert_eq!(std::mem::size_of::<sofuu_ui::ParticleInstance>(), 32);
         assert_eq!(std::mem::size_of::<sofuu_ui::BackdropRegion>(), 64);
         assert_eq!(std::mem::size_of::<ClipRect>(), 16);
+    }
+
+    #[test]
+    fn backdrop_spirv_declares_the_64_byte_std430_stride() {
+        // `BackdropInstance` mixes a `uvec2` and a `vec4`: std430 aligns the
+        // `vec4` to 16 B, so declaring `params` after `tint_rim` pads it to
+        // offset 48 and grows the array stride to 80 B while the CPU uploads
+        // 64 B. The committed module must keep the tight layout that mirrors
+        // `sofuu_ui::BackdropRegion`.
+        const SPV_DECORATION_ARRAY_STRIDE: u32 = 6;
+        let module = words(SHADER_BACKDROP_VERT);
+        let strides: Vec<u32> = instructions(&module)
+            .into_iter()
+            .filter(|(opcode, inst)| {
+                *opcode == SPV_OP_DECORATE
+                    && inst.len() >= 4
+                    && inst[2] == SPV_DECORATION_ARRAY_STRIDE
+            })
+            .map(|(_, inst)| inst[3])
+            .collect();
+        assert!(
+            strides.contains(&64),
+            "backdrop.vert.spv must declare a 64-byte instance stride, got {strides:?}"
+        );
+        assert!(
+            !strides.contains(&80),
+            "backdrop.vert.spv fell back to the padded 80-byte layout"
+        );
     }
 
     #[test]

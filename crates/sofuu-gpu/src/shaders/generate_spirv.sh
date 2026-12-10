@@ -25,7 +25,7 @@ if [ -z "$SRC" ] || [ ! -f "$SRC/ui_shaders_450.glsl" ]; then
     exit 1
 fi
 mkdir -p spirv
-for pipeline in QUAD RIBBON STROKE GLYPH EFFECT PARTICLE; do
+for pipeline in QUAD RIBBON STROKE GLYPH EFFECT PARTICLE BACKDROP BLUR; do
   name=$(printf '%s' "$pipeline" | tr '[:upper:]' '[:lower:]')
   "$GLSLANG" -V -S vert -DSOFUU_PIPELINE_$pipeline -DSOFUU_VERTEX "$SRC/ui_shaders_450.glsl" -o "spirv/$name.vert.spv"
   "$GLSLANG" -V -S frag -DSOFUU_PIPELINE_$pipeline "$SRC/ui_shaders_450.glsl" -o "spirv/$name.frag.spv"

@@ -10,8 +10,10 @@
   var ui = g.sofuu.ui;
 
   /* The v2 bundle loads `v2_ui/bridge.js`; this standalone fixture keeps the
-   * same envelope contract without depending on the app bundle. */
+   * same envelope contract and prefers the canonical host entry point, falling
+   * back to the legacy Android alias. */
   function hostFn() {
+    if (typeof g.__sofuu_host_invoke === 'function') return g.__sofuu_host_invoke;
     return typeof g.__sofuu_android_invoke === 'function'
       ? g.__sofuu_android_invoke
       : null;

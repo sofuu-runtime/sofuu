@@ -33,18 +33,22 @@ fn load_mcp_config() -> Result<Vec<serde_json::Value>, String> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let v: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
+    let v: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
     match v {
         serde_json::Value::Array(list) => Ok(list),
-        _ => Err(format!("{} must contain a JSON array of server entries", path.display())),
+        _ => Err(format!(
+            "{} must contain a JSON array of server entries",
+            path.display()
+        )),
     }
 }
 
 fn save_mcp_config(list: &[serde_json::Value]) -> Result<(), String> {
     let path = mcp_config_path();
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     let body = serde_json::to_string_pretty(list).map_err(|e| format!("serialize: {e}"))?;
     let tmp = path.with_extension(format!("json.tmp{}", std::process::id()));
@@ -97,10 +101,16 @@ fn eval_rc(rt: &SofuuRuntime, script: &str) -> i32 {
         return 1;
     }
     rt.run_jobs();
-    let raw = rt.eval_repl("String(globalThis.__sofuu_cli_rc | 0)").unwrap_or_default();
+    let raw = rt
+        .eval_repl("String(globalThis.__sofuu_cli_rc | 0)")
+        .unwrap_or_default();
     let clean = strip_ansi(&raw);
     let digits: String = clean.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.parse::<i32>().unwrap_or(0) == 0 { 0 } else { 1 }
+    if digits.parse::<i32>().unwrap_or(0) == 0 {
+        0
+    } else {
+        1
+    }
 }
 
 /* ── tools ─────────────────────────────────────────────────────── */
@@ -167,7 +177,10 @@ pub fn mcp(rt: &SofuuRuntime, args: &[String]) -> i32 {
                 let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("?");
                 let cmd = s.get("command").and_then(|v| v.as_str()).unwrap_or("?");
                 let disabled = s.get("enabled").and_then(|v| v.as_bool()) == Some(false);
-                println!("  {name:<16} {cmd}{}", if disabled { "  (disabled)" } else { "" });
+                println!(
+                    "  {name:<16} {cmd}{}",
+                    if disabled { "  (disabled)" } else { "" }
+                );
             }
             0
         }
@@ -245,7 +258,10 @@ pub fn mcp(rt: &SofuuRuntime, args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            if list.iter().any(|s| s.get("name").and_then(|v| v.as_str()) == Some(name.as_str())) {
+            if list
+                .iter()
+                .any(|s| s.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))
+            {
                 eprintln!("Error: a server named '{name}' already exists (remove it first)");
                 return 1;
             }
@@ -258,7 +274,10 @@ pub fn mcp(rt: &SofuuRuntime, args: &[String]) -> i32 {
                 eprintln!("Error: {e}");
                 return 1;
             }
-            println!("\x1b[32m✓\x1b[0m added '{name}' to {}", mcp_config_path().display());
+            println!(
+                "\x1b[32m✓\x1b[0m added '{name}' to {}",
+                mcp_config_path().display()
+            );
             0
         }
         "remove" => {
@@ -289,7 +308,10 @@ pub fn mcp(rt: &SofuuRuntime, args: &[String]) -> i32 {
                 eprintln!("Error: {e}");
                 return 1;
             }
-            println!("\x1b[32m✓\x1b[0m removed '{name}' from {}", mcp_config_path().display());
+            println!(
+                "\x1b[32m✓\x1b[0m removed '{name}' from {}",
+                mcp_config_path().display()
+            );
             0
         }
         "init" => {
@@ -306,7 +328,13 @@ pub fn mcp(rt: &SofuuRuntime, args: &[String]) -> i32 {
             }
             let clean_name = name
                 .chars()
-                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .collect::<String>();
             let file_name = if clean_name.ends_with(".ts") || clean_name.ends_with(".js") {
                 clean_name.clone()
@@ -319,7 +347,7 @@ pub fn mcp(rt: &SofuuRuntime, args: &[String]) -> i32 {
                 return 1;
             }
             let template = format!(
-r#"import {{ mcp }} from 'sofuu';
+                r#"import {{ mcp }} from 'sofuu';
 
 // Initialize Model Context Protocol (MCP) server
 const server = mcp.serve({{
@@ -336,15 +364,26 @@ server.tool("echo", {{
 
 // Start stdio transport listener
 server.start();
-"#);
+"#
+            );
             if let Err(e) = std::fs::write(file_path, template) {
                 eprintln!("Error: cannot write file '{}': {e}", file_path.display());
                 return 1;
             }
-            println!("\x1b[32m✓\x1b[0m created MCP server scaffold in \x1b[1m{}\x1b[0m", file_path.display());
+            println!(
+                "\x1b[32m✓\x1b[0m created MCP server scaffold in \x1b[1m{}\x1b[0m",
+                file_path.display()
+            );
             println!("  Run directly:  sofuu run {}", file_path.display());
-            println!("  Add to Sofuu:  sofuu mcp add {} sofuu run {}", clean_name, file_path.display());
-            println!("  Test with MCP: sofuu mcp test \"sofuu run {}\"", file_path.display());
+            println!(
+                "  Add to Sofuu:  sofuu mcp add {} sofuu run {}",
+                clean_name,
+                file_path.display()
+            );
+            println!(
+                "  Test with MCP: sofuu mcp test \"sofuu run {}\"",
+                file_path.display()
+            );
             0
         }
         "link" => {
@@ -357,7 +396,9 @@ server.start();
                 }
             };
             let is_local = args.iter().any(|a| a == "--local");
-            let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| ".".into());
             let target_path = if target == "claude" {
                 #[cfg(target_os = "macos")]
                 {
@@ -401,7 +442,10 @@ server.start();
                         match serde_json::from_str(&content) {
                             Ok(v) => v,
                             Err(e) => {
-                                eprintln!("Error: Existing config at {} is malformed: {e}", target_path.display());
+                                eprintln!(
+                                    "Error: Existing config at {} is malformed: {e}",
+                                    target_path.display()
+                                );
                                 return 1;
                             }
                         }
@@ -419,11 +463,18 @@ server.start();
                 root_val = serde_json::json!({});
             }
 
-            if !root_val.get("mcpServers").map(|v| v.is_object()).unwrap_or(false) {
+            if !root_val
+                .get("mcpServers")
+                .map(|v| v.is_object())
+                .unwrap_or(false)
+            {
                 root_val["mcpServers"] = serde_json::json!({});
             }
 
-            let mcp_map = root_val.get_mut("mcpServers").and_then(|v| v.as_object_mut()).expect("mcpServers is object");
+            let mcp_map = root_val
+                .get_mut("mcpServers")
+                .and_then(|v| v.as_object_mut())
+                .expect("mcpServers is object");
             let mut linked_count = 0;
             let mut server_names = Vec::new();
 
@@ -471,7 +522,11 @@ server.start();
                 return 1;
             }
 
-            let ide_display = if target == "claude" { "Claude Desktop" } else { "Cursor" };
+            let ide_display = if target == "claude" {
+                "Claude Desktop"
+            } else {
+                "Cursor"
+            };
             println!("\x1b[32m✓\x1b[0m Linked {linked_count} Sofuu MCP server(s) to \x1b[1m{ide_display}\x1b[0m");
             println!("  Config: {}", target_path.display());
             if !server_names.is_empty() {
@@ -529,7 +584,11 @@ server.start();
                         } else if let Some(c) = s.get("command").and_then(|v| v.as_str()) {
                             resolved_command = c.to_string();
                             if let Some(av) = s.get("args").and_then(|v| v.as_array()) {
-                                resolved_args = Some(av.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect());
+                                resolved_args = Some(
+                                    av.iter()
+                                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                        .collect(),
+                                );
                             }
                         }
                         break;
@@ -547,7 +606,9 @@ server.start();
                     "command": resolved_command,
                     "args": a
                 })
-            } else if resolved_command.starts_with("http://") || resolved_command.starts_with("https://") {
+            } else if resolved_command.starts_with("http://")
+                || resolved_command.starts_with("https://")
+            {
                 serde_json::json!({
                     "url": resolved_command,
                     "transport": "auto"
@@ -558,13 +619,16 @@ server.start();
                 })
             };
 
-            let connect_spec_json = serde_json::to_string(&connect_spec).unwrap_or_else(|_| "{}".into());
+            let connect_spec_json =
+                serde_json::to_string(&connect_spec).unwrap_or_else(|_| "{}".into());
             let target_display = serde_json::to_string(&target).unwrap_or_else(|_| "\"\"".into());
-            let call_tool_json = serde_json::to_string(&call_tool).unwrap_or_else(|_| "null".into());
-            let call_args_json = serde_json::to_string(&call_args).unwrap_or_else(|_| "\"{}\"".into());
+            let call_tool_json =
+                serde_json::to_string(&call_tool).unwrap_or_else(|_| "null".into());
+            let call_args_json =
+                serde_json::to_string(&call_args).unwrap_or_else(|_| "\"{}\"".into());
 
             let script = format!(
-r#"globalThis.__sofuu_cli_rc = 1;
+                r#"globalThis.__sofuu_cli_rc = 1;
 (async function () {{
   var spec = {spec};
   var targetDisp = {target_display};
@@ -711,10 +775,23 @@ r#"globalThis.__sofuu_cli_rc = 1;
             }
             match sofuu_core::compiler::compile(&entry, &opts) {
                 Ok(report) => {
-                    println!("\x1b[32m✓\x1b[0m Compiled standalone MCP micro-server: \x1b[1m{}\x1b[0m", report.output);
-                    println!("  Size:    {} B ({:.2} MiB)", report.total, report.total as f64 / (1024.0 * 1024.0));
-                    println!("  Base:    {} (profile: {})", report.base_source, report.profile);
-                    println!("  Payload: {} B (bytecode {} B)", report.payload, report.bytecode_stored);
+                    println!(
+                        "\x1b[32m✓\x1b[0m Compiled standalone MCP micro-server: \x1b[1m{}\x1b[0m",
+                        report.output
+                    );
+                    println!(
+                        "  Size:    {} B ({:.2} MiB)",
+                        report.total,
+                        report.total as f64 / (1024.0 * 1024.0)
+                    );
+                    println!(
+                        "  Base:    {} (profile: {})",
+                        report.base_source, report.profile
+                    );
+                    println!(
+                        "  Payload: {} B (bytecode {} B)",
+                        report.payload, report.bytecode_stored
+                    );
                     println!("Run with:  {}", report.output);
                     0
                 }
@@ -750,8 +827,10 @@ fn policy_from_args(args: &[String]) -> Result<serde_json::Value, String> {
     }
     if let Ok(path) = std::env::var("SOFUU_POLICY") {
         if !path.is_empty() {
-            let raw = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
-            return serde_json::from_str(&raw).map_err(|e| format!("{path} is not valid JSON: {e}"));
+            let raw =
+                std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            return serde_json::from_str(&raw)
+                .map_err(|e| format!("{path} is not valid JSON: {e}"));
         }
     }
     /* No explicit file: answer under the policy that is actually in force at
@@ -799,14 +878,38 @@ pub fn policy(_rt: &SofuuRuntime, args: &[String]) -> i32 {
                 }
             };
             let probes = [
-                ("tool.run read_file", serde_json::json!({"op":"tool.run","tool":"read_file"})),
-                ("tool.run bash", serde_json::json!({"op":"tool.run","tool":"bash","command":"git status"})),
-                ("shell.run rm -rf /", serde_json::json!({"op":"shell.run","command":"rm -rf /"})),
-                ("fs.read /etc/passwd", serde_json::json!({"op":"fs.read","path":"/etc/passwd"})),
-                ("net.fetch api.example.com", serde_json::json!({"op":"net.fetch","host":"api.example.com"})),
-                ("mcp.connect probe", serde_json::json!({"op":"mcp.connect","server":"probe","command":"probe"})),
-                ("http.request /v1/chat/completions", serde_json::json!({"op":"http.request","path":"/v1/chat/completions"})),
-                ("http.request /v1/tools", serde_json::json!({"op":"http.request","path":"/v1/tools"})),
+                (
+                    "tool.run read_file",
+                    serde_json::json!({"op":"tool.run","tool":"read_file"}),
+                ),
+                (
+                    "tool.run bash",
+                    serde_json::json!({"op":"tool.run","tool":"bash","command":"git status"}),
+                ),
+                (
+                    "shell.run rm -rf /",
+                    serde_json::json!({"op":"shell.run","command":"rm -rf /"}),
+                ),
+                (
+                    "fs.read /etc/passwd",
+                    serde_json::json!({"op":"fs.read","path":"/etc/passwd"}),
+                ),
+                (
+                    "net.fetch api.example.com",
+                    serde_json::json!({"op":"net.fetch","host":"api.example.com"}),
+                ),
+                (
+                    "mcp.connect probe",
+                    serde_json::json!({"op":"mcp.connect","server":"probe","command":"probe"}),
+                ),
+                (
+                    "http.request /v1/chat/completions",
+                    serde_json::json!({"op":"http.request","path":"/v1/chat/completions"}),
+                ),
+                (
+                    "http.request /v1/tools",
+                    serde_json::json!({"op":"http.request","path":"/v1/tools"}),
+                ),
             ];
             println!("\x1b[1msofuu policy check\x1b[0m — {path}");
             let total = probes.len();
@@ -869,7 +972,9 @@ pub fn policy(_rt: &SofuuRuntime, args: &[String]) -> i32 {
                 if a == "--policy" {
                     continue;
                 }
-                let Some((k, v)) = a.split_once('=') else { continue };
+                let Some((k, v)) = a.split_once('=') else {
+                    continue;
+                };
                 if k.is_empty() {
                     continue;
                 }
@@ -883,7 +988,10 @@ pub fn policy(_rt: &SofuuRuntime, args: &[String]) -> i32 {
                 }
             };
             let d = sofuu_core::rt::policy::evaluate(&req, &policy);
-            let dec = d.get("decision").and_then(|v| v.as_str()).unwrap_or("allow");
+            let dec = d
+                .get("decision")
+                .and_then(|v| v.as_str())
+                .unwrap_or("allow");
             let rule = d.get("rule").and_then(|v| v.as_str()).unwrap_or("");
             let reason = d.get("reason").and_then(|v| v.as_str()).unwrap_or("");
             let colored = match dec {
@@ -891,7 +999,10 @@ pub fn policy(_rt: &SofuuRuntime, args: &[String]) -> i32 {
                 "ask" => "\x1b[33mask\x1b[0m",
                 _ => "\x1b[32mallow\x1b[0m",
             };
-            println!("{colored}  {}  {reason}", if rule.is_empty() { "" } else { rule });
+            println!(
+                "{colored}  {}  {reason}",
+                if rule.is_empty() { "" } else { rule }
+            );
             println!("{}", serde_json::to_string(&d).unwrap_or_default());
             0
         }
@@ -1054,7 +1165,10 @@ fn policy_init(args: &[String]) -> i32 {
         eprintln!("Error: cannot write {}: {e}", path.display());
         return 1;
     }
-    println!("\x1b[32m✓\x1b[0m wrote {} ({profile} profile)", path.display());
+    println!(
+        "\x1b[32m✓\x1b[0m wrote {} ({profile} profile)",
+        path.display()
+    );
     let roots = doc
         .get("fs")
         .and_then(|v| v.get("roots"))
@@ -1075,7 +1189,10 @@ fn policy_init(args: &[String]) -> i32 {
             println!("  net   OFF · shell keeps its destructive-command floor");
         }
     }
-    println!("\x1b[90m  inspect with `sofuu policy check {path}`\x1b[0m", path = path.display());
+    println!(
+        "\x1b[90m  inspect with `sofuu policy check {path}`\x1b[0m",
+        path = path.display()
+    );
     0
 }
 
@@ -1147,7 +1264,10 @@ fn literal_after(src: &str, from: usize) -> Option<String> {
     while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\'' && bytes[i] != b'`' {
         /* Stop at the end of the call/statement: a literal belonging to the
          * NEXT call is not this call's argument. */
-        if matches!(bytes[i], b')' | b';' | b'\n' | b'[' | b']' | b'{' | b'}' | b'=') {
+        if matches!(
+            bytes[i],
+            b')' | b';' | b'\n' | b'[' | b']' | b'{' | b'}' | b'='
+        ) {
             return None;
         }
         i += 1;
@@ -1187,7 +1307,9 @@ fn scan_source(src: &str) -> Vec<Finding> {
             let start = at + rel;
             let tail = &s[start + scheme.len()..];
             let end = tail
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';')
+                })
                 .unwrap_or(tail.len());
             let authority = &tail[..end];
             let host = authority.split('/').next().unwrap_or(authority);
@@ -1209,7 +1331,8 @@ fn scan_source(src: &str) -> Vec<Finding> {
         if let Some(pos) = s.find(needle) {
             let has_host = out.iter().any(|f| f.op == "net.fetch");
             if !has_host {
-                let host = literal_after(&s, pos + needle.len()).unwrap_or_else(|| "<dynamic>".into());
+                let host =
+                    literal_after(&s, pos + needle.len()).unwrap_or_else(|| "<dynamic>".into());
                 let host = host
                     .trim_start_matches("https://")
                     .trim_start_matches("http://")
@@ -1232,15 +1355,36 @@ fn scan_source(src: &str) -> Vec<Finding> {
 
     /* Filesystem APIs → fs.read / fs.write. */
     let read_apis = [
-        "readFile(", "readFileSync(", "readFileBytes(", "readdir(", "readdirSync(",
-        "listDir(", "exists(", "existsSync(", "stat(", "statSync(",
+        "readFile(",
+        "readFileSync(",
+        "readFileBytes(",
+        "readdir(",
+        "readdirSync(",
+        "listDir(",
+        "exists(",
+        "existsSync(",
+        "stat(",
+        "statSync(",
     ];
     let write_apis = [
-        "writeFile(", "writeFileSync(", "appendFile(", "appendFileSync(", "mkdir(",
-        "mkdirSync(", "rm(", "rmSync(", "unlink(", "unlinkSync(", "rename(", "renameSync(",
+        "writeFile(",
+        "writeFileSync(",
+        "appendFile(",
+        "appendFileSync(",
+        "mkdir(",
+        "mkdirSync(",
+        "rm(",
+        "rmSync(",
+        "unlink(",
+        "unlinkSync(",
+        "rename(",
+        "renameSync(",
         "copyFile(",
     ];
-    for (apis, op) in [(read_apis.as_slice(), "fs.read"), (write_apis.as_slice(), "fs.write")] {
+    for (apis, op) in [
+        (read_apis.as_slice(), "fs.read"),
+        (write_apis.as_slice(), "fs.write"),
+    ] {
         for api in apis {
             let mut at = 0;
             while let Some(rel) = s[at..].find(api) {
@@ -1249,8 +1393,15 @@ fn scan_source(src: &str) -> Vec<Finding> {
                 /* Only a call that names a filesystem object; JSON.parse and
                  * friends share substrings but not the receiver. */
                 let before = &s[..pos];
-                let receiver = before.trim_end().rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).next().unwrap_or("");
-                if !(receiver.ends_with("fs.") || receiver.ends_with("fs") || receiver.contains("sofuu.fs")) {
+                let receiver = before
+                    .trim_end()
+                    .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                    .next()
+                    .unwrap_or("");
+                if !(receiver.ends_with("fs.")
+                    || receiver.ends_with("fs")
+                    || receiver.contains("sofuu.fs"))
+                {
                     continue;
                 }
                 let path = literal_after(&s, at).unwrap_or_else(|| "<dynamic>".into());
@@ -1263,7 +1414,15 @@ fn scan_source(src: &str) -> Vec<Finding> {
                         });
                     }
                 }
-                push_unique(&mut out, &mut seen, Finding { op, target: path, req });
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    Finding {
+                        op,
+                        target: path,
+                        req,
+                    },
+                );
             }
         }
     }
@@ -1289,8 +1448,8 @@ fn scan_source(src: &str) -> Vec<Finding> {
 
     /* MCP → mcp.connect. */
     if let Some(pos) = s.find("sofuu.mcp.connect(") {
-        let server =
-            literal_after(&s, pos + "sofuu.mcp.connect(".len()).unwrap_or_else(|| "<dynamic>".into());
+        let server = literal_after(&s, pos + "sofuu.mcp.connect(".len())
+            .unwrap_or_else(|| "<dynamic>".into());
         push_unique(
             &mut out,
             &mut seen,
@@ -1324,7 +1483,10 @@ fn scan_source(src: &str) -> Vec<Finding> {
         }
     }
     if let Some(pos) = s.find("defineTool(") {
-        if let Some(name) = s[pos..].find("name:").and_then(|r| literal_after(&s, pos + r + 5)) {
+        if let Some(name) = s[pos..]
+            .find("name:")
+            .and_then(|r| literal_after(&s, pos + r + 5))
+        {
             push_unique(
                 &mut out,
                 &mut seen,
@@ -1403,9 +1565,21 @@ fn policy_audit(args: &[String], path: &str, raw: &str, dry_run: bool) -> i32 {
     let mut denied = 0usize;
     for f in &findings {
         let d = sofuu_core::rt::policy::evaluate(&f.req, &policy);
-        let dec = d.get("decision").and_then(|v| v.as_str()).unwrap_or("allow").to_string();
-        let rule = d.get("rule").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let reason = d.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let dec = d
+            .get("decision")
+            .and_then(|v| v.as_str())
+            .unwrap_or("allow")
+            .to_string();
+        let rule = d
+            .get("rule")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let reason = d
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         if dec == "deny" {
             denied += 1;
         }
@@ -1419,7 +1593,10 @@ fn policy_audit(args: &[String], path: &str, raw: &str, dry_run: bool) -> i32 {
                 serde_json::json!({"op":op,"target":target,"decision":dec,"rule":rule,"reason":reason})
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".into()));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".into())
+        );
         return if !dry_run && denied > 0 { 1 } else { 0 };
     }
 
@@ -1458,7 +1635,10 @@ fn policy_audit(args: &[String], path: &str, raw: &str, dry_run: bool) -> i32 {
         } else {
             String::new()
         };
-        println!("  {:<12} {:<32} {:<16} {}{}", op, target, colored, rule, why);
+        println!(
+            "  {:<12} {:<32} {:<16} {}{}",
+            op, target, colored, rule, why
+        );
     }
     let source = if policy_arg(args).is_some() {
         policy_arg(args).unwrap_or_default()

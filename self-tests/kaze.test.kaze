@@ -1,0 +1,8 @@
+# Dogfood: a pure Kaze test runs natively under `sofuu test` with no JS
+# wrapper (PLAN-SOFUU-LINT-AND-TEST-CLI LT2/LT4).
+#
+#   ./sofuu test self-tests
+
+action main():
+    let x = 1 + 1
+    return x

@@ -43,6 +43,7 @@ use crate::rlm::js_api::sofuu_rust_register_engine_js;
 use crate::ml::mod_ml_register;
 use crate::rt::{
     ai::mod_ai_register,
+    budget_governor::{BudgetGovernor, WorkerClass},
     cjs::{cjs_to_esm, is_cjs, mod_cjs_register},
     event_loop::{
         sofuu_loop_alive, sofuu_loop_run, sofuu_loop_tick_nb,
@@ -215,7 +216,7 @@ pub fn run_status_raw(ctx: *mut c_void) -> RunStatus {
     run_status(ctx as *mut qjs::JSContext)
 }
 
-// ── C-03: the JavaScript heap ceiling ─────────────────────────────
+// ── C-03 / PLAN-ADAPTIVE-COORDINATOR L1: the JavaScript heap ceiling ──
 //
 // 512 MiB (the old hard limit) was low enough that a ~1M-continuation
 // microtask fan-out ran out of heap INSIDE QuickJS's promise machinery.
@@ -226,13 +227,19 @@ pub fn run_status_raw(ctx: *mut c_void) -> RunStatus {
 // which is exactly the bare `null` on stderr with no name/message/stack and
 // exit 0 that the audit found.
 //
-// So the ceiling now follows the machine instead of a constant: a quarter
-// of physical memory, clamped to [512 MiB, 4 GiB] so a 2 GiB target keeps
-// the old protection and a dev box lets a 1M-task fan-out complete.
-// SOFUU_JS_HEAP_MB overrides it (operators / tests).
+// The ceiling is now governed, in this precedence order:
+//   1. `SOFUU_JS_HEAP_MB` — operator/test override (unchanged, >= 16 MiB).
+//   2. A process role we can prove — `SOFUU_RUNTIME_ROLE` (set by main.rs
+//      before engine_create) or a `sofuu-agent` / `sofuu-micro` argv0 — is
+//      sized by `BudgetGovernor`: coordinator-shaped processes stay in
+//      `[32, 128] MiB`, agent-shaped tasks scale with spendable RAM in
+//      `[64, 512] MiB` (PLAN-ADAPTIVE-COORDINATOR §3.1).
+//   3. Otherwise the legacy quarter-of-RAM rule, clamped to `[512 MiB, 4 GiB]`,
+//      so an FFI embedder or a `cargo test` harness is never silently shrunk.
 // Kept in u64 so the 4 GiB ceiling does not overflow usize on 32-bit
 // targets (Android armeabi-v7a) — the cast back is clamped.
-const MIN_JS_HEAP: u64 = 512 * 1024 * 1024;
+const MIN_JS_HEAP: u64 = 32 * 1024 * 1024;
+const LEGACY_MIN_JS_HEAP: u64 = 512 * 1024 * 1024;
 const MAX_JS_HEAP: u64 = 4 * 1024 * 1024 * 1024;
 
 static JS_HEAP_LIMIT: AtomicUsize = AtomicUsize::new(MIN_JS_HEAP as usize);
@@ -262,7 +269,8 @@ pub fn js_gc_threshold() -> usize {
     JS_GC_THRESHOLD.load(Ordering::Relaxed)
 }
 
-/// Resolve the GC threshold: explicit env override, else 8/12/16 MiB by RAM.
+/// Resolve the GC threshold: explicit env override, then the governed
+/// per-role value, else the legacy 8/12/16 MiB by RAM profile.
 fn resolve_js_gc_threshold() -> usize {
     if let Some(mb) = std::env::var_os("SOFUU_JS_GC_THRESHOLD_MB")
         .and_then(|v| v.to_string_lossy().parse::<u64>().ok())
@@ -272,6 +280,9 @@ fn resolve_js_gc_threshold() -> usize {
             .saturating_mul(1024 * 1024)
             .clamp(MIN_JS_GC_THRESHOLD, MAX_JS_GC_THRESHOLD) as usize;
     }
+    if let Some(class) = governed_worker_class() {
+        return governed_js_gc_threshold(class);
+    }
     let mb = match physical_memory_bytes() {
         Some(bytes) if bytes <= 4 * 1024 * 1024 * 1024 => 8,
         Some(bytes) if bytes <= 8 * 1024 * 1024 * 1024 => 12,
@@ -280,10 +291,66 @@ fn resolve_js_gc_threshold() -> usize {
     (mb * 1024 * 1024) as usize
 }
 
+/// The worker class this engine should size for, but only when the process
+/// proves it: an explicit role from `main.rs` (or an operator), or the
+/// `sofuu-agent` / `sofuu-micro` argv0. A bare test binary or an FFI embedder
+/// returns `None` and keeps the legacy sizing.
+fn governed_worker_class() -> Option<WorkerClass> {
+    if std::env::var_os("SOFUU_RUNTIME_ROLE").is_some() {
+        return Some(WorkerClass::current());
+    }
+    let prog = std::env::args_os().next()?;
+    let name = Path::new(&prog).file_name()?.to_string_lossy().into_owned();
+    if name.starts_with("sofuu-micro") || name.starts_with("sofuu-agent") {
+        Some(WorkerClass::current())
+    } else {
+        None
+    }
+}
+
+fn governed_js_heap_limit(class: WorkerClass) -> usize {
+    BudgetGovernor::global().js_heap_limit(class)
+}
+
+fn governed_js_gc_threshold(class: WorkerClass) -> usize {
+    BudgetGovernor::global().js_gc_threshold(class)
+}
+
 #[cfg(test)]
 pub(crate) fn gc_threshold_for_test(mb: u64) -> usize {
     mb.saturating_mul(1024 * 1024)
         .clamp(MIN_JS_GC_THRESHOLD, MAX_JS_GC_THRESHOLD) as usize
+}
+
+/// PLAN-ADAPTIVE-COORDINATOR L1: the engine really is sized by the governor
+/// for a declared role — not merely able to be. The bounds are the plan's
+/// table, so a future governor edit that returns 4 GiB fails here.
+#[test]
+fn governed_engine_budgets_stay_inside_the_plan_bands() {
+    if std::env::var_os("SOFUU_JS_HEAP_MB").is_some()
+        || std::env::var_os("SOFUU_JS_GC_THRESHOLD_MB").is_some()
+    {
+        // An explicit operator/test override bypasses the governor by design.
+        return;
+    }
+    const MIB: usize = 1024 * 1024;
+    let coordinator = governed_js_heap_limit(WorkerClass::Coordinator) / MIB;
+    assert!(
+        (32..=128).contains(&coordinator),
+        "coordinator heap {coordinator} MiB escaped [32, 128]"
+    );
+    let agent = governed_js_heap_limit(WorkerClass::Agent) / MIB;
+    assert!(
+        (64..=512).contains(&agent),
+        "agent heap {agent} MiB escaped [64, 512]"
+    );
+    for class in [WorkerClass::Coordinator, WorkerClass::Agent] {
+        let gc = governed_js_gc_threshold(class) / MIB;
+        assert!(
+            (1..=8).contains(&gc),
+            "{class:?} GC threshold {gc} MiB escaped [1, 8]"
+        );
+    }
 }
 
 fn monotonic_ms() -> u64 {
@@ -362,7 +429,8 @@ fn physical_memory_bytes() -> Option<u64> {
     }
 }
 
-/// Resolve the heap ceiling: SOFUU_JS_HEAP_MB, else a quarter of RAM.
+/// Resolve the heap ceiling: SOFUU_JS_HEAP_MB, else the governed role budget,
+/// else a quarter of RAM (legacy hosts that never declared a role).
 fn resolve_js_heap_limit() -> usize {
     if let Some(mb) = std::env::var_os("SOFUU_JS_HEAP_MB")
         .and_then(|v| v.to_string_lossy().parse::<u64>().ok())
@@ -371,11 +439,14 @@ fn resolve_js_heap_limit() -> usize {
         // saturating: a hostile value must not wrap the ceiling to 0.
         return mb.saturating_mul(1024 * 1024).min(usize::MAX as u64) as usize;
     }
+    if let Some(class) = governed_worker_class() {
+        return governed_js_heap_limit(class);
+    }
     match physical_memory_bytes() {
         Some(bytes) => (bytes / 4)
-            .clamp(MIN_JS_HEAP, MAX_JS_HEAP)
+            .clamp(LEGACY_MIN_JS_HEAP, MAX_JS_HEAP)
             .min(usize::MAX as u64) as usize,
-        None => MIN_JS_HEAP as usize,
+        None => LEGACY_MIN_JS_HEAP as usize,
     }
 }
 
@@ -600,6 +671,9 @@ unsafe fn engine_register_builtins(eng: *mut SofuuEngine) -> Result<(), &'static
         // OBSERVABILITY (contract §2): runs/lastCheckpoint/postmortem/crashCard
         // over the same envelope, for `sofuu logs` and `sofuu resume`.
         crate::rt::observability::mod_observability_register(ctx);
+        // PLAN-ADAPTIVE-COORDINATOR §5.2: the host-side AgentWarmContext
+        // cache. Sensitive envelopes stay in L1 without an audited sealer.
+        crate::rt::continuity::mod_continuity_register(ctx);
         crate::rt::async_contract::mod_async_contract_register(ctx);
         // PLAN-UNIFIED-DIAGNOSTICS: the versioned view over existing codes.
         crate::rt::diag_contract::mod_diag_contract_register(ctx);
@@ -653,6 +727,71 @@ unsafe fn engine_register_builtins(eng: *mut SofuuEngine) -> Result<(), &'static
         qjs::sofuu_js_undefined()
     }
     unsafe { sofuu_ffi::bridge::register_global_fn(ctx, "__sofuu_gc", js_sofuu_gc) };
+
+    /* §4 Rule B / L5: the JS hosts need the governor's memory tier to choose
+     * 0 s MCP idle TTL under Warn/Critical instead of a fixed grace. This is
+     * a read-only string ("normal"/"warn"/"critical"); the governor itself
+     * still owns every sizing decision. */
+    unsafe extern "C" fn js_sofuu_pressure_tier(
+        ctx: *mut qjs::JSContext,
+        _this: qjs::JSValueConst,
+        _argc: c_int,
+        _argv: *const qjs::JSValueConst,
+    ) -> qjs::JSValue {
+        let tier = crate::rt::budget_governor::BudgetGovernor::global()
+            .tier()
+            .as_str();
+        let lit: &std::ffi::CStr = match tier {
+            "warn" => c"warn",
+            "critical" => c"critical",
+            _ => c"normal",
+        };
+        qjs::sofuu_js_new_string(ctx, lit.as_ptr())
+    }
+    unsafe {
+        sofuu_ffi::bridge::register_global_fn(
+            ctx,
+            "__sofuu_pressure_tier",
+            js_sofuu_pressure_tier,
+        )
+    };
+
+    /* L5: the JS hosts read the governor's own serve/MCP tables instead of
+     * copying 45/15/0 and 128/64/32 into a second language. Unknown names
+     * return undefined so a stale host never invents a limit. */
+    unsafe extern "C" fn js_sofuu_budget_rule(
+        ctx: *mut qjs::JSContext,
+        _this: qjs::JSValueConst,
+        argc: c_int,
+        argv: *const qjs::JSValueConst,
+    ) -> qjs::JSValue {
+        if argc < 1 || argv.is_null() {
+            return qjs::sofuu_js_undefined();
+        }
+        let raw = unsafe { qjs::sofuu_js_to_cstring(ctx, *argv) };
+        if raw.is_null() {
+            return qjs::sofuu_js_undefined();
+        }
+        let name = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+        unsafe { qjs::sofuu_js_free_cstring(ctx, raw) };
+        let tier = BudgetGovernor::global().tier();
+        let value: i64 = match name.as_str() {
+            "serve_session_cap" => BudgetGovernor::serve_session_cap(tier) as i64,
+            "serve_idle_ttl_secs" => BudgetGovernor::serve_idle_ttl_secs(tier) as i64,
+            "serve_fetch_cap_bytes" => BudgetGovernor::serve_fetch_cap_bytes(tier) as i64,
+            "mcp_idle_ttl_secs" => BudgetGovernor::mcp_idle_ttl_secs(tier) as i64,
+            "brain_idle_ttl_secs" => BudgetGovernor::brain_idle_ttl_secs(tier) as i64,
+            _ => return qjs::sofuu_js_undefined(),
+        };
+        qjs::sofuu_js_new_int64(ctx, value)
+    }
+    unsafe {
+        sofuu_ffi::bridge::register_global_fn(
+            ctx,
+            "__sofuu_budget_rule",
+            js_sofuu_budget_rule,
+        )
+    };
 
     // Phase 3: Zero-Copy TypedArray & Native Memory Bridge (sofuu.memory.* / sofuu.buffer.*)
     unsafe {
@@ -1401,6 +1540,10 @@ pub unsafe extern "C" fn sofuu_module_loader(
         "url" => Some(b"export const URL=globalThis.URL,URLSearchParams=globalThis.URLSearchParams;export default{URL,URLSearchParams};\0"),
         "http" | "https" => Some(b"const m=globalThis.__sofuu_node_modules.http;export const request=m.request,get=m.get,createServer=m.createServer,Agent=m.Agent;export default m;\0"),
         "process" => Some(b"export default globalThis.process;\0"),
+        /* PLAN-SOFUU-LINT-AND-TEST-CLI LT2: the test harness is evaluated by
+         * the test worker before the file; importing it outside `sofuu test`
+         * fails loudly instead of yielding an undefined API. */
+        "sofuu:test" => Some(b"const t=globalThis.__sofuuTest;if(!t)throw new Error('E_TEST_UNAVAILABLE: sofuu:test is only available inside `sofuu test`');export const describe=t.describe,test=t.test,it=t.it,expect=t.expect,beforeAll=t.beforeAll,afterAll=t.afterAll,beforeEach=t.beforeEach,afterEach=t.afterEach;export default t;\0"),
         _ => None,
     };
 

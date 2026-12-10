@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use sofuu_core::ui_bridge::{self, UiWindowSpec};
 use sofuu_ffi::SofuuRuntime;
 
+mod host_bridge;
+
 const USAGE: &str = "\
 Usage: sofuu-desktop-shell [options] [<desktop.bundle.js>]
 
@@ -150,10 +152,12 @@ fn prelude(opts: &Options) -> String {
          g.__sofuu_emu_slowmo=1;\
          g.__sofuu_emu_options={options};\
          g.__sofuu_emu_device={device};\
-         g.__sofuu_desktop_shell=true;}})();",
+         g.__sofuu_desktop_shell=true;\
+         var v=g.__v2||(g.__v2={{}});v.hostBridge='queue';v.host={host};}})();",
         props = props,
         options = options,
         device = device,
+        host = serde_json::Value::String(host_platform().to_string()),
     )
 }
 
@@ -333,6 +337,7 @@ fn pump_events(rt: &SofuuRuntime, initial_size: (f32, f32)) -> i32 {
     let mut closed = false;
     let mut last_size = initial_size;
     let mut last_probe = Instant::now();
+    let mut last_host_poll = Instant::now();
     while !closed && !ui_bridge::window_closed() {
         let alive = sofuu_core::rt::event_loop::sofuu_loop_alive();
         let timeout = if alive { 8 } else { 100 };
@@ -381,6 +386,13 @@ fn pump_events(rt: &SofuuRuntime, initial_size: (f32, f32)) -> i32 {
                 }
             }
         }
+        /* The shared v2 screens enqueue `{id, action, args}` through
+         * `__sofuu_host_queue`; service it on this thread (the only JS owner)
+         * at a bounded cadence so idle frames stay cheap. */
+        if last_host_poll.elapsed() >= Duration::from_millis(50) {
+            last_host_poll = Instant::now();
+            host_bridge::poll(rt, last_size.0, last_size.1);
+        }
         if !events.is_empty() || alive || resized {
             // SAFETY: ctx belongs to this runtime thread.
             unsafe { sofuu_core::rt::event_loop::sofuu_loop_tick_nb(ctx) };
@@ -396,7 +408,8 @@ mod tests {
 
     #[test]
     fn screen_size_reads_the_gpu_window_reply() {
-        let reply = r#"{"window":{"screen":{"x":10.0,"y":28.0,"w":1280.0,"h":800.0},"strip":{"w":0.0}}}"#;
+        let reply =
+            r#"{"window":{"screen":{"x":10.0,"y":28.0,"w":1280.0,"h":800.0},"strip":{"w":0.0}}}"#;
         assert_eq!(screen_size(reply), Some((1280.0, 800.0)));
         assert_eq!(screen_size(r#"{"window":null}"#), None);
         assert_eq!(screen_size("not json"), None);

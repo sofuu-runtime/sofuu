@@ -44,9 +44,9 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 PIPELINES=(QUAD RIBBON STROKE GLYPH EFFECT PARTICLE BACKDROP BLUR)
-# The Vulkan source only defines the six instance pipelines it ships SPIR-V
-# for; backdrop/blur are unused GLSL-only branches there.
-PIPELINES_450=(QUAD RIBBON STROKE GLYPH EFFECT PARTICLE)
+# The Vulkan source ships SPIR-V for all eight branches, including the
+# backdrop composite and the half-res Kawase blur pass.
+PIPELINES_450=(QUAD RIBBON STROKE GLYPH EFFECT PARTICLE BACKDROP BLUR)
 checked=0
 skipped=0
 

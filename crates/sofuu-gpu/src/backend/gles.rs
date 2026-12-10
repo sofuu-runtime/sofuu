@@ -24,6 +24,8 @@ use sofuu_ui::{DrawList, FrameUniforms, GlyphAtlas};
 #[cfg(test)]
 use sofuu_ui::{QuadInstance, RibbonInstance, StrokeInstance};
 
+use crate::backend::MAX_CACHED_BACKDROPS;
+
 /// Maximum clip rectangles per std140 UBO upload. Oversized scenes are split into windows.
 pub const MAX_CLIPS: usize = 256;
 
@@ -65,6 +67,7 @@ const GL_UNSIGNED_BYTE: GLenum = 0x1401;
 const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 const GL_TEXTURE_2D: GLenum = 0x0DE1;
 const GL_TEXTURE_2D_ARRAY: GLenum = 0x8C1A;
+const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
 const GL_TEXTURE0: GLenum = 0x84C0;
 const GL_TEXTURE1: GLenum = 0x84C1;
 const GL_FRAMEBUFFER_BINDING: GLenum = 0x8CA6;
@@ -233,6 +236,23 @@ struct BlurTargets {
     fbo_b: GLuint,
 }
 
+/// One entry of the bounded LRU: its own snapshot + ping-pong pair plus the
+/// key of the scene that produced `tex_a`.
+struct BlurSlot {
+    targets: BlurTargets,
+    key: Option<u64>,
+    last_used: u64,
+}
+
+/// Up to `MAX_CACHED_BACKDROPS` independent blur targets so stacked modals and
+/// sheets each keep their own frosted background.
+struct BlurScratch {
+    width: u32,
+    height: u32,
+    slots: Vec<BlurSlot>,
+    clock: u64,
+}
+
 /// Shared GL/GLES renderer. Construction and every draw happen on the thread that owns the
 /// current EGL/WGL context.
 pub struct GlesRenderer {
@@ -247,7 +267,10 @@ pub struct GlesRenderer {
     fx_vaos: [GLuint; 3],
     fx_vbos: [StreamingBuffer; 3],
     blur_program: Program,
-    blur_targets: Option<BlurTargets>,
+    blur_scratch: Option<BlurScratch>,
+    atlas_revision: u64,
+    blur_cache_hits: u64,
+    blur_cache_misses: u64,
     clip_ubo: GLuint,
     atlas_tex: GLuint,
     atlas_w: u32,
@@ -318,7 +341,10 @@ impl GlesRenderer {
                 loc_texel: -1,
                 loc_offset: -1,
             },
-            blur_targets: None,
+            blur_scratch: None,
+            atlas_revision: 0,
+            blur_cache_hits: 0,
+            blur_cache_misses: 0,
             clip_ubo: 0,
             atlas_tex: 0,
             atlas_w: atlas.width,
@@ -364,6 +390,22 @@ impl GlesRenderer {
                 return Err(format!(
                     "E_UI_GL_CONTEXT: requested GLES 3.0 but got `{version}`"
                 ));
+            }
+
+            // An oversized texture fails the first glTexImage2D with a bare
+            // GL_INVALID_VALUE, which reads as a generic resource-setup error.
+            // Check the real device limit first so the diagnostic is actionable.
+            let mut max_texture: GLint = 0;
+            GlApi::req(api.glGetIntegerv, "glGetIntegerv")?(GL_MAX_TEXTURE_SIZE, &mut max_texture);
+            for (label, w, h) in [
+                ("glyph", self.atlas_w, self.atlas_h),
+                ("icon", self.icon_w, self.icon_h),
+            ] {
+                if w > max_texture as u32 || h > max_texture as u32 {
+                    return Err(format!(
+                        "E_UI_GL_INIT: {label} atlas {w}x{h} exceeds GL_MAX_TEXTURE_SIZE {max_texture}"
+                    ));
+                }
             }
 
             for (i, name) in ["QUAD", "RIBBON", "STROKE", "GLYPH"].iter().enumerate() {
@@ -994,7 +1036,7 @@ impl GlesRenderer {
                     self.clip_ubo,
                 );
 
-                for cmd in &dl.cmds {
+                for (cmd_idx, cmd) in dl.cmds.iter().enumerate() {
                     if cmd.count == 0 {
                         continue;
                     }
@@ -1004,7 +1046,16 @@ impl GlesRenderer {
                             let first = cmd.start as usize;
                             if first < dl.backdrops.len() {
                                 let scale = (dl.backdrops[first].params[0] / 18.0).clamp(0.5, 3.0);
-                                self.apply_backdrop(uniforms, fb_w, fb_h, first, scale)?;
+                                let cache_key = Some(self.backdrop_cache_key(
+                                    uniforms,
+                                    dl,
+                                    &icon_instances,
+                                    cmd_idx,
+                                    fb_w,
+                                    fb_h,
+                                    scale,
+                                ));
+                                self.apply_backdrop(uniforms, fb_w, fb_h, first, scale, cache_key)?;
                             }
                         }
                         continue;
@@ -1195,6 +1246,7 @@ impl GlesRenderer {
         self.atlas_h = atlas.height;
         self.atlas_px_range = atlas.px_range;
         self.atlas_pixels = atlas.pixels.clone();
+        self.atlas_revision = self.atlas_revision.wrapping_add(1);
         let api = self.api;
         unsafe {
             GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE0);
@@ -1225,6 +1277,7 @@ impl GlesRenderer {
             return Ok(());
         }
         self.emoji_layers = layers;
+        self.atlas_revision = self.atlas_revision.wrapping_add(1);
         let api = self.api;
         unsafe {
             GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE1);
@@ -1373,108 +1426,123 @@ impl GlesRenderer {
         self.initialized = false;
     }
 
-    /// Release the half-resolution Kawase scratch targets (context loss, resize).
+    /// Release every half-resolution Kawase scratch slot (context loss, resize).
     fn destroy_blur_targets(&mut self) {
-        if let Some(b) = self.blur_targets.take() {
+        if let Some(scratch) = self.blur_scratch.take() {
             unsafe {
-                if let Some(f) = self.api.glDeleteFramebuffers {
-                    f(1, &b.fbo_a);
-                    f(1, &b.fbo_b);
-                }
-                if let Some(f) = self.api.glDeleteTextures {
-                    f(1, &b.copy_tex);
-                    f(1, &b.tex_a);
-                    f(1, &b.tex_b);
+                for slot in &scratch.slots {
+                    if let Some(f) = self.api.glDeleteFramebuffers {
+                        f(1, &slot.targets.fbo_a);
+                        f(1, &slot.targets.fbo_b);
+                    }
+                    if let Some(f) = self.api.glDeleteTextures {
+                        f(1, &slot.targets.copy_tex);
+                        f(1, &slot.targets.tex_a);
+                        f(1, &slot.targets.tex_b);
+                    }
                 }
             }
         }
     }
 
-    /// Allocate full-res snapshot + two half-res ping-pong textures and their FBOs.
-    fn ensure_blur_targets(&mut self, width: u32, height: u32) -> Result<(), String> {
-        if let Some(b) = &self.blur_targets {
-            if b.width == width && b.height == height {
+    /// Allocate the full-res snapshot + half-res ping-pong pair for one LRU
+    /// entry. Leaves the previously bound framebuffer untouched only when the
+    /// caller restores it; `ensure_blur_scratch` is always called below the
+    /// scene's FBO save/restore.
+    unsafe fn create_blur_targets(&self, width: u32, height: u32) -> Result<BlurTargets, String> {
+        let api = self.api;
+        let hw = (width / 2).max(1);
+        let hh = (height / 2).max(1);
+        let make_tex = |w: u32, h: u32| -> Result<GLuint, String> {
+            let mut tex = 0u32;
+            GlApi::req(api.glGenTextures, "glGenTextures")?(1, &mut tex);
+            GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D, tex);
+            GlApi::req(api.glTexImage2D, "glTexImage2D")?(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA8 as GLint,
+                w as GLsizei,
+                h as GLsizei,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
+            GlApi::req(api.glTexParameteri, "glTexParameteri")?(
+                GL_TEXTURE_2D,
+                GL_TEXTURE_MIN_FILTER,
+                GL_LINEAR as GLint,
+            );
+            GlApi::req(api.glTexParameteri, "glTexParameteri")?(
+                GL_TEXTURE_2D,
+                GL_TEXTURE_MAG_FILTER,
+                GL_LINEAR as GLint,
+            );
+            GlApi::req(api.glTexParameteri, "glTexParameteri")?(
+                GL_TEXTURE_2D,
+                GL_TEXTURE_WRAP_S,
+                GL_CLAMP_TO_EDGE as GLint,
+            );
+            GlApi::req(api.glTexParameteri, "glTexParameteri")?(
+                GL_TEXTURE_2D,
+                GL_TEXTURE_WRAP_T,
+                GL_CLAMP_TO_EDGE as GLint,
+            );
+            Ok(tex)
+        };
+        let copy_tex = make_tex(width, height)?;
+        let tex_a = make_tex(hw, hh)?;
+        let tex_b = make_tex(hw, hh)?;
+        let make_fbo = |tex: GLuint| -> Result<GLuint, String> {
+            let mut fbo = 0u32;
+            GlApi::req(api.glGenFramebuffers, "glGenFramebuffers")?(1, &mut fbo);
+            GlApi::req(api.glBindFramebuffer, "glBindFramebuffer")?(GL_FRAMEBUFFER, fbo);
+            GlApi::req(api.glFramebufferTexture2D, "glFramebufferTexture2D")?(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                tex,
+                0,
+            );
+            let status = GlApi::req(api.glCheckFramebufferStatus, "glCheckFramebufferStatus")?(
+                GL_FRAMEBUFFER,
+            );
+            if status != GL_FRAMEBUFFER_COMPLETE {
+                return Err(format!(
+                    "E_UI_GL_FBO: blur framebuffer incomplete (0x{status:04x})"
+                ));
+            }
+            Ok(fbo)
+        };
+        let fbo_a = make_fbo(tex_a)?;
+        let fbo_b = make_fbo(tex_b)?;
+        Ok(BlurTargets {
+            width,
+            height,
+            copy_tex,
+            tex_a,
+            tex_b,
+            fbo_a,
+            fbo_b,
+        })
+    }
+
+    /// Ensure one blob slot exists at `width`x`height`. Slots are allocated
+    /// lazily up to `MAX_CACHED_BACKDROPS`; reallocating on a target resize
+    /// drops every slot because the snapshot dimensions are baked in.
+    fn ensure_blur_scratch(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if let Some(s) = &self.blur_scratch {
+            if s.width == width && s.height == height {
                 return Ok(());
             }
         }
         self.destroy_blur_targets();
-        let api = self.api;
-        let hw = (width / 2).max(1);
-        let hh = (height / 2).max(1);
-        unsafe {
-            let make_tex = |w: u32, h: u32| -> Result<GLuint, String> {
-                let mut tex = 0u32;
-                GlApi::req(api.glGenTextures, "glGenTextures")?(1, &mut tex);
-                GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D, tex);
-                GlApi::req(api.glTexImage2D, "glTexImage2D")?(
-                    GL_TEXTURE_2D,
-                    0,
-                    GL_RGBA8 as GLint,
-                    w as GLsizei,
-                    h as GLsizei,
-                    0,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    std::ptr::null(),
-                );
-                GlApi::req(api.glTexParameteri, "glTexParameteri")?(
-                    GL_TEXTURE_2D,
-                    GL_TEXTURE_MIN_FILTER,
-                    GL_LINEAR as GLint,
-                );
-                GlApi::req(api.glTexParameteri, "glTexParameteri")?(
-                    GL_TEXTURE_2D,
-                    GL_TEXTURE_MAG_FILTER,
-                    GL_LINEAR as GLint,
-                );
-                GlApi::req(api.glTexParameteri, "glTexParameteri")?(
-                    GL_TEXTURE_2D,
-                    GL_TEXTURE_WRAP_S,
-                    GL_CLAMP_TO_EDGE as GLint,
-                );
-                GlApi::req(api.glTexParameteri, "glTexParameteri")?(
-                    GL_TEXTURE_2D,
-                    GL_TEXTURE_WRAP_T,
-                    GL_CLAMP_TO_EDGE as GLint,
-                );
-                Ok(tex)
-            };
-            let copy_tex = make_tex(width, height)?;
-            let tex_a = make_tex(hw, hh)?;
-            let tex_b = make_tex(hw, hh)?;
-            let make_fbo = |tex: GLuint| -> Result<GLuint, String> {
-                let mut fbo = 0u32;
-                GlApi::req(api.glGenFramebuffers, "glGenFramebuffers")?(1, &mut fbo);
-                GlApi::req(api.glBindFramebuffer, "glBindFramebuffer")?(GL_FRAMEBUFFER, fbo);
-                GlApi::req(api.glFramebufferTexture2D, "glFramebufferTexture2D")?(
-                    GL_FRAMEBUFFER,
-                    GL_COLOR_ATTACHMENT0,
-                    GL_TEXTURE_2D,
-                    tex,
-                    0,
-                );
-                let status = GlApi::req(api.glCheckFramebufferStatus, "glCheckFramebufferStatus")?(
-                    GL_FRAMEBUFFER,
-                );
-                if status != GL_FRAMEBUFFER_COMPLETE {
-                    return Err(format!(
-                        "E_UI_GL_FBO: blur framebuffer incomplete (0x{status:04x})"
-                    ));
-                }
-                Ok(fbo)
-            };
-            let fbo_a = make_fbo(tex_a)?;
-            let fbo_b = make_fbo(tex_b)?;
-            self.blur_targets = Some(BlurTargets {
-                width,
-                height,
-                copy_tex,
-                tex_a,
-                tex_b,
-                fbo_a,
-                fbo_b,
-            });
-        }
+        self.blur_scratch = Some(BlurScratch {
+            width,
+            height,
+            slots: Vec::with_capacity(MAX_CACHED_BACKDROPS),
+            clock: 0,
+        });
         Ok(())
     }
 
@@ -1517,8 +1585,40 @@ impl GlesRenderer {
         Ok(())
     }
 
+    /// Cache hits vs. misses for static-background backdrop blur reuse.
+    pub fn blur_cache_stats(&self) -> (u64, u64) {
+        (self.blur_cache_hits, self.blur_cache_misses)
+    }
+
+    /// Thin wrapper over the backend-shared key so the GL and Vulkan caches hit
+    /// for identical scenes.
+    #[allow(clippy::too_many_arguments)]
+    fn backdrop_cache_key(
+        &self,
+        uniforms: &FrameUniforms,
+        dl: &DrawList,
+        icon_instances: &[sofuu_ui::GlyphInstance],
+        cmd_idx: usize,
+        fb_w: GLsizei,
+        fb_h: GLsizei,
+        blur_scale: f32,
+    ) -> u64 {
+        crate::backend::backdrop_cache_key(
+            uniforms,
+            dl,
+            icon_instances,
+            cmd_idx,
+            fb_w.max(0) as u32,
+            fb_h.max(0) as u32,
+            self.atlas_revision,
+            blur_scale,
+            [0, 0],
+        )
+    }
+
     /// Snapshot the framebuffer at a backdrop marker, blur it at half resolution and composite
-    /// the SDF-clipped frosted pane back in painter order.
+    /// the SDF-clipped frosted pane back in painter order. Reuses the cached blur texture when
+    /// all underlying draws and parameters are unchanged.
     fn apply_backdrop(
         &mut self,
         uniforms: &FrameUniforms,
@@ -1526,6 +1626,7 @@ impl GlesRenderer {
         fb_h: GLsizei,
         first: usize,
         blur_scale: f32,
+        cache_key: Option<u64>,
     ) -> Result<(), String> {
         if fb_w <= 0 || fb_h <= 0 {
             return Ok(());
@@ -1536,49 +1637,128 @@ impl GlesRenderer {
         unsafe {
             GlApi::req(api.glGetIntegerv, "glGetIntegerv")?(GL_FRAMEBUFFER_BINDING, &mut target);
         }
-        self.ensure_blur_targets(fb_w as u32, fb_h as u32)?;
-        let b = match self.blur_targets {
-            Some(b) => b,
-            None => return Ok(()),
+        self.ensure_blur_scratch(fb_w as u32, fb_h as u32)?;
+        // Pick the LRU slot: a hit keeps its blurred texture, a miss re-blurs into
+        // the least-recently-used entry (or a fresh one until all 4 exist).
+        let hit = cache_key.and_then(|key| {
+            self.blur_scratch
+                .as_ref()
+                .and_then(|scratch| scratch.slots.iter().position(|slot| slot.key == Some(key)))
+        });
+        let slot_index = match hit {
+            Some(index) => {
+                self.blur_cache_hits += 1;
+                if let Some(scratch) = self.blur_scratch.as_mut() {
+                    scratch.clock += 1;
+                    let now = scratch.clock;
+                    scratch.slots[index].last_used = now;
+                }
+                index
+            }
+            None => {
+                self.blur_cache_misses += 1;
+                let full = self
+                    .blur_scratch
+                    .as_ref()
+                    .map(|scratch| scratch.slots.len() >= MAX_CACHED_BACKDROPS)
+                    .unwrap_or(false);
+                if full {
+                    let index = self
+                        .blur_scratch
+                        .as_ref()
+                        .and_then(|scratch| {
+                            scratch
+                                .slots
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, slot)| slot.last_used)
+                                .map(|(i, _)| i)
+                        })
+                        .unwrap_or(0);
+                    if let Some(scratch) = self.blur_scratch.as_mut() {
+                        scratch.clock += 1;
+                        let now = scratch.clock;
+                        scratch.slots[index].last_used = now;
+                        scratch.slots[index].key = None;
+                    }
+                    index
+                } else {
+                    // Allocate with an immutable borrow released before the push.
+                    let targets = unsafe { self.create_blur_targets(fb_w as u32, fb_h as u32)? };
+                    let mut index = 0;
+                    if let Some(scratch) = self.blur_scratch.as_mut() {
+                        scratch.clock += 1;
+                        let now = scratch.clock;
+                        scratch.slots.push(BlurSlot {
+                            targets,
+                            key: None,
+                            last_used: now,
+                        });
+                        index = scratch.slots.len() - 1;
+                    }
+                    index
+                }
+            }
         };
-        let hw = (b.width / 2).max(1);
-        let hh = (b.height / 2).max(1);
         unsafe {
-            GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE0);
-            GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D, b.copy_tex);
-            GlApi::req(api.glCopyTexSubImage2D, "glCopyTexSubImage2D")?(
-                GL_TEXTURE_2D,
-                0,
-                0,
-                0,
-                0,
-                0,
-                fb_w,
-                fb_h,
-            );
-            GlApi::req(api.glDisable, "glDisable")?(GL_BLEND);
-            self.draw_blur_pass(
-                b.fbo_a,
-                b.copy_tex,
-                (hw, hh),
-                (b.width, b.height),
-                0.5 * blur_scale,
-            )?;
-            self.draw_blur_pass(b.fbo_b, b.tex_a, (hw, hh), (hw, hh), 1.5 * blur_scale)?;
-            self.draw_blur_pass(b.fbo_a, b.tex_b, (hw, hh), (hw, hh), 2.5 * blur_scale)?;
-
+            // Slot creation binds scratch FBOs; restore the caller's scene FBO so
+            // `glCopyTexSubImage2D` and the backdrop composite hit it.
             GlApi::req(api.glBindFramebuffer, "glBindFramebuffer")?(
                 GL_FRAMEBUFFER,
                 target as GLuint,
             );
-            GlApi::req(api.glViewport, "glViewport")?(0, 0, fb_w, fb_h);
-            GlApi::req(api.glEnable, "glEnable")?(GL_BLEND);
-            GlApi::req(api.glBlendFuncSeparate, "glBlendFuncSeparate")?(
-                GL_ONE,
-                GL_ONE_MINUS_SRC_ALPHA,
-                GL_ONE,
-                GL_ONE_MINUS_SRC_ALPHA,
-            );
+        }
+        let (cache_hit, b) = {
+            let Some(scratch) = self.blur_scratch.as_mut() else {
+                return Ok(());
+            };
+            let slot = &mut scratch.slots[slot_index];
+            let hit = cache_key.is_some() && slot.key == cache_key;
+            (hit, slot.targets)
+        };
+        let hw = (b.width / 2).max(1);
+        let hh = (b.height / 2).max(1);
+        unsafe {
+            if !cache_hit {
+                GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE0);
+                GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D, b.copy_tex);
+                GlApi::req(api.glCopyTexSubImage2D, "glCopyTexSubImage2D")?(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    fb_w,
+                    fb_h,
+                );
+                GlApi::req(api.glDisable, "glDisable")?(GL_BLEND);
+                self.draw_blur_pass(
+                    b.fbo_a,
+                    b.copy_tex,
+                    (hw, hh),
+                    (b.width, b.height),
+                    0.5 * blur_scale,
+                )?;
+                self.draw_blur_pass(b.fbo_b, b.tex_a, (hw, hh), (hw, hh), 1.5 * blur_scale)?;
+                self.draw_blur_pass(b.fbo_a, b.tex_b, (hw, hh), (hw, hh), 2.5 * blur_scale)?;
+
+                GlApi::req(api.glBindFramebuffer, "glBindFramebuffer")?(
+                    GL_FRAMEBUFFER,
+                    target as GLuint,
+                );
+                GlApi::req(api.glViewport, "glViewport")?(0, 0, fb_w, fb_h);
+                GlApi::req(api.glEnable, "glEnable")?(GL_BLEND);
+                GlApi::req(api.glBlendFuncSeparate, "glBlendFuncSeparate")?(
+                    GL_ONE,
+                    GL_ONE_MINUS_SRC_ALPHA,
+                    GL_ONE,
+                    GL_ONE_MINUS_SRC_ALPHA,
+                );
+                if let Some(scratch) = self.blur_scratch.as_mut() {
+                    scratch.slots[slot_index].key = cache_key;
+                }
+            }
             GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE0);
             GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D, b.tex_a);
 

@@ -3757,7 +3757,7 @@ impl Lfm2Model {
 
 
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod gpu_decode_parity_test {
     use super::*;
 
@@ -3823,7 +3823,7 @@ mod gpu_decode_parity_test {
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod lfm2_batched_prefill_tests {
     use super::*;
 
@@ -3999,7 +3999,7 @@ mod lfm2_batched_prefill_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod lfm2_dot_micro {
     use super::*;
 
@@ -4022,7 +4022,7 @@ mod lfm2_dot_micro {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod lfm2_tile_tests {
     use super::*;
 
@@ -4056,7 +4056,7 @@ mod lfm2_tile_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod lfm2_ceiling_probe {
     use super::*;
 
@@ -4091,7 +4091,7 @@ mod lfm2_ceiling_probe {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod lfm2_i8_kernel_probe {
     use super::*;
 
@@ -4138,7 +4138,7 @@ mod lfm2_i8_kernel_probe {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod lfm2_mt_ceiling_probe {
     use super::*;
 
@@ -4199,6 +4199,7 @@ mod lfm2_mt_ceiling_probe {
 /// is literally prop_i == oracle_i, so per-position α and the sweep budget
 /// per accepted token fall out of the trace; the full model's state never
 /// depends on the drafts.
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore = "1.4 GB model load + minutes; run explicitly on a calm machine"]
 fn spec_self_draft_acceptance_study() {
@@ -4334,6 +4335,7 @@ fn spec_self_draft_acceptance_study() {
 /// subsequent steps (positions are revisited before ever being attended).
 /// Greedy verification makes the output stream token-identical to plain
 /// decode — asserted — so any speedup is pure profit with zero quality cost.
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore = "1.4 GB model load x2 + minutes; run explicitly on a calm machine"]
 #[allow(clippy::needless_range_loop)]

@@ -2573,7 +2573,7 @@ impl Qwen35Model {
 
 // ── validation test (skipped unless the target GGUF is present) ──────
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod tests {
     use super::*;
     use std::time::Instant;

@@ -4,6 +4,12 @@
 //! passed, the CLI/agent dynamically loads this shared library via `dlopen()` / `LoadLibrary`
 //! and communicates across these JSON/C-ABI entry points, while external native apps can link
 //! or load the exact same library directly.
+//!
+//! The pointer/lifetime contract for every `unsafe extern "C"` entry point is
+//! documented once in `include/sofuu_embed.h`; the Rust side keeps the ABI
+//! types and validation in this module.
+
+#![allow(clippy::missing_safety_doc)]
 
 use std::ffi::{c_void, CStr};
 use std::os::raw::c_char;
@@ -153,7 +159,12 @@ pub unsafe extern "C" fn sofuu_ui_run_json(
 
     match res {
         Ok(()) => 0,
-        Err(_) => -3,
+        Err(err) => {
+            // Without this the caller only sees `status -3` and has no idea
+            // which backend/display failed.
+            eprintln!("[ui] window backend failed: {err}");
+            -3
+        }
     }
 }
 
@@ -167,7 +178,11 @@ unsafe fn launch_ex(
     worker_cb: Option<SofuuUiWorkerFn>,
     user_ctx: *mut c_void,
 ) -> i32 {
-    if config_json.is_null() || config_len == 0 || initial_scene_json.is_null() || initial_scene_len == 0 {
+    if config_json.is_null()
+        || config_len == 0
+        || initial_scene_json.is_null()
+        || initial_scene_len == 0
+    {
         return -1;
     }
     let cfg_bytes = slice::from_raw_parts(config_json, config_len);
@@ -180,7 +195,12 @@ unsafe fn launch_ex(
         Ok(s) => s,
         Err(_) => return -2,
     };
-    let f = |k: &str, d: f32| cfg.get(k).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(d);
+    let f = |k: &str, d: f32| {
+        cfg.get(k)
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(d)
+    };
     let b = |k: &str, d: bool| cfg.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
     let s = |k: &str| cfg.get(k).and_then(|v| v.as_str()).map(str::to_string);
     let emulator = match (s("platform"), s("device"), s("profiles_json")) {
@@ -244,7 +264,13 @@ unsafe fn launch_ex(
     }
     match res {
         Ok(()) => 0,
-        Err(_) => -3,
+        Err(err) => {
+            eprintln!(
+                "[ui] {} backend failed: {err}",
+                if headless { "headless" } else { "window" }
+            );
+            -3
+        }
     }
 }
 
@@ -399,26 +425,38 @@ pub unsafe extern "C" fn sofuu_ui_command_json(
     let reply = match name {
         "state" => {
             let (tx, rx) = mpsc::channel();
-            if !sess.sender.command(crate::HostCommand::GetState { reply: tx }) {
+            if !sess
+                .sender
+                .command(crate::HostCommand::GetState { reply: tx })
+            {
                 return -2;
             }
             Some(rx.recv_timeout(std::time::Duration::from_secs(5)))
         }
         "window" => {
             let (tx, rx) = mpsc::channel();
-            if !sess.sender.command(crate::HostCommand::GetWindow { reply: tx }) {
+            if !sess
+                .sender
+                .command(crate::HostCommand::GetWindow { reply: tx })
+            {
                 return -2;
             }
             Some(rx.recv_timeout(std::time::Duration::from_secs(5)))
         }
         "wait" => {
-            let settled = cmd.get("settled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let settled = cmd
+                .get("settled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let spec = if settled {
                 crate::WaitSpec::Settled
             } else {
                 crate::WaitSpec::Ms(cmd.get("ms").and_then(|v| v.as_f64()).unwrap_or(16.0))
             };
-            let timeout_ms = cmd.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5_000);
+            let timeout_ms = cmd
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5_000);
             let (tx, rx) = mpsc::channel();
             if !sess.sender.command(crate::HostCommand::Wait {
                 spec,
@@ -427,9 +465,9 @@ pub unsafe extern "C" fn sofuu_ui_command_json(
             }) {
                 return -2;
             }
-            Some(
-                rx.recv_timeout(std::time::Duration::from_millis(timeout_ms.saturating_add(2_000))),
-            )
+            Some(rx.recv_timeout(std::time::Duration::from_millis(
+                timeout_ms.saturating_add(2_000),
+            )))
         }
         "anchor" => {
             let Some(id) = cmd.get("id").and_then(|v| v.as_str()) else {
@@ -464,7 +502,10 @@ pub unsafe extern "C" fn sofuu_ui_command_json(
                 }
             };
             let step_ms = cmd.get("step_ms").and_then(|v| v.as_f64()).unwrap_or(16.0);
-            if !sess.sender.command(crate::HostCommand::Gesture { events, step_ms }) {
+            if !sess
+                .sender
+                .command(crate::HostCommand::Gesture { events, step_ms })
+            {
                 return -2;
             }
             None
@@ -496,12 +537,15 @@ pub unsafe extern "C" fn sofuu_ui_command_json(
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
                 rules,
-                overlay: cmd.get("overlay").and_then(|v| v.as_bool()).unwrap_or(false),
+                overlay: cmd
+                    .get("overlay")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             };
-            if !sess.sender.command(crate::HostCommand::Capture {
-                request,
-                reply: tx,
-            }) {
+            if !sess
+                .sender
+                .command(crate::HostCommand::Capture { request, reply: tx })
+            {
                 return -2;
             }
             Some(rx.recv_timeout(std::time::Duration::from_secs(30)))
@@ -527,11 +571,12 @@ pub unsafe extern "C" fn sofuu_ui_command_json(
             let Some(action) = cmd.get("action").and_then(|v| v.as_str()) else {
                 return -1;
             };
-            if !sess.sender.command(crate::HostCommand::Event(
-                UIEvent::EmuAction {
+            if !sess
+                .sender
+                .command(crate::HostCommand::Event(UIEvent::EmuAction {
                     action: action.to_string(),
-                },
-            )) {
+                }))
+            {
                 return -2;
             }
             None
@@ -642,10 +687,7 @@ pub unsafe extern "C" fn sofuu_ui_wait_event_json(
 /// Returns `0` when the queue is empty, a positive byte count on success, or
 /// `-needed` when the caller's buffer is too small. Additive ABI (E6).
 #[no_mangle]
-pub unsafe extern "C" fn sofuu_ui_poll_host_action_json(
-    out_buf: *mut u8,
-    out_cap: usize,
-) -> i64 {
+pub unsafe extern "C" fn sofuu_ui_poll_host_action_json(out_buf: *mut u8, out_cap: usize) -> i64 {
     #[cfg(target_os = "macos")]
     {
         if let Some(action) = crate::backend::macos_metal::take_strip_action() {

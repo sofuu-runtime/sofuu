@@ -67,13 +67,16 @@ fn reserve_line_buf(buf: &mut Vec<u8>, read_len: usize, extra: usize) -> bool {
     true
 }
 
-/// PLAN-PLUGIN-MCP Track A.1: deterministic idle shrink threshold.
+/// PLAN-ADAPTIVE-COORDINATOR §3.1: deterministic idle shrink floor.
 /// When all pending lines have been consumed (read_len == 0) and the buffer
-/// was grown during a heavy payload burst (> 256 KiB), shrink it back to
-/// MCP_READ_BUF (64 KiB) so transient megabytes are released to the OS immediately.
+/// grew past 16 KiB for a heavy payload burst, shrink it back to 16 KiB so
+/// transient megabytes are released to the OS immediately. A partial line is
+/// never shrunk.
+const MCP_IDLE_BUF: usize = 16 * 1024;
+
 fn maybe_shrink_line_buf(buf: &mut Vec<u8>, read_len: usize) {
-    if read_len == 0 && buf.len() > 256 * 1024 {
-        buf.resize(MCP_READ_BUF, 0);
+    if read_len == 0 && buf.len() > MCP_IDLE_BUF {
+        buf.resize(MCP_IDLE_BUF, 0);
         buf.shrink_to_fit();
     }
 }
@@ -3586,6 +3589,24 @@ pub unsafe extern "C" fn mod_mcp_register(ctx: *mut JSContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PLAN-ADAPTIVE-COORDINATOR §3.1: an idle oversized line buffer goes back
+    /// to 16 KiB immediately; a partial line is preserved.
+    #[test]
+    fn idle_mcp_line_buffer_shrinks_to_16k_without_touching_partial_lines() {
+        let mut idle = vec![0u8; 8 * 1024 * 1024];
+        maybe_shrink_line_buf(&mut idle, 0);
+        assert_eq!(idle.len(), MCP_IDLE_BUF);
+        assert!(idle.capacity() <= MCP_IDLE_BUF * 2, "capacity is released");
+
+        let mut partial = vec![0u8; 1024 * 1024];
+        maybe_shrink_line_buf(&mut partial, 512);
+        assert_eq!(
+            partial.len(),
+            1024 * 1024,
+            "an incomplete line stays buffered"
+        );
+    }
 
     /// H-10: the validator enforces the documented subset and reports the
     /// field plus the expected/actual type for each class of violation —

@@ -21,12 +21,31 @@
 #
 # Verifying (anyone):
 #   scripts/sign_release.sh --verify dist/SHA256SUMS RWQ...
+#
+# Hybrid PQC envelope (PQC2, optional):
+#   SOFUU_PQC_SEED_FILE=/path/to/pqc-seed.hex scripts/sign_release.sh dist/SHA256SUMS
+#     → also writes dist/SHA256SUMS.sig.pqc.json (Ed25519 + ML-DSA-65).
+#   SOFUU_PQC_PUBKEY=<1984-byte hex> makes --verify check it too.
+#   The helper binary is $SOFUU_PQC_BIN, else target/{release,debug}/pqc-artifact,
+#   else `pqc-artifact` on PATH. Without a seed file nothing changes.
 set -eu
 
 usage() {
     echo "Usage: SOFUU_MINISIGN_SECRET_KEY=<keyfile> [SOFUU_MINISIGN_PUBKEY=<base64>] $0 <manifest>" >&2
     echo "       $0 --verify <manifest> <base64-public-key>" >&2
     exit 2
+}
+
+pqc_bin() {
+    if [ -n "${SOFUU_PQC_BIN:-}" ]; then
+        echo "$SOFUU_PQC_BIN"
+    elif [ -x target/release/pqc-artifact ]; then
+        echo target/release/pqc-artifact
+    elif [ -x target/debug/pqc-artifact ]; then
+        echo target/debug/pqc-artifact
+    else
+        command -v pqc-artifact
+    fi
 }
 
 if [ "${1:-}" = "--verify" ]; then
@@ -38,6 +57,11 @@ if [ "${1:-}" = "--verify" ]; then
     command -v minisign > /dev/null 2>&1 || { echo "✗ minisign is not installed" >&2; exit 1; }
     minisign -Vm "$MANIFEST" -P "$PUBKEY" -x "${MANIFEST}.minisig"
     echo "✓ signature verifies against the published key"
+    if [ -n "${SOFUU_PQC_PUBKEY:-}" ] && [ -f "${MANIFEST}.sig.pqc.json" ]; then
+        PQC_BIN="$(pqc_bin)"
+        "$PQC_BIN" verify --artifact "$MANIFEST" \
+            --manifest "${MANIFEST}.sig.pqc.json" --pubkey "$SOFUU_PQC_PUBKEY"
+    fi
     exit 0
 fi
 
@@ -71,4 +95,23 @@ if [ -n "$PUBKEY" ]; then
 else
     echo "✓ wrote ${MANIFEST}.minisig"
     echo "  (set SOFUU_MINISIGN_PUBKEY to self-verify; publish that key in install.sh)"
+fi
+
+# Optional hybrid post-quantum envelope over the same manifest.
+if [ -n "${SOFUU_PQC_SEED_FILE:-}" ]; then
+    [ -f "$SOFUU_PQC_SEED_FILE" ] || {
+        echo "✗ SOFUU_PQC_SEED_FILE is not a file: $SOFUU_PQC_SEED_FILE" >&2
+        exit 1
+    }
+    PQC_BIN="$(pqc_bin)"
+    [ -n "$PQC_BIN" ] && [ -x "$PQC_BIN" ] || {
+        echo "✗ pqc-artifact helper not found (build with: cargo build -p sofuu-pqc --bin pqc-artifact)" >&2
+        exit 1
+    }
+    SEED="$(tr -d '[:space:]' < "$SOFUU_PQC_SEED_FILE")"
+    "$PQC_BIN" sign --artifact "$MANIFEST" --seed "$SEED" \
+        --out "${MANIFEST}.sig.pqc.json"
+    echo "✓ wrote ${MANIFEST}.sig.pqc.json (Ed25519 + ML-DSA-65)"
+else
+    echo "  (set SOFUU_PQC_SEED_FILE to also emit the hybrid PQC envelope)"
 fi

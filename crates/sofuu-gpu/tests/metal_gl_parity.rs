@@ -14,11 +14,11 @@ use std::ffi::{c_void, CString};
 
 use sofuu_gpu::backend::gles::{GlesRenderer, GlslFlavor};
 use sofuu_gpu::offscreen::OffscreenRenderer;
+use sofuu_ui::draw::SPRITE_FLAG_SDF;
 use sofuu_ui::{
     rgba8, BackdropRegion, ClipRect, DrawList, EffectQuadInstance, FrameUniforms, GlyphAtlas,
     GlyphInstance, ParticleInstance, QuadInstance, RibbonInstance, SpriteInstance, StrokeInstance,
 };
-use sofuu_ui::draw::SPRITE_FLAG_SDF;
 
 type CGLPixelFormatObj = *mut c_void;
 type CGLContextObj = *mut c_void;
@@ -614,4 +614,81 @@ fn metal_gl_component_scene_parity() {
         failures.is_empty(),
         "component Metal/GL parity regressed: {failures:#?}"
     );
+}
+
+#[test]
+fn static_backdrop_blur_caches_across_metal_and_gl() {
+    if std::env::var_os("SOFUU_GPU_GL_OFFSCREEN").is_none() {
+        eprintln!(
+            "skip: set SOFUU_GPU_GL_OFFSCREEN=1 in a GUI login session to run Metal/GL parity"
+        );
+        return;
+    }
+    let Some(cgl) = Cgl::open() else {
+        return;
+    };
+    let Some(ctx) = cgl.make_current() else {
+        return;
+    };
+
+    let atlas = GlyphAtlas::builtin();
+    let loader = |name: &str| -> *const c_void {
+        let Ok(name) = CString::new(name) else {
+            return std::ptr::null();
+        };
+        unsafe { libc::dlsym(cgl.handle, name.as_ptr()) as *const c_void }
+    };
+    let mut gl =
+        GlesRenderer::new(loader, &atlas, GlslFlavor::Desktop330).expect("GL 3.3 renderer init");
+    let mut metal = OffscreenRenderer::new(&atlas).expect("Metal offscreen renderer init");
+    let dim = 128u32;
+    let (fbo, tex) = gl.create_offscreen_target(dim, dim).expect("offscreen FBO");
+    let mut gl_pixels = vec![0u8; (dim * dim * 4) as usize];
+    let u = uniforms(&atlas, 1.0);
+
+    let build = |bg_red: u8, fg_green: u8| {
+        let mut dl = base();
+        dl.push_quad(quad(
+            [0.0, 0.0, 128.0, 128.0],
+            rgba8(bg_red, 40, 40, 255),
+            rgba8(bg_red, 40, 40, 255),
+            [0.0; 4],
+        ));
+        dl.push_backdrop(BackdropRegion {
+            rect: [16.0, 16.0, 64.0, 64.0],
+            radii: [8.0; 4],
+            tint: rgba8(255, 255, 255, 64),
+            rim: 0,
+            params: [18.0, 1.0, 0.0, 1.0],
+            clip_id: 0,
+            _pad: 0,
+        });
+        dl.push_quad(quad(
+            [96.0, 96.0, 24.0, 24.0],
+            rgba8(20, fg_green, 20, 255),
+            rgba8(20, fg_green, 20, 255),
+            [0.0; 4],
+        ));
+        dl
+    };
+
+    let mut run_both = |dl: &DrawList| {
+        gl.bind_offscreen_target(fbo);
+        gl.render(&u, dl).expect("GL render");
+        gl.read_offscreen(dim, dim, &mut gl_pixels)
+            .expect("GL read");
+        let gl_top_down = flip_rows(&gl_pixels, dim, dim);
+        let mp = metal.render(&u, dl, dim, dim).expect("Metal render");
+        let d = diff(&mp, &gl_top_down, dim);
+        assert_eq!(d.over1, 0, "backdrop parity exceeded 1 LSB: {d:?}");
+        (gl.blur_cache_stats(), metal.blur_cache_stats())
+    };
+
+    assert_eq!(run_both(&build(200, 100)), ((0, 1), (0, 1)));
+    assert_eq!(run_both(&build(200, 220)), ((1, 1), (1, 1)));
+    assert_eq!(run_both(&build(40, 220)), ((1, 2), (1, 2)));
+
+    gl.destroy_offscreen_target(fbo, tex);
+    unsafe { (cgl.set_current)(std::ptr::null_mut()) };
+    unsafe { (cgl.destroy_context)(ctx) };
 }

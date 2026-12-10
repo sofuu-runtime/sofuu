@@ -484,7 +484,7 @@ fn read_value_at(r: &mut ByteReader<'_>, val_type: u32, depth: usize) -> io::Res
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod tests {
     use super::*;
 

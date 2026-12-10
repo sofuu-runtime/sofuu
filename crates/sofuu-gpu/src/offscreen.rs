@@ -115,6 +115,13 @@ mod gl {
             self.sys.name
         }
 
+        pub fn blur_cache_stats(&self) -> (u64, u64) {
+            self.gles
+                .as_ref()
+                .map(|gles| gles.blur_cache_stats())
+                .unwrap_or((0, 0))
+        }
+
         fn make_current(&self) -> Result<(), String> {
             if unsafe { (self.sys.make_current)(self.ctx) } != 0 {
                 Ok(())
@@ -235,6 +242,7 @@ mod gl {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Inner {
     #[cfg(target_os = "macos")]
     Metal(macos::Renderer),
@@ -372,6 +380,37 @@ impl OffscreenRenderer {
         }
     }
 
+    /// Cache `(hits, misses)` for static-background backdrop blur reuse.
+    pub fn blur_cache_stats(&self) -> (u64, u64) {
+        match &self.inner {
+            #[cfg(target_os = "macos")]
+            Inner::Metal(r) => r.blur_cache_stats(),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            ))]
+            Inner::Gl(r) => r.blur_cache_stats(),
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            ))]
+            Inner::Vulkan(_) => (0, 0),
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            )))]
+            Inner::Unsupported => (0, 0),
+        }
+    }
+
     /// Render `dl` at `width × height` pixels and return tightly packed RGBA8.
     pub fn render(
         &mut self,
@@ -380,6 +419,8 @@ impl OffscreenRenderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, String> {
+        // iOS and other host-drawn targets have no offscreen arm below.
+        let _ = (uniforms, dl, width, height);
         match &mut self.inner {
             #[cfg(target_os = "macos")]
             Inner::Metal(r) => r.render(uniforms, dl, width, height),
@@ -460,13 +501,6 @@ mod macos {
             out_rgba: *mut u8,
             out_len: usize,
         ) -> i32;
-        fn sofuu_macos_update_emoji(
-            win: Handle,
-            pixels: *const u8,
-            width: u32,
-            height: u32,
-            layers: u32,
-        );
     }
 
     pub struct Renderer {
@@ -495,13 +529,13 @@ mod macos {
             };
             if handle.is_null() {
                 return Err(
-                    "E_UI_NO_GPU: failed to create the Metal offscreen renderer".to_string(),
+                    "E_UI_NO_GPU: failed to create the Metal offscreen renderer".to_string()
                 );
             }
             let layers = atlas.emoji_page_count();
             if layers > 0 && !atlas.emoji_pixels().is_empty() {
                 unsafe {
-                    sofuu_macos_update_emoji(
+                    crate::backend::macos_metal::update_emoji_raw(
                         handle,
                         atlas.emoji_pixels().as_ptr(),
                         sofuu_ui::text::EMOJI_PAGE_SIZE,
@@ -557,6 +591,19 @@ mod macos {
             }
             Ok(out)
         }
+
+        pub fn blur_cache_stats(&self) -> (u64, u64) {
+            let mut hits = 0u64;
+            let mut misses = 0u64;
+            unsafe {
+                crate::backend::macos_metal::blur_cache_stats_raw(
+                    self.handle,
+                    &mut hits,
+                    &mut misses,
+                );
+            }
+            (hits, misses)
+        }
     }
 
     impl Drop for Renderer {
@@ -582,7 +629,12 @@ pub extern "C" fn sofuu_gpu_offscreen_create() -> *mut std::ffi::c_void {
     let atlas = GlyphAtlas::builtin();
     match OffscreenRenderer::new(&atlas) {
         Ok(r) => Box::into_raw(Box::new(r)).cast(),
-        Err(_) => std::ptr::null_mut(),
+        Err(err) => {
+            if std::env::var_os("SOFUU_GPU_DEBUG").is_some() {
+                eprintln!("[gpu] offscreen create (auto) failed: {err}");
+            }
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -607,7 +659,12 @@ pub unsafe extern "C" fn sofuu_gpu_offscreen_create_with(
     let atlas = GlyphAtlas::builtin();
     match OffscreenRenderer::new_for(&atlas, requested.trim()) {
         Ok(r) => Box::into_raw(Box::new(r)).cast(),
-        Err(_) => std::ptr::null_mut(),
+        Err(err) => {
+            if std::env::var_os("SOFUU_GPU_DEBUG").is_some() {
+                eprintln!("[gpu] offscreen create ({requested}) failed: {err}");
+            }
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -705,6 +762,7 @@ pub unsafe extern "C" fn sofuu_gpu_offscreen_render(
 
 /// Destroy a renderer created by [`sofuu_gpu_offscreen_create`].
 #[no_mangle]
+#[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn sofuu_gpu_offscreen_destroy(handle: *mut std::ffi::c_void) {
     if !handle.is_null() {
         drop(Box::from_raw(handle as *mut OffscreenRenderer));
@@ -738,7 +796,9 @@ mod tests {
             time_sec: 0.0,
             _pad: [0.0; 2],
         };
-        let px = renderer.render(&uniforms, &dl, 64, 64).expect("offscreen render");
+        let px = renderer
+            .render(&uniforms, &dl, 64, 64)
+            .expect("offscreen render");
         assert_eq!(px.len(), 64 * 64 * 4);
         let i = (32 * 64 + 32) * 4;
         assert!(px[i] > 200, "red channel = {}", px[i]);
@@ -773,8 +833,75 @@ mod tests {
             time_sec: 0.0,
             _pad: [0.0; 2],
         };
-        let px = renderer.render(&uniforms, &dl, 64, 64).expect("offscreen render");
+        let px = renderer
+            .render(&uniforms, &dl, 64, 64)
+            .expect("offscreen render");
         let ink = px.chunks_exact(4).filter(|p| p[3] > 32).count();
         assert!(ink > 40, "icon sprite emitted only {ink} covered pixels");
+    }
+
+    #[test]
+    fn static_backdrop_blur_reuses_cached_texture() {
+        use sofuu_ui::BackdropRegion;
+
+        let atlas = GlyphAtlas::builtin();
+        let mut renderer = match OffscreenRenderer::new(&atlas) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let uniforms = FrameUniforms {
+            viewport_size: [128.0, 128.0],
+            atlas_size: [atlas.width as f32, atlas.height as f32],
+            scale_factor: 1.0,
+            time_sec: 0.0,
+            _pad: [0.0; 2],
+        };
+        let build = |bg_red: u8, fg_green: u8| {
+            let mut dl = DrawList::new();
+            dl.reset([128.0, 128.0]);
+            dl.push_quad(QuadInstance {
+                rect: [0.0, 0.0, 128.0, 128.0],
+                color_top: u32::from_le_bytes([bg_red, 40, 40, 255]),
+                color_bottom: u32::from_le_bytes([bg_red, 40, 40, 255]),
+                ..Default::default()
+            });
+            dl.push_backdrop(BackdropRegion {
+                rect: [16.0, 16.0, 64.0, 64.0],
+                radii: [8.0; 4],
+                tint: u32::from_le_bytes([255, 255, 255, 64]),
+                rim: 0,
+                params: [18.0, 1.0, 0.0, 1.0],
+                clip_id: 0,
+                _pad: 0,
+            });
+            dl.push_quad(QuadInstance {
+                rect: [96.0, 96.0, 24.0, 24.0],
+                color_top: u32::from_le_bytes([20, fg_green, 20, 255]),
+                color_bottom: u32::from_le_bytes([20, fg_green, 20, 255]),
+                ..Default::default()
+            });
+            dl
+        };
+
+        // Frame 1: cold miss -> computes blur.
+        let dl1 = build(200, 100);
+        let px1 = renderer.render(&uniforms, &dl1, 128, 128).expect("frame 1");
+        assert_eq!(renderer.blur_cache_stats(), (0, 1));
+
+        // Frame 2: foreground after backdrop changes -> cache hit, blur pixels match identically.
+        let dl2 = build(200, 220);
+        let px2 = renderer.render(&uniforms, &dl2, 128, 128).expect("frame 2");
+        assert_eq!(renderer.blur_cache_stats(), (1, 1));
+        let idx = (32 * 128 + 32) * 4;
+        assert_eq!(&px1[idx..idx + 4], &px2[idx..idx + 4]);
+
+        // Frame 3: background before backdrop changes -> cache miss, blur recomputes.
+        let dl3 = build(40, 220);
+        let px3 = renderer.render(&uniforms, &dl3, 128, 128).expect("frame 3");
+        assert_eq!(renderer.blur_cache_stats(), (1, 2));
+        assert_ne!(
+            px3[idx], px2[idx],
+            "recomputed blur must reflect new backdrop"
+        );
     }
 }

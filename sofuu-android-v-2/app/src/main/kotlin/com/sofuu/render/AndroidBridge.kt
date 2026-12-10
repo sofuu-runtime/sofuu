@@ -113,8 +113,8 @@ class AndroidBridge(
             JSONObject()
         }
         when (action) {
-            "clipboard.read", "device.readclipboard" -> clipboardRead(id, action)
-            "clipboard.write", "device.copyclipboard" -> clipboardWrite(id, action, args)
+            "clipboard.read", "clipboard.get", "device.readclipboard" -> clipboardRead(id, action)
+            "clipboard.write", "clipboard.set", "device.copyclipboard" -> clipboardWrite(id, action, args)
             "file.pick", "device.pickfile" -> filePick(id, action, args)
             "file.save" -> fileSave(id, action, args)
             "mic.start", "device.startvoice" -> micStart(id, action)

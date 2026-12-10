@@ -1011,13 +1011,7 @@ fn android_signal(dark: bool, ink: u32, dim: u32) -> Node {
     let mut bars = Vec::with_capacity(4);
     let heights = [5.33_f32, 7.62, 10.29, 12.19];
     for (i, height) in heights.into_iter().enumerate() {
-        let color = if dark {
-            ink
-        } else if i < 2 {
-            ink
-        } else {
-            dim
-        };
+        let color = if dark || i < 2 { ink } else { dim };
         bars.push(
             Node::new(
                 format!("emu_signal_{i}"),

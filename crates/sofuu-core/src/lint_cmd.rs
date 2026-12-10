@@ -1,0 +1,1996 @@
+// lint_cmd.rs - `sofuu lint`: the reliability, safety & contract linter.
+//
+// PLAN-SOFUU-LINT-AND-TEST-CLI Part I. One static pipeline over the
+// artifacts a Sofuu project actually ships:
+//
+//   .js/.ts/.mjs       parse with the engine's own parser (sofuu.parse),
+//                      relative-import graph, empty-catch guard, R7 policy
+//                      requirements, finite-budget / latency traps
+//   .kaze              the Kaze checker, secret & endpoint scan, literal
+//                      parameter defaults
+//   plugins/*          export shape + define* registration
+//   configs/manifests  JSON, policy schema + wildcards, channels schema,
+//                      secret leakage, optional brain compatibility
+//
+// Deliberately NOT a formatter: whitespace/semicolon aesthetics belong to
+// Biome/ESLint/Prettier, and every cosmetic rule costs binary bytes under
+// the 5.65 MiB cap.
+//
+// Exit codes (the documented CLI contract):
+//   0  all checks passed
+//   1  lint violation (warnings count only under --strict)
+//   2  invalid CLI usage, or a BLOCKED prerequisite under --strict
+//
+// The policy requirement scan is this module's own (it lives in the binary
+// crate and could borrow cli_protocols::scan_source, but that helper is
+// private to a sibling module and its shape is R7-audit specific). The
+// decisions themselves are NOT re-derived: every requirement goes through
+// `rt::policy::evaluate`, the same evaluator `sofuu policy check` uses.
+
+use std::path::{Path, PathBuf};
+
+use sofuu_ffi::SofuuRuntime;
+
+pub const USAGE: &str = "\
+Usage: sofuu lint [paths...] [--policy <file>] [--brain <path>] [--strict] [--json]
+
+Static reliability, safety and contract checks for Sofuu projects.
+
+Targets (default: .):
+  *.js *.ts *.mjs   engine parse, relative imports, empty catch, R7 policy
+                    requirements, finite budgets, fetch timeouts, env forwarding,
+                    unbounded growth, floating promises, sync I/O in hot paths
+  *.kaze            Kaze check, secret scan, hardcoded endpoints, literal defaults
+  plugins/*         export shape and define* registration
+  *.json            package.json / sofuu.policy.json / channels.json schemas,
+                    secret leakage, policy wildcards, brain compatibility
+
+Flags:
+  --policy <file>   policy document for the capability cross-check
+                    (default: the layered ~/.sofuu + .sofuu policy)
+  --brain <path>    verify a QTSQ brain manifest header (dimension/space)
+  --strict          promote warnings and BLOCKED prerequisites to failure
+  --json            machine-readable report (versioned envelope)
+  -h, --help        this help
+
+Exit codes: 0 pass · 1 violation · 2 usage / BLOCKED under --strict";
+
+// ── CLI ──────────────────────────────────────────────────────────
+
+#[derive(Default, Clone)]
+struct Options {
+    paths: Vec<String>,
+    policy: Option<String>,
+    brain: Option<String>,
+    strict: bool,
+    json: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<Options, String> {
+    let mut o = Options::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--strict" => o.strict = true,
+            "--json" => o.json = true,
+            "--policy" => {
+                i += 1;
+                let v = args.get(i).ok_or("--policy needs a file argument")?;
+                o.policy = Some(v.clone());
+            }
+            "--brain" => {
+                i += 1;
+                let v = args.get(i).ok_or("--brain needs a path argument")?;
+                o.brain = Some(v.clone());
+            }
+            a if a.starts_with("--policy=") => o.policy = Some(a["--policy=".len()..].to_string()),
+            a if a.starts_with("--brain=") => o.brain = Some(a["--brain=".len()..].to_string()),
+            a if a.starts_with('-') && a != "-" => return Err(format!("unknown flag '{a}'")),
+            a => o.paths.push(a.to_string()),
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+/// Quote and escape a string for JSON output. The worker protocol is built
+/// by hand instead of through `serde_json::json!` so each emitted event does
+/// not pull a value-construction tree into the binary.
+pub(crate) fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// ── Findings ────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Severity {
+    Error,
+    Warn,
+}
+
+impl Severity {
+    fn as_str(self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warn => "warn",
+        }
+    }
+}
+
+struct Finding {
+    severity: Severity,
+    /// A prerequisite could not be checked at all (missing engine, policy…).
+    /// Reported as its own category and exit 2 under --strict.
+    blocked: bool,
+    code: &'static str,
+    rule: &'static str,
+    file: String,
+    line: usize,
+    col: usize,
+    message: String,
+    hint: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push(
+    out: &mut Vec<Finding>,
+    severity: Severity,
+    blocked: bool,
+    code: &'static str,
+    rule: &'static str,
+    file: &str,
+    line: usize,
+    col: usize,
+    message: impl Into<String>,
+    hint: impl Into<String>,
+) {
+    out.push(Finding {
+        severity,
+        blocked,
+        code,
+        rule,
+        file: file.to_string(),
+        line,
+        col,
+        message: message.into(),
+        hint: hint.into(),
+    });
+}
+
+// ── Entry point ─────────────────────────────────────────────────
+
+pub fn print_help() {
+    println!("{USAGE}");
+}
+
+pub fn run(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help();
+        return 0;
+    }
+    let opts = match parse_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("\x1b[31mError:\x1b[0m {e}");
+            eprintln!("{USAGE}");
+            return 2;
+        }
+    };
+
+    let roots: Vec<String> = if opts.paths.is_empty() {
+        vec![".".to_string()]
+    } else {
+        opts.paths.clone()
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    for root in &roots {
+        let p = Path::new(root);
+        if !p.exists() {
+            eprintln!("\x1b[31mError:\x1b[0m path '{root}' does not exist");
+            return 2;
+        }
+        walk(p, &mut files);
+    }
+    files.sort();
+    files.dedup();
+
+    let mut findings: Vec<Finding> = Vec::new();
+
+    // Policy for the capability cross-check. An explicit --policy wins; on
+    // disk the user layer is merged under the project layer exactly like the
+    // runtime does it. None means "no policy document exists", which is a
+    // BLOCKED prerequisite, not an implicit allow.
+    let policy: Option<serde_json::Value> = match &opts.policy {
+        Some(p) => match crate::rt::policy::layered_policy_from_paths(Some(PathBuf::from(p)), None) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                push(
+                    &mut findings,
+                    Severity::Error,
+                    false,
+                    "LINT_CONFIG_SCHEMA",
+                    "policy/schema",
+                    p,
+                    1,
+                    1,
+                    e,
+                    "fix the policy document (sofuu policy check <file> reports the same error)",
+                );
+                None
+            }
+        },
+        None => {
+            let user = std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".sofuu/policy.json"));
+            let project = std::env::current_dir()
+                .ok()
+                .map(|c| c.join(".sofuu/policy.json"));
+            let present = |p: &Option<PathBuf>| p.as_ref().map(|p| p.is_file()).unwrap_or(false);
+            if present(&user) || present(&project) {
+                match crate::rt::policy::layered_policy_from_paths(user, project) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        push(
+                            &mut findings,
+                            Severity::Error,
+                            false,
+                            "LINT_CONFIG_SCHEMA",
+                            "policy/schema",
+                            ".sofuu/policy.json",
+                            1,
+                            1,
+                            e,
+                            "the runtime refuses this policy too; fix it before shipping",
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    let mut rt: Option<SofuuRuntime> = None;
+    let mut cap_checks_without_policy = 0usize;
+    let mut files_scanned = 0usize;
+
+    for path in &files {
+        let display = path.to_string_lossy().to_string();
+        match classify(path) {
+            Kind::Ignored => continue,
+            Kind::Js { ts } => {
+                files_scanned += 1;
+                let code = match read_text(path, &display, &mut findings) {
+                    Some(c) => c,
+                    None => continue,
+                };
+                if rt.is_none() {
+                    rt = SofuuRuntime::init();
+                }
+                match rt.as_ref() {
+                    Some(r) => check_js(&display, &code, ts, r, policy.as_ref(), &mut findings),
+                    None => push(
+                        &mut findings,
+                        Severity::Warn,
+                        true,
+                        "LINT_ENGINE",
+                        "runtime/init",
+                        &display,
+                        1,
+                        1,
+                        "the QuickJS engine could not be initialized; the file was not parsed",
+                        "fix the runtime build/installation, then re-run",
+                    ),
+                }
+                if policy.is_none() {
+                    cap_checks_without_policy += 1;
+                }
+            }
+            Kind::Kaze => {
+                files_scanned += 1;
+                if let Some(code) = read_text(path, &display, &mut findings) {
+                    check_kaze(&display, &code, &mut findings);
+                }
+            }
+            Kind::Plugin => {
+                files_scanned += 1;
+                if let Some(code) = read_text(path, &display, &mut findings) {
+                    check_plugin_static(&display, &code, &mut findings);
+                    check_plugin_runtime(&display, &mut findings);
+                }
+            }
+            Kind::Config(kind) => {
+                files_scanned += 1;
+                check_config(kind, path, &display, &mut findings);
+            }
+            Kind::Json => {
+                files_scanned += 1;
+                if let Some(code) = read_text(path, &display, &mut findings) {
+                    check_generic_json(&display, &code, &mut findings);
+                }
+            }
+        }
+    }
+
+    if cap_checks_without_policy > 0 {
+        push(
+            &mut findings,
+            Severity::Warn,
+            true,
+            "LINT_POLICY_ABSENT",
+            "policy/prerequisite",
+            "(policy)",
+            1,
+            1,
+            format!(
+                "{cap_checks_without_policy} JavaScript file(s) could not be cross-checked: no policy document was found"
+            ),
+            "pass --policy <file> or create .sofuu/policy.json (sofuu policy init)",
+        );
+    }
+
+    if let Some(brain) = &opts.brain {
+        #[cfg(has_qtsq)]
+        check_brain(brain, &mut findings);
+        #[cfg(not(has_qtsq))]
+        push(
+            &mut findings,
+            Severity::Error,
+            false,
+            "LINT_BRAIN",
+            "brain/codec",
+            brain,
+            1,
+            1,
+            "this build has no QTSQ codec, so it cannot inspect a brain store",
+            "use a QTSQ-enabled build (SOFUU_QTSQ_DIR) for `lint --brain`",
+        );
+    }
+
+    emit(findings, opts.json, opts.strict, files_scanned)
+}
+
+// ── Target discovery ───────────────────────────────────────────
+
+pub(crate) fn walk(path: &Path, out: &mut Vec<PathBuf>) {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    if meta.file_type().is_symlink() {
+        // Never follow links: a link cycle would recurse forever, and linting
+        // outside the tree the caller named is surprising.
+        return;
+    }
+    if meta.is_dir() {
+        if matches!(name, ".git" | "node_modules" | "target" | ".sofuu") {
+            return;
+        }
+        let mut entries: Vec<PathBuf> = match std::fs::read_dir(path) {
+            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+            Err(_) => return,
+        };
+        entries.sort();
+        for e in entries {
+            walk(&e, out);
+        }
+    } else if meta.is_file() {
+        out.push(path.to_path_buf());
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConfigKind {
+    Package,
+    Policy,
+    Channels,
+}
+
+enum Kind {
+    Js { ts: bool },
+    Kaze,
+    Plugin,
+    Config(ConfigKind),
+    Json,
+    Ignored,
+}
+
+fn classify(path: &Path) -> Kind {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let in_plugins = path.components().any(|c| c.as_os_str() == "plugins");
+    match ext {
+        "js" | "mjs" | "cjs" | "ts" if in_plugins => Kind::Plugin,
+        "js" | "mjs" | "cjs" => Kind::Js { ts: false },
+        "ts" => Kind::Js { ts: true },
+        "kaze" => Kind::Kaze,
+        "json" => match name {
+            "package.json" => Kind::Config(ConfigKind::Package),
+            "sofuu.policy.json" | "policy.json" => Kind::Config(ConfigKind::Policy),
+            "channels.json" => Kind::Config(ConfigKind::Channels),
+            _ => Kind::Json,
+        },
+        _ => Kind::Ignored,
+    }
+}
+
+fn read_text(path: &Path, display: &str, findings: &mut Vec<Finding>) -> Option<String> {
+    match std::fs::read(path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                push(
+                    findings,
+                    Severity::Warn,
+                    false,
+                    "LINT_IO",
+                    "io/utf8",
+                    display,
+                    1,
+                    1,
+                    "file is not valid UTF-8; skipped",
+                    "lint only supports text sources",
+                );
+                None
+            }
+        },
+        Err(e) => {
+            push(
+                findings,
+                Severity::Error,
+                false,
+                "LINT_IO",
+                "io/read",
+                display,
+                1,
+                1,
+                format!("cannot read file: {e}"),
+                "check the path and permissions",
+            );
+            None
+        }
+    }
+}
+
+// ── JS / TS ─────────────────────────────────────────────────────
+
+fn check_js(
+    path: &str,
+    code: &str,
+    ts: bool,
+    rt: &SofuuRuntime,
+    policy: Option<&serde_json::Value>,
+    findings: &mut Vec<Finding>,
+) {
+    parse_js(path, code, ts, rt, findings);
+    check_imports(path, code, findings);
+    check_swallows(path, code, findings);
+    check_capabilities(path, code, policy, findings);
+    check_budget_traps(path, code, findings);
+}
+
+fn js_parse(
+    rt: &SofuuRuntime,
+    path: &str,
+    code: &str,
+    ts: bool,
+    module: bool,
+) -> Option<serde_json::Value> {
+    let code_json = serde_json::to_string(code).ok()?;
+    let path_json = serde_json::to_string(path).ok()?;
+    let expr = format!(
+        "JSON.stringify(sofuu.parse({code_json}, {{ts:{ts}, module:{module}, filename:{path_json}}}))"
+    );
+    let out = rt.eval_string_value(&expr)?;
+    serde_json::from_str(&out).ok()
+}
+
+fn parse_js(path: &str, code: &str, ts: bool, rt: &SofuuRuntime, findings: &mut Vec<Finding>) {
+    let forced_module = path.ends_with(".mjs");
+    let mut verdict = js_parse(rt, path, code, ts, forced_module);
+    // A file that uses ESM syntax only parses as a module. Try the module
+    // context before reporting the script-context syntax error.
+    if !forced_module {
+        if let Some(v) = &verdict {
+            if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
+                if let Some(m) = js_parse(rt, path, code, ts, true) {
+                    let m_ok = m.get("ok").and_then(|b| b.as_bool()) == Some(true);
+                    let script_err = v.get("type").and_then(|t| t.as_str()) == Some("SyntaxError");
+                    if m_ok || script_err {
+                        verdict = Some(m);
+                    }
+                }
+            }
+        }
+    }
+    let Some(v) = verdict else {
+        push(
+            findings,
+            Severity::Warn,
+            true,
+            "LINT_ENGINE",
+            "runtime/parse",
+            path,
+            1,
+            1,
+            "the parse-only engine call returned no verdict",
+            "this is a runtime failure, not a verdict about the file",
+        );
+        return;
+    };
+    if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+        return;
+    }
+    let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("Error");
+    let msg = v
+        .get("error")
+        .and_then(|e| e.as_str())
+        .unwrap_or("parse failed");
+    let line = v.get("line").and_then(|l| l.as_u64()).unwrap_or(1) as usize;
+    if ty == "SyntaxError" {
+        push(
+            findings,
+            Severity::Error,
+            false,
+            "LINT_PARSE",
+            "syntax/parse",
+            path,
+            line,
+            1,
+            msg,
+            "the runtime would refuse this file at load time; fix the syntax",
+        );
+    } else {
+        // Module compilation resolves imports; a missing dependency is not a
+        // syntax error. rt/syntax.rs documents the same distinction.
+        push(
+            findings,
+            Severity::Warn,
+            false,
+            "LINT_PARSE_UNVERIFIED",
+            "syntax/unverified",
+            path,
+            line,
+            1,
+            format!("{ty}: {msg}"),
+            "the file could not be verified because a dependency or context is missing; it is not reported as broken",
+        );
+    }
+}
+
+/// The import graph is extracted by the REAL bundler
+/// (`bundler::collect_specifiers`), so lint and `sofuu bundle` can never
+/// disagree about what a file imports (multiline imports, dynamic
+/// `import()`, comments and template literals included). Resolution stays
+/// local: a relative specifier must name a file; bare specifiers are the
+/// engine's/npm's job at runtime.
+fn check_imports(path: &str, code: &str, findings: &mut Vec<Finding>) {
+    let base = Path::new(path).parent().unwrap_or(Path::new("."));
+    for spec in crate::bundler::collect_specifiers(code) {
+        if !spec.spec.starts_with('.') {
+            continue;
+        }
+        let clean = spec.spec.split(['?', '#']).next().unwrap_or(&spec.spec);
+        if !resolve_relative(base, clean) {
+            let line = code
+                .lines()
+                .position(|l| l.contains(&spec.spec))
+                .map(|i| i + 1)
+                .unwrap_or(1);
+            push(
+                findings,
+                Severity::Warn,
+                false,
+                "LINT_IMPORT",
+                "imports/resolve",
+                path,
+                line,
+                1,
+                format!(
+                    "relative import '{}' does not resolve to a file{}",
+                    spec.spec,
+                    if spec.is_dynamic { " (dynamic)" } else { "" }
+                ),
+                "fix the path or add the missing module; the runtime would fail at load",
+            );
+        }
+    }
+}
+
+fn resolve_relative(base: &Path, spec: &str) -> bool {
+    let p = base.join(spec);
+    if p.is_file() {
+        return true;
+    }
+    for ext in ["js", "ts", "mjs", "cjs", "json", "kaze"] {
+        if p.with_extension(ext).is_file() {
+            return true;
+        }
+    }
+    for idx in ["index.js", "index.ts", "index.mjs"] {
+        if p.join(idx).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+// ── JS lexical helpers ─────────────────────────────────────────
+
+/// One lexer, two masks. It blanks comments, and string/template/regex
+/// bodies when `mask_strings` is set, while keeping the character count and
+/// newlines so positions still address the original source.
+///
+/// Template `${...}` expressions are blanked with the literal: a miss inside
+/// a template expression, never a wrong hit. Regex-vs-division is decided by
+/// the previous significant character (the usual heuristic).
+fn mask_impl(src: &str, mask_strings: bool) -> String {
+    let b: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut prev: Option<char> = None;
+    while i < b.len() {
+        let c = b[i];
+        if c == '/' && i + 1 < b.len() && b[i + 1] == '/' {
+            while i < b.len() && b[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if c == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+            out.push(' ');
+            out.push(' ');
+            i += 2;
+            while i < b.len() {
+                if b[i] == '*' && i + 1 < b.len() && b[i + 1] == '/' {
+                    out.push(' ');
+                    out.push(' ');
+                    i += 2;
+                    break;
+                }
+                out.push(if b[i] == '\n' { '\n' } else { ' ' });
+                i += 1;
+            }
+        } else if c == '\'' || c == '"' || c == '`' {
+            let q = c;
+            out.push(if mask_strings { ' ' } else { c });
+            i += 1;
+            while i < b.len() {
+                if b[i] == '\\' && i + 1 < b.len() {
+                    if mask_strings {
+                        out.push(' ');
+                        out.push(' ');
+                    } else {
+                        out.push(b[i]);
+                        out.push(b[i + 1]);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if b[i] == q {
+                    out.push(if mask_strings { ' ' } else { q });
+                    i += 1;
+                    break;
+                }
+                if mask_strings {
+                    out.push(if b[i] == '\n' { '\n' } else { ' ' });
+                } else {
+                    out.push(b[i]);
+                }
+                i += 1;
+            }
+        } else if c == '/' && regex_can_start(prev) {
+            // Scan the literal in both modes: a `//` inside a regex or a
+            // character class must never be read as a comment.
+            let start = i;
+            i += 1;
+            let mut in_class = false;
+            while i < b.len() {
+                if b[i] == '\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == '\n' {
+                    break;
+                }
+                if b[i] == '[' {
+                    in_class = true;
+                } else if b[i] == ']' {
+                    in_class = false;
+                } else if b[i] == '/' && !in_class {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            for &ch in &b[start..i] {
+                if mask_strings {
+                    out.push(if ch == '\n' { '\n' } else { ' ' });
+                } else {
+                    out.push(ch);
+                }
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+        if !c.is_whitespace() {
+            prev = Some(c);
+        }
+    }
+    out
+}
+
+fn regex_can_start(prev: Option<char>) -> bool {
+    prev.map(|p| "(,=:[!&|?{};+-*%<>~^".contains(p) || p == '\n')
+        .unwrap_or(true)
+}
+
+/// Code only: comments, strings, templates and regex bodies are blanked.
+fn mask_js(src: &str) -> String {
+    mask_impl(src, true)
+}
+
+fn matching(m: &[char], open: usize) -> Option<usize> {
+    let (o, c) = match m.get(open)? {
+        '{' => ('{', '}'),
+        '(' => ('(', ')'),
+        '[' => ('[', ']'),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (i, ch) in m.iter().enumerate().skip(open) {
+        if *ch == o {
+            depth += 1;
+        } else if *ch == c {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+fn find_word(m: &[char], word: &str) -> Vec<usize> {
+    let w: Vec<char> = word.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + w.len() <= m.len() {
+        if m[i..i + w.len()] == w[..] {
+            let before = i == 0 || !is_ident(m[i - 1]);
+            let after = i + w.len() == m.len() || !is_ident(m[i + w.len()]);
+            if before && after {
+                out.push(i);
+            }
+            i += w.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn line_col(chars: &[char], idx: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut col = 1;
+    for &c in chars.iter().take(idx) {
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Empty catch blocks without an explanatory comment. The same rule as
+/// scripts/check-js-swallow.py: silence is not a handler. A comment-only
+/// body is the documented intentional shape and is allowed.
+fn swallows(src: &str) -> Vec<(usize, usize)> {
+    let masked = mask_js(src);
+    let m: Vec<char> = masked.chars().collect();
+    let r: Vec<char> = src.chars().collect();
+    let mut out = Vec::new();
+    for pos in find_word(&m, "catch") {
+        let mut i = pos + "catch".len();
+        while i < m.len() && m[i].is_whitespace() {
+            i += 1;
+        }
+        if i < m.len() && m[i] == '(' {
+            match matching(&m, i) {
+                Some(close) => i = close + 1,
+                None => continue,
+            }
+            while i < m.len() && m[i].is_whitespace() {
+                i += 1;
+            }
+        }
+        if i >= m.len() || m[i] != '{' {
+            continue;
+        }
+        let Some(close) = matching(&m, i) else {
+            continue;
+        };
+        let has_code = m[i + 1..close].iter().any(|c| !c.is_whitespace());
+        if has_code {
+            continue;
+        }
+        let raw_body: String = r[i + 1..close].iter().collect();
+        if raw_body.trim().is_empty() {
+            out.push(line_col(&r, pos));
+        }
+        // comment-only body: intentional, documented silence.
+    }
+    out
+}
+
+fn check_swallows(path: &str, code: &str, findings: &mut Vec<Finding>) {
+    for (line, col) in swallows(code) {
+        push(
+            findings,
+            Severity::Warn,
+            false,
+            "LINT_SWALLOW",
+            "errors/empty-catch",
+            path,
+            line,
+            col,
+            "catch block silently ignores the error",
+            "log it, rethrow it, or add a comment saying what is ignored and why nothing depends on it",
+        );
+    }
+}
+
+// ── Capability requirements ────────────────────────────────────
+
+struct CapReq {
+    op: &'static str,
+    target: String,
+    req: serde_json::Value,
+}
+
+/// Comments only: URLs live inside strings, so they must stay visible while
+/// a URL in a comment is not a requirement.
+fn strip_comments_keep_strings(src: &str) -> String {
+    mask_impl(src, false)
+}
+
+fn scan_caps(src: &str) -> Vec<CapReq> {
+    let s = mask_js(src);
+    let visible = strip_comments_keep_strings(src);
+    let mut out: Vec<CapReq> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |op: &'static str, target: String, req: serde_json::Value, out: &mut Vec<CapReq>| {
+        if seen.insert((op, target.clone())) {
+            out.push(CapReq { op, target, req });
+        }
+    };
+
+    // URLs name their host even when the runtime call is indirect.
+    for (op, needle) in [("net.fetch", "http://"), ("net.fetch", "https://")] {
+        let mut at = 0;
+        while let Some(rel) = visible[at..].find(needle) {
+            let start = at + rel;
+            let tail = &visible[start + needle.len()..];
+            let end = tail
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';'))
+                .unwrap_or(tail.len());
+            let host = tail[..end].split('/').next().unwrap_or("");
+            if !host.is_empty() {
+                add(op, host.to_string(), serde_json::json!({"op": op, "host": host}), &mut out);
+            }
+            at = start + needle.len();
+        }
+    }
+    if !find_word(&s.chars().collect::<Vec<_>>(), "fetch").is_empty() && !out.iter().any(|c| c.op == "net.fetch") {
+        add("net.fetch", "<dynamic>".into(), serde_json::json!({"op":"net.fetch","host":"<dynamic>"}), &mut out);
+    }
+
+    let reads = [
+        "readFile(", "readFileSync(", "readdir(", "readdirSync(", "stat(", "statSync(", "exists(", "existsSync(",
+    ];
+    let writes = [
+        "writeFile(", "writeFileSync(", "appendFile(", "appendFileSync(", "mkdir(", "mkdirSync(",
+        "rm(", "rmSync(", "unlink(", "unlinkSync(", "rename(", "copyFile(",
+    ];
+    for (apis, op) in [(reads.as_slice(), "fs.read"), (writes.as_slice(), "fs.write")] {
+        for api in apis {
+            if s.contains(api) {
+                add(op, "<script>".into(), serde_json::json!({"op": op, "path": "<script>"}), &mut out);
+            }
+        }
+    }
+    for (needle, op, target) in [
+        ("child_process", "shell.spawn", "<child_process>"),
+        ("spawn(", "shell.spawn", "<spawn>"),
+        ("execSync(", "shell.spawn", "<execSync>"),
+        ("mcp.", "mcp.call", "<mcp>"),
+        ("wasm", "wasm.invoke", "<wasm>"),
+        ("memory.open", "memory.open", "<memory>"),
+        ("ui.", "ui.render", "<ui>"),
+    ] {
+        if s.contains(needle) {
+            add(op, target.into(), serde_json::json!({"op": op}), &mut out);
+        }
+    }
+    out
+}
+
+fn check_capabilities(
+    path: &str,
+    code: &str,
+    policy: Option<&serde_json::Value>,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(policy) = policy else {
+        return;
+    };
+    for cap in scan_caps(code) {
+        let d = crate::rt::policy::evaluate(&cap.req, policy);
+        let decision = d.get("decision").and_then(|v| v.as_str()).unwrap_or("allow");
+        let rule = d.get("rule").and_then(|v| v.as_str()).unwrap_or("");
+        let reason = d.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        match decision {
+            "deny" => push(
+                findings,
+                Severity::Error,
+                false,
+                "LINT_CAPABILITY",
+                "policy/capability",
+                path,
+                1,
+                1,
+                format!("{} {} is denied by the policy ({rule}){}{reason}", cap.op, cap.target,
+                    if reason.is_empty() { "" } else { ": " }),
+                "grant it in the policy or remove the requirement (sofuu policy check <file> shows the same audit)",
+            ),
+            "ask" => push(
+                findings,
+                Severity::Warn,
+                false,
+                "LINT_CAPABILITY_APPROVAL",
+                "policy/approval",
+                path,
+                1,
+                1,
+                format!("{} {} requires interactive approval ({rule})", cap.op, cap.target),
+                "headless runs fail closed on an `ask`; make the requirement explicitly allowed or denied",
+            ),
+            _ => {}
+        }
+    }
+}
+
+// ── Budget & latency traps ─────────────────────────────────────
+
+fn check_budget_traps(path: &str, code: &str, findings: &mut Vec<Finding>) {
+    let masked = mask_js(code);
+    let m: Vec<char> = masked.chars().collect();
+    let r: Vec<char> = code.chars().collect();
+
+    // 1. agent definitions without finite budgets.
+    for pos in find_word(&m, "define") {
+        // only `agent.define`
+        let before: String = r[pos.saturating_sub(10)..pos].iter().collect();
+        if !before.trim_end().ends_with("agent.") {
+            continue;
+        }
+        let mut i = pos + "define".len();
+        while i < m.len() && m[i].is_whitespace() {
+            i += 1;
+        }
+        if i < m.len() && m[i] == '(' {
+            i += 1;
+            while i < m.len() && m[i].is_whitespace() {
+                i += 1;
+            }
+        }
+        if i >= m.len() || m[i] != '{' {
+            continue;
+        }
+        let Some(close) = matching(&m, i) else {
+            continue;
+        };
+        let body: String = r[i..close].iter().collect();
+        let mut missing = Vec::new();
+        for key in ["maxSteps", "maxWallMs", "maxTokens"] {
+            if !body.contains(key) {
+                missing.push(key);
+            }
+        }
+        if !missing.is_empty() && !body.contains("budget") {
+            let (line, col) = line_col(&r, pos);
+            push(
+                findings,
+                Severity::Warn,
+                false,
+                "LINT_BUDGET",
+                "budgets/finite",
+                path,
+                line,
+                col,
+                format!("agent.define has no finite {} (and no budget object)", missing.join("/")),
+                "a loop without a step/wall/token ceiling can run forever; set maxSteps and maxWallMs (maxTokens for model calls)",
+            );
+        }
+    }
+
+    // 2. fetch without a timeout / abort signal / body cap.
+    for pos in find_word(&m, "fetch") {
+        let mut i = pos + "fetch".len();
+        while i < m.len() && m[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= m.len() || m[i] != '(' {
+            continue;
+        }
+        let Some(close) = matching(&m, i) else {
+            continue;
+        };
+        let args: String = r[i + 1..close].iter().collect();
+        if !args.contains("timeout")
+            && !args.contains("signal")
+            && !args.contains("AbortSignal")
+            && !args.contains("maxBodyBytes")
+        {
+            let (line, col) = line_col(&r, pos);
+            push(
+                findings,
+                Severity::Warn,
+                false,
+                "LINT_FETCH_TIMEOUT",
+                "net/timeout",
+                path,
+                line,
+                col,
+                "fetch() has no timeout, abort signal or body cap",
+                "pass { timeout, maxBodyBytes } (or an AbortSignal) so a stalled peer cannot wedge the turn",
+            );
+        }
+    }
+
+    // 3. raw environment forwarding to a child process.
+    for needle in ["...process.env", "env: process.env", "environment: process.env"] {
+        if let Some(pos) = code.find(needle) {
+            let (line, _) = line_col(&r, code[..pos].chars().count());
+            push(
+                findings,
+                Severity::Warn,
+                false,
+                "LINT_ENV_FORWARD",
+                "secrets/env-forward",
+                path,
+                line,
+                1,
+                format!("child process receives the whole environment ('{needle}')"),
+                "forward only the variables the child needs; the full env carries credentials",
+            );
+        }
+    }
+
+    // 4. unbounded growth: push inside an unbounded loop.
+    type Unbounded = fn(&str) -> bool;
+    let rules: [(&str, Unbounded); 2] = [("while", |body: &str| {
+        let b = body.trim();
+        b == "true" || b == "1"
+    }), ("for", |body: &str| {
+        let b = body.replace(' ', "");
+        b == ";;" || b == ";"
+    })];
+    for (kw, unbounded) in rules {
+        for pos in find_word(&m, kw) {
+            let mut i = pos + kw.len();
+            while i < m.len() && m[i].is_whitespace() {
+                i += 1;
+            }
+            if i >= m.len() || m[i] != '(' {
+                continue;
+            }
+            let Some(cond_close) = matching(&m, i) else {
+                continue;
+            };
+            let cond: String = m[i + 1..cond_close].iter().collect();
+            if !unbounded(&cond) {
+                continue;
+            }
+            let mut j = cond_close + 1;
+            while j < m.len() && m[j].is_whitespace() {
+                j += 1;
+            }
+            if j >= m.len() || m[j] != '{' {
+                continue;
+            }
+            let Some(body_close) = matching(&m, j) else {
+                continue;
+            };
+            let body: String = m[j + 1..body_close].iter().collect();
+            if body.contains(".push(") || body.contains(".unshift(") {
+                let (line, col) = line_col(&r, pos);
+                push(
+                    findings,
+                    Severity::Warn,
+                    false,
+                    "LINT_UNBOUNDED_GROWTH",
+                    "memory/unbounded",
+                    path,
+                    line,
+                    col,
+                    format!("{kw} loop is unbounded and grows a collection"),
+                    "cap the loop or the collection (a runaway loop is an OOM, not a hang)",
+                );
+            }
+        }
+    }
+
+    // 5/6. hot-path traps in long-lived entry points.
+    let long_lived = path.ends_with("serve.js")
+        || path.ends_with("chat.js")
+        || path.contains("daemon")
+        || code.contains("createServer(");
+    if long_lived {
+        let mut depth = 0i32;
+        let mut line_start = 0usize;
+        for (i, c) in m.iter().enumerate() {
+            if *c == '\n' || i + 1 == m.len() {
+                let end = i;
+                let raw_line: String = r[line_start..end].iter().collect();
+                let code_line: String = m[line_start..end].iter().collect();
+                let t = code_line.trim_start();
+                if depth == 0
+                    && !t.starts_with("await")
+                    && !t.starts_with("const")
+                    && !t.starts_with("let")
+                    && !t.starts_with("var")
+                    && !t.starts_with("return")
+                    && !t.starts_with("//")
+                    && (t.starts_with("fetch(") || t.starts_with("Promise.") || t.contains(".then("))
+                {
+                    let (line, col) = line_col(&r, line_start + (raw_line.len() - raw_line.trim_start().len()));
+                    push(
+                        findings,
+                        Severity::Warn,
+                        false,
+                        "LINT_FLOATING_PROMISE",
+                        "async/floating",
+                        path,
+                        line,
+                        col,
+                        "top-level promise is not awaited or handled",
+                        "await it, return it, or attach .catch(); a floating rejection in a long-lived entry point is lost",
+                    );
+                }
+                if depth > 0 && (code_line.contains("writeFileSync(") || code_line.contains(".flush()")) {
+                    let (line, col) = line_col(&r, line_start);
+                    push(
+                        findings,
+                        Severity::Warn,
+                        false,
+                        "LINT_SYNC_IO_HOT_PATH",
+                        "io/sync-hot-path",
+                        path,
+                        line,
+                        col,
+                        "synchronous I/O inside a long-lived request/turn path",
+                        "use the async API (await sofuu.fs.*) so one slow disk cannot stall every turn",
+                    );
+                }
+                line_start = i + 1;
+            }
+            match *c {
+                '{' => depth += 1,
+                '}' => depth = (depth - 1).max(0),
+                _ => {}
+            }
+        }
+    }
+}
+
+// ── Kaze ──────────────────────────────────────────────────────
+
+fn check_kaze(path: &str, code: &str, findings: &mut Vec<Finding>) {
+    match crate::domains::kaze::prepare_file(path) {
+        Ok(_) => {}
+        Err(e) => push(
+            findings,
+            Severity::Error,
+            false,
+            "LINT_KAZE_PARSE",
+            "kaze/check",
+            path,
+            1,
+            1,
+            format!("{}: {}", e.code, e.message),
+            "sofuu script check <file> renders the same diagnostic with source context",
+        ),
+    }
+
+    for (line_no, line) in code.lines().enumerate() {
+        if let Some(kind) = secret_in_line(line) {
+            push(
+                findings,
+                Severity::Error,
+                false,
+                "LINT_KAZE_SECRET",
+                "secrets/literal",
+                path,
+                line_no + 1,
+                1,
+                format!("{kind} literal in Kaze source"),
+                "read the secret from the environment or a policy-gated secret store",
+            );
+        }
+        if line.contains("http://") || line.contains("https://") {
+            push(
+                findings,
+                Severity::Warn,
+                false,
+                "LINT_KAZE_ENDPOINT",
+                "config/12-factor",
+                path,
+                line_no + 1,
+                1,
+                "hardcoded external endpoint",
+                "12-factor configuration belongs in --arg, AGENT_*/SOFUU_* env or agent.config.json, not in the routine",
+            );
+        }
+        // A routine parameter defaulting to a literal bakes configuration
+        // into code; the 12-factor hierarchy (CLI > env > config > signature)
+        // only works when the signature is a schema, not a value.
+        let t = line.trim_start();
+        if (t.starts_with("action ") || t.starts_with("routine ")) && t.contains('(') {
+            for part in t.split('(').nth(1).unwrap_or("").trim_end_matches("):").split(',') {
+                let p = part.trim();
+                if p.contains('=') {
+                    let value = p.split('=').nth(1).unwrap_or("").trim();
+                    if value.starts_with('"') || value.starts_with('\'') || value.starts_with("http") || value.parse::<f64>().is_ok() {
+                        push(
+                            findings,
+                            Severity::Warn,
+                            false,
+                            "LINT_KAZE_PARAM_DEFAULT",
+                            "config/12-factor",
+                            path,
+                            line_no + 1,
+                            1,
+                            format!("routine parameter '{p}' defaults to a literal"),
+                            "declare the parameter and resolve it from --arg / env / agent.config.json",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn secret_in_line(line: &str) -> Option<&'static str> {
+    const MARKERS: &[(&str, &str)] = &[
+        ("BEGIN PRIVATE KEY", "private key"),
+        ("BEGIN RSA PRIVATE KEY", "private key"),
+        ("sk-", "API key"),
+        ("AKIA", "AWS access key"),
+        ("ghp_", "GitHub token"),
+        ("xoxb-", "Slack token"),
+        ("AIza", "Google API key"),
+    ];
+    for (needle, kind) in MARKERS {
+        if line.contains(needle) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+// ── Plugins ──────────────────────────────────────────────────
+
+fn check_plugin_static(path: &str, code: &str, findings: &mut Vec<Finding>) {
+    if !code.contains("export default") && !code.contains("module.exports") {
+        push(
+            findings,
+            Severity::Error,
+            false,
+            "LINT_PLUGIN_EXPORT",
+            "plugin/export",
+            path,
+            1,
+            1,
+            "plugin has no default export",
+            "export default defineTool(...) / defineProvider(...) / ...",
+        );
+    }
+    const DEFINES: &[&str] = &[
+        "defineTool", "defineProvider", "defineWasmTool", "defineVectorStore",
+        "defineStorage", "defineService", "defineAgent",
+    ];
+    if !DEFINES.iter().any(|d| code.contains(d)) {
+        push(
+            findings,
+            Severity::Error,
+            false,
+            "LINT_PLUGIN_SHAPE",
+            "plugin/define",
+            path,
+            1,
+            1,
+            format!("plugin does not call any known constructor ({})", DEFINES.join(", ")),
+            "a plugin must register through one of the define* constructors",
+        );
+    }
+    if code.contains("defineTool") && !code.contains("schema") {
+        push(
+            findings,
+            Severity::Warn,
+            false,
+            "LINT_PLUGIN_SCHEMA",
+            "plugin/schema",
+            path,
+            1,
+            1,
+            "defineTool has no input schema",
+            "declare the microZod schema so arguments are validated before the handler runs",
+        );
+    }
+    if !code.contains("permissions") && !code.contains("defineProvider") && !code.contains("defineStorage") {
+        push(
+            findings,
+            Severity::Warn,
+            false,
+            "LINT_PLUGIN_PERMISSIONS",
+            "plugin/permissions",
+            path,
+            1,
+            1,
+            "plugin declares no permission boundary",
+            "state the fs/net/shell permissions the plugin needs; the default is none",
+        );
+    }
+}
+
+/// Reuse the shipped `sofuu plugin validate` logic (schema, export shape,
+/// 5-shield permissions). It runs in a child process so its printed report
+/// can never corrupt lint's own stdout (especially `--json`), and so a plugin
+/// that crashes the engine cannot take the linter down with it.
+fn check_plugin_runtime(path: &str, findings: &mut Vec<Finding>) {
+    if !Path::new(path).is_file() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let out = match std::process::Command::new(exe)
+        .args(["plugin", "validate", path])
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return,
+    };
+    if out.status.success() {
+        return;
+    }
+    let mut text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if text.is_empty() {
+        text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    }
+    let text: String = text.lines().take(4).collect::<Vec<_>>().join(" / ");
+    push(
+        findings,
+        Severity::Error,
+        false,
+        "LINT_PLUGIN_INVALID",
+        "plugin/validate",
+        path,
+        1,
+        1,
+        format!("plugin validate failed: {text}"),
+        "sofuu plugin validate <file> shows the full report",
+    );
+}
+
+// ── Config & manifests ──────────────────────────────────────
+
+fn check_config(kind: ConfigKind, path: &Path, display: &str, findings: &mut Vec<Finding>) {
+    let Some(text) = read_text(path, display, findings) else {
+        return;
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            push(
+                findings,
+                Severity::Error,
+                false,
+                "LINT_JSON",
+                "json/parse",
+                display,
+                e.line(),
+                e.column(),
+                e.to_string(),
+                "fix the JSON; every consumer of this file would refuse it",
+            );
+            return;
+        }
+    };
+    scan_json_secrets(&value, display, "", findings);
+    match kind {
+        ConfigKind::Policy => check_policy_doc(path, display, &value, findings),
+        ConfigKind::Channels => {
+            if let Err(e) = crate::channel_config::load_channels_file(path) {
+                push(
+                    findings,
+                    Severity::Error,
+                    false,
+                    "LINT_CONFIG_SCHEMA",
+                    "channels/schema",
+                    display,
+                    1,
+                    1,
+                    e,
+                    "the gateway refuses this file too; fix the schema",
+                );
+            }
+        }
+        ConfigKind::Package => {
+            if !value.is_object() {
+                push(
+                    findings,
+                    Severity::Error,
+                    false,
+                    "LINT_CONFIG_SCHEMA",
+                    "package/schema",
+                    display,
+                    1,
+                    1,
+                    "package.json must be a JSON object",
+                    "npm and the runtime both require an object",
+                );
+            } else {
+                for key in ["name", "version"] {
+                    if value.get(key).and_then(|v| v.as_str()).is_none() {
+                        push(
+                            findings,
+                            Severity::Warn,
+                            false,
+                            "LINT_CONFIG_SCHEMA",
+                            "package/schema",
+                            display,
+                            1,
+                            1,
+                            format!("package.json has no string '{key}'"),
+                            "npm tooling and the installer read both fields",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_generic_json(display: &str, code: &str, findings: &mut Vec<Finding>) {
+    match serde_json::from_str::<serde_json::Value>(code) {
+        Ok(v) => scan_json_secrets(&v, display, "", findings),
+        Err(e) => push(
+            findings,
+            Severity::Error,
+            false,
+            "LINT_JSON",
+            "json/parse",
+            display,
+            e.line(),
+            e.column(),
+            e.to_string(),
+            "fix the JSON",
+        ),
+    }
+}
+
+fn check_policy_doc(path: &Path, display: &str, value: &serde_json::Value, findings: &mut Vec<Finding>) {
+    match crate::rt::policy::layered_policy_from_paths(Some(path.to_path_buf()), None) {
+        Ok(_) => {}
+        Err(e) => {
+            push(
+                findings,
+                Severity::Error,
+                false,
+                "LINT_CONFIG_SCHEMA",
+                "policy/schema",
+                display,
+                1,
+                1,
+                e,
+                "the evaluator refuses this document; sofuu policy check reports the same error",
+            );
+            return;
+        }
+    }
+    // Wildcards: one trailing '*' over a non-empty prefix. Anything else is a
+    // pattern the matcher cannot honor, i.e. a rule that silently never fires.
+    fn walk_lists(v: &serde_json::Value, path: &mut Vec<String>, hits: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, child) in map {
+                    path.push(k.clone());
+                    walk_lists(child, path, hits);
+                    path.pop();
+                }
+            }
+            serde_json::Value::Array(items) => {
+                let key = path.last().map(String::as_str).unwrap_or("");
+                if key == "allow" || key == "deny" {
+                    for it in items {
+                        if let Some(s) = it.as_str() {
+                            if s.contains('*') {
+                                let ok = s.ends_with('*')
+                                    && !s.trim_end_matches('*').contains('*')
+                                    && !s.trim_end_matches('*').is_empty();
+                                if !ok {
+                                    hits.push(format!("{}: '{s}'", path.join(".")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut hits = Vec::new();
+    walk_lists(value, &mut Vec::new(), &mut hits);
+    for h in hits {
+        push(
+            findings,
+            Severity::Warn,
+            false,
+            "LINT_POLICY_WILDCARD",
+            "policy/wildcard",
+            display,
+            1,
+            1,
+            format!("unusable wildcard pattern {h}"),
+            "only a single trailing '*' over a non-empty prefix is matched, e.g. 'kaze.log.*'",
+        );
+    }
+    // An empty allowlist permits nothing, so every deny entry below it is
+    // unreachable: the operator thinks they are denying something that was
+    // already impossible, and a typo in `allow` hides behind the deny list.
+    let empty_allow = value
+        .get("tools")
+        .and_then(|t| t.get("allow"))
+        .and_then(|a| a.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(false);
+    let has_deny = value
+        .get("tools")
+        .and_then(|t| t.get("deny"))
+        .and_then(|a| a.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if empty_allow && has_deny {
+        push(
+            findings,
+            Severity::Warn,
+            false,
+            "LINT_POLICY_UNREACHABLE",
+            "policy/unreachable",
+            display,
+            1,
+            1,
+            "tools.allow is empty, so every tools.deny rule is unreachable",
+            "an empty allowlist permits nothing; did you mean to list the allowed tools?",
+        );
+    }
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    ["token", "secret", "password", "api_key", "apikey", "private_key", "access_key"]
+        .iter()
+        .any(|needle| k.contains(needle))
+}
+
+fn scan_json_secrets(v: &serde_json::Value, display: &str, path: &str, findings: &mut Vec<Finding>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, child) in map {
+                let child_path = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                if is_secret_key(k) {
+                    if let Some(s) = child.as_str() {
+                        let t = s.trim();
+                        let indirect = t.is_empty()
+                            || t.starts_with("env:")
+                            || t.starts_with("${")
+                            || t == "none"
+                            || t == "null"
+                            || t.starts_with("secret:");
+                        if !indirect {
+                            push(
+                                findings,
+                                Severity::Warn,
+                                false,
+                                "LINT_SECRET_LEAK",
+                                "secrets/literal",
+                                display,
+                                1,
+                                1,
+                                format!("'{child_path}' carries a literal secret"),
+                                "use env:VAR or the secret store; a committed literal is a leaked credential",
+                            );
+                        }
+                    }
+                }
+                scan_json_secrets(child, display, &child_path, findings);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for it in items {
+                scan_json_secrets(it, display, path, findings);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(has_qtsq)]
+fn check_brain(path: &str, findings: &mut Vec<Finding>) {
+    if !Path::new(path).exists() {
+        push(
+            findings,
+            Severity::Error,
+            false,
+            "LINT_BRAIN",
+            "brain/read",
+            path,
+            1,
+            1,
+            "brain path does not exist",
+            "pass a real .qtsq brain store",
+        );
+        return;
+    }
+    // SAFETY: read_manifest only reads the manifest stream from the store.
+    let manifest = unsafe { crate::rt::brain_store::read_manifest(path) };
+    let Some(m) = manifest else {
+        push(
+            findings,
+            Severity::Warn,
+            true,
+            "LINT_BRAIN",
+            "brain/manifest",
+            path,
+            1,
+            1,
+            "no segmented manifest found (legacy flat container or unreadable)",
+            "sofuu brain verify <path> performs the full integrity scrub",
+        );
+        return;
+    };
+    let dim = m
+        .embedding
+        .get("dimension")
+        .or_else(|| m.embedding.get("dim"))
+        .or_else(|| m.embedding.get("dimensions"))
+        .and_then(|v| v.as_u64());
+    match dim {
+        Some(768) => {}
+        Some(d) => push(
+            findings,
+            Severity::Warn,
+            false,
+            "LINT_BRAIN",
+            "brain/dimension",
+            path,
+            1,
+            1,
+            format!("brain dimension is {d}, but the runtime's default embedding space is 768"),
+            "records written with another embedder will not recall meaningfully; re-embed or open with a matching space",
+        ),
+        None => push(
+            findings,
+            Severity::Warn,
+            false,
+            "LINT_BRAIN",
+            "brain/dimension",
+            path,
+            1,
+            1,
+            "manifest carries no embedding dimension",
+            "an old or foreign manifest; verify it before wiring it into an agent",
+        ),
+    }
+    let dir = crate::rt::brain_store::segments_dir(path);
+    for seg in &m.segments {
+        let p = Path::new(&dir).join(&seg.file);
+        if !p.exists() {
+            push(
+                findings,
+                Severity::Error,
+                false,
+                "LINT_BRAIN",
+                "brain/segment",
+                path,
+                1,
+                1,
+                format!("manifest references a missing segment '{}'", seg.file),
+                "sofuu brain repair <path> quarantines torn segments and restores verified records",
+            );
+        }
+    }
+}
+
+// ── Report ───────────────────────────────────────────────────
+
+fn emit(mut findings: Vec<Finding>, json: bool, strict: bool, files: usize) -> i32 {
+    // The key is total and unique per diagnostic, so stability buys nothing
+    // and the merge-sort machinery is dead weight in the binary.
+    findings.sort_unstable_by(|a, b| {
+        (a.file.as_str(), a.line, a.col, a.code)
+            .cmp(&(b.file.as_str(), b.line, b.col, b.code))
+    });
+    let errors = findings.iter().filter(|f| f.severity == Severity::Error).count();
+    let warnings = findings.iter().filter(|f| f.severity == Severity::Warn && !f.blocked).count();
+    let blocked = findings.iter().filter(|f| f.blocked).count();
+
+    if json {
+        let arr: Vec<serde_json::Value> = findings
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "severity": f.severity.as_str(),
+                    "blocked": f.blocked,
+                    "code": f.code,
+                    "rule": f.rule,
+                    "file": f.file,
+                    "line": f.line,
+                    "column": f.col,
+                    "message": f.message,
+                    "hint": f.hint,
+                })
+            })
+            .collect();
+        let report = serde_json::json!({
+            "ok": errors == 0 && warnings == 0 && blocked == 0,
+            "tool": "sofuu lint",
+            "version": 1,
+            "summary": {
+                "files": files,
+                "errors": errors,
+                "warnings": warnings,
+                "blocked": blocked,
+                "strict": strict,
+            },
+            "findings": arr,
+        });
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into()));
+    } else {
+        let mut last = "";
+        for f in &findings {
+            if f.file != last {
+                println!("\x1b[1m{}\x1b[0m", f.file);
+                last = &f.file;
+            }
+            let tag = match (f.severity, f.blocked) {
+                (Severity::Error, _) => "\x1b[31merror\x1b[0m",
+                (Severity::Warn, true) => "\x1b[33mblocked\x1b[0m",
+                (Severity::Warn, false) => "\x1b[33mwarn\x1b[0m",
+            };
+            println!(
+                "  {:>4}:{:<4} {} {:<26} {} \x1b[90m({})\x1b[0m",
+                f.line, f.col, tag, f.code, f.message, f.rule
+            );
+            if !f.hint.is_empty() {
+                println!("        \x1b[90mhint: {}\x1b[0m", f.hint);
+            }
+        }
+        println!(
+            "\x1b[90m{} file(s) · {} error(s) · {} warning(s) · {} blocked{}{}\x1b[0m",
+            files,
+            errors,
+            warnings,
+            blocked,
+            if strict { " · strict" } else { "" },
+            if errors == 0 && warnings == 0 && blocked == 0 { " · clean" } else { "" },
+        );
+    }
+
+    if strict && blocked > 0 {
+        2
+    } else if errors > 0 || (strict && (warnings > 0 || blocked > 0)) {
+        1
+    } else {
+        0
+    }
+}
+
+// ── Tests ───────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn swallows_of(src: &str) -> Vec<(usize, usize)> {
+        swallows(src)
+    }
+
+    #[test]
+    fn empty_catch_is_a_swallow() {
+        let hits = swallows_of("try { f() } catch (e) {}");
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn commented_catch_is_intentional() {
+        assert!(swallows_of("try { f() } catch (e) { /* probe: unknown */ }").is_empty());
+    }
+
+    #[test]
+    fn handled_catch_is_not() {
+        assert!(swallows_of("try { f() } catch (e) { log(e) }").is_empty());
+    }
+
+    #[test]
+    fn catch_inside_a_string_or_comment_is_ignored() {
+        assert!(swallows_of("const s = 'catch (e) {}'; // catch (e) {}").is_empty());
+    }
+
+    #[test]
+    fn imports_use_the_bundler_extractor_and_resolve_relative_paths() {
+        let dir = std::env::temp_dir().join(format!("sofuu-lint-graph-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/dep.js"), "export const x = 1;\n").unwrap();
+        let path = dir.join("main.js");
+        let code = "import { x } from './sub/dep.js';\nimport y from './missing.js';\n";
+        std::fs::write(&path, code).unwrap();
+        let mut f = Vec::new();
+        check_imports(&path.to_string_lossy(), code, &mut f);
+        assert_eq!(f.len(), 1, "only the missing import is reported");
+        assert!(f[0].message.contains("./missing.js"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn masks_strings_comments_and_regex() {
+        let src = "const a = 1; // { }\nconst b = '{';\nconst re = /[{}]/;\nconst c = a / b;\n";
+        let masked = mask_js(src);
+        assert_eq!(masked.matches('{').count(), 0, "braces in comment/string/regex are masked");
+        assert!(masked.contains("a / b"), "division is not treated as a regex");
+        assert_eq!(masked.chars().count(), src.chars().count());
+    }
+
+    #[test]
+    fn matching_is_string_aware_via_the_mask() {
+        let masked: Vec<char> = mask_js("f({ a: '}' })").chars().collect();
+        let open = masked.iter().position(|c| *c == '{').unwrap();
+        let close = matching(&masked, open).unwrap();
+        assert_eq!(masked[close], '}');
+    }
+
+    fn trap_codes(src: &str) -> Vec<&'static str> {
+        let mut f = Vec::new();
+        check_budget_traps("a.js", src, &mut f);
+        f.iter().map(|x| x.code).collect()
+    }
+
+    #[test]
+    fn agent_define_without_budget_is_flagged() {
+        assert!(trap_codes("sofuu.agent.define({ name: 'x' });").contains(&"LINT_BUDGET"));
+        assert!(!trap_codes(
+            "sofuu.agent.define({ maxSteps: 5, maxWallMs: 1000, maxTokens: 100 });"
+        )
+        .contains(&"LINT_BUDGET"));
+    }
+
+    #[test]
+    fn fetch_without_timeout_is_flagged_but_with_one_is_clean() {
+        assert!(trap_codes("fetch('https://x/y');").contains(&"LINT_FETCH_TIMEOUT"));
+        assert!(!trap_codes("fetch('https://x/y', { timeout: 500 });").contains(&"LINT_FETCH_TIMEOUT"));
+        assert!(!trap_codes("fetch('https://x/y', { signal });").contains(&"LINT_FETCH_TIMEOUT"));
+    }
+
+    #[test]
+    fn unbounded_loop_growth_is_flagged() {
+        assert!(trap_codes("while (true) { rows.push(1); }").contains(&"LINT_UNBOUNDED_GROWTH"));
+        assert!(!trap_codes("while (rows.length < 10) { rows.push(1); }").contains(&"LINT_UNBOUNDED_GROWTH"));
+    }
+
+    #[test]
+    fn env_forwarding_is_flagged() {
+        assert!(trap_codes("spawn(cmd, { env: process.env });").contains(&"LINT_ENV_FORWARD"));
+    }
+
+    #[test]
+    fn comments_keep_urls_visible_but_urls_in_comments_do_not_count() {
+        let visible = strip_comments_keep_strings("// https://no.example\nfetch('https://yes.example');");
+        assert!(visible.contains("https://yes.example"));
+        assert!(!visible.contains("no.example"));
+    }
+
+    #[test]
+    fn relative_imports_resolve_against_the_file() {
+        let dir = std::env::temp_dir().join(format!("sofuu-lint-imports-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dep.js"), "export const x = 1;\n").unwrap();
+        assert!(resolve_relative(&dir, "./dep.js"));
+        assert!(resolve_relative(&dir, "./dep"));
+        assert!(!resolve_relative(&dir, "./missing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capability_scan_names_hosts_and_fs() {
+        let caps = scan_caps("fetch('https://api.example.com/x'); const s = readFileSync('a');");
+        assert!(caps.iter().any(|c| c.op == "net.fetch" && c.target == "api.example.com"));
+        assert!(caps.iter().any(|c| c.op == "fs.read"));
+    }
+
+    #[test]
+    fn plugin_shape_is_checked() {
+        let mut f = Vec::new();
+        check_plugin_static("plugins/a.js", "export const x = 1;", &mut f);
+        assert!(f.iter().any(|x| x.code == "LINT_PLUGIN_EXPORT"));
+        assert!(f.iter().any(|x| x.code == "LINT_PLUGIN_SHAPE"));
+    }
+
+    #[test]
+    fn json_secret_scan_ignores_indirection() {
+        let mut f = Vec::new();
+        scan_json_secrets(
+            &serde_json::json!({"api_key": "sk-live", "other": {"token": "env:TOK"}}),
+            "c.json",
+            "",
+            &mut f,
+        );
+        assert_eq!(f.len(), 1, "only the literal secret is reported");
+    }
+
+    #[test]
+    fn kaze_check_reports_parse_errors() {
+        let dir = std::env::temp_dir().join(format!("sofuu-lint-kaze-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.kaze");
+        let src = "action main(:\n";
+        std::fs::write(&path, src).unwrap();
+        let mut f = Vec::new();
+        check_kaze(&path.to_string_lossy(), src, &mut f);
+        assert!(f.iter().any(|x| x.code == "LINT_KAZE_PARSE"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_wildcards_and_unreachable_denies_are_reported() {
+        let dir = std::env::temp_dir().join(format!("sofuu-lint-policy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("policy.json");
+        std::fs::write(
+            &path,
+            r#"{"tools":{"allow":[],"deny":["web"]},"net":{"allow":["bad*middle*"]}}"#,
+        )
+        .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut f = Vec::new();
+        check_policy_doc(&path, "policy.json", &value, &mut f);
+        let codes: Vec<&str> = f.iter().map(|x| x.code).collect();
+        assert!(codes.contains(&"LINT_POLICY_WILDCARD"));
+        assert!(codes.contains(&"LINT_POLICY_UNREACHABLE"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

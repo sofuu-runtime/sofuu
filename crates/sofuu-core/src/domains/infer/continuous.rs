@@ -814,7 +814,7 @@ impl Drop for ContinuousBatchServer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod tests {
     use super::*;
 

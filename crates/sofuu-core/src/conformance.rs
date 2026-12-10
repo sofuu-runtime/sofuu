@@ -48,13 +48,20 @@ fn probe_rt(rt: &SofuuRuntime) -> Result<Value, String> {
 
 /// Build the per-release report. `suite` = the contract runner's results
 /// when the caller has that file (`--suite`).
-pub fn build_report(rt: &SofuuRuntime, version: &str, suite: Option<Value>) -> Result<Value, String> {
+pub fn build_report(
+    rt: &SofuuRuntime,
+    version: &str,
+    suite: Option<Value>,
+) -> Result<Value, String> {
     let posture = probe_rt(rt)?;
     let manifest: Value =
         serde_json::from_str(&sofuu_core::capabilities::manifest_json()).unwrap_or(Value::Null);
     let all_ok = posture
         .as_object()
-        .map(|o| o.values().all(|v| v.get("ok").and_then(Value::as_bool).unwrap_or(false)))
+        .map(|o| {
+            o.values()
+                .all(|v| v.get("ok").and_then(Value::as_bool).unwrap_or(false))
+        })
         .unwrap_or(false);
     Ok(json!({
         "schema_version": 1,
@@ -95,7 +102,10 @@ pub fn cmd_conformance(rt: &SofuuRuntime, version: &str, args: &[String]) -> i32
     }
     match build_report(rt, version, suite) {
         Ok(report) => {
-            println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
             if report.get("capability_posture_ok").and_then(Value::as_bool) != Some(true) {
                 eprintln!("\x1b[33mWarning:\x1b[0m capability posture has non-full entries (recorded in capability_posture; engine-lane findings stay visible — contract/matrix.json)");
             }

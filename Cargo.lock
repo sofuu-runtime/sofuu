@@ -346,6 +346,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sofuu-desktop-shell"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sofuu-core",
+ "sofuu-ffi",
+]
+
+[[package]]
 name = "sofuu-emu"
 version = "0.3.0-beta"
 dependencies = [
@@ -379,6 +388,10 @@ dependencies = [
 
 [[package]]
 name = "sofuu-kernels"
+version = "0.3.0-beta"
+
+[[package]]
+name = "sofuu-pqc"
 version = "0.3.0-beta"
 
 [[package]]

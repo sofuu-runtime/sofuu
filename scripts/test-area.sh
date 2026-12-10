@@ -12,7 +12,14 @@ case "$1" in
     kaze)        filter='domains::kaze::' ;;
     robotics)    filter='domains::robotics::' ;;
     memory)      filter='domains::memory::' ;;
-    inference)   filter='domains::infer::' ;;
+    inference)
+        if [ "${SOFUU_RUN_FROZEN_INFER:-0}" != "1" ]; then
+            echo "FROZEN (2026-12-06): custom local inference engine dev/tests are frozen until resumed."
+            echo "Set SOFUU_RUN_FROZEN_INFER=1 (and pass --features infer-tests) to run them explicitly."
+            exit 0
+        fi
+        filter='domains::infer::'
+        ;;
     compiler)    filter='compiler::' ;;
     mcp)         filter='mcp::' ;;
     policy)      filter='rt::policy::' ;;

@@ -225,6 +225,51 @@ impl SofuuRuntime {
         unsafe { sofuu_run_jobs(self.engine) }
     }
 
+    /// Evaluate `source` and return its value when it is a JS string.
+    ///
+    /// Host bridges use this to hand JSON back without the REPL's
+    /// pretty-printer: the script must `JSON.stringify(...)` explicitly.
+    /// An exception or a non-string result is `None` — never an invented
+    /// value.
+    pub fn eval_string_value(&self, source: &str) -> Option<String> {
+        let c_src = CString::new(source).unwrap_or_default();
+        let ctx = self.engine_ctx() as *mut qjs::JSContext;
+        if ctx.is_null() {
+            return None;
+        }
+        // SAFETY: ctx belongs to this runtime and c_src is NUL-terminated.
+        unsafe {
+            let value = qjs::JS_Eval(
+                ctx,
+                c_src.as_ptr(),
+                c_src.as_bytes().len(),
+                c"<host-eval>".as_ptr(),
+                qjs::JS_EVAL_TYPE_GLOBAL,
+            );
+            if qjs::is_exception(value) {
+                let exception = qjs::JS_GetException(ctx);
+                qjs::sofuu_js_free_value(ctx, exception);
+                qjs::sofuu_js_free_value(ctx, value);
+                return None;
+            }
+            let out = if qjs::sofuu_js_is_string(value) != 0 {
+                let p = qjs::sofuu_js_to_cstring(ctx, value);
+                if p.is_null() {
+                    None
+                } else {
+                    // SAFETY: p is a NUL-terminated string owned by QuickJS.
+                    let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+                    qjs::sofuu_js_free_cstring(ctx, p);
+                    Some(s)
+                }
+            } else {
+                None
+            };
+            qjs::sofuu_js_free_value(ctx, value);
+            out
+        }
+    }
+
     /// Access the underlying engine pointer (for REPL eval).
     fn engine(&self) -> *mut c_void {
         // SAFETY: self.engine is valid; returns the engine handle.

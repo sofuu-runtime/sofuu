@@ -26,6 +26,84 @@ pub fn sq_l2(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// Squared L2 distance from an f32 query to a 12-bit scalar-quantized row.
+///
+/// MS2.6: the resident HNSW slab stores signed 12-bit codes, two per 3-byte
+/// group, plus a per-row midpoint and scale (`x ≈ mid + code · scale`).
+/// 12 bits give 4096 levels across the row's range — 16× finer than an
+/// `i8` code — while still packing to 1.5 bytes per dimension. Dequantizing
+/// on the fly costs a few shifts per pair and keeps the approximation error
+/// far below the nearest-neighbour gap.
+#[inline]
+fn sign12(v: u32) -> i32 {
+    (((v & 0x0FFF) as i32) << 20) >> 20
+}
+
+#[inline]
+fn unz_pair(chunk: &[u8]) -> (i32, i32) {
+    let w = chunk[0] as u32 | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16);
+    (sign12(w), sign12(w >> 12))
+}
+
+pub fn sq_l2_q12(q: &[f32], codes: &[u8], mid: f32, scale: f32) -> f32 {
+    let dim = q.len();
+    if codes.len() != dim.div_ceil(2) * 3 {
+        return f32::MAX;
+    }
+    let mut sum = 0.0f32;
+    let mut i = 0usize;
+    for chunk in codes.chunks_exact(3) {
+        let (c0, c1) = unz_pair(chunk);
+        if i >= dim {
+            break;
+        }
+        let d = q[i] - (mid + c0 as f32 * scale);
+        sum = d.mul_add(d, sum);
+        i += 1;
+        if i >= dim {
+            break;
+        }
+        let d = q[i] - (mid + c1 as f32 * scale);
+        sum = d.mul_add(d, sum);
+        i += 1;
+    }
+    sum
+}
+
+/// Squared L2 between two 12-bit scalar-quantized rows.
+pub fn sq_l2_q12_q12(
+    a: &[u8],
+    a_mid: f32,
+    a_scale: f32,
+    b: &[u8],
+    b_mid: f32,
+    b_scale: f32,
+    dim: usize,
+) -> f32 {
+    if a.len() != b.len() || a.len() != dim.div_ceil(2) * 3 {
+        return f32::MAX;
+    }
+    let mut sum = 0.0f32;
+    let mut i = 0usize;
+    for (ca, cb) in a.chunks_exact(3).zip(b.chunks_exact(3)) {
+        let (a0, a1) = unz_pair(ca);
+        let (b0, b1) = unz_pair(cb);
+        if i >= dim {
+            break;
+        }
+        let d = (a_mid + a0 as f32 * a_scale) - (b_mid + b0 as f32 * b_scale);
+        sum = d.mul_add(d, sum);
+        i += 1;
+        if i >= dim {
+            break;
+        }
+        let d = (a_mid + a1 as f32 * a_scale) - (b_mid + b1 as f32 * b_scale);
+        sum = d.mul_add(d, sum);
+        i += 1;
+    }
+    sum
+}
+
 /// Single-pass multi-pattern matcher for short ASCII delimiter strings.
 ///
 /// The Scouter's prompt-injection scan used to call `str::contains` once per

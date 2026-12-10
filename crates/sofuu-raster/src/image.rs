@@ -66,9 +66,9 @@ impl RgbaImage {
         let a = alpha.clamp(0.0, 1.0);
         let i = self.idx(x, y);
         let inv = 1.0 - a;
-        for ch in 0..3 {
+        for (ch, src) in rgb.iter().enumerate() {
             let dst = self.pixels[i + ch] as f32 / 255.0;
-            let src = rgb[ch].clamp(0.0, 1.0);
+            let src = src.clamp(0.0, 1.0);
             self.pixels[i + ch] = ((src * a + dst * inv) * 255.0).round() as u8;
         }
         let da = self.pixels[i + 3] as f32 / 255.0;
@@ -101,6 +101,7 @@ impl RgbaImage {
     }
 
     /// 1px (or `thickness`px) rectangle outline.
+    #[allow(clippy::too_many_arguments)]
     pub fn stroke_rect(
         &mut self,
         x: f32,
@@ -119,6 +120,7 @@ impl RgbaImage {
     }
 
     /// Dashed rectangle outline (used for violations).
+    #[allow(clippy::too_many_arguments)]
     pub fn dashed_rect(
         &mut self,
         x: f32,
@@ -231,9 +233,7 @@ impl RgbaImage {
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
             enc.set_compression(png::Compression::Fast);
-            let mut writer = enc
-                .write_header()
-                .map_err(|e| format!("png header: {e}"))?;
+            let mut writer = enc.write_header().map_err(|e| format!("png header: {e}"))?;
             writer
                 .write_image_data(&self.pixels)
                 .map_err(|e| format!("png data: {e}"))?;
@@ -249,7 +249,8 @@ impl RgbaImage {
                     .map_err(|e| format!("{}: {e}", parent.display()))?;
             }
         }
-        std::fs::write(path.as_ref(), bytes).map_err(|e| format!("{}: {e}", path.as_ref().display()))
+        std::fs::write(path.as_ref(), bytes)
+            .map_err(|e| format!("{}: {e}", path.as_ref().display()))
     }
 }
 

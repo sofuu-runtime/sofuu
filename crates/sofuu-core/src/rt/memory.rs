@@ -741,6 +741,10 @@ mod impl_qtsq {
         /// access (see `materialize`) replays the exact loader an eager
         /// open runs.
         loaded: bool,
+        /// MS2.7: `verify_full` keeps the pre-paging contract — every
+        /// segment tensor is decoded and checked, not just its metadata.
+        /// Normal opens page the coordinates from the graph snapshot.
+        verify_full: bool,
         /// W3.3: the manifest a lazy open deferred (`None` for a fresh or
         /// legacy single-file brain, which have no segments to read).
         pending: Option<crate::rt::brain_store::Manifest>,
@@ -896,6 +900,10 @@ mod impl_qtsq {
         /// W1.8: what THIS store's load recovered/dropped. Carried on the
         /// layout because the loader is the only place that knows.
         recovery: Recovery,
+        /// MS2.7: the in-memory graph came from this generation's snapshot.
+        /// The flush path uses it to avoid rewriting an O(store) snapshot it
+        /// just loaded; an index rebuilt from vectors leaves this false.
+        graph_adopted: bool,
     }
 
     impl BrainLayout {
@@ -916,6 +924,7 @@ mod impl_qtsq {
                 evicted_total: 0,
                 needs_compaction: false,
                 recovery: Recovery::default(),
+                graph_adopted: false,
             }
         }
     }
@@ -1411,6 +1420,7 @@ mod impl_qtsq {
             readonly: opts.readonly,
             plaintext: opts.plaintext,
             loaded: false,
+            verify_full: opts.verify_full,
             pending: None,
             graph_snapshot_epoch: 0,
             graph_snapshot_records: None,
@@ -1537,6 +1547,7 @@ mod impl_qtsq {
                 evicted_total: m.evicted_total,
                 needs_compaction: manifest_legacy || rekey_to_plaintext,
                 recovery: Recovery::default(),
+                graph_adopted: false,
             });
             shell.loaded = false;
             shell.pending = Some(m);
@@ -1717,7 +1728,7 @@ mod impl_qtsq {
         let dim = shell.cma.vec_dim;
         let mut flat: Vec<f32> = Vec::with_capacity(n * dim);
         for i in 0..n {
-            flat.extend_from_slice(shell.cma.index.vector(i as u32));
+            flat.extend_from_slice(&shell.cma.index.vector(i as u32));
         }
         let vecs = if n == 0 { None } else { Some(flat.as_slice()) };
         let meta = metadata_with_embedding(shell);
@@ -2158,6 +2169,75 @@ mod impl_qtsq {
         (segments, epoch, true)
     }
 
+    /// MS2.7: read every segment's METADATA only. This is the paged open's
+    /// record table: each stream is digest-verified and parsed, but its
+    /// tensor is left on disk. `None` means "anything not perfectly healthy
+    /// — use the full loader", so damage detection, quarantine and legacy
+    /// migration keep their existing single implementation.
+    ///
+    /// Duplicate ids are also a refusal, and that is what makes the mapped
+    /// coordinates safe: a flush that updates or deletes a record appends a
+    /// NEW version beside the old one, so any post-snapshot mutation leaves
+    /// two segments naming the same id. The paged path then falls back to the
+    /// full loader, which hydrates fresh coordinates from the segments. A
+    /// paged adoption therefore only ever describes an append-only store
+    /// whose snapshot rows are still current.
+    unsafe fn scan_segments_meta(
+        path: &str,
+        m: &crate::rt::brain_store::Manifest,
+        expected: usize,
+    ) -> Option<SegScan> {
+        let dir = crate::rt::brain_store::segments_dir(path);
+        let mut by_id: std::collections::BTreeMap<u32, crate::rt::brain_store::SegRecord> =
+            std::collections::BTreeMap::new();
+        let mut out = SegScan::default();
+        for seg in &m.segments {
+            let file = format!("{dir}/{}", seg.file);
+            if !std::path::Path::new(&file).exists() || seg.sha256.is_empty() {
+                return None;
+            }
+            let digest = crate::rt::brain_store::file_digest(&file)?;
+            if digest != seg.sha256 {
+                return None;
+            }
+            let (recs, legacy) = crate::rt::brain_store::read_segment_meta_ex(&file).ok()?;
+            if legacy || recs.len() != seg.records {
+                return None;
+            }
+            for r in recs {
+                if by_id.insert(r.id, r).is_some() {
+                    return None;
+                }
+            }
+            out.segments.push(crate::rt::brain_store::SegmentMeta {
+                file: seg.file.clone(),
+                records: seg.records,
+                sha256: seg.sha256.clone(),
+            });
+            out.segments_read += 1;
+        }
+        if by_id.len() != expected
+            || by_id.keys().enumerate().any(|(i, id)| *id as usize != i)
+        {
+            return None;
+        }
+        /* Same derived field the full loader writes (see the pristine path in
+         * `scan_segments_opts`): the segment meta stream drops the transport
+         * `id`, and `RecordJson::vector_index` is the row position — which is
+         * the id here because density is a precondition of this path. */
+        out.recs = by_id
+            .into_values()
+            .enumerate()
+            .map(|(i, mut r)| {
+                if let Some(o) = r.meta.as_object_mut() {
+                    o.insert("vector_index".into(), serde_json::json!(i));
+                }
+                r
+            })
+            .collect();
+        Some(out)
+    }
+
     /// Load a segmented brain: every segment in manifest order, later
     /// entries overriding earlier ones by id (the append-only update log).
     ///
@@ -2257,6 +2337,7 @@ mod impl_qtsq {
              * so the re-encryption needs no separate machinery. A store that
              * could not be healed on disk also rides that rewrite. */
             needs_compaction: scan.any_legacy || !healed,
+            graph_adopted: false,
             /* W1.8: the damage this load found (and, when healed, repaired).
              * Counters come straight from SegScan — see Recovery's docs. */
             recovery: {
@@ -2309,7 +2390,85 @@ mod impl_qtsq {
         };
         let path = shell.mind_path.clone();
         let readonly = shell.readonly;
-        let (mut brain, layout) = load_segmented_opts(&path, &m, readonly, shell.plaintext)?;
+        /* MS2.7 paged open: when this generation has a V2 graph snapshot
+         * (topology + Q12 coordinates), read only the segment METADATA and
+         * adopt the mapped graph. No tensor is decoded and no flat f32 table
+         * is built, so a 50k brain opens without the 4.5 MB/s QTSQ decode.
+         * Anything less than a perfect metadata scan falls through to the
+         * full loader, so damage handling, quarantine and legacy migration
+         * keep one implementation. `verify_full` always takes the full path
+         * because its contract is to verify every payload byte. */
+        if !shell.verify_full {
+            let gp = crate::rt::brain_store::graph_path(&path, m.epoch.max(1));
+            let expected = shell.layout.as_ref().map(|l| l.persisted).unwrap_or(0);
+            let prof = std::env::var_os("SOFUU_PROFILE").is_some();
+            let t_paged = std::time::Instant::now();
+            match crate::memory::hnsw::Hnsw::load_paged(&gp) {
+                Ok(snapshot)
+                    if snapshot.len() == expected
+                        && snapshot.dim() == shell.vec_dim
+                        && snapshot.has_embedded_vectors() =>
+                {
+                    if let Some(scan) = scan_segments_meta(&path, &m, expected) {
+                        let n = scan.recs.len();
+                        let values: Vec<serde_json::Value> =
+                            scan.recs.into_iter().map(|r| r.meta).collect();
+                        if shell
+                            .cma
+                            .hydrate_from_values_paged(n, shell.vec_dim, values, snapshot)
+                        {
+                            if prof {
+                                eprintln!(
+                                    "[prof] paged open: {n} records from {} segment(s) in {:.1} ms",
+                                    scan.segments_read,
+                                    t_paged.elapsed().as_secs_f64() * 1000.0
+                                );
+                            }
+                            let base = shell.layout.as_ref().expect("segmented layout");
+                            let mut recovery = Recovery::default();
+                            recovery.segments_read = scan.segments_read;
+                            let layout = BrainLayout {
+                                dir: base.dir.clone(),
+                                segments: scan.segments,
+                                epoch: base.epoch,
+                                persisted: n,
+                                last_decay_at: base.last_decay_at,
+                                decay_tag: base.decay_tag,
+                                decay_seconds: base.decay_seconds,
+                                evicted_total: base.evicted_total,
+                                needs_compaction: base.needs_compaction,
+                                recovery,
+                                graph_adopted: true,
+                            };
+                            return finish_materialize(shell, layout);
+                        } else if prof {
+                            eprintln!("[prof] paged open rejected: hydrate");
+                        }
+                    } else if prof {
+                        eprintln!("[prof] paged open rejected: metadata scan");
+                    }
+                }
+                Ok(snapshot) => {
+                    if prof {
+                        eprintln!(
+                            "[prof] paged open rejected: shape len={} expected={} dim={}/{} embedded={}",
+                            snapshot.len(),
+                            expected,
+                            snapshot.dim(),
+                            shell.vec_dim,
+                            snapshot.has_embedded_vectors()
+                        );
+                    }
+                }
+                Err(e) => {
+                    if prof {
+                        eprintln!("[prof] paged open rejected: {e:?}");
+                    }
+                }
+            }
+        }
+        let (mut brain, mut layout) =
+            load_segmented_opts(&path, &m, readonly, shell.plaintext)?;
         /* The manifest's dimension is the one the space check already
          * agreed with; `hydrate` needs it and the segment reader leaves
          * it at 0 for the caller to fill. */
@@ -2333,6 +2492,12 @@ mod impl_qtsq {
                     crate::memory::hnsw::Hnsw::load_with_vectors(&gp, per_record).ok()
                 }
             };
+            /* MS2.7: the same predicate `hydrate_records_inner` uses to
+             * adopt. Recording it lets the first flush skip an O(store)
+             * snapshot rewrite the open just paid for. */
+            layout.graph_adopted = snapshot.as_ref().is_some_and(|snap| {
+                snap.len() == brain.n && snap.is_hydrated() && snap.dim() == brain.dim
+            });
             let hydrated = match brain.record_values {
                 Some(values) => shell
                     .cma
@@ -2345,6 +2510,21 @@ mod impl_qtsq {
                 eprintln!("[sofuu/cma] brain file metadata unreadable — refusing the load");
                 return Err(qtsq::QTSQ_ERR_FORMAT);
             }
+        }
+        finish_materialize(shell, layout)
+    }
+
+    /// The policy/replay/bookkeeping half every load path shares. Keeping it
+    /// in one place is what lets the paged and full materializers disagree
+    /// only about where the coordinates came from.
+    fn finish_materialize(shell: &mut CmaShell, layout: BrainLayout) -> Result<(), c_int> {
+        /* MS2.7: remember that the snapshot on disk describes this graph, so
+         * the first flush does not rewrite it just because `open` did not
+         * set the bookkeeping. A stale/absent snapshot leaves the fields at
+         * zero and the existing staleness rule rewrites it. */
+        if layout.graph_adopted {
+            shell.graph_snapshot_epoch = layout.epoch;
+            shell.graph_snapshot_records = Some(layout.persisted);
         }
         /* W5.3: inherit the decay POLICY the brain was last flushed under.
          * Without this a brain configured for exponential half-life (or a
@@ -2482,9 +2662,12 @@ mod impl_qtsq {
             /* MS2.5: fsync each segment file + rename, but sync the directory
              * ONCE after the loop. The caller publishes the manifest after
              * this returns, so the commit order (segment bytes + names before
-             * the manifest that references them) is unchanged. */
+             * the manifest that references them) is unchanged. The segment's
+             * own trailer already called `sync_all`, so this is a rename of
+             * an already-durable inode — not a second flush of the same
+             * bytes. */
             let p_t = std::time::Instant::now();
-            if !crate::rt::wal::publish_no_dir_sync(
+            if !crate::rt::wal::rename_durable(
                 std::path::Path::new(&tmp),
                 std::path::Path::new(&final_path),
             ) {
@@ -2786,6 +2969,7 @@ mod impl_qtsq {
                     evicted_total: 0,
                     needs_compaction: true,
                     recovery: Recovery::default(),
+                    graph_adopted: false,
                 }
             }
         };
@@ -2950,10 +3134,11 @@ mod impl_qtsq {
             .parent()
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".to_string());
-        /* MS2.5: one journal write (not begin+record), then fsync+rename and
-         * let `commit` be the single directory barrier. The durability order
-         * is unchanged: the intent record and the staged bytes are durable
-         * before the rename, and the rename is made durable by commit(). */
+        /* C2/MS2.5: one journal write (not begin+record), then fsync+rename
+         * and let `commit` be the single directory barrier. The durability
+         * order is unchanged: the intent record and the staged bytes are
+         * durable before the rename, and the rename is made durable by
+         * commit(). */
         let p_pub_t = std::time::Instant::now();
         let journal = crate::rt::wal::Journal::begin_with(&parent, &tmp, &path);
         let recorded = journal.is_some();
@@ -5562,6 +5747,7 @@ mod impl_qtsq {
             readonly: false,
             plaintext: false,
             loaded: true,
+            verify_full: false,
             pending: None,
             graph_snapshot_epoch: 0,
             graph_snapshot_records: None,
@@ -7003,6 +7189,64 @@ mod impl_qtsq {
                 40,
                 "W3.1: a corrupt snapshot must degrade to a rebuild, not lose records"
             );
+        }
+    }
+
+    /// MS2.7 (Rust surface): above the small-graph threshold the snapshot
+    /// carries Q12 coordinates, so a reopen can hydrate the record table
+    /// from metadata alone and answer a query from the mapped payload.
+    #[test]
+    fn ms2_7_a_large_brain_reopens_from_the_paged_q12_snapshot() {
+        const DIM: usize = 16;
+        const N: usize = 1_100;
+        let dir = fresh_test_dir("ms27-paged");
+        let p = dir.join("brain.qtsq").to_string_lossy().to_string();
+        unsafe {
+            let mut sh = cma_open(&p, DIM, None).expect("a fresh brain opens");
+            for i in 0..N {
+                /* Modulus larger than N so every row's first coordinate is
+                 * unique: a 101 modulus made ids 101 apart share a vector,
+                 * and an exact self-query then legitimately tied. */
+                let v: Vec<f32> = (0..DIM)
+                    .map(|d| ((i * 37 + d * 11) % 1201) as f32 / 1201.0)
+                    .collect();
+                sh.cma.remember(&v, &format!("paged row {i}"), "user", 0);
+            }
+            assert_eq!(sh.cma.len(), N, "the fixture must stay distinct");
+            assert_eq!(brain_flush_segmented(&mut sh), 0, "flush must succeed");
+            let epoch = sh.layout.as_ref().expect("layout").epoch;
+            let graph = crate::rt::brain_store::graph_path(&p, epoch);
+            let paged = crate::memory::hnsw::Hnsw::load_paged(&graph)
+                .expect("the V2 snapshot must load with its payload");
+            assert_eq!(paged.len(), N);
+            assert!(paged.has_embedded_vectors(), "Q12 coordinates ride in the snapshot");
+            drop(sh);
+
+            let mut reopened = cma_open(&p, DIM, None).expect("reopen");
+            materialize(&mut reopened).expect("materialise");
+            assert_eq!(reopened.cma.len(), N, "metadata-only records must all hydrate");
+            assert!(
+                reopened.layout.as_ref().is_some_and(|l| l.graph_adopted),
+                "the open must record that it adopted this generation's snapshot"
+            );
+
+            /* The row numbers survive and the mapped coordinates answer. */
+            assert_eq!(reopened.cma.records[0].text, "paged row 0");
+            let q = reopened.cma.index.vector(777);
+            let hits = reopened.cma.index.search(&q, 1);
+            assert_eq!(hits.first().map(|h| h.0), Some(777));
+
+            /* MS2.7: the open just paid for the snapshot; the first flush
+             * must not rewrite the same O(store) bytes because the shell
+             * forgot it adopted it. */
+            let before = std::fs::metadata(&graph)
+                .and_then(|m| m.modified())
+                .expect("snapshot mtime");
+            assert_eq!(brain_flush_segmented(&mut reopened), 0, "flush after reopen");
+            let after = std::fs::metadata(&graph)
+                .and_then(|m| m.modified())
+                .expect("snapshot mtime");
+            assert_eq!(before, after, "an adopted snapshot must not be rewritten by the next flush");
         }
     }
 

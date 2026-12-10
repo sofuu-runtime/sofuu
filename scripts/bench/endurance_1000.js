@@ -130,7 +130,19 @@
       }
     }
 
+    /* Stage markers: the gate compares the FINAL resting footprint with the
+     * turn-10 baseline, so when it drifts the receipt must say whether the
+     * cost is the flush, the close, or the settle. These lines use the same
+     * `RSS <tag> <rss> <footprint> ...` shape the harness already parses. */
+    function stage(tag) {
+      try {
+        var m = process.memoryUsage();
+        console.log('RSS ' + tag + ' ' + m.rss + ' ' + m.footprint + ' ' + m.heapTotal + ' ' + m.heapUsed);
+      } catch (eS) { /* no process */ }
+    }
+    stage('preflush');
     brain.flush();
+    stage('postflush');
     brain.close();
     /* Drop the last script reference so the handle finalizer can release the
      * CmaShell (records + graph) before the resting measurement. The gate
@@ -140,6 +152,7 @@
     brain = null;
     if (serveServer) serveServer.close();
     server.close();
+    stage('postclose');
     /* Settle after teardown, then report the resting footprint the gate
      * compares with the turn-10 baseline. */
     /* Resting footprint: give libuv's close callbacks and the allocator's

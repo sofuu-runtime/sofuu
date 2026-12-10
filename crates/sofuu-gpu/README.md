@@ -14,9 +14,14 @@ hard link-time dependency on Wayland, X11, EGL, GLES, GL, Vulkan or Win32 window
 | Target | Window / context | Default renderer | Optional renderer |
 | :--- | :--- | :--- | :--- |
 | macOS | AppKit `NSWindow` + `CAMetalLayer` | Metal | — |
+| iOS | host-drawn `CAMetalLayer` (`GpuUiMetalView`) | Metal (host-drawn) | — |
 | Linux / BSD | Wayland `xdg_wm_base`, X11 fallback; EGL | GLES 3.0, then desktop GL 3.3 | Vulkan 1.1 via `SOFUU_UI_BACKEND=vulkan` |
 | Windows | Win32 `HWND`; WGL | desktop GL 3.3 Core | Vulkan 1.1 via `SOFUU_UI_BACKEND=vulkan` |
 | Android | host-attached `ANativeWindow`; EGL | GLES 3.0 | Vulkan 1.1 via `SOFUU_UI_BACKEND=vulkan` |
+
+iOS never creates an `NSWindow`/`UIWindow` inside `sofuu-gpu`: `compiled_backend_family()`
+reports `"metal (host-drawn)"`, `create_window` returns `E_UI_HOST_DRAWN`, and the Swift
+`GpuUiMetalView` owns the `CAMetalLayer` and session loop.
 
 The same renderer also has headless paths: Metal, GL 3.3 (CGL on macOS),
 Vulkan/MoltenVK and the software rasterizer render into an offscreen target and
@@ -45,6 +50,12 @@ the surface advertises it, falls back to FIFO otherwise, and retries FIFO if a M
 swapchain cannot be created. Precompiled SPIR-V modules are committed under
 `src/shaders/spirv/`; builds never invoke `glslc`/`shaderc`.
 
+Vulkan runs the full `BackdropBlur` path used by Metal and GL/GLES: it copies the current colour
+image into a scratch snapshot, downsamples through three half-res Kawase passes, and samples the
+result in the SDF backdrop shader before resuming the main render pass. Static backdrops use the
+same bounded 4-slot cache (`MAX_CACHED_BACKDROPS = 4`) as Metal and GLES, keyed per command,
+blur scale and prior-command hash, so stacked sheets do not re-blur unchanged content.
+
 If Vulkan initialization fails (missing loader or ICD, unsupported surface, no suitable queue),
 the backend logs the reason and falls back to GL/GLES without aborting.
 
@@ -62,33 +73,38 @@ under a Wayland/X11 kiosk compositor for robotics/edge dashboards.
 
 ### Known limitations
 
-- **X11 smooth scrolling:** the fallback translates core button `4`–`7` wheel events; XInput2
-  valuators are not queried, so two-finger touchpad scrolling depends on the X server's button
-  emulation.
-- **X11 DPI:** the fallback samples `Xft.dpi`/`SOFUU_UI_SCALE` once at window creation; a RANDR
-  watcher for live monitor-to-monitor DPI changes is not implemented (Wayland fractional scale
-  and Win32 `WM_DPICHANGED` are live).
-- **Wayland key repeat:** `wl_keyboard.repeat_info` is accepted but no repeat timer is
-  synthesized; the compositor does not resend held keys, so holding a key produces one event.
+- **X11 smooth scrolling:** the fallback still translates core button `4`–`7` wheel events, and
+  now also queries XInput2 scroll valuators when `libXi` is present, so two-finger touchpad
+  deltas arrive as `Scroll`. Pointer-button routing is unchanged when XI2 is unavailable.
+- **X11 DPI:** `Xft.dpi`/`SOFUU_UI_SCALE` is sampled at creation and re-read on
+  `ConfigureNotify`; when `libXrandr` is present, `RRScreenChangeNotify` refreshes Xlib's screen
+  metrics and emits a scale `Resize` after the window moves between outputs.
+- **Wayland key repeat:** `wl_keyboard.repeat_info` arms a poll-deadline timer on key press,
+  emits repeated `KeyDown` events while held, and disarms on key release or focus loss.
 - **Wayland without `wp_viewporter`:** fractional scales fall back to the nearest integer
   `wl_output.scale`; 125%/150% output is only exact when the compositor advertises
   `wp_viewporter`.
-- **Wayland integer-scale fallback:** without `wp_fractional_scale_v1`, only the first
-  `wl_output` is tracked, so moving the window to a monitor with a different integer scale may
-  not update until restart. Compositors with fractional-scale update live via the surface's
-  preferred-scale event.
+- **Wayland integer-scale fallback:** without `wp_fractional_scale_v1`, every entered output is
+  tracked through `wl_surface.enter`/`leave`, so moving the window to a monitor with a different
+  integer scale updates live. Before any output is entered the current scale is kept rather than
+  resetting to 1.
 - **Android input:** the host owns `AInputQueue`/`AMotionEvent`/`AKeyEvent` and forwards them
-  through `sofuu_ui_android_push_*`; an in-shim `ALooper`/`AInputQueue` pump and multi-pointer
-  IDs are not implemented (the engine itself is single-pointer).
+  through `sofuu_ui_android_push_*`. `sofuu_ui_android_push_motion_id` carries the contact id,
+  and an optional `AInputQueue` attach/pump pair supports standalone NDK hosts. The engine
+  tracks up to 10 contacts; the lowest id is the primary contact and drives the existing
+  single-pointer state machine.
 - **Android touch scrolling:** drags arrive as `PointerDown`/`PointerMove`/`PointerUp`; scroll
   containers consume the host's explicit `sofuu_ui_android_push_scroll` deltas.
 - **Vulkan** is opt-in (`SOFUU_UI_BACKEND=vulkan`) for windowed hosts and has not been
   exercised against a real window-system ICD on this development host. The offscreen Vulkan
-  path is runtime-verified on MoltenVK (see above); windowed Vulkan on Linux/Windows/Android
-  still falls back to GL/GLES on any initialization failure.
-- **Vulkan backdrop blur:** effect quads and particle bursts render on Vulkan, but
-  `BackdropBlur` still needs an offscreen color snapshot plus a half-res Kawase pipeline, so the
-  backdrop marker is skipped on that backend. Metal and GL/GLES run the full frosted pass.
+  path has run on MoltenVK; windowed Vulkan on Linux/Windows/Android still falls back to
+  GL/GLES on any initialization failure.
+- **Vulkan runtime:** the full `BackdropBlur` chain is implemented and its four offscreen
+  tests pass on the Raspberry Pi 5 Broadcom ICD with `VK_LAYER_KHRONOS_validation` and 0
+  validation errors (2026-12-08). On the macOS development host `vulkaninfo` still reports
+  `XPC_ERROR_CONNECTION_INVALID` and `vkCreateGraphicsPipelines` returns `VkResult -3` — a host
+  MoltenVK/Metal-compiler failure, not a missing Vulkan path. The windowed Vulkan path has not
+  been exercised against a real window-system ICD.
 
 ## Threading and pacing
 
@@ -135,7 +151,9 @@ inside the strip: `sofuu_macos_strip_panel_size` reports the viewport and
 Metal pipelines. The panel is a `sofuu-ui` scene compiled by `UiEngine`, never
 merged into the app draw list or captures; clicks arrive as
 `panel:click:<x>:<y>` strip actions. The native strip design controls are gone.
-Windows/Linux get the same panel when their E6 strip hosts land.
+Windows/Linux use the same `design:*` routes through their E6 strip hosts
+(`windows_win32_gl.c`/`linux_wayland_egl.c`); physical panel validation is still pending on those
+hosts.
 
 ## Android host integration
 
@@ -174,7 +192,7 @@ premultiplied-alpha math:
   times with `SOFUU_PIPELINE_*` / `SOFUU_VERTEX|FRAGMENT` defines).
 - `sofuu_ui::shaders::GLSL_ES3_SRC` (`sofuu-ui/shaders/glsl/ui_shaders_es3.glsl`) — OpenGL ES 3.0 (same eight pipelines as 330).
 - `sofuu_ui::shaders::GLSL_450_SRC` (`sofuu-ui/shaders/glsl/ui_shaders_450.glsl`) + `src/shaders/spirv/*.spv` — Vulkan 1.1 (quad, ribbon,
-  stroke, glyph, effect and particle; backdrop/blur stay on the GL/GLES backends).
+  stroke, glyph, effect, particle, backdrop and blur).
 - `src/shaders/generate_spirv.sh` — regenerate the committed SPIR-V modules (requires
   `glslangValidator`; not used by normal builds).
 
@@ -202,7 +220,9 @@ context, compiles all eight GLSL 330 pipelines on the driver, renders into an `R
 checks solid fill, clipping, >256-clip window rebasing, premultiplied blending, effect/particle
 emission and a frosted backdrop pane by reading pixels back. `tests/metal_gl_parity.rs` renders
 the same deterministic `DrawList` scenes through Metal and GL 3.3 and compares every RGBA8 byte
-at 1x, 1.5x and 2x scale, enforcing the ≤1 LSB G2 gate. It also renders a real `UiEngine`
+at 1x, 1.5x and 2x scale, enforcing the ≤1 LSB G2 gate. Its
+`static_backdrop_blur_caches_across_metal_and_gl` case also asserts identical 4-slot backdrop
+cache statistics and a zero-pixel difference on the second frame. It also renders a real `UiEngine`
 component scene: quads and strokes are byte-identical and glyph coverage masks match, while
 minified SDF text edges differ by at most 75/255 on under 0.05% of pixels (Metal/GL rasterizer
 subpixel snapping on a 64 px atlas cell drawn at ~20 px). macOS implements OpenGL on top of
@@ -231,21 +251,27 @@ cargo check -p sofuu-gpu --target x86_64-pc-windows-gnu      # MinGW
 cargo check -p sofuu-gpu --target aarch64-linux-android      # NDK autodetect
 ```
 
-### Verification matrix (2026-11-30)
+### Verification matrix (2026-12-08)
 
 | Area | Status |
 | :--- | :--- |
-| macOS Metal `cargo check` / `cargo test` | Verified on the development host (30 unit tests + 3 opt-in GPU tests). |
-| GLSL 330 / ES3 syntax | Validated with `glslangValidator`; 330/ES3 compile all eight pipeline pairs, Vulkan GLSL compiles its six. |
-| SPIR-V modules | All 12 committed modules re-generated byte-identically and validated for magic, stage and bindings. |
-| Linux Wayland/X11 + EGL runtime | **Unverified** — cross-compiled and syntax-checked only; no Linux display/GPU on the development host. |
+| macOS Metal `cargo check` / `cargo test` | Historical (2026-12-06): `57` lib tests total (`53` passed, `4` Vulkan offscreen host-blocked) + opt-in GPU parity tests. The Pi run below now covers all `58` lib tests, including the four Vulkan offscreen cases. |
+| GLSL 330 / ES3 syntax | Validated with `glslangValidator`; 330/ES3 compile all eight pipeline pairs, Vulkan GLSL compiles all eight (including backdrop/blur). |
+| SPIR-V modules | All 16 committed modules re-generated byte-identically and validated for magic, stage and bindings. |
+| Linux Wayland/X11 + EGL runtime | **Verified on Raspberry Pi 5 (2026-12-08)** — Debian 13, V3D 7.1.7.0 / Mesa 26.2.2, labwc Wayland. `SOFUU_EMU_RENDERER=auto` selects `egl`; explicit `egl` is byte-identical to `auto` (1080×2400, SHA-256 `198c741f…`) and about `2.1×` faster than software (`48.5 ms` vs `102.4 ms` `render_ms`); the four-slot GLES backdrop cache test passes on EGL; the windowed `v2_window` journey passes `19/19` through a real EGL window when the labwc output is on (an idle output stops frame callbacks). X11 itself was not exercised (Wayland session only). |
 | Windows Win32/WGL runtime | **Unverified** — cross-compiled and syntax-checked only. |
 | Android EGL/GLES runtime | **Unverified** — cross-compiled and syntax-checked only; no device/emulator run. |
-| Vulkan offscreen (MoltenVK) | **Passed on macOS** — 3 `vulkan_` tests cover context creation, opaque-layer replacement and RGBA/icon rendering; 1080×2400 v2 captures are byte-identical to Metal; the dark capture is clean under `VK_LAYER_KHRONOS_validation`. |
-| Vulkan windowed (Linux/Windows/Android) | **Unverified** — loader/WSI/SPIR-V paths compile and are unit-tested statically; no window-system Vulkan ICD exercised on the development host. |
+| Vulkan offscreen (Broadcom V3D) | **Passed on Raspberry Pi 5 (2026-12-08)** — all four `vulkan_` tests (context creation, opaque-layer replacement, RGBA/icon rendering, deterministic backdrop blur/cache) pass against the Broadcom ICD with `VK_LAYER_KHRONOS_validation` and **0 validation errors**. The macOS `vkCreateGraphicsPipelines`/`XPC_ERROR_CONNECTION_INVALID` block remains host-specific to that machine. |
+| Vulkan windowed (Linux/Windows/Android) | **Unverified** — the Pi windowed run used the EGL/GLES window path; no window-system Vulkan WSI surface was exercised. |
 | GL 3.3 renderer runtime (offscreen) | **Passed on macOS** — `tests/gl330_offscreen.rs` compiles all eight GLSL 330 pipelines through CGL and checks geometry, clipping, >256-clip windowing, premultiplied blending, effects, particles and backdrop readback. Run with `SOFUU_GPU_GL_OFFSCREEN=1` from a GUI session. |
-| Metal ↔ GL 3.3 offscreen pixel diff ≤ 1 LSB | **Passed on macOS** — `tests/metal_gl_parity.rs` renders 11 deterministic scenes through Metal and GL 3.3 at 1x, 1.5x and 2x, covering quads, clipping, ribbons, strokes, glyphs, SDF icon sprites, premultiplied blending, effects, particles, backdrop and a composite frame. Max channel delta is 0 at 1x/2x; one ribbon boundary pixel at 1.5x differs by 1 LSB. |
+| Metal ↔ GL 3.3 offscreen pixel diff ≤ 1 LSB | **Passed on macOS** — `tests/metal_gl_parity.rs` (`3 passed; 0 failed`) renders 11 deterministic scenes through Metal and GL 3.3 at 1x, 1.5x and 2x plus `static_backdrop_blur_caches_across_metal_and_gl` (`over1 == 0` with identical 4-slot `blur_cache_stats`). Max channel delta is 0 at 1x/2x; one ribbon boundary pixel at 1.5x differs by 1 LSB. |
 | Metal ↔ GL 3.3 component scene | **Passed with a text-AA bound** — `tests/metal_gl_parity.rs` renders a real `UiEngine` scene in Light/Dark at 1x/2x. Quads and strokes are byte-identical; glyph coverage masks are identical; full-frame text edges differ by at most 75/255 on under 0.05% of pixels. This is a documented residual, not a claim of strict 1 LSB parity for minified SDF text. |
-| 0% idle CPU / < 50 ms first frame / 100–200% DPI | **Unverified at runtime** — design and code paths are in place, but require physical Linux/Windows/Android hardware. |
+| 0% idle CPU / < 50 ms first frame / 100–200% DPI | **Not yet measured** — the Pi 5 now provides Linux/Wayland/EGL runtime, but idle CPU, first-frame timing and DPI transitions were not instrumented there; Windows/Android hardware is still absent. |
 
 No runtime result in this table should be read as validated on hardware that was not available.
+The matrix records both historical passes and the current host state; when they conflict, the
+dated note in the row wins. On 2026-12-06 the macOS Metal shader compiler was unavailable
+(`XPC_ERROR_CONNECTION_INVALID`), so all runtime GPU pixel gates and the four Vulkan offscreen
+tests were host-blocked on that machine. The 2026-12-08 Raspberry Pi 5 run supersedes the
+Linux/Vulkan-offscreen rows with real hardware results; macOS-specific rows and the Windows,
+Android and windowed-Vulkan rows remain open as noted above.

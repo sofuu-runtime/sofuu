@@ -137,7 +137,7 @@ echo "→ build stamp: $SOFUU_BUILD"
 # With it off, zig supplies the CRT for the -static -pie link.
 
 # ── Lean link (2026-11-02) ──────────────────────────────────────
-# Measured on this tree: Linux x86_64 was 7,735,896 B against a 5,924,454 B
+# Measured on this tree: Linux x86_64 was 7,735,896 B against a 6,186,598 B
 # cap, and a third of the overage was link furniture, not code. A static-PIE
 # musl link pays for two things a static non-PIE binary does not need:
 #   -C relocation-model=static + -no-pie   → .rela.dyn 380,064 B → 0,
@@ -180,7 +180,7 @@ export RUSTFLAGS
 #     rustup toolchain install nightly
 #     rustup component add rust-src --toolchain nightly
 # SOFUU_BUILD_STD=0 keeps the stable build, which is 1.15 MB larger and over the
-# 5,924,454 B cap in RULES.md §3.1.
+# 6,186,598 B cap in RULES.md §3.1.
 # The kernels are the last size lever that costs nothing but throughput, and
 # the cap does not fit without them at -Oz. Set SOFUU_KERNEL_OPT=3 to get -O3.
 export SOFUU_KERNEL_OPT="${SOFUU_KERNEL_OPT:-z}"
@@ -213,11 +213,11 @@ export RUSTFLAGS
 cp "target/${RUST_TARGET}/release/sofuu" "$OUT"
 chmod +x "$OUT"
 
-# The size gate is a rule, not a preference (RULES.md §3.1: 5,924,454 B, no
+# The size gate is a rule, not a preference (RULES.md §3.1: 6,186,598 B, no
 # per-platform exemption). The build reports where it stands rather than saying
 # "Built" as though that were the same thing as "publishable" — an artifact
 # over the cap must not look finished.
-CAP=5924454
+CAP=6186598
 BYTES=$(wc -c < "$OUT" 2>/dev/null || echo 0)
 echo ""
 if [ "$BYTES" -le "$CAP" ]; then

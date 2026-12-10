@@ -51,6 +51,92 @@ pub(crate) fn sdf_icon_instances(dl: &sofuu_ui::DrawList) -> Vec<sofuu_ui::Glyph
         .collect()
 }
 
+/// How many independent static backdrop blur results the GPU backends keep.
+/// Stacked modals/sheets each snapshot the scene at a different painter
+/// position, so one slot per backdrop in flight avoids re-blurring every frame.
+pub(crate) const MAX_CACHED_BACKDROPS: usize = 4;
+
+/// Stable FNV-1a hash of everything that can change the framebuffer state at a
+/// backdrop marker.
+///
+/// Shared by the GL/GLES and Vulkan blur caches so a scene that hits the cache
+/// on one backend also hits it on another. `cmd_idx`, the blur scale and every
+/// preceding draw (plus their instance bytes) are folded in; effects and
+/// particles pull in the frame clock because their output is time-dependent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn backdrop_cache_key(
+    uniforms: &FrameUniforms,
+    dl: &DrawList,
+    icon_instances: &[sofuu_ui::GlyphInstance],
+    cmd_idx: usize,
+    fb_w: u32,
+    fb_h: u32,
+    atlas_revision: u64,
+    blur_scale: f32,
+    origin: [i32; 2],
+) -> u64 {
+    unsafe fn as_bytes<T>(v: &[T]) -> &[u8] {
+        std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v))
+    }
+    fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(1_099_511_628_211);
+        }
+        h
+    }
+    let mut h = 14_695_981_039_346_656_037u64;
+    h = fnv(h, &fb_w.to_ne_bytes());
+    h = fnv(h, &fb_h.to_ne_bytes());
+    h = fnv(h, &origin[0].to_ne_bytes());
+    h = fnv(h, &origin[1].to_ne_bytes());
+    h = fnv(h, &atlas_revision.to_ne_bytes());
+    h = fnv(h, &blur_scale.to_bits().to_ne_bytes());
+    for f in uniforms
+        .viewport_size
+        .iter()
+        .chain(uniforms.atlas_size.iter())
+        .chain(std::iter::once(&uniforms.scale_factor))
+    {
+        h = fnv(h, &f.to_bits().to_ne_bytes());
+    }
+    h = fnv(h, &(dl.clips.len() as u32).to_ne_bytes());
+    h = fnv(h, unsafe { as_bytes(&dl.clips) });
+
+    let mut uses_time = false;
+    for pc in &dl.cmds[..cmd_idx.min(dl.cmds.len())] {
+        if pc.count == 0 {
+            continue;
+        }
+        h = fnv(h, unsafe { as_bytes(std::slice::from_ref(pc)) });
+        let start = pc.start as usize;
+        let count = pc.count as usize;
+        let end = start.saturating_add(count);
+        let slice_bytes: &[u8] = match pc.kind {
+            0 => unsafe { as_bytes(dl.quads.get(start..end).unwrap_or(&[])) },
+            1 => unsafe { as_bytes(dl.ribbons.get(start..end).unwrap_or(&[])) },
+            2 => unsafe { as_bytes(dl.strokes.get(start..end).unwrap_or(&[])) },
+            3 => unsafe { as_bytes(dl.glyphs.get(start..end).unwrap_or(&[])) },
+            4 => unsafe { as_bytes(icon_instances.get(start..end).unwrap_or(&[])) },
+            5 => {
+                uses_time = true;
+                unsafe { as_bytes(dl.effects.get(start..end).unwrap_or(&[])) }
+            }
+            6 => {
+                uses_time = true;
+                unsafe { as_bytes(dl.particles.get(start..end).unwrap_or(&[])) }
+            }
+            7 => unsafe { as_bytes(dl.backdrops.get(start..end).unwrap_or(&[])) },
+            _ => &[],
+        };
+        h = fnv(h, slice_bytes);
+    }
+    if uses_time {
+        h = fnv(h, &uniforms.time_sec.to_bits().to_ne_bytes());
+    }
+    h
+}
+
 /// Rectangle in logical points, `(x, y, w, h)`. Window geometry stays in
 /// points so it can be compared with the resolved device preset directly;
 /// captures multiply by the backing scale.
@@ -433,8 +519,14 @@ pub fn wake_main_loop() {
     {
         android::wake_main_loop();
     }
+    #[cfg(target_os = "ios")]
+    {
+        // The iOS host drives the cadence: `GpuUiMetalView` resumes its own
+        // display link from the `sofuu_ui_wake_cb` on the main queue.
+    }
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "ios",
         target_os = "linux",
         target_os = "windows",
         target_os = "android",
@@ -473,8 +565,22 @@ pub fn create_window(
         Ok(Box::new(android::AndroidBackend::new(config, atlas)?))
     }
 
+    #[cfg(target_os = "ios")]
+    {
+        // iOS renders through the host-owned `MTKView` in GpuUiMetalView.swift
+        // (`sofuu_ui_poll_draw_list`), exactly like the macOS in-app surface.
+        // There is no `run_window` process model on iOS.
+        let _ = (config, atlas);
+        Err(
+            "E_UI_HOST_DRAWN: iOS renders DrawLists inside GpuUiMetalView; \
+             call sofuu_ui_poll_draw_list from the host instead of run_window"
+                .to_string(),
+        )
+    }
+
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "ios",
         target_os = "linux",
         target_os = "windows",
         target_os = "android",
@@ -509,8 +615,13 @@ pub const fn compiled_backend_family() -> &'static str {
     {
         "android + egl"
     }
+    #[cfg(target_os = "ios")]
+    {
+        "metal (host-drawn)"
+    }
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "ios",
         target_os = "linux",
         target_os = "windows",
         target_os = "android",

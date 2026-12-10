@@ -32,10 +32,11 @@ use crate::profiles::resolve;
 use crate::raster::{rasterize, RasterStats};
 
 /// One of the three AI-oriented output modes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureMode {
     /// True user view: no audit overlay.
+    #[default]
     Clean,
     /// True user view + numbered interactive boxes and violation callouts.
     Annotated,
@@ -61,12 +62,6 @@ impl CaptureMode {
                 "unknown capture mode `{other}` (expected clean, annotated or filmstrip)"
             )),
         }
-    }
-}
-
-impl Default for CaptureMode {
-    fn default() -> Self {
-        CaptureMode::Clean
     }
 }
 
@@ -331,6 +326,7 @@ pub fn render_frame_actions(
                         strokes: dl.strokes.len(),
                         glyphs: dl.glyphs.len(),
                         sprites: dl.sprites.len(),
+                        backdrops: dl.backdrops.len(),
                         render_ms,
                     },
                     actual,
@@ -517,7 +513,7 @@ pub fn capture_filmstrip(
         2 => 2,
         _ => 3,
     };
-    let rows = (n + cols - 1) / cols;
+    let rows = n.div_ceil(cols);
     let cell_w = CELL_W;
     let cell_h = CELL_H;
     let width = PAD + cols as u32 * (cell_w + PAD);

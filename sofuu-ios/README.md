@@ -61,12 +61,16 @@ type-checks both Apple apps without a GPU.
 
 The shared tree's host-action channel is native here too:
 [`UI/V2HostBridge.swift`](SofuuApp/UI/V2HostBridge.swift) drains the
-`bridge.js` polled queue and services `file.pick` (document picker),
-`mic.start`/`mic.stop` (`AVAudioEngine` levels), `notify`, `models.listLocal`
-(a GGUF scan of Documents/Application Support) and `memory.status`. Denied,
-cancelled and unknown actions return typed errors rather than success. The
-channel keeps its historical `SofuuAndroid` JS name so the tree stays one app;
-only the transport is host-specific.
+`bridge.js` polled queue and services `file.pick`/`file.save` (document
+picker), `clipboard.get`/`clipboard.set`, `settings.get`/`settings.set`
+(secret-looking keys are refused with `E_SETTINGS_SECRET`), `device.info`,
+R7-gated `http.request`/`lan.request`, `mic.start`/`mic.stop` (`AVAudioEngine`
+levels), `notify`, `models.listLocal` (a GGUF scan of Documents/Application
+Support) and `memory.status`. Denied, cancelled and unknown actions return
+typed errors rather than success. The canonical JS names are
+`__sofuu_host_invoke` / `SofuuHost`; `__sofuu_android_invoke` / `SofuuAndroid`
+remain aliases so the tree stays one app, and only the transport is
+host-specific.
 
 ## The one architectural difference: no JNI
 

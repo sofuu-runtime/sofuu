@@ -1276,6 +1276,58 @@ fn records_bit_identical(a: &[SegRecord], b: &[SegRecord]) -> bool {
         })
 }
 
+/// MS2.7: read a segment's METADATA stream without decoding its tensor.
+///
+/// This is the per-segment half of a paged open: the record table is needed
+/// to answer "what is in this brain", while the coordinates now ride in the
+/// graph snapshot. Reading the `meta` stream does not decompress the tensor
+/// (the 4.5 MB/s part), and a caller that later needs one row can still open
+/// the segment and read its tensor. The returned records carry an EMPTY
+/// `vec`; only id and metadata are populated.
+pub unsafe fn read_segment_meta_ex(
+    path: &str,
+) -> Result<(Vec<SegRecord>, bool), c_int> {
+    let (container, legacy) = container_open_ex(path)?;
+    let meta_json = read_json_stream(container, SEGMENT_META_STREAM);
+    container_free(container);
+    let Some(meta_json) = meta_json else {
+        return Err(qtsq::QTSQ_ERR_FORMAT);
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&meta_json) else {
+        return Err(qtsq::QTSQ_ERR_FORMAT);
+    };
+    let dim = root.get("dim").and_then(|d| d.as_u64()).unwrap_or(0) as usize;
+    let flags = root.get("flags").and_then(|f| f.as_u64()).unwrap_or(0) as u32;
+    let Some(arr) = root.get("records").and_then(|r| r.as_array()) else {
+        return Err(qtsq::QTSQ_ERR_FORMAT);
+    };
+    if dim == 0 {
+        return Err(qtsq::QTSQ_ERR_FORMAT);
+    }
+    /* A flagged segment's trailer is what pins its complete length. It is a
+     * tail read, not a tensor decode, so a truncation is still refused here
+     * even though the vector bytes are deliberately left on disk. */
+    if flags & SEG_FLAG_PER_RECORD_CRC != 0 && !segment_trailer(path)? {
+        return Err(qtsq::QTSQ_ERR_FORMAT);
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for m in arr {
+        let Some(id) = m.get("id").and_then(|v| v.as_u64()) else {
+            return Err(qtsq::QTSQ_ERR_FORMAT);
+        };
+        let mut meta = m.clone();
+        if let Some(o) = meta.as_object_mut() {
+            o.remove("id");
+        }
+        out.push(SegRecord {
+            id: id as u32,
+            vec: Vec::new(),
+            meta,
+        });
+    }
+    Ok((out, legacy))
+}
+
 /// A segment as it sits on disk: records in file order (metadata WITHOUT
 /// the transport `id`), plus the header flag and the CRC table when the
 /// segment carries one. NO per-record verification happens here — this is
@@ -1659,6 +1711,30 @@ mod tests {
             }
             for (a, b) in back[1].vec.iter().zip(recs[1].vec.iter()) {
                 assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+            }
+        }
+    }
+
+    /// MS2.7: the paged open needs the record table without the tensor
+    /// decode. The metadata reader must agree with the full reader on every
+    /// id/metadata field while leaving `vec` empty.
+    #[test]
+    fn metadata_reader_matches_the_full_reader_without_decoding_the_tensor() {
+        let dir = tmpdir("meta");
+        let path = dir.join("seg-000001-000001.qtsq");
+        let recs = vec![rec(0, 8, "alpha"), rec(7, 8, "beta")];
+        let p = path.to_string_lossy().to_string();
+        unsafe {
+            write_segment(&p, 8, &recs).expect("write");
+            let (meta, legacy) = read_segment_meta_ex(&p).expect("metadata read");
+            assert!(!legacy, "a freshly written segment is not the legacy layout");
+            let (full, full_legacy) = read_segment_ex(&p).expect("full read");
+            assert_eq!(full_legacy, legacy);
+            assert_eq!(meta.len(), full.len());
+            for (m, f) in meta.iter().zip(full.iter()) {
+                assert_eq!(m.id, f.id);
+                assert_eq!(m.meta, f.meta);
+                assert!(m.vec.is_empty(), "the paged reader must not decode the tensor");
             }
         }
     }

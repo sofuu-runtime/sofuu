@@ -25,7 +25,7 @@ pub mod prefill_sched;
 pub mod prefix_cache;
 pub mod pytorch;
 pub mod quant;
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod quant_oracle;
 pub mod safetensors;
 pub mod sampler;
@@ -2327,7 +2327,7 @@ fn spec_should_disable(steps: u32, accepted: u32, min_tokens_per_step: f32) -> b
     tokens_per_step < 1.05 || (steps >= 16 && tokens_per_step < min_tokens_per_step)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod adaptive_spec_tests {
     use super::{spec_allowed_at, spec_is_losing, spec_should_disable};
 
@@ -2392,7 +2392,7 @@ mod adaptive_spec_tests {
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod prefix_cache_tests {
     #[test]
     fn cache_never_outlives_the_kv_rows() {
@@ -2404,7 +2404,7 @@ mod prefix_cache_tests {
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod score_ppl_tests {
     use super::{log_softmax_nll, ppl_from_nll, score_windows, DEFAULT_SCORE_WINDOW, MIN_SCORE_SAMPLE};
 

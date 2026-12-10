@@ -602,7 +602,7 @@ impl Gptx3Model {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod gptx3_divergence_tests {
     use super::*;
 
@@ -631,7 +631,7 @@ mod gptx3_divergence_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod gptx3_prefill_consistency_tests {
     use super::*;
 

@@ -81,7 +81,11 @@ struct StoredEvent {
 impl StoredEvent {
     fn from_event(event: &SessionEvent, fallback_seq: u64) -> Self {
         Self {
-            seq: if event.seq == 0 { fallback_seq } else { event.seq },
+            seq: if event.seq == 0 {
+                fallback_seq
+            } else {
+                event.seq
+            },
             t: event.t,
             kind: event.kind.clone(),
             text: event.text.clone(),
@@ -132,11 +136,7 @@ impl Drop for FileLock {
     }
 }
 
-fn with_store_lock<T>(
-    project: &Path,
-    id: &str,
-    f: impl FnOnce() -> T,
-) -> Option<T> {
+fn with_store_lock<T>(project: &Path, id: &str, f: impl FnOnce() -> T) -> Option<T> {
     let dir = store_dir(project, id)?;
     if ensure_store_dirs(&dir).is_err() {
         return None;
@@ -282,9 +282,7 @@ fn unique_active_filename(first_seq: u64) -> String {
 }
 
 fn sync_file(path: &Path) -> bool {
-    File::open(path)
-        .and_then(|file| file.sync_all())
-        .is_ok()
+    File::open(path).and_then(|file| file.sync_all()).is_ok()
 }
 
 fn sync_dir(path: &Path) {
@@ -343,16 +341,24 @@ fn read_qtsq(project: &Path, path: &Path) -> Option<Vec<u8>> {
 /// store too or every desktop session looks inactive and its archive
 /// becomes prunable. Missing file -> Ok(None) (fresh project, empty is
 /// truthful); symlink, undecryptable or corrupt -> Err (never "empty").
-pub(crate) fn registry_qtsq_strict(project: &Path) -> Result<Option<crate::session::Registry>, String> {
+pub(crate) fn registry_qtsq_strict(
+    project: &Path,
+) -> Result<Option<crate::session::Registry>, String> {
     let path = crate::session::sessions_dir(project).join("registry.qtsq");
     if !path.exists() {
         return Ok(None);
     }
     if is_symlink(&path) {
-        return Err(format!("registry.qtsq is a symlink ({}): refusing destructive path", path.display()));
+        return Err(format!(
+            "registry.qtsq is a symlink ({}): refusing destructive path",
+            path.display()
+        ));
     }
     let bytes = read_qtsq(project, &path).ok_or_else(|| {
-        format!("registry.qtsq unreadable ({}): decrypt/parse failed", path.display())
+        format!(
+            "registry.qtsq unreadable ({}): decrypt/parse failed",
+            path.display()
+        )
     })?;
     serde_json::from_slice::<crate::session::Registry>(&bytes)
         .map(Some)
@@ -447,7 +453,11 @@ impl Manifest {
                     .map(|segment| {
                         let start = segment.start_seq.max(self.retained_from_seq);
                         let end = segment.end_seq.min(retained_end);
-                        if start <= end { end - start + 1 } else { 0 }
+                        if start <= end {
+                            end - start + 1
+                        } else {
+                            0
+                        }
                     })
                     .sum::<u64>();
                 if retained_count != self.event_count {
@@ -633,9 +643,11 @@ fn manifest_for_data(
     segments: Vec<SegmentMeta>,
     next_seq: u64,
 ) -> Option<Manifest> {
-    let retained_from_seq = data.events.first().map(|event| {
-        if event.seq == 0 { 1 } else { event.seq }
-    }).unwrap_or(next_seq);
+    let retained_from_seq = data
+        .events
+        .first()
+        .map(|event| if event.seq == 0 { 1 } else { event.seq })
+        .unwrap_or(next_seq);
     let manifest = Manifest {
         format: MANIFEST_FORMAT.into(),
         storage_schema: STORAGE_SCHEMA,
@@ -708,7 +720,11 @@ fn create_store_at(project: &Path, data: &SessionData, store: &Path) -> bool {
     let chunk_count = chunks.len();
     let mut metas = Vec::with_capacity(chunks.len());
     for (index, chunk) in chunks.into_iter().enumerate() {
-        let state = if index + 1 == chunk_count { "active" } else { "sealed" };
+        let state = if index + 1 == chunk_count {
+            "active"
+        } else {
+            "sealed"
+        };
         let first = chunk.first().map(|event| event.seq).unwrap_or(1);
         let last = chunk.last().map(|event| event.seq).unwrap_or(first);
         let filename = if state == "active" {
@@ -832,14 +848,7 @@ fn persist_existing_locked(project: &Path, data: &SessionData) -> bool {
             return false;
         };
         let filename = format!("segment-{first:08}-{last:08}.qtsq");
-        let Some(meta) = write_segment(
-            project,
-            &store,
-            &data.id,
-            batch,
-            "sealed",
-            filename,
-        ) else {
+        let Some(meta) = write_segment(project, &store, &data.id, batch, "sealed", filename) else {
             return false;
         };
         published_files.push(meta.file.clone());
@@ -881,8 +890,11 @@ fn persist_existing_locked(project: &Path, data: &SessionData) -> bool {
         return false;
     }
 
-    let referenced: std::collections::HashSet<String> =
-        manifest.segments.iter().map(|meta| meta.file.clone()).collect();
+    let referenced: std::collections::HashSet<String> = manifest
+        .segments
+        .iter()
+        .map(|meta| meta.file.clone())
+        .collect();
     for old in previous_segments {
         if !referenced.contains(&old.file) && !published_files.contains(&old.file) {
             if let Some(path) = safe_segment_path(&store, &old.file) {
@@ -918,10 +930,7 @@ pub(crate) fn persist_snapshot(project: &Path, data: &SessionData) -> bool {
     .unwrap_or(false)
 }
 
-fn session_data_from_manifest(
-    manifest: &Manifest,
-    events: Vec<SessionEvent>,
-) -> SessionData {
+fn session_data_from_manifest(manifest: &Manifest, events: Vec<SessionEvent>) -> SessionData {
     SessionData {
         schema: 1,
         id: manifest.session_id.clone(),
@@ -957,19 +966,13 @@ fn all_events_at(
             events.push(event.into_event());
         }
     }
-    if events.len() as u64 != manifest.event_count
-        || expected != manifest.next_seq
-    {
+    if events.len() as u64 != manifest.event_count || expected != manifest.next_seq {
         return None;
     }
     Some(events)
 }
 
-fn all_events(
-    project: &Path,
-    id: &str,
-    manifest: &Manifest,
-) -> Option<Vec<SessionEvent>> {
+fn all_events(project: &Path, id: &str, manifest: &Manifest) -> Option<Vec<SessionEvent>> {
     let store = store_dir(project, id)?;
     all_events_at(project, id, &store, manifest)
 }
@@ -989,21 +992,13 @@ pub(crate) fn load_full(project: &Path, id: &str) -> Option<SessionData> {
     .flatten()
 }
 
-pub(crate) fn load_tail(
-    project: &Path,
-    id: &str,
-    limit: usize,
-) -> Option<SessionData> {
+pub(crate) fn load_tail(project: &Path, id: &str, limit: usize) -> Option<SessionData> {
     // P3 (AUDIT-2026-09-07): same lockless-reader race as load_full —
     // take the store lock for the whole multi-segment read.
     with_store_lock(project, id, || load_tail_locked(project, id, limit)).flatten()
 }
 
-fn load_tail_locked(
-    project: &Path,
-    id: &str,
-    limit: usize,
-) -> Option<SessionData> {
+fn load_tail_locked(project: &Path, id: &str, limit: usize) -> Option<SessionData> {
     let manifest = load_manifest(project, id)?;
     if limit == 0 {
         return Some(session_data_from_manifest(&manifest, Vec::new()));
@@ -1038,11 +1033,7 @@ pub(crate) fn read_since(
     with_store_lock(project, id, || read_since_locked(project, id, after_seq)).flatten()
 }
 
-fn read_since_locked(
-    project: &Path,
-    id: &str,
-    after_seq: u64,
-) -> Option<(u64, Vec<SessionEvent>)> {
+fn read_since_locked(project: &Path, id: &str, after_seq: u64) -> Option<(u64, Vec<SessionEvent>)> {
     let manifest = load_manifest(project, id)?;
     let latest = manifest.next_seq.saturating_sub(1);
     if latest <= after_seq {
@@ -1231,11 +1222,7 @@ fn quarantine_segment(path: &Path, reason: &str) -> bool {
     fs::rename(path, &target).is_ok()
 }
 
-fn valid_segment_payload(
-    payload: &SegmentPayload,
-    session_id: &str,
-    bytes_len: usize,
-) -> bool {
+fn valid_segment_payload(payload: &SegmentPayload, session_id: &str, bytes_len: usize) -> bool {
     if payload.format != SEGMENT_FORMAT
         || payload.storage_schema != STORAGE_SCHEMA
         || payload.session_id != session_id
@@ -1284,9 +1271,7 @@ fn repair_locked(project: &Path, id: &str) -> bool {
         if !safe_segment_filename(name) {
             continue;
         }
-        let Some((filename_start, filename_end, is_active)) =
-            parse_segment_filename(name)
-        else {
+        let Some((filename_start, filename_end, is_active)) = parse_segment_filename(name) else {
             continue;
         };
         let Some(bytes) = read_qtsq(project, &path) else {
@@ -1307,7 +1292,10 @@ fn repair_locked(project: &Path, id: &str) -> bool {
         let relative = format!("{SEGMENTS_DIR}/{name}");
         let state = if is_active { "active" } else { "sealed" };
         let meta = segment_meta(relative, state, &payload, bytes.len());
-        candidates.push(RepairCandidate { meta, events: payload.events });
+        candidates.push(RepairCandidate {
+            meta,
+            events: payload.events,
+        });
     }
     if candidates.is_empty() {
         return false;
@@ -1327,12 +1315,7 @@ fn repair_locked(project: &Path, id: &str) -> bool {
         let Some(candidate) = candidates
             .iter()
             .filter(|candidate| candidate.meta.start_seq == expected)
-            .max_by_key(|candidate| {
-                (
-                    candidate.meta.end_seq,
-                    candidate.meta.state == "sealed",
-                )
-            })
+            .max_by_key(|candidate| (candidate.meta.end_seq, candidate.meta.state == "sealed"))
             .cloned()
         else {
             break;
@@ -1409,9 +1392,7 @@ fn repair_locked(project: &Path, id: &str) -> bool {
         retained_from_seq,
         event_count: expected.saturating_sub(retained_from_seq),
         last_event_t,
-        source_sha256: prior
-            .as_ref()
-            .and_then(|value| value.source_sha256.clone()),
+        source_sha256: prior.as_ref().and_then(|value| value.source_sha256.clone()),
         migrated_at: prior.as_ref().and_then(|value| value.migrated_at),
         segments: metas,
     };
@@ -1443,7 +1424,8 @@ pub(crate) fn migrate_legacy(project: &Path, id: &str) -> Result<(), String> {
         return Err("segmented store exists but has no valid manifest; run repair first".into());
     }
     let legacy = crate::session::sessions_dir(project).join(format!("{id}.qtsq"));
-    let bytes = read_qtsq(project, &legacy).ok_or_else(|| "legacy session is unreadable".to_string())?;
+    let bytes =
+        read_qtsq(project, &legacy).ok_or_else(|| "legacy session is unreadable".to_string())?;
     let data: SessionData =
         serde_json::from_slice(&bytes).map_err(|_| "legacy session JSON is invalid".to_string())?;
     if data.id != id {
@@ -1479,9 +1461,7 @@ pub(crate) fn migrate_legacy(project: &Path, id: &str) -> Result<(), String> {
         let _ = fs::remove_dir_all(&stage);
         return Err("staged segments failed validation".into());
     }
-    if final_store.exists()
-        || is_symlink(&final_store)
-        || fs::rename(&stage, &final_store).is_err()
+    if final_store.exists() || is_symlink(&final_store) || fs::rename(&stage, &final_store).is_err()
     {
         let _ = fs::remove_dir_all(&stage);
         return Err("could not publish segmented store".into());

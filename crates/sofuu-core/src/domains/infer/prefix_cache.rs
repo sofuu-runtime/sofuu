@@ -422,7 +422,7 @@ impl PrefixCache {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod tests {
     use super::*;
 

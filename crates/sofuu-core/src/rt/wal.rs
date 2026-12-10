@@ -284,6 +284,19 @@ pub fn publish_no_dir_sync(tmp: &Path, target: &Path) -> bool {
     std::fs::rename(tmp, target).is_ok()
 }
 
+/// Rename a staged file whose bytes the CALLER has already fsynced.
+///
+/// `publish_no_dir_sync` syncs the staged inode itself because it cannot know
+/// the caller's I/O. A segment write does know: `write_segment_*` ends with
+/// the trailer's `sync_all`, so the bytes are stable before this call. Syncing
+/// the same clean inode a second time is a redundant full flush (measured
+/// 0.1–3 ms of a 35 ms 50k-record flush on APFS). The commit order is
+/// unchanged — durable bytes first, then the rename; the caller still syncs
+/// the directory once after the batch.
+pub fn rename_durable(tmp: &Path, target: &Path) -> bool {
+    std::fs::rename(tmp, target).is_ok()
+}
+
 /// The directory a rename into `parent` changed.
 ///
 /// `Path::parent` of a bare relative name is `Some("")`, and an empty path
@@ -681,6 +694,17 @@ mod tests {
         assert!(publish(&tmp.to_string_lossy(), &target.to_string_lossy()));
         assert!(!tmp.exists());
         assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn rename_durable_moves_the_staged_bytes() {
+        let dir = tmpdir("rename-durable");
+        let tmp = dir.join("x.tmp");
+        let target = dir.join("x");
+        std::fs::write(&tmp, b"already-synced").unwrap();
+        assert!(rename_durable(&tmp, &target));
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"already-synced");
     }
 
     #[test]

@@ -12,8 +12,8 @@
 // the old C chat.c, but the command logic is now safe Rust.
 
 use sofuu_ffi::bridge::{
-    js_new_bool, js_new_string, js_to_string, register_global_fn, JSCFunction, JSContext,
-    JSValue, JSValueConst,
+    js_new_bool, js_new_string, js_to_string, register_global_fn, JSCFunction, JSContext, JSValue,
+    JSValueConst,
 };
 use sofuu_ffi::SofuuRuntime;
 use std::os::raw::c_int;
@@ -177,7 +177,9 @@ impl Default for ChatConfig {
 
 impl ChatConfig {
     pub fn active_entry(&self) -> Option<&ProviderEntry> {
-        if self.active.is_empty() { return None; }
+        if self.active.is_empty() {
+            return None;
+        }
         self.providers.iter().find(|p| p.name == self.active)
     }
     fn sync_flat_from_active(&mut self) {
@@ -278,7 +280,9 @@ impl ChatConfig {
     #[cfg(test)]
     fn config_dir_override() -> Option<PathBuf> {
         // Tests use a temp dir so they never touch the real ~/.sofuu.
-        std::env::var("SOFUU_TEST_CONFIG_DIR").ok().map(PathBuf::from)
+        std::env::var("SOFUU_TEST_CONFIG_DIR")
+            .ok()
+            .map(PathBuf::from)
     }
 
     fn config_dir() -> PathBuf {
@@ -331,7 +335,11 @@ impl ChatConfig {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                Some(McpServerConfig { name, command, args })
+                Some(McpServerConfig {
+                    name,
+                    command,
+                    args,
+                })
             })
             .collect()
     }
@@ -354,16 +362,53 @@ impl ChatConfig {
         // New registry: providers + active. Legacy flat "provider" synthesizes one entry.
         if let Some(arr) = v.get("providers").and_then(|x| x.as_array()) {
             for item in arr {
-                let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                if name.is_empty() { continue; }
-                let endpoint = item.get("endpoint").and_then(|x| x.as_str()).or_else(|| item.get("base_url").and_then(|x| x.as_str())).unwrap_or("").to_string();
-                let api_key = item.get("api_key").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                let model = item.get("model").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                let profile = item.get("profile").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                let models = item.get("models").and_then(|x| x.as_array()).map(|arr| {
-                    arr.iter().filter_map(|m| m.as_str()).map(|m| m.to_string()).collect()
-                }).unwrap_or_default();
-                cfg.providers.push(ProviderEntry { name, endpoint, api_key, model, profile, models });
+                let name = item
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let endpoint = item
+                    .get("endpoint")
+                    .and_then(|x| x.as_str())
+                    .or_else(|| item.get("base_url").and_then(|x| x.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+                let api_key = item
+                    .get("api_key")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let model = item
+                    .get("model")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let profile = item
+                    .get("profile")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let models = item
+                    .get("models")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| m.as_str())
+                            .map(|m| m.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                cfg.providers.push(ProviderEntry {
+                    name,
+                    endpoint,
+                    api_key,
+                    model,
+                    profile,
+                    models,
+                });
             }
             if let Some(s) = v.get("active").and_then(|x| x.as_str()) {
                 cfg.active = s.to_string();
@@ -376,13 +421,30 @@ impl ChatConfig {
         let mut legacy_api_key = String::new();
         let mut legacy_base_url = String::new();
         let mut legacy_profile = String::new();
-        if let Some(s) = v.get("provider").and_then(|x| x.as_str()) { legacy_provider = s.to_string(); }
-        if let Some(s) = v.get("model").and_then(|x| x.as_str()) { legacy_model = s.to_string(); }
-        if let Some(s) = v.get("api_key").and_then(|x| x.as_str()) { legacy_api_key = s.to_string(); }
-        if let Some(s) = v.get("base_url").and_then(|x| x.as_str()) { legacy_base_url = s.to_string(); }
-        if let Some(s) = v.get("profile").and_then(|x| x.as_str()) { legacy_profile = s.to_string(); }
+        if let Some(s) = v.get("provider").and_then(|x| x.as_str()) {
+            legacy_provider = s.to_string();
+        }
+        if let Some(s) = v.get("model").and_then(|x| x.as_str()) {
+            legacy_model = s.to_string();
+        }
+        if let Some(s) = v.get("api_key").and_then(|x| x.as_str()) {
+            legacy_api_key = s.to_string();
+        }
+        if let Some(s) = v.get("base_url").and_then(|x| x.as_str()) {
+            legacy_base_url = s.to_string();
+        }
+        if let Some(s) = v.get("profile").and_then(|x| x.as_str()) {
+            legacy_profile = s.to_string();
+        }
         if cfg.providers.is_empty() && !legacy_provider.is_empty() {
-            cfg.providers.push(ProviderEntry { name: legacy_provider.clone(), endpoint: legacy_base_url.clone(), api_key: legacy_api_key.clone(), model: legacy_model.clone(), profile: legacy_profile.clone(), models: Vec::new() });
+            cfg.providers.push(ProviderEntry {
+                name: legacy_provider.clone(),
+                endpoint: legacy_base_url.clone(),
+                api_key: legacy_api_key.clone(),
+                model: legacy_model.clone(),
+                profile: legacy_profile.clone(),
+                models: Vec::new(),
+            });
             cfg.active = legacy_provider.clone();
         }
         // Flat mirror: prefer active entry when registry exists, else legacy flat.
@@ -398,13 +460,25 @@ impl ChatConfig {
             cfg.base_url = legacy_base_url;
             cfg.api_key = legacy_api_key;
             cfg.profile = legacy_profile;
-            if !cfg.provider.is_empty() && cfg.active.is_empty() { cfg.active = cfg.provider.clone(); }
+            if !cfg.provider.is_empty() && cfg.active.is_empty() {
+                cfg.active = cfg.provider.clone();
+            }
         }
-        if let Some(s) = v.get("effort").and_then(|x| x.as_str()) { cfg.effort = s.to_string(); }
-        if let Some(b) = v.get("brain").and_then(|x| x.as_bool()) { cfg.brain = b; }
-        if let Some(b) = v.get("ml").and_then(|x| x.as_bool()) { cfg.ml = b; }
-        if let Some(b) = v.get("sync").and_then(|x| x.as_bool()) { cfg.sync = b; }
-        if let Some(s) = v.get("rlm").and_then(|x| x.as_str()) { cfg.rlm = s.to_string(); }
+        if let Some(s) = v.get("effort").and_then(|x| x.as_str()) {
+            cfg.effort = s.to_string();
+        }
+        if let Some(b) = v.get("brain").and_then(|x| x.as_bool()) {
+            cfg.brain = b;
+        }
+        if let Some(b) = v.get("ml").and_then(|x| x.as_bool()) {
+            cfg.ml = b;
+        }
+        if let Some(b) = v.get("sync").and_then(|x| x.as_bool()) {
+            cfg.sync = b;
+        }
+        if let Some(s) = v.get("rlm").and_then(|x| x.as_str()) {
+            cfg.rlm = s.to_string();
+        }
         // TUI theme: only known names persist — a typo falls back to the
         // default at render time, but we don't enshrine it in the file.
         if let Some(s) = v.get("theme").and_then(|x| x.as_str()) {
@@ -419,13 +493,27 @@ impl ChatConfig {
                 cfg.permissions = s.to_string();
             }
         }
-        if let Some(s) = v.get("embed_provider").and_then(|x| x.as_str()) { cfg.embed_provider = s.to_string(); }
-        if let Some(s) = v.get("embed_model").and_then(|x| x.as_str()) { cfg.embed_model = s.to_string(); }
-        if let Some(s) = v.get("memory_backend").and_then(|x| x.as_str()) { cfg.memory_backend = s.to_string(); }
-        if let Some(s) = v.get("brain_path").and_then(|x| x.as_str()) { cfg.brain_path = s.to_string(); }
-        if let Some(n) = v.get("ctx_window").and_then(|x| x.as_i64()) { cfg.ctx_window = clamp_ctx_window(n); }
-        if let Some(b) = v.get("ctx_window_explicit").and_then(|x| x.as_bool()) { cfg.ctx_window_explicit = b; }
-        if let Some(n) = v.get("max_output").and_then(|x| x.as_i64()) { cfg.max_output = clamp_max_output(n); }
+        if let Some(s) = v.get("embed_provider").and_then(|x| x.as_str()) {
+            cfg.embed_provider = s.to_string();
+        }
+        if let Some(s) = v.get("embed_model").and_then(|x| x.as_str()) {
+            cfg.embed_model = s.to_string();
+        }
+        if let Some(s) = v.get("memory_backend").and_then(|x| x.as_str()) {
+            cfg.memory_backend = s.to_string();
+        }
+        if let Some(s) = v.get("brain_path").and_then(|x| x.as_str()) {
+            cfg.brain_path = s.to_string();
+        }
+        if let Some(n) = v.get("ctx_window").and_then(|x| x.as_i64()) {
+            cfg.ctx_window = clamp_ctx_window(n);
+        }
+        if let Some(b) = v.get("ctx_window_explicit").and_then(|x| x.as_bool()) {
+            cfg.ctx_window_explicit = b;
+        }
+        if let Some(n) = v.get("max_output").and_then(|x| x.as_i64()) {
+            cfg.max_output = clamp_max_output(n);
+        }
         // F6/F7/F10 config fields.
         if let Some(p) = v.get("pricing").and_then(|x| x.as_object()) {
             for (k, val) in p {
@@ -436,12 +524,24 @@ impl ChatConfig {
                 }
             }
         }
-        if let Some(n) = v.get("budget_usd").and_then(|x| x.as_f64()) { cfg.budget_usd = n; }
-        if let Some(n) = v.get("spend_total_usd").and_then(|x| x.as_f64()) { cfg.spend_total_usd = n; }
-        if let Some(b) = v.get("ghost").and_then(|x| x.as_bool()) { cfg.ghost = b; }
-        if let Some(n) = v.get("rss_warn_mb").and_then(|x| x.as_i64()) { cfg.rss_warn_mb = n; }
-        if let Some(n) = v.get("recall_min").and_then(|x| x.as_f64()) { cfg.recall_min = n; }
-        if let Some(n) = v.get("recall_budget").and_then(|x| x.as_i64()) { cfg.recall_budget = n; }
+        if let Some(n) = v.get("budget_usd").and_then(|x| x.as_f64()) {
+            cfg.budget_usd = n;
+        }
+        if let Some(n) = v.get("spend_total_usd").and_then(|x| x.as_f64()) {
+            cfg.spend_total_usd = n;
+        }
+        if let Some(b) = v.get("ghost").and_then(|x| x.as_bool()) {
+            cfg.ghost = b;
+        }
+        if let Some(n) = v.get("rss_warn_mb").and_then(|x| x.as_i64()) {
+            cfg.rss_warn_mb = n;
+        }
+        if let Some(n) = v.get("recall_min").and_then(|x| x.as_f64()) {
+            cfg.recall_min = n;
+        }
+        if let Some(n) = v.get("recall_budget").and_then(|x| x.as_i64()) {
+            cfg.recall_budget = n;
+        }
         if let Some(arr) = v.get("no_think_models").and_then(|x| x.as_array()) {
             cfg.no_think_models = arr
                 .iter()
@@ -449,21 +549,55 @@ impl ChatConfig {
                 .map(|s| s.to_string())
                 .collect();
         }
-        if let Some(b) = v.get("archive_enabled").and_then(|x| x.as_bool()) { cfg.archive_enabled = b; }
-        if let Some(b) = v.get("archive_retain_final").and_then(|x| x.as_bool()) { cfg.archive_retain_final = b; }
-        if let Some(b) = v.get("archive_retain_tool_results").and_then(|x| x.as_bool()) { cfg.archive_retain_tool_results = b; }
-        if let Some(b) = v.get("archive_retain_partial").and_then(|x| x.as_bool()) { cfg.archive_retain_partial = b; }
-        if let Some(b) = v.get("archive_redact").and_then(|x| x.as_bool()) { cfg.archive_redact = b; }
-        if let Some(n) = v.get("archive_max_bytes").and_then(|x| x.as_u64()) { cfg.archive_max_bytes = n.min(1u64 << 40); }
-        if let Some(n) = v.get("archive_max_count").and_then(|x| x.as_u64()) { cfg.archive_max_count = n.min(100_000) as usize; }
-        if let Some(n) = v.get("archive_max_age_secs").and_then(|x| x.as_u64()) { cfg.archive_max_age_secs = n; }
-        if let Some(b) = v.get("archive_auto_recover").and_then(|x| x.as_bool()) { cfg.archive_auto_recover = b; }
-        if let Some(n) = v.get("archive_recovery_budget_chars").and_then(|x| x.as_u64()) { cfg.archive_recovery_budget_chars = n.clamp(512, 131_072) as usize; }
+        if let Some(b) = v.get("archive_enabled").and_then(|x| x.as_bool()) {
+            cfg.archive_enabled = b;
+        }
+        if let Some(b) = v.get("archive_retain_final").and_then(|x| x.as_bool()) {
+            cfg.archive_retain_final = b;
+        }
+        if let Some(b) = v
+            .get("archive_retain_tool_results")
+            .and_then(|x| x.as_bool())
+        {
+            cfg.archive_retain_tool_results = b;
+        }
+        if let Some(b) = v.get("archive_retain_partial").and_then(|x| x.as_bool()) {
+            cfg.archive_retain_partial = b;
+        }
+        if let Some(b) = v.get("archive_redact").and_then(|x| x.as_bool()) {
+            cfg.archive_redact = b;
+        }
+        if let Some(n) = v.get("archive_max_bytes").and_then(|x| x.as_u64()) {
+            cfg.archive_max_bytes = n.min(1u64 << 40);
+        }
+        if let Some(n) = v.get("archive_max_count").and_then(|x| x.as_u64()) {
+            cfg.archive_max_count = n.min(100_000) as usize;
+        }
+        if let Some(n) = v.get("archive_max_age_secs").and_then(|x| x.as_u64()) {
+            cfg.archive_max_age_secs = n;
+        }
+        if let Some(b) = v.get("archive_auto_recover").and_then(|x| x.as_bool()) {
+            cfg.archive_auto_recover = b;
+        }
+        if let Some(n) = v
+            .get("archive_recovery_budget_chars")
+            .and_then(|x| x.as_u64())
+        {
+            cfg.archive_recovery_budget_chars = n.clamp(512, 131_072) as usize;
+        }
         // Validate active still points at an entry; if not, fall back to first provider.
         if !cfg.active.is_empty() && !cfg.providers.iter().any(|p| p.name == cfg.active) {
-            cfg.active = cfg.providers.first().map(|p| p.name.clone()).unwrap_or_default();
+            cfg.active = cfg
+                .providers
+                .first()
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
             if let Some(entry) = cfg.providers.iter().find(|p| p.name == cfg.active).cloned() {
-                cfg.provider = entry.name; cfg.model = entry.model; cfg.base_url = entry.endpoint; cfg.api_key = entry.api_key; cfg.profile = entry.profile;
+                cfg.provider = entry.name;
+                cfg.model = entry.model;
+                cfg.base_url = entry.endpoint;
+                cfg.api_key = entry.api_key;
+                cfg.profile = entry.profile;
             }
         }
         if !cfg.ctx_window_explicit && !cfg.model.is_empty() {
@@ -478,7 +612,9 @@ impl ChatConfig {
             } else {
                 cfg.max_output = 0;
             }
-            if caps.thinking != sofuu_core::rt::model_caps::Thinking::None && (cfg.effort == "off" || cfg.effort.is_empty()) {
+            if caps.thinking != sofuu_core::rt::model_caps::Thinking::None
+                && (cfg.effort == "off" || cfg.effort.is_empty())
+            {
                 cfg.effort = "high".into();
             }
         }
@@ -496,10 +632,18 @@ impl ChatConfig {
              * lands on disk (see api_key_from_cli) — write the empty flat
              * key instead so save() can't turn an argv secret into the
              * durable config.json one. */
-            let mut flat_key = if self.api_key_from_cli { String::new() } else { self.api_key.clone() };
+            let mut flat_key = if self.api_key_from_cli {
+                String::new()
+            } else {
+                self.api_key.clone()
+            };
             let mut flat_profile = self.profile.clone();
             if let Some(e) = self.providers.iter().find(|p| p.name == self.active) {
-                flat_provider = e.name.clone(); flat_model = e.model.clone(); flat_base = e.endpoint.clone(); flat_key = e.api_key.clone(); flat_profile = e.profile.clone();
+                flat_provider = e.name.clone();
+                flat_model = e.model.clone();
+                flat_base = e.endpoint.clone();
+                flat_key = e.api_key.clone();
+                flat_profile = e.profile.clone();
             }
             let dir = Self::config_dir();
             let json = serde_json::json!({
@@ -577,7 +721,10 @@ fn save_config_atomic(
     spend_total_usd: f64,
 ) -> Result<(), String> {
     write_config_atomic(dir, json)?;
-    SPEND_SAVED_BITS.store(spend_total_usd.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    SPEND_SAVED_BITS.store(
+        spend_total_usd.to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     Ok(())
 }
 
@@ -595,8 +742,8 @@ fn write_config_atomic(dir: &std::path::Path, json: &str) -> Result<(), String> 
      * write is the best available there. */
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -620,7 +767,13 @@ fn write_config_atomic(dir: &std::path::Path, json: &str) -> Result<(), String> 
 /// /api/chat wire (rt/ai.rs maps it to the local provider), llamacpp is an
 /// OpenAI-compatible llama-server reached through --base-url.
 const VALID_PROVIDERS: [&str; 7] = [
-    "openai", "anthropic", "local", "ollama", "llamacpp", "lmstudio", "vllm",
+    "openai",
+    "anthropic",
+    "local",
+    "ollama",
+    "llamacpp",
+    "lmstudio",
+    "vllm",
 ];
 const VALID_EFFORTS: [&str; 4] = ["low", "medium", "high", "max"];
 
@@ -661,7 +814,6 @@ pub fn parse_token_count(s: &str) -> Option<i64> {
 /// model's real ceiling and the error surfaces.
 const MAX_OUTPUT_TOKENS: i64 = 384_000;
 
-
 /// The evidence-ladder resolve for the SELECTED model (the same one every
 /// JS driver consumer uses via sofuu.ai.resolveCaps): learned-from-400s >
 /// endpoint-discovered > registry > default, with the flat config honored
@@ -675,10 +827,18 @@ fn resolved_ctx_window(cfg: &ChatConfig) -> i64 {
 /// Full resolve for the active model, honoring the explicitness flag.
 fn resolved_ctx_caps(cfg: &ChatConfig) -> sofuu_core::ml::alloc::policy::Resolved {
     sofuu_core::ml::alloc::policy::resolve_explicit(
-        if cfg.model.is_empty() { None } else { Some(cfg.model.as_str()) },
+        if cfg.model.is_empty() {
+            None
+        } else {
+            Some(cfg.model.as_str())
+        },
         cfg.ctx_window,
         0,
-        if cfg.base_url.is_empty() { None } else { Some(cfg.base_url.as_str()) },
+        if cfg.base_url.is_empty() {
+            None
+        } else {
+            Some(cfg.base_url.as_str())
+        },
         cfg.ctx_window_explicit,
     )
 }
@@ -850,7 +1010,11 @@ fn brain_enable_note() -> &'static str {
 fn set_mode(cfg: &mut ChatConfig, mode: &str) -> &'static str {
     cfg.permissions = mode.to_string();
     cfg.save();
-    chat_out(&format!("  \u{2713} mode \u{2192} {} ({})\n", mode, mode_hint(mode)));
+    chat_out(&format!(
+        "  \u{2713} mode \u{2192} {} ({})\n",
+        mode,
+        mode_hint(mode)
+    ));
     "ok"
 }
 
@@ -862,7 +1026,11 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
         None => (cmd, ""),
     };
     // One provider command only: /providers is a silent alias of /provider.
-    let name = if name == "/providers" { "/provider" } else { name };
+    let name = if name == "/providers" {
+        "/provider"
+    } else {
+        name
+    };
 
     match name {
         "/help" | "/?" => {
@@ -870,7 +1038,10 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
             "ok"
         }
         "/version" => {
-            chat_out(&format!("  sofuu {} · QuickJS + libuv · AI-native\n", env!("CARGO_PKG_VERSION")));
+            chat_out(&format!(
+                "  sofuu {} · QuickJS + libuv · AI-native\n",
+                env!("CARGO_PKG_VERSION")
+            ));
             "ok"
         }
         "/exit" | "/quit" => {
@@ -915,7 +1086,11 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
                 chat_out(&format!(
                     "  ✓ Theme → {} ({} of {})\n",
                     t.name,
-                    theme::THEMES.iter().position(|x| x.name == t.name).map(|i| i + 1).unwrap_or(1),
+                    theme::THEMES
+                        .iter()
+                        .position(|x| x.name == t.name)
+                        .map(|i| i + 1)
+                        .unwrap_or(1),
                     theme::THEMES.len()
                 ));
                 "ok"
@@ -966,7 +1141,10 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
             } else if let Ok(mut guard) = SESS.lock() {
                 if let Some(sess) = guard.as_mut() {
                     sess.set_task(Some(arg.to_string()));
-                    chat_out(&format!("  ✓ Task set (visible to all sessions on this project): {}\n", arg));
+                    chat_out(&format!(
+                        "  ✓ Task set (visible to all sessions on this project): {}\n",
+                        arg
+                    ));
                 } else {
                     chat_out("  [sync] session mesh is off (--sync on to enable)\n");
                 }
@@ -1003,7 +1181,10 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
             } else if let Ok(mut guard) = SESS.lock() {
                 if let Some(sess) = guard.as_mut() {
                     sess.broadcast_critical(arg);
-                    chat_out(&format!("  ✓ Critical notice broadcast to all sessions on this project: {}\n", arg));
+                    chat_out(&format!(
+                        "  ✓ Critical notice broadcast to all sessions on this project: {}\n",
+                        arg
+                    ));
                 } else {
                     chat_out("  [sync] session mesh is off (--sync on to enable)\n");
                 }
@@ -1030,10 +1211,14 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
             }
         }
         "/model" => {
-            if arg.is_empty() { return "pick_model"; }
+            if arg.is_empty() {
+                return "pick_model";
+            }
             let picked = arg.trim().to_string();
             let is_gguf = picked.ends_with(".gguf")
-                || sofuu_core::infer::clean_model_path(&picked).extension().map_or(false, |e| e == "gguf");
+                || sofuu_core::infer::clean_model_path(&picked)
+                    .extension()
+                    .map_or(false, |e| e == "gguf");
             if is_gguf && (cfg.provider.is_empty() || cfg.provider == "local") {
                 /* A local model IS a file on disk: the local provider loads
                  * the GGUF the path names. Announcing one that is not there
@@ -1091,7 +1276,9 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
                  * them when the endpoint is unreachable. */
                 if !picked.is_empty() && !entry.models.contains(&picked) {
                     entry.models.push(picked.clone());
-                    while entry.models.len() > 50 { entry.models.remove(0); }
+                    while entry.models.len() > 50 {
+                        entry.models.remove(0);
+                    }
                 }
             }
             cfg.save();
@@ -1105,36 +1292,79 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
             // Subcommands: select <name>, remove <name>, show
             if arg.starts_with("select ") {
                 let name = arg["select ".len()..].trim();
-                if name.is_empty() { chat_out("  Usage: /provider select <name>\n"); return "ok"; }
+                if name.is_empty() {
+                    chat_out("  Usage: /provider select <name>\n");
+                    return "ok";
+                }
                 if let Some(pos) = cfg.providers.iter().position(|p| p.name == name) {
                     cfg.active = name.to_string();
                     cfg.sync_flat_from_active();
                     cfg.save();
                     let _ = pos;
                     chat_out(&format!("  ✓ Active provider → {}\n", name));
-                } else { chat_out(&format!("  No provider named '{}'\n", name)); }
+                } else {
+                    chat_out(&format!("  No provider named '{}'\n", name));
+                }
                 return "ok";
             }
             if arg.starts_with("remove ") {
                 let name = arg["remove ".len()..].trim();
-                if name.is_empty() { chat_out("  Usage: /provider remove <name>\n"); return "ok"; }
+                if name.is_empty() {
+                    chat_out("  Usage: /provider remove <name>\n");
+                    return "ok";
+                }
                 let before = cfg.providers.len();
                 cfg.providers.retain(|p| p.name != name);
-                if cfg.providers.len() == before { chat_out(&format!("  No provider named '{}'\n", name)); }
-                else {
-                    if cfg.active == name { cfg.active = cfg.providers.first().map(|p| p.name.clone()).unwrap_or_default(); }
-                    if cfg.active.is_empty() { cfg.provider.clear(); cfg.model.clear(); cfg.base_url.clear(); cfg.api_key.clear(); cfg.profile.clear(); } else { cfg.sync_flat_from_active(); }
+                if cfg.providers.len() == before {
+                    chat_out(&format!("  No provider named '{}'\n", name));
+                } else {
+                    if cfg.active == name {
+                        cfg.active = cfg
+                            .providers
+                            .first()
+                            .map(|p| p.name.clone())
+                            .unwrap_or_default();
+                    }
+                    if cfg.active.is_empty() {
+                        cfg.provider.clear();
+                        cfg.model.clear();
+                        cfg.base_url.clear();
+                        cfg.api_key.clear();
+                        cfg.profile.clear();
+                    } else {
+                        cfg.sync_flat_from_active();
+                    }
                     cfg.save();
                     chat_out(&format!("  ✓ Removed provider '{}'\n", name));
                 }
                 return "ok";
             }
             if arg == "show" {
-                if cfg.providers.is_empty() { chat_out("  No providers configured. Use /provider to add one.\n"); }
-                else {
+                if cfg.providers.is_empty() {
+                    chat_out("  No providers configured. Use /provider to add one.\n");
+                } else {
                     for p in &cfg.providers {
-                        let star = if p.name == cfg.active { " ← active" } else { "" };
-                        chat_out(&format!("  • {}{} · model {} · {}{}\n", p.name, star, if p.model.is_empty(){"(no model)"}else{&p.model}, p.endpoint, if p.profile.is_empty() {String::new()} else {format!(" · {}", p.profile)}));
+                        let star = if p.name == cfg.active {
+                            " ← active"
+                        } else {
+                            ""
+                        };
+                        chat_out(&format!(
+                            "  • {}{} · model {} · {}{}\n",
+                            p.name,
+                            star,
+                            if p.model.is_empty() {
+                                "(no model)"
+                            } else {
+                                &p.model
+                            },
+                            p.endpoint,
+                            if p.profile.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {}", p.profile)
+                            }
+                        ));
                     }
                 }
                 return "ok";
@@ -1145,13 +1375,50 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
                 chat_out(&format!("  Unknown provider '{}' (openai|anthropic|local)\n  Hint: use /provider to add a named provider (e.g. orcarouter-ai)\n", parts[0]));
             } else {
                 let name = parts[0].to_string();
-                let base = if parts.len() >= 2 { parts[1..].join(" ") } else { String::new() };
+                let base = if parts.len() >= 2 {
+                    parts[1..].join(" ")
+                } else {
+                    String::new()
+                };
                 // Preserve existing entry's other fields when upserting via shorthand.
                 let existing = cfg.providers.iter().find(|p| p.name == name).cloned();
-                let entry = ProviderEntry { name: name.clone(), endpoint: if base.is_empty() { existing.as_ref().map(|e| e.endpoint.clone()).unwrap_or_default() } else { base }, api_key: existing.as_ref().map(|e| e.api_key.clone()).unwrap_or_default(), model: existing.as_ref().map(|e| e.model.clone()).unwrap_or_default(), profile: existing.as_ref().map(|e| e.profile.clone()).unwrap_or_default(), models: existing.as_ref().map(|e| e.models.clone()).unwrap_or_default() };
+                let entry = ProviderEntry {
+                    name: name.clone(),
+                    endpoint: if base.is_empty() {
+                        existing
+                            .as_ref()
+                            .map(|e| e.endpoint.clone())
+                            .unwrap_or_default()
+                    } else {
+                        base
+                    },
+                    api_key: existing
+                        .as_ref()
+                        .map(|e| e.api_key.clone())
+                        .unwrap_or_default(),
+                    model: existing
+                        .as_ref()
+                        .map(|e| e.model.clone())
+                        .unwrap_or_default(),
+                    profile: existing
+                        .as_ref()
+                        .map(|e| e.profile.clone())
+                        .unwrap_or_default(),
+                    models: existing
+                        .as_ref()
+                        .map(|e| e.models.clone())
+                        .unwrap_or_default(),
+                };
                 cfg.upsert_provider(entry);
                 cfg.save();
-                if cfg.base_url.is_empty() { chat_out(&format!("  ✓ Provider → {}\n", cfg.provider)); } else { chat_out(&format!("  ✓ Provider → {} · URL → {}\n", cfg.provider, cfg.base_url)); }
+                if cfg.base_url.is_empty() {
+                    chat_out(&format!("  ✓ Provider → {}\n", cfg.provider));
+                } else {
+                    chat_out(&format!(
+                        "  ✓ Provider → {} · URL → {}\n",
+                        cfg.provider, cfg.base_url
+                    ));
+                }
             }
             "ok"
         }
@@ -1171,7 +1438,8 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
                 let caps = sofuu_core::rt::model_caps::lookup(Some(cfg.model.as_str()));
                 let note = match caps.thinking {
                     sofuu_core::rt::model_caps::Thinking::None => {
-                        " — note: this model has no reasoning mode; the field is omitted".to_string()
+                        " — note: this model has no reasoning mode; the field is omitted"
+                            .to_string()
                     }
                     _ => String::new(),
                 };
@@ -1252,7 +1520,11 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
                 if adopted {
                     chat_out(&format!(
                         "  candidate adopted -- the adapted supervisor is now in charge ({})\n",
-                        if persisted { "persisted" } else { "in-memory only, will not survive a restart" }
+                        if persisted {
+                            "persisted"
+                        } else {
+                            "in-memory only, will not survive a restart"
+                        }
                     ));
                 } else {
                     chat_out("  no pending candidate to adopt -- /ml learn first\n");
@@ -1267,11 +1539,15 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
                 "ok"
             } else if arg == "reset" {
                 sofuu_core::ml::online::reset();
-                chat_out("  online adaptation cleared -- the pretrained supervisor is back in charge\n");
+                chat_out(
+                    "  online adaptation cleared -- the pretrained supervisor is back in charge\n",
+                );
                 "ok"
             } else if arg == "wrong" {
                 if sofuu_core::ml::online::label_wrong() {
-                    chat_out("  marked the most recent supervisor flag as wrong -- /ml learn to apply\n");
+                    chat_out(
+                        "  marked the most recent supervisor flag as wrong -- /ml learn to apply\n",
+                    );
                 } else {
                     chat_out("  no recent supervisor flag to mark wrong\n");
                 }
@@ -1316,7 +1592,11 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
             match arg {
                 "" => "pick_rlm",
                 "on" | "off" | "auto" => {
-                    cfg.rlm = if arg == "off" { String::new() } else { arg.to_string() };
+                    cfg.rlm = if arg == "off" {
+                        String::new()
+                    } else {
+                        arg.to_string()
+                    };
                     cfg.save();
                     let hint = match arg {
                         "on" => "every turn goes through the RLM loop",
@@ -1336,38 +1616,42 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
          * /full are the direct shorthands. Enforcement lives in agent.js
          * (permissionBlocked); this persists the choice and the JS driver
          * re-applies it to the runtime after every command (applyMode). */
-        "/mode" => match arg {
-            "" => {
-                chat_out(&format!("  mode: {} ({})\n", cfg.permissions, mode_hint(&cfg.permissions)));
-                chat_out("  usage: /mode full|edit|plan  (shorthands: /full /edit /plan · TAB cycles)\n");
-                "ok"
+        "/mode" => {
+            match arg {
+                "" => {
+                    chat_out(&format!(
+                        "  mode: {} ({})\n",
+                        cfg.permissions,
+                        mode_hint(&cfg.permissions)
+                    ));
+                    chat_out("  usage: /mode full|edit|plan  (shorthands: /full /edit /plan · TAB cycles)\n");
+                    "ok"
+                }
+                "full" | "edit" | "plan" => set_mode(cfg, arg),
+                _ => {
+                    chat_out("  Usage: /mode [full|edit|plan]\n");
+                    "ok"
+                }
             }
-            "full" | "edit" | "plan" => set_mode(cfg, arg),
-            _ => {
-                chat_out("  Usage: /mode [full|edit|plan]\n");
-                "ok"
-            }
-        },
+        }
         "/plan" => set_mode(cfg, "plan"),
         "/edit" => set_mode(cfg, "edit"),
         "/full" => set_mode(cfg, "full"),
-        "/outputs" => {
-            match arg {
-                "on" => {
-                    cfg.archive_enabled = true;
-                    cfg.save();
-                    chat_out("  ✓ Output archive enabled\n");
-                    "ok"
-                }
-                "off" => {
-                    cfg.archive_enabled = false;
-                    cfg.save();
-                    chat_out("  ✓ Output archive disabled (existing records remain)\n");
-                    "ok"
-                }
-                _ => "outputs",
+        "/outputs" => match arg {
+            "on" => {
+                cfg.archive_enabled = true;
+                cfg.save();
+                chat_out("  ✓ Output archive enabled\n");
+                "ok"
             }
-        }
+            "off" => {
+                cfg.archive_enabled = false;
+                cfg.save();
+                chat_out("  ✓ Output archive disabled (existing records remain)\n");
+                "ok"
+            }
+            _ => "outputs",
+        },
         "/tools" => match arg {
             "on" => "tools_on",
             "off" => "tools_off",
@@ -1388,7 +1672,9 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
                 cfg.ctx_window_explicit = false;
                 cfg.save();
                 let eff = resolved_ctx_window(&cfg);
-                chat_out(&format!("  ✓ Context window → provider default ({eff} tokens)\n"));
+                chat_out(&format!(
+                    "  ✓ Context window → provider default ({eff} tokens)\n"
+                ));
                 "ok"
             } else if let Some(n) = parse_token_count(&arg) {
                 if n > MAX_CTX_WINDOW {
@@ -1422,7 +1708,10 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
                 }
                 "ok"
             } else {
-                chat_out(&format!("  Usage: /ctx [<tokens>|default]  (0–{}; 0 = provider default)\n", MAX_CTX_WINDOW));
+                chat_out(&format!(
+                    "  Usage: /ctx [<tokens>|default]  (0–{}; 0 = provider default)\n",
+                    MAX_CTX_WINDOW
+                ));
                 "ok"
             }
         }
@@ -1436,13 +1725,23 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
                 cfg.max_output = 0;
                 cfg.save();
                 let eff = sofuu_core::ml::alloc::policy::resolve(
-                    if cfg.model.is_empty() { None } else { Some(cfg.model.as_str()) },
+                    if cfg.model.is_empty() {
+                        None
+                    } else {
+                        Some(cfg.model.as_str())
+                    },
                     0,
                     0,
-                    if cfg.base_url.is_empty() { None } else { Some(cfg.base_url.as_str()) },
+                    if cfg.base_url.is_empty() {
+                        None
+                    } else {
+                        Some(cfg.base_url.as_str())
+                    },
                 )
                 .max_output;
-                chat_out(&format!("  ✓ Max output tokens → provider default ({eff})\n"));
+                chat_out(&format!(
+                    "  ✓ Max output tokens → provider default ({eff})\n"
+                ));
                 "ok"
             } else if let Some(n) = parse_token_count(&arg) {
                 if n > MAX_OUTPUT_TOKENS {
@@ -1456,22 +1755,39 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
                     /* Honest feedback: what the ladder will actually send
                      * for THIS model, not the raw config number. */
                     let eff = sofuu_core::ml::alloc::policy::resolve(
-                        if cfg.model.is_empty() { None } else { Some(cfg.model.as_str()) },
+                        if cfg.model.is_empty() {
+                            None
+                        } else {
+                            Some(cfg.model.as_str())
+                        },
                         0,
                         cfg.max_output,
-                        if cfg.base_url.is_empty() { None } else { Some(cfg.base_url.as_str()) },
+                        if cfg.base_url.is_empty() {
+                            None
+                        } else {
+                            Some(cfg.base_url.as_str())
+                        },
                     )
                     .max_output;
                     let note = if eff < cfg.max_output {
-                        format!(" (clamped from {} — the model's real max is {})", cfg.max_output, eff)
+                        format!(
+                            " (clamped from {} — the model's real max is {})",
+                            cfg.max_output, eff
+                        )
                     } else {
                         String::new()
                     };
-                    chat_out(&format!("  ✓ Max output tokens → {}{}\n", cfg.max_output, note));
+                    chat_out(&format!(
+                        "  ✓ Max output tokens → {}{}\n",
+                        cfg.max_output, note
+                    ));
                 }
                 "ok"
             } else {
-                chat_out(&format!("  Usage: /maxout [<tokens>|default]  (0–{}; 0 = provider default)\n", MAX_OUTPUT_TOKENS));
+                chat_out(&format!(
+                    "  Usage: /maxout [<tokens>|default]  (0–{}; 0 = provider default)\n",
+                    MAX_OUTPUT_TOKENS
+                ));
                 "ok"
             }
         }
@@ -1479,7 +1795,9 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
         "/remember" => {
             if arg.is_empty() {
                 chat_out("  Usage: /remember <fact>\n");
-                chat_out("  Pins a fact to the brain AND the project AGENTS.md (standing context).\n");
+                chat_out(
+                    "  Pins a fact to the brain AND the project AGENTS.md (standing context).\n",
+                );
                 return "ok";
             }
             "remember"
@@ -1509,9 +1827,13 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
         "/at" => {
             chat_out("  \x1b[1m@file mentions\x1b[0m\n");
             chat_out("  Type @path or @path:start-end in a prompt to attach file contents.\n");
-            chat_out("  Paths resolve against cwd; paths escaping the project root are rejected.\n");
+            chat_out(
+                "  Paths resolve against cwd; paths escaping the project root are rejected.\n",
+            );
             chat_out("  Attachments are token-budgeted (default 8192, config: attach_budget).\n");
-            chat_out("  History stores the manifest only — follow-up turns don't re-send files.\n\n");
+            chat_out(
+                "  History stores the manifest only — follow-up turns don't re-send files.\n\n",
+            );
             chat_out("  \x1b[1m@agent mentions\x1b[0m\n");
             chat_out("  Type @name <task> or @agent:name <task> to run a loaded agent\n");
             chat_out("  (~/.sofuu/agents/*.js) directly with its own definition — a focused\n");
@@ -1559,7 +1881,10 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
         // ── F10: /ghost ────────────────────────────────────────────────
         "/ghost" => {
             if arg.is_empty() {
-                chat_out(&format!("  Ghost completion: {}\n", if cfg.ghost { "on" } else { "off" }));
+                chat_out(&format!(
+                    "  Ghost completion: {}\n",
+                    if cfg.ghost { "on" } else { "off" }
+                ));
                 chat_out("  Usage: /ghost on|off\n");
                 return "ok";
             } else if arg == "on" {
@@ -1633,15 +1958,36 @@ fn print_help() {
         Row::Cmd("/effort", "reasoning-effort picker (off/low…max)"),
         Row::Cmd("/compact", "summarize the conversation into context"),
         Row::Cmd("/clear", "reset this session (keep settings)"),
-        Row::Cmd("/brain [on|off|info|repair|prune|clear]", "manage memory brain integration · info/repair/prune/clear"),
-        Row::Cmd("/ml [on|off|learn|adopt|discard|reset|wrong|wasted|info]", "ML context-economy gates + supervisor online learning"),
-        Row::Cmd("/rlm [on|off|auto]", "route long-context turns through the RLM loop"),
-        Row::Cmd("/mode [full|edit|plan]", "permission mode: plan=read-only, edit=no shell, full=all tools"),
+        Row::Cmd(
+            "/brain [on|off|info|repair|prune|clear]",
+            "manage memory brain integration · info/repair/prune/clear",
+        ),
+        Row::Cmd(
+            "/ml [on|off|learn|adopt|discard|reset|wrong|wasted|info]",
+            "ML context-economy gates + supervisor online learning",
+        ),
+        Row::Cmd(
+            "/rlm [on|off|auto]",
+            "route long-context turns through the RLM loop",
+        ),
+        Row::Cmd(
+            "/mode [full|edit|plan]",
+            "permission mode: plan=read-only, edit=no shell, full=all tools",
+        ),
         Row::Cmd("/plan /edit /full", "shorthands for /mode plan|edit|full"),
-        Row::Cmd("/theme [name]", "switch the TUI color theme (13 dark-blend)"),
+        Row::Cmd(
+            "/theme [name]",
+            "switch the TUI color theme (13 dark-blend)",
+        ),
         Row::Cmd("/ctx [<tokens>]", "view/set the context window (max 4M)"),
-        Row::Cmd("/maxout [<tokens>]", "view/set max output tokens (max 384k)"),
-        Row::Cmd("/tools [on|off]", "list connected tools or toggle tool injection"),
+        Row::Cmd(
+            "/maxout [<tokens>]",
+            "view/set max output tokens (max 384k)",
+        ),
+        Row::Cmd(
+            "/tools [on|off]",
+            "list connected tools or toggle tool injection",
+        ),
         Row::Cmd("/plugins", "list installed plugins (~/.sofuu/plugins)"),
         Row::Cmd("/agents", "list agent definitions (~/.sofuu/agents/*.js)"),
         Row::Cmd("/scouter", "real-time context & brain health diagnostics"),
@@ -1650,28 +1996,48 @@ fn print_help() {
         Row::Cmd("/remember <fact>", "pin a fact directly to the brain"),
         Row::Cmd("/why", "which memories shaped the last answer"),
         Row::Cmd("/memory [tier|query]", "browse stored memories (paginated)"),
-        Row::Cmd("/forget <id>", "delete one memory (shows it first; --yes confirms)"),
+        Row::Cmd(
+            "/forget <id>",
+            "delete one memory (shows it first; --yes confirms)",
+        ),
         Row::Cmd("/share [path]", "export a brain card (metadata + pointers)"),
         Row::Cmd("/import <path>", "import + merge a brain card"),
         Row::Cmd("/resume [id]", "browse + resume a past session"),
         Row::Cmd("/serve", "brain-server quick info (sofuu serve --brain)"),
         Row::Header("  Context & tools"),
         Row::Cmd("@file[:start-end]", "attach file contents to a prompt"),
-        Row::Cmd("@name <task>", "run a loaded agent directly (@agent:name too)"),
+        Row::Cmd(
+            "@name <task>",
+            "run a loaded agent directly (@agent:name too)",
+        ),
         Row::Cmd("/watch <path>", "watch a directory for changes in context"),
         Row::Cmd("/cost", "token usage + spend breakdown + budget"),
         Row::Cmd("/ghost [on|off]", "toggle ghost prompt completion"),
         Row::Cmd("/hooks", "show ~/.sofuu/hooks.js user middleware info"),
         Row::Header("  Session mesh"),
-        Row::Cmd("/sessions [id]", "browse sessions on this project (↑↓ + Enter resumes)"),
-        Row::Cmd("/context [id]", "full context of a session (default: this one)"),
+        Row::Cmd(
+            "/sessions [id]",
+            "browse sessions on this project (↑↓ + Enter resumes)",
+        ),
+        Row::Cmd(
+            "/context [id]",
+            "full context of a session (default: this one)",
+        ),
         Row::Cmd("/work <desc>", "announce what you are working on"),
         Row::Cmd("/done", "clear your current task"),
         Row::Cmd("/note <msg>", "record a personal note (seen by peers)"),
-        Row::Cmd("/notify <msg>", "CRITICAL notice, shown to every session now"),
-        Row::Cmd("/sync [on|off]", "toggle session-mesh polling (restart to join)"),
+        Row::Cmd(
+            "/notify <msg>",
+            "CRITICAL notice, shown to every session now",
+        ),
+        Row::Cmd(
+            "/sync [on|off]",
+            "toggle session-mesh polling (restart to join)",
+        ),
         Row::Cmd("/exit /quit", "save config and exit"),
-        Row::Note("\n\x1b[2m  Sessions on the SAME project share context in real time (tasks,\x1b[0m"),
+        Row::Note(
+            "\n\x1b[2m  Sessions on the SAME project share context in real time (tasks,\x1b[0m",
+        ),
         Row::Note("\x1b[2m  notes, critical notices). Data persists as .qtsq files in\x1b[0m"),
         Row::Note("\x1b[2m  <project>/.sofuu/sessions/.\x1b[0m"),
         Row::Header("\n  Shortcuts"),
@@ -1679,8 +2045,14 @@ fn print_help() {
         Row::Cmd("↑ / ↓", "input history"),
         Row::Cmd("PgUp / PgDn", "scroll the conversation"),
         Row::Cmd("Shift+Enter", "newline inside the input (Alt+Enter too)"),
-        Row::Cmd("Esc", "stop the response (while streaming) / clear the input"),
-        Row::Cmd("Ctrl-K", "copy the mouse-selected text (drag over rows, then Ctrl-K)"),
+        Row::Cmd(
+            "Esc",
+            "stop the response (while streaming) / clear the input",
+        ),
+        Row::Cmd(
+            "Ctrl-K",
+            "copy the mouse-selected text (drag over rows, then Ctrl-K)",
+        ),
         Row::Cmd("Ctrl-C", "quit sofuu"),
         Row::Cmd("Ctrl-D", "exit"),
         Row::Blank,
@@ -1707,7 +2079,10 @@ fn print_help() {
             .map(|c| c.theme.clone())
             .unwrap_or_default();
         let th = theme::lookup(&th_name);
-        (format!("\x1b[{}m", th.heading), format!("\x1b[{}m", th.subtle))
+        (
+            format!("\x1b[{}m", th.heading),
+            format!("\x1b[{}m", th.subtle),
+        )
     } else {
         ("\x1b[1;36m".to_string(), "\x1b[2m".to_string())
     };
@@ -1735,7 +2110,10 @@ fn print_help() {
                 // Wrap the description with a hanging indent so an 80-column
                 // terminal gets a clean block instead of the terminal
                 // soft-wrapping it mid-sentence.
-                for (i, chunk) in wrap_help_desc(desc, term_w.saturating_sub(desc_col)).iter().enumerate() {
+                for (i, chunk) in wrap_help_desc(desc, term_w.saturating_sub(desc_col))
+                    .iter()
+                    .enumerate()
+                {
                     if i == 0 {
                         chat_out(&format!("{label}{dim_sgr}— {chunk}\x1b[0m"));
                     } else {
@@ -1833,7 +2211,8 @@ fn char_cells(c: char) -> usize {
         || o == 0xFEFF                     // zero-width no-break space
         || (0xFE00..=0xFE0F).contains(&o)   // variation selectors 1-16
         || (0xE0100..=0xE01EF).contains(&o) // variation selectors 17-256
-        || (0x1F3FB..=0x1F3FF).contains(&o) // emoji skin-tone modifiers
+        || (0x1F3FB..=0x1F3FF).contains(&o)
+    // emoji skin-tone modifiers
     {
         return 0;
     }
@@ -1991,7 +2370,9 @@ fn sync_tui_theme(t: &theme::Theme) {
         sofuu_core::rt::tui::tui_set_bg(t.bg as c_int);
         sofuu_core::rt::tui::tui_set_fg(t.fg as c_int);
         sofuu_core::rt::tui::tui_set_sel(
-            theme::accent_index(t.accent).map(|v| v as c_int).unwrap_or(-1),
+            theme::accent_index(t.accent)
+                .map(|v| v as c_int)
+                .unwrap_or(-1),
         );
         sofuu_core::rt::tui::tui_set_sel_fg(if t.dark { 16 } else { 231 });
         let c_panel = std::ffi::CString::new(t.panel).unwrap_or_default();
@@ -2014,7 +2395,10 @@ fn panel_row(content: &str, width: usize, border: &str) -> String {
         content
     };
     let pad = inner.saturating_sub(cell_w(content));
-    format!("{border}│\x1b[0m  {content}{pad}{border}│\x1b[0m", pad = " ".repeat(pad))
+    format!(
+        "{border}│\x1b[0m  {content}{pad}{border}│\x1b[0m",
+        pad = " ".repeat(pad)
+    )
 }
 
 /// The 2 welcome-panel heading rows (title, then the subtitle aligned
@@ -2063,7 +2447,10 @@ fn welcome_panel_at(cfg: &ChatConfig, session: &str, dir: &str, width: usize) ->
         "not configured · run /model to pick one".to_string()
     } else {
         let display_name = if cfg.model.starts_with('/') && cfg.model.contains('/') {
-            std::path::Path::new(&cfg.model).file_name().and_then(|s| s.to_str()).unwrap_or(&cfg.model)
+            std::path::Path::new(&cfg.model)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&cfg.model)
         } else {
             &cfg.model
         };
@@ -2074,12 +2461,22 @@ fn welcome_panel_at(cfg: &ChatConfig, session: &str, dir: &str, width: usize) ->
         }
     };
     let labels: [(String, String); 6] = [
-        ("Directory:".into(), trunc_cells(dir, inner.saturating_sub(14))),
+        (
+            "Directory:".into(),
+            trunc_cells(dir, inner.saturating_sub(14)),
+        ),
         (
             "Session:".into(),
-            if session.is_empty() { "none".into() } else { session.into() },
+            if session.is_empty() {
+                "none".into()
+            } else {
+                session.into()
+            },
         ),
-        ("Model:".into(), trunc_cells(&model, inner.saturating_sub(14))),
+        (
+            "Model:".into(),
+            trunc_cells(&model, inner.saturating_sub(14)),
+        ),
         (
             "Mode:".into(),
             match cfg.permissions.as_str() {
@@ -2120,7 +2517,9 @@ fn welcome_panel_at(cfg: &ChatConfig, session: &str, dir: &str, width: usize) ->
 
     rows.push(String::new());
     if session.is_empty() {
-        rows.push(format!("  {subtle}No session here yet — one starts with your first message.\x1b[0m"));
+        rows.push(format!(
+            "  {subtle}No session here yet — one starts with your first message.\x1b[0m"
+        ));
     }
     rows
 }
@@ -2136,14 +2535,20 @@ fn welcome_plain(cfg: &ChatConfig, session: Option<&str>, dir: &str) -> Vec<Stri
         "not configured · run /model to pick one".to_string()
     } else if cfg.provider == "local" {
         let display_name = if cfg.model.starts_with('/') && cfg.model.contains('/') {
-            std::path::Path::new(&cfg.model).file_name().and_then(|s| s.to_str()).unwrap_or(&cfg.model)
+            std::path::Path::new(&cfg.model)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&cfg.model)
         } else {
             &cfg.model
         };
         format!("local: {}{}", display_name, effort)
     } else {
         let display_name = if cfg.model.starts_with('/') && cfg.model.contains('/') {
-            std::path::Path::new(&cfg.model).file_name().and_then(|s| s.to_str()).unwrap_or(&cfg.model)
+            std::path::Path::new(&cfg.model)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&cfg.model)
         } else {
             &cfg.model
         };
@@ -2218,7 +2623,11 @@ impl SessionCost {
     /// Bounded history: enough for /cost detail, never unbounded.
     const MAX_TURNS: usize = 512;
     const fn new() -> Self {
-        Self { turns: Vec::new(), session_total: 0.0, cache_read_total: 0 }
+        Self {
+            turns: Vec::new(),
+            session_total: 0.0,
+            cache_read_total: 0,
+        }
     }
     fn push_turn(&mut self, t: (String, u64, u64, f64, u64, u64)) {
         // Ring: drop oldest when at cap so thousands of turns stay O(1).
@@ -2260,22 +2669,40 @@ impl FsWatcher {
     }
 
     fn list(&self) -> Vec<String> {
-        self.paths.iter().map(|(p, _)| p.display().to_string()).collect()
+        self.paths
+            .iter()
+            .map(|(p, _)| p.display().to_string())
+            .collect()
     }
 
-    fn snapshot_dir(&self, dir: &std::path::Path) -> std::collections::HashMap<PathBuf, (u64, u64)> {
+    fn snapshot_dir(
+        &self,
+        dir: &std::path::Path,
+    ) -> std::collections::HashMap<PathBuf, (u64, u64)> {
         let mut map = std::collections::HashMap::new();
         let mut count = 0u32;
         self.walk(dir, &mut map, &mut count);
         map
     }
 
-    fn walk(&self, dir: &std::path::Path, map: &mut std::collections::HashMap<PathBuf, (u64, u64)>, count: &mut u32) {
-        if *count > 2000 { return; } // F8: 2k file cap
-        let Ok(entries) = std::fs::read_dir(dir) else { return; };
+    fn walk(
+        &self,
+        dir: &std::path::Path,
+        map: &mut std::collections::HashMap<PathBuf, (u64, u64)>,
+        count: &mut u32,
+    ) {
+        if *count > 2000 {
+            return;
+        } // F8: 2k file cap
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
-            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
             // Skip-lists (F8 risk mitigation)
             if name == ".git" || name == "node_modules" || name == "target" || name == ".sofuu" {
                 continue;
@@ -2283,9 +2710,12 @@ impl FsWatcher {
             if path.is_dir() {
                 self.walk(&path, map, count);
             } else {
-                if *count > 2000 { return; }
+                if *count > 2000 {
+                    return;
+                }
                 if let Ok(meta) = entry.metadata() {
-                    let mtime = meta.modified()
+                    let mtime = meta
+                        .modified()
                         .ok()
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_secs())
@@ -2322,7 +2752,8 @@ impl FsWatcher {
                     }
                 }
                 // Check for deleted files
-                let deleted: Vec<String> = old_snapshot.keys()
+                let deleted: Vec<String> = old_snapshot
+                    .keys()
                     .filter(|path| !new_snapshot.contains_key(*path))
                     .map(|path| path.display().to_string())
                     .collect();
@@ -2458,23 +2889,60 @@ unsafe extern "C" fn js_chat_apply_provider(
 ) -> JSValue {
     if argc >= 1 {
         let n = argc.min(5) as usize;
-        let args: Vec<Option<String>> =
-            (0..n).map(|i| js_to_string(ctx, *argv.add(i))).collect();
+        let args: Vec<Option<String>> = (0..n).map(|i| js_to_string(ctx, *argv.add(i))).collect();
         if let Ok(mut guard) = CFG.lock() {
             let cfg = guard.get_or_insert_with(ChatConfig::defaults);
-            let name = args.first().and_then(|x| x.as_ref()).cloned().unwrap_or_default();
-            if name.is_empty() { return js_new_bool(ctx, false); }
-            let endpoint = args.get(1).and_then(|x| x.as_ref()).cloned().unwrap_or_default();
-            let api_key = args.get(2).and_then(|x| x.as_ref()).cloned().unwrap_or_default();
-            let model = args.get(3).and_then(|x| x.as_ref()).cloned().unwrap_or_default();
-            let raw_profile = args.get(4).and_then(|x| x.as_ref()).cloned().unwrap_or_default();
-            let profile = if raw_profile == "anthropic" || raw_profile == "local" { raw_profile } else { String::new() };
+            let name = args
+                .first()
+                .and_then(|x| x.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            if name.is_empty() {
+                return js_new_bool(ctx, false);
+            }
+            let endpoint = args
+                .get(1)
+                .and_then(|x| x.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            let api_key = args
+                .get(2)
+                .and_then(|x| x.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            let model = args
+                .get(3)
+                .and_then(|x| x.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            let raw_profile = args
+                .get(4)
+                .and_then(|x| x.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            let profile = if raw_profile == "anthropic" || raw_profile == "local" {
+                raw_profile
+            } else {
+                String::new()
+            };
             // Preserve existing model when wizard sent empty; otherwise use new.
             let existing = cfg.providers.iter().find(|p| p.name == name).cloned();
             let final_model = if model.is_empty() {
-                existing.as_ref().map(|p| p.model.clone()).unwrap_or_default()
-            } else { model };
-            cfg.upsert_provider(ProviderEntry { name, endpoint, api_key, model: final_model, profile, models: existing.map(|p| p.models).unwrap_or_default() });
+                existing
+                    .as_ref()
+                    .map(|p| p.model.clone())
+                    .unwrap_or_default()
+            } else {
+                model
+            };
+            cfg.upsert_provider(ProviderEntry {
+                name,
+                endpoint,
+                api_key,
+                model: final_model,
+                profile,
+                models: existing.map(|p| p.models).unwrap_or_default(),
+            });
             cfg.save();
         }
     }
@@ -2492,7 +2960,9 @@ unsafe extern "C" fn js_chat_models_cache(
     argv: *const JSValueConst,
 ) -> JSValue {
     if argc >= 2 {
-        if let (Some(name), Some(list)) = (js_to_string(ctx, *argv), js_to_string(ctx, *argv.add(1))) {
+        if let (Some(name), Some(list)) =
+            (js_to_string(ctx, *argv), js_to_string(ctx, *argv.add(1)))
+        {
             let name = name.trim().to_string();
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&list) {
                 let mut models: Vec<String> = Vec::new();
@@ -2511,9 +2981,13 @@ unsafe extern "C" fn js_chat_models_cache(
                         let cfg = guard.get_or_insert_with(ChatConfig::defaults);
                         if let Some(entry) = cfg.providers.iter_mut().find(|p| p.name == name) {
                             for m in models {
-                                if !entry.models.contains(&m) { entry.models.push(m); }
+                                if !entry.models.contains(&m) {
+                                    entry.models.push(m);
+                                }
                             }
-                            while entry.models.len() > 50 { entry.models.remove(0); }
+                            while entry.models.len() > 50 {
+                                entry.models.remove(0);
+                            }
                             cfg.save();
                         }
                     }
@@ -2535,9 +3009,15 @@ unsafe extern "C" fn js_chat_no_think(
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 { return js_new_bool(ctx, false); }
-    let Some(model) = js_to_string(ctx, *argv) else { return js_new_bool(ctx, false); };
-    if model.is_empty() { return js_new_bool(ctx, false); }
+    if argc < 1 {
+        return js_new_bool(ctx, false);
+    }
+    let Some(model) = js_to_string(ctx, *argv) else {
+        return js_new_bool(ctx, false);
+    };
+    if model.is_empty() {
+        return js_new_bool(ctx, false);
+    }
     if let Ok(mut guard) = CFG.lock() {
         let cfg = guard.get_or_insert_with(ChatConfig::defaults);
         if !cfg.no_think_models.iter().any(|m| m == &model) {
@@ -2555,9 +3035,15 @@ unsafe extern "C" fn js_chat_select_provider(
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 { return js_new_bool(ctx, false); }
-    let Some(name) = js_to_string(ctx, *argv) else { return js_new_bool(ctx, false); };
-    if name.is_empty() { return js_new_bool(ctx, false); }
+    if argc < 1 {
+        return js_new_bool(ctx, false);
+    }
+    let Some(name) = js_to_string(ctx, *argv) else {
+        return js_new_bool(ctx, false);
+    };
+    if name.is_empty() {
+        return js_new_bool(ctx, false);
+    }
     let ok = if let Ok(mut guard) = CFG.lock() {
         let cfg = guard.get_or_insert_with(ChatConfig::defaults);
         if cfg.providers.iter().any(|p| p.name == name) {
@@ -2565,8 +3051,12 @@ unsafe extern "C" fn js_chat_select_provider(
             cfg.sync_flat_from_active();
             cfg.save();
             true
-        } else { false }
-    } else { false };
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     js_new_bool(ctx, ok)
 }
 
@@ -2576,8 +3066,12 @@ unsafe extern "C" fn js_chat_remove_provider(
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 { return js_new_bool(ctx, false); }
-    let Some(name) = js_to_string(ctx, *argv) else { return js_new_bool(ctx, false); };
+    if argc < 1 {
+        return js_new_bool(ctx, false);
+    }
+    let Some(name) = js_to_string(ctx, *argv) else {
+        return js_new_bool(ctx, false);
+    };
     let ok = if let Ok(mut guard) = CFG.lock() {
         let cfg = guard.get_or_insert_with(ChatConfig::defaults);
         let before = cfg.providers.len();
@@ -2585,17 +3079,27 @@ unsafe extern "C" fn js_chat_remove_provider(
         let removed = cfg.providers.len() != before;
         if removed {
             if cfg.active == name {
-                cfg.active = cfg.providers.first().map(|p| p.name.clone()).unwrap_or_default();
+                cfg.active = cfg
+                    .providers
+                    .first()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
             }
             if cfg.active.is_empty() {
-                cfg.provider.clear(); cfg.model.clear(); cfg.base_url.clear(); cfg.api_key.clear(); cfg.profile.clear();
+                cfg.provider.clear();
+                cfg.model.clear();
+                cfg.base_url.clear();
+                cfg.api_key.clear();
+                cfg.profile.clear();
             } else {
                 cfg.sync_flat_from_active();
             }
             cfg.save();
         }
         removed
-    } else { false };
+    } else {
+        false
+    };
     js_new_bool(ctx, ok)
 }
 
@@ -2661,12 +3165,10 @@ unsafe extern "C" fn js_chat_past_turns(
         match (s.as_ref(), p.as_ref()) {
             (Some(sess), Some(project)) => {
                 let turns = session::past_turns(project, sess.id());
-                serde_json::json!(
-                    turns
-                        .iter()
-                        .map(|(p, a)| serde_json::json!({ "prompt": p, "answer": a }))
-                        .collect::<Vec<_>>()
-                )
+                serde_json::json!(turns
+                    .iter()
+                    .map(|(p, a)| serde_json::json!({ "prompt": p, "answer": a }))
+                    .collect::<Vec<_>>())
                 .to_string()
             }
             _ => "[]".to_string(),
@@ -2674,7 +3176,6 @@ unsafe extern "C" fn js_chat_past_turns(
     };
     js_new_string(ctx, &json)
 }
-
 
 // ── F1: /remember + /why — recall hits storage ──────────────────────
 
@@ -2691,14 +3192,25 @@ unsafe extern "C" fn js_chat_set_recall(
         if let Some(json_str) = js_to_string(ctx, *argv) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str) {
                 if let Some(arr) = v.as_array() {
-                    let hits: Vec<RecallHit> = arr.iter().filter_map(|item| {
-                        Some(RecallHit {
-                            text: item.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string(),
-                            score: item.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0),
-                            role: item.get("role").and_then(|r| r.as_str()).unwrap_or("").to_string(),
-                            tier: item.get("tier").and_then(|t| t.as_u64()).unwrap_or(1) as u8,
+                    let hits: Vec<RecallHit> = arr
+                        .iter()
+                        .filter_map(|item| {
+                            Some(RecallHit {
+                                text: item
+                                    .get("text")
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                score: item.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0),
+                                role: item
+                                    .get("role")
+                                    .and_then(|r| r.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                tier: item.get("tier").and_then(|t| t.as_u64()).unwrap_or(1) as u8,
+                            })
                         })
-                    }).collect();
+                        .collect();
                     *LAST_RECALL.lock().unwrap() = hits;
                 }
             }
@@ -2803,7 +3315,9 @@ unsafe extern "C" fn js_chat_sessions(
         match project {
             Some(p) => {
                 let reg = session::Registry::read(&p);
-                let arr: Vec<serde_json::Value> = reg.sessions.iter()
+                let arr: Vec<serde_json::Value> = reg
+                    .sessions
+                    .iter()
                     .filter(|s| own.as_deref() != Some(&s.id))
                     .map(|s| {
                         let turns = session::past_turns(&p, &s.id).len();
@@ -2816,7 +3330,8 @@ unsafe extern "C" fn js_chat_sessions(
                             "ended": s.ended,
                             "turns": turns,
                         })
-                    }).collect();
+                    })
+                    .collect();
                 serde_json::json!(arr).to_string()
             }
             None => "[]".to_string(),
@@ -2850,11 +3365,11 @@ unsafe extern "C" fn js_chat_resume_turns(
                     id.clone()
                 });
                 let turns = session::past_turns(&p, &id);
-                serde_json::json!(
-                    turns.iter()
-                        .map(|(p, a)| serde_json::json!({ "prompt": p, "answer": a }))
-                        .collect::<Vec<_>>()
-                ).to_string()
+                serde_json::json!(turns
+                    .iter()
+                    .map(|(p, a)| serde_json::json!({ "prompt": p, "answer": a }))
+                    .collect::<Vec<_>>())
+                .to_string()
             }
             None => "[]".to_string(),
         }
@@ -2875,7 +3390,10 @@ unsafe extern "C" fn js_chat_report_usage(
     argv: *const JSValueConst,
 ) -> JSValue {
     if argc < 3 {
-        return js_new_string(ctx, r#"{"cost_usd":0,"session_total":0,"lifetime_total":0}"#);
+        return js_new_string(
+            ctx,
+            r#"{"cost_usd":0,"session_total":0,"lifetime_total":0}"#,
+        );
     }
     let model = js_to_string(ctx, *argv).unwrap_or_default();
     /* Clamp at parse: a provider reporting negative/overflowing usage must
@@ -2884,14 +3402,29 @@ unsafe extern "C" fn js_chat_report_usage(
      * would also wrap into ~1.8e19 garbage in /cost. */
     let pt = js_to_int(ctx, *argv.add(1)).max(0);
     let ct = js_to_int(ctx, *argv.add(2)).max(0);
-    let cache_read = if argc > 3 { js_to_int(ctx, *argv.add(3)).max(0) } else { 0 };
-    let cache_write = if argc > 4 { js_to_int(ctx, *argv.add(4)).max(0) } else { 0 };
+    let cache_read = if argc > 3 {
+        js_to_int(ctx, *argv.add(3)).max(0)
+    } else {
+        0
+    };
+    let cache_write = if argc > 4 {
+        js_to_int(ctx, *argv.add(4)).max(0)
+    } else {
+        0
+    };
     let result = if let Ok(mut guard) = CFG.lock() {
         let cfg = guard.get_or_insert_with(ChatConfig::defaults);
         let key = format!("{}/{}", cfg.provider, model);
         let [in_p, out_p] = cfg.pricing.get(&key).cloned().unwrap_or([0.0, 0.0]);
         let cost = (pt as f64 / 1_000_000.0) * in_p + (ct as f64 / 1_000_000.0) * out_p;
-        SESSION_COST.lock().unwrap().push_turn((model, pt as u64, ct as u64, cost, cache_read as u64, cache_write as u64));
+        SESSION_COST.lock().unwrap().push_turn((
+            model,
+            pt as u64,
+            ct as u64,
+            cost,
+            cache_read as u64,
+            cache_write as u64,
+        ));
         SESSION_COST.lock().unwrap().session_total += cost;
         SESSION_COST.lock().unwrap().cache_read_total += cache_read as u64;
         cfg.spend_total_usd += cost;
@@ -2908,7 +3441,8 @@ unsafe extern "C" fn js_chat_report_usage(
             "cost_usd": (cost * 1e6).round() / 1e6,
             "session_total": (session_total * 1e6).round() / 1e6,
             "lifetime_total": (cfg.spend_total_usd * 1e6).round() / 1e6,
-        }).to_string()
+        })
+        .to_string()
     } else {
         r#"{"cost_usd":0,"session_total":0,"lifetime_total":0}"#.to_string()
     };
@@ -2924,24 +3458,35 @@ unsafe extern "C" fn js_chat_cost_breakdown(
 ) -> JSValue {
     let json = {
         let sc = SESSION_COST.lock().unwrap();
-        let turns: Vec<serde_json::Value> = sc.turns.iter().enumerate().map(|(i, (model, pt, ct, cost, cr, cw))| {
-            serde_json::json!({
-                "turn": i + 1,
-                "model": model,
-                "input_tokens": pt,
-                "output_tokens": ct,
-                "cost_usd": (cost * 1e6).round() / 1e6,
-                "cache_read_tokens": cr,
-                "cache_write_tokens": cw,
+        let turns: Vec<serde_json::Value> = sc
+            .turns
+            .iter()
+            .enumerate()
+            .map(|(i, (model, pt, ct, cost, cr, cw))| {
+                serde_json::json!({
+                    "turn": i + 1,
+                    "model": model,
+                    "input_tokens": pt,
+                    "output_tokens": ct,
+                    "cost_usd": (cost * 1e6).round() / 1e6,
+                    "cache_read_tokens": cr,
+                    "cache_write_tokens": cw,
+                })
             })
-        }).collect();
-        let lifetime = CFG.lock().unwrap().as_ref().map(|c| c.spend_total_usd).unwrap_or(0.0);
+            .collect();
+        let lifetime = CFG
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.spend_total_usd)
+            .unwrap_or(0.0);
         serde_json::json!({
             "turns": turns,
             "session_total": (sc.session_total * 1e6).round() / 1e6,
             "lifetime_total": (lifetime * 1e6).round() / 1e6,
             "cache_read_total": sc.cache_read_total,
-        }).to_string()
+        })
+        .to_string()
     };
     js_new_string(ctx, &json)
 }
@@ -2955,15 +3500,25 @@ unsafe extern "C" fn js_chat_budget_check(
 ) -> JSValue {
     let json = {
         let sc = SESSION_COST.lock().unwrap();
-        let budget = CFG.lock().unwrap().as_ref().map(|c| c.budget_usd).unwrap_or(0.0);
+        let budget = CFG
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.budget_usd)
+            .unwrap_or(0.0);
         let spent = sc.session_total;
-        let pct = if budget > 0.0 { (spent / budget * 100.0).round() as u64 } else { 0 };
+        let pct = if budget > 0.0 {
+            (spent / budget * 100.0).round() as u64
+        } else {
+            0
+        };
         serde_json::json!({
             "ok": budget <= 0.0 || spent < budget,
             "spent": (spent * 1e6).round() / 1e6,
             "budget": budget,
             "pct": pct,
-        }).to_string()
+        })
+        .to_string()
     };
     js_new_string(ctx, &json)
 }
@@ -3014,7 +3569,11 @@ unsafe extern "C" fn js_chat_watch_poll(
     _argc: c_int,
     _argv: *const JSValueConst,
 ) -> JSValue {
-    let changes: Vec<serde_json::Value> = FS_WATCHER.lock().unwrap().poll().into_iter()
+    let changes: Vec<serde_json::Value> = FS_WATCHER
+        .lock()
+        .unwrap()
+        .poll()
+        .into_iter()
         .map(|(path, kind)| serde_json::json!({ "path": path, "kind": kind }))
         .collect();
     js_new_string(ctx, &serde_json::json!(changes).to_string())
@@ -3058,7 +3617,6 @@ unsafe fn js_to_int(ctx: *mut JSContext, val: JSValueConst) -> i64 {
     }
 }
 
-
 /// Print through the TUI conversation area when the full-screen chat UI
 /// is active; otherwise plain stdout (so piped/REPL output stays clean).
 pub fn chat_out(s: &str) {
@@ -3078,11 +3636,7 @@ unsafe extern "C" fn js_chat_welcome(
 ) -> JSValue {
     // Read config/session without nesting the locks (order rules apply to
     // SESS/WATCH/PROJECT; keep CFG out of any nesting as well).
-    let cfg = CFG
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .unwrap_or_default();
+    let cfg = CFG.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
     let sess = SESS
         .lock()
         .ok()
@@ -3150,7 +3704,11 @@ unsafe extern "C" fn js_chat_phase(
     argv: *const JSValueConst,
 ) -> JSValue {
     if sofuu_ffi::tui_active() {
-        let line = if argc >= 1 { js_to_string(ctx, *argv) } else { None };
+        let line = if argc >= 1 {
+            js_to_string(ctx, *argv)
+        } else {
+            None
+        };
         match line {
             Some(s) if !s.is_empty() => {
                 sofuu_ffi::tui_overlay_row(sofuu_ffi::tui_phase_row(), &s);
@@ -3184,7 +3742,11 @@ fn rss_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {
-            if let Some(kb) = s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()) {
+            if let Some(kb) = s
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u64>().ok())
+            {
                 return kb * 4096; /* pages → bytes (page size 4k) */
             }
         }
@@ -3335,20 +3897,35 @@ fn current_archive_provider_model() -> (String, String) {
 }
 
 fn archive_write_request_json(raw: &str) -> Result<String, String> {
-    let mut value: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|e| format!("invalid output write request: {e}"))?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid output write request: {e}"))?;
     let object = value
         .as_object_mut()
         .ok_or_else(|| "output write request must be a JSON object".to_string())?;
     let session_id = current_archive_session_id();
     let (provider, model) = current_archive_provider_model();
-    if object.get("session_id").and_then(|value| value.as_str()).unwrap_or_default().is_empty() {
+    if object
+        .get("session_id")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .is_empty()
+    {
         object.insert("session_id".into(), serde_json::Value::String(session_id));
     }
-    if object.get("provider").and_then(|value| value.as_str()).unwrap_or_default().is_empty() {
+    if object
+        .get("provider")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .is_empty()
+    {
         object.insert("provider".into(), serde_json::Value::String(provider));
     }
-    if object.get("model").and_then(|value| value.as_str()).unwrap_or_default().is_empty() {
+    if object
+        .get("model")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .is_empty()
+    {
         object.insert("model".into(), serde_json::Value::String(model));
     }
     Ok(value.to_string())
@@ -3369,10 +3946,13 @@ unsafe extern "C" fn js_chat_archive_write(
     } else if let Some(raw) = js_to_string(ctx, *argv) {
         match archive_project_or_empty() {
             Some(project) => match archive_write_request_json(&raw) {
-                Ok(request) => output_archive::write_json(&project, &request, &current_archive_policy()),
+                Ok(request) => {
+                    output_archive::write_json(&project, &request, &current_archive_policy())
+                }
                 Err(error) => serde_json::json!({ "ok": false, "error": error }).to_string(),
             },
-            None => serde_json::json!({ "ok": true, "stored": false, "reason": "no project root" }).to_string(),
+            None => serde_json::json!({ "ok": true, "stored": false, "reason": "no project root" })
+                .to_string(),
         }
     } else {
         r#"{"ok":false,"error":"output write request is not a string"}"#.to_string()
@@ -3388,7 +3968,11 @@ unsafe extern "C" fn js_chat_archive_list(
 ) -> JSValue {
     let result = match archive_project_or_empty() {
         Some(project) => {
-            let raw = if argc >= 1 { js_to_string(ctx, *argv).unwrap_or_else(|| "{}".into()) } else { "{}".into() };
+            let raw = if argc >= 1 {
+                js_to_string(ctx, *argv).unwrap_or_else(|| "{}".into())
+            } else {
+                "{}".into()
+            };
             match serde_json::from_str::<output_archive::OutputQuery>(&raw) {
                 Ok(query) => output_archive::list_json(&project, query),
                 Err(error) => serde_json::json!({ "ok": false, "error": format!("invalid output query: {error}") }).to_string(),
@@ -3426,7 +4010,11 @@ unsafe extern "C" fn js_chat_archive_search(
 ) -> JSValue {
     let result = match archive_project_or_empty() {
         Some(project) => {
-            let raw = if argc >= 1 { js_to_string(ctx, *argv).unwrap_or_else(|| "{}".into()) } else { "{}".into() };
+            let raw = if argc >= 1 {
+                js_to_string(ctx, *argv).unwrap_or_else(|| "{}".into())
+            } else {
+                "{}".into()
+            };
             match serde_json::from_str::<output_archive::OutputQuery>(&raw) {
                 Ok(query) => output_archive::search_json(&project, query),
                 Err(error) => serde_json::json!({ "ok": false, "error": format!("invalid output query: {error}") }).to_string(),
@@ -3527,12 +4115,10 @@ unsafe extern "C" fn js_chat_mcpservers(
     _argv: *const JSValueConst,
 ) -> JSValue {
     let servers = ChatConfig::mcp_servers();
-    let json = serde_json::json!(
-        servers
-            .iter()
-            .map(|s| serde_json::json!({ "name": s.name, "command": s.command, "args": s.args }))
-            .collect::<Vec<_>>()
-    )
+    let json = serde_json::json!(servers
+        .iter()
+        .map(|s| serde_json::json!({ "name": s.name, "command": s.command, "args": s.args }))
+        .collect::<Vec<_>>())
     .to_string();
     js_new_string(ctx, &json)
 }
@@ -3549,21 +4135,73 @@ pub(crate) fn register_bridge(rt: &SofuuRuntime) {
         register_global_fn(ctx, "__chat_exit_check", js_chat_exit_check as JSCFunction);
         register_global_fn(ctx, "__chat_poll", js_chat_poll as JSCFunction);
         register_global_fn(ctx, "__chat_log", js_chat_log as JSCFunction);
-        register_global_fn(ctx, "__chat_archive_write", js_chat_archive_write as JSCFunction);
-        register_global_fn(ctx, "__chat_archive_list", js_chat_archive_list as JSCFunction);
-        register_global_fn(ctx, "__chat_archive_get", js_chat_archive_get as JSCFunction);
-        register_global_fn(ctx, "__chat_archive_search", js_chat_archive_search as JSCFunction);
-        register_global_fn(ctx, "__chat_archive_context", js_chat_archive_context as JSCFunction);
-        register_global_fn(ctx, "__chat_archive_stats", js_chat_archive_stats as JSCFunction);
-        register_global_fn(ctx, "__chat_archive_rebuild", js_chat_archive_rebuild as JSCFunction);
-        register_global_fn(ctx, "__chat_archive_prune", js_chat_archive_prune as JSCFunction);
+        register_global_fn(
+            ctx,
+            "__chat_archive_write",
+            js_chat_archive_write as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_archive_list",
+            js_chat_archive_list as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_archive_get",
+            js_chat_archive_get as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_archive_search",
+            js_chat_archive_search as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_archive_context",
+            js_chat_archive_context as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_archive_stats",
+            js_chat_archive_stats as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_archive_rebuild",
+            js_chat_archive_rebuild as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_archive_prune",
+            js_chat_archive_prune as JSCFunction,
+        );
         register_global_fn(ctx, "__chat_complete", js_chat_complete as JSCFunction);
-        register_global_fn(ctx, "__chat_command_info", js_chat_command_info as JSCFunction);
-        register_global_fn(ctx, "__chat_apply_provider", js_chat_apply_provider as JSCFunction);
-        register_global_fn(ctx, "__chat_models_cache", js_chat_models_cache as JSCFunction);
-        register_global_fn(ctx, "__chat_select_provider", js_chat_select_provider as JSCFunction);
+        register_global_fn(
+            ctx,
+            "__chat_command_info",
+            js_chat_command_info as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_apply_provider",
+            js_chat_apply_provider as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_models_cache",
+            js_chat_models_cache as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_select_provider",
+            js_chat_select_provider as JSCFunction,
+        );
         register_global_fn(ctx, "__chat_no_think", js_chat_no_think as JSCFunction);
-        register_global_fn(ctx, "__chat_remove_provider", js_chat_remove_provider as JSCFunction);
+        register_global_fn(
+            ctx,
+            "__chat_remove_provider",
+            js_chat_remove_provider as JSCFunction,
+        );
         register_global_fn(ctx, "__chat_past_turns", js_chat_past_turns as JSCFunction);
         register_global_fn(ctx, "__chat_welcome", js_chat_welcome as JSCFunction);
         register_global_fn(ctx, "__chat_phase", js_chat_phase as JSCFunction);
@@ -3578,12 +4216,32 @@ pub(crate) fn register_bridge(rt: &SofuuRuntime) {
         register_global_fn(ctx, "__chat_project", js_chat_project as JSCFunction);
         register_global_fn(ctx, "__chat_theme", js_chat_theme as JSCFunction);
         register_global_fn(ctx, "__chat_themes", js_chat_themes as JSCFunction);
-        register_global_fn(ctx, "__chat_resume_turns", js_chat_resume_turns as JSCFunction);
-        register_global_fn(ctx, "__chat_report_usage", js_chat_report_usage as JSCFunction);
-        register_global_fn(ctx, "__chat_cost_breakdown", js_chat_cost_breakdown as JSCFunction);
-        register_global_fn(ctx, "__chat_budget_check", js_chat_budget_check as JSCFunction);
+        register_global_fn(
+            ctx,
+            "__chat_resume_turns",
+            js_chat_resume_turns as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_report_usage",
+            js_chat_report_usage as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_cost_breakdown",
+            js_chat_cost_breakdown as JSCFunction,
+        );
+        register_global_fn(
+            ctx,
+            "__chat_budget_check",
+            js_chat_budget_check as JSCFunction,
+        );
         register_global_fn(ctx, "__chat_watch_add", js_chat_watch_add as JSCFunction);
-        register_global_fn(ctx, "__chat_watch_clear", js_chat_watch_clear as JSCFunction);
+        register_global_fn(
+            ctx,
+            "__chat_watch_clear",
+            js_chat_watch_clear as JSCFunction,
+        );
         register_global_fn(ctx, "__chat_watch_list", js_chat_watch_list as JSCFunction);
         register_global_fn(ctx, "__chat_watch_poll", js_chat_watch_poll as JSCFunction);
         register_global_fn(ctx, "__chat_ghost", js_chat_ghost as JSCFunction);
@@ -3645,7 +4303,9 @@ pub fn run_chat(rt: &SofuuRuntime, initial: ChatConfig) -> i32 {
                 *SESS.lock().unwrap() = None;
                 *WATCH.lock().unwrap() = None;
                 *PROJECT.lock().unwrap() = None;
-                chat_out(&format!("\x1b[90m  [sync] no project root found — mesh disabled\x1b[0m"));
+                chat_out(&format!(
+                    "\x1b[90m  [sync] no project root found — mesh disabled\x1b[0m"
+                ));
             }
         }
     } else {
@@ -3673,9 +4333,17 @@ mod tests {
     #[test]
     fn help_column_is_sized_to_the_longest_label() {
         // The two real offenders, plus a short one.
-        let labels = ["/help", "/mode [full|edit|plan]", "/ml [on|off|learn|adopt|discard|reset|wrong|wasted|info]"];
+        let labels = [
+            "/help",
+            "/mode [full|edit|plan]",
+            "/ml [on|off|learn|adopt|discard|reset|wrong|wasted|info]",
+        ];
         let widths: Vec<usize> = labels.iter().map(|s| char_cells_str(s)).collect();
-        assert_eq!(widths, vec![5, 22, 56], "these lengths are what broke alignment");
+        assert_eq!(
+            widths,
+            vec![5, 22, 56],
+            "these lengths are what broke alignment"
+        );
         // The regression in one line: both of these outgrew the old fixed 20.
         assert!(widths[1] > 20 && widths[2] > 20);
 
@@ -3696,7 +4364,10 @@ mod tests {
         assert_eq!(char_cells_str("日本語"), 6);
         // Multi-byte but single-cell: measured by cells, not bytes.
         assert_eq!(char_cells_str("…"), 1);
-        assert!(char_cells_str("…") < "…".len(), "must not count UTF-8 bytes");
+        assert!(
+            char_cells_str("…") < "…".len(),
+            "must not count UTF-8 bytes"
+        );
         // ASCII baseline.
         assert_eq!(char_cells_str("abc"), 3);
         assert_eq!(char_cells_str(""), 0);
@@ -3718,8 +4389,10 @@ mod tests {
             assert!(cell_w(l) <= 50, "line over budget ({}): {l:?}", cell_w(l));
         }
         // No text is lost or duplicated across the wrap.
-        assert_eq!(lines.join(" ").split_whitespace().collect::<Vec<_>>(),
-                   desc.split_whitespace().collect::<Vec<_>>());
+        assert_eq!(
+            lines.join(" ").split_whitespace().collect::<Vec<_>>(),
+            desc.split_whitespace().collect::<Vec<_>>()
+        );
 
         // A single word longer than the budget is hard-split, never allowed
         // to overflow (a long path or URL must not break the column).
@@ -3727,7 +4400,11 @@ mod tests {
         for l in wrap_help_desc(&long, 30) {
             assert!(cell_w(&l) <= 30, "hard-split failed: {} cells", cell_w(&l));
         }
-        assert_eq!(wrap_help_desc(&long, 30).concat(), long, "hard-split lost bytes");
+        assert_eq!(
+            wrap_help_desc(&long, 30).concat(),
+            long,
+            "hard-split lost bytes"
+        );
 
         // Short text is a single line; empty input must not panic or emit
         // an empty trailing row.
@@ -3737,7 +4414,11 @@ mod tests {
         // Widths are measured in cells, not bytes.
         let cjk = "日本語のテキストが折り返されるべきです";
         for l in wrap_help_desc(cjk, 20) {
-            assert!(cell_w(&l) <= 20, "CJK line over budget ({}): {l:?}", cell_w(&l));
+            assert!(
+                cell_w(&l) <= 20,
+                "CJK line over budget ({}): {l:?}",
+                cell_w(&l)
+            );
         }
     }
 
@@ -3849,13 +4530,19 @@ mod tests {
             DRIVER.contains("function isProtectedBlock"),
             "chat.rs driver: protected-turn guard missing"
         );
-        assert!(DRIVER.contains("maxDrops"), "chat.rs driver: per-pass cap missing");
+        assert!(
+            DRIVER.contains("maxDrops"),
+            "chat.rs driver: per-pass cap missing"
+        );
         let shipped = include_str!("../../../src/js/chat.js");
         assert!(
             shipped.contains("function isProtectedBlock"),
             "chat.js: protected-turn guard missing"
         );
-        assert!(shipped.contains("maxDrops"), "chat.js: per-pass cap missing");
+        assert!(
+            shipped.contains("maxDrops"),
+            "chat.js: per-pass cap missing"
+        );
     }
 
     /// The tool-result painter must keep three branches that each fix a
@@ -3964,7 +4651,10 @@ mod tests {
                      * or a future refactor could neuter it (wrong flags,
                      * swallowed exception) and every check above would pass
                      * vacuously. */
-                    assert!(failed, "{name}: gate accepted broken JS — it proves nothing");
+                    assert!(
+                        failed,
+                        "{name}: gate accepted broken JS — it proves nothing"
+                    );
                 }
             }
         }
@@ -3972,10 +4662,22 @@ mod tests {
         check_parse("<chat-driver>", &DRIVER, true);
         check_parse("agent.js", include_str!("../../../src/js/agent.js"), true);
         check_parse("tools.js", include_str!("../../../src/js/tools.js"), true);
-        check_parse("extractor.js", include_str!("../../../src/js/extractor.js"), true);
-        check_parse("storage.js", include_str!("../../../src/js/storage.js"), true);
+        check_parse(
+            "extractor.js",
+            include_str!("../../../src/js/extractor.js"),
+            true,
+        );
+        check_parse(
+            "storage.js",
+            include_str!("../../../src/js/storage.js"),
+            true,
+        );
         check_parse("chat.js", include_str!("../../../src/js/chat.js"), true);
-        check_parse("memory_api.js", include_str!("../../../src/js/memory_api.js"), true);
+        check_parse(
+            "memory_api.js",
+            include_str!("../../../src/js/memory_api.js"),
+            true,
+        );
     }
 
     /// Settings changes must never wipe a lived-in transcript: every
@@ -4076,7 +4778,9 @@ mod tests {
             "tool-result ↳ marker must close before the content so the content renders at full weight"
         );
         assert!(
-            DRIVER.contains("T('add')") && DRIVER.contains("T('del')") && DRIVER.contains("T('error')"),
+            DRIVER.contains("T('add')")
+                && DRIVER.contains("T('del')")
+                && DRIVER.contains("T('error')"),
             "signal lines must use theme roles, not hardcoded escapes"
         );
     }
@@ -4093,9 +4797,20 @@ mod tests {
         // `at`, but the old code used it as an absolute end index — so it
         // sliced src[16693..169] and panicked on every run with
         // "begin <= end". Convert the offset before slicing.
-        let line_end = src[at..].find('\n').map(|off| at + off).unwrap_or(src.len());
+        let line_end = src[at..]
+            .find('\n')
+            .map(|off| at + off)
+            .unwrap_or(src.len());
         let line = &src[at..line_end];
-        for needed in ["do\\s+not", "never", "always", "must", "approved", "decided", "\\?"] {
+        for needed in [
+            "do\\s+not",
+            "never",
+            "always",
+            "must",
+            "approved",
+            "decided",
+            "\\?",
+        ] {
             assert!(
                 line.contains(needed),
                 "protect pattern lost {:?}: {}",
@@ -4236,16 +4951,30 @@ mod tests {
         assert_eq!(handle_slash(&mut c, "/ctx"), "pick_ctx");
         assert_eq!(handle_slash(&mut c, "/ctx 1000000"), "ok");
         assert_eq!(c.ctx_window, 1_000_000);
-        assert_eq!(handle_slash(&mut c, "/ctx 9999999"), "ok", "over the 1M cap is rejected");
-        assert_eq!(c.ctx_window, 1_000_000, "rejected /ctx must not change state");
+        assert_eq!(
+            handle_slash(&mut c, "/ctx 9999999"),
+            "ok",
+            "over the 1M cap is rejected"
+        );
+        assert_eq!(
+            c.ctx_window, 1_000_000,
+            "rejected /ctx must not change state"
+        );
         assert_eq!(handle_slash(&mut c, "/ctx default"), "ok");
         assert_eq!(c.ctx_window, 0);
         // /maxout: bare opens panel; set, clamp, reset.
         assert_eq!(handle_slash(&mut c, "/maxout"), "pick_maxout");
         assert_eq!(handle_slash(&mut c, "/maxout 384000"), "ok");
         assert_eq!(c.max_output, 384_000);
-        assert_eq!(handle_slash(&mut c, "/maxout 9999999"), "ok", "over the 384k cap is rejected");
-        assert_eq!(c.max_output, 384_000, "rejected /maxout must not change state");
+        assert_eq!(
+            handle_slash(&mut c, "/maxout 9999999"),
+            "ok",
+            "over the 384k cap is rejected"
+        );
+        assert_eq!(
+            c.max_output, 384_000,
+            "rejected /maxout must not change state"
+        );
         assert_eq!(handle_slash(&mut c, "/maxout default"), "ok");
         assert_eq!(c.max_output, 0);
         assert_eq!(handle_slash(&mut c, "/bogus"), "unknown");
@@ -4267,11 +4996,22 @@ mod tests {
         assert_eq!(handle_slash(&mut c, "/sessions s-abc"), "sessions");
         assert_eq!(handle_slash(&mut c, "/theme"), "pick_theme");
         assert_eq!(handle_slash(&mut c, "/theme slate"), "ok");
-        assert_eq!(c.theme, "slate", "applying a known theme persists it on the config");
-        assert_eq!(handle_slash(&mut c, "/theme SLATE"), "ok", "theme names match case-insensitively");
+        assert_eq!(
+            c.theme, "slate",
+            "applying a known theme persists it on the config"
+        );
+        assert_eq!(
+            handle_slash(&mut c, "/theme SLATE"),
+            "ok",
+            "theme names match case-insensitively"
+        );
         assert_eq!(theme::lookup(&c.theme).name, "slate");
         assert_eq!(handle_slash(&mut c, "/theme no-such-theme"), "ok");
-        assert_eq!(theme::lookup(&c.theme).name, "slate", "an unknown name must not clobber the active theme");
+        assert_eq!(
+            theme::lookup(&c.theme).name,
+            "slate",
+            "an unknown name must not clobber the active theme"
+        );
         // F3: /at (help)
         assert_eq!(handle_slash(&mut c, "/at"), "ok");
         // F5: /share + /import
@@ -4365,7 +5105,10 @@ mod tests {
             1_000_000
         );
         // An INHERITED global shrinks to the model's real bound.
-        assert_eq!(resolved_ctx_window(&cfg_for("llama3", 1_000_000, false)), 8_192);
+        assert_eq!(
+            resolved_ctx_window(&cfg_for("llama3", 1_000_000, false)),
+            8_192
+        );
         // load() clamps corrupt/over-the-cap persisted values. The cap is
         // MAX_CTX_WINDOW (4 MiB) — it was raised from 1,000,000 because the
         // /ctx picker's own "1M" preset (1048576) was being REJECTED by the
@@ -4377,7 +5120,11 @@ mod tests {
             "an absurd persisted window clamps to the real cap, not a stale one"
         );
         assert_eq!(clamp_ctx_window(-5), 0);
-        assert_eq!(clamp_ctx_window(512), 1024, "below 1024 clamps up to the floor");
+        assert_eq!(
+            clamp_ctx_window(512),
+            1024,
+            "below 1024 clamps up to the floor"
+        );
     }
 
     #[test]
@@ -4399,7 +5146,10 @@ mod tests {
     /// banner still read "persists across sessions").
     #[test]
     fn memory_row_never_lies_about_persistence() {
-        let mut cfg = ChatConfig { brain: true, ..Default::default() };
+        let mut cfg = ChatConfig {
+            brain: true,
+            ..Default::default()
+        };
         let rows = welcome_panel_at(&cfg, "s-ab12", "/tmp/work", 120);
         let line = rows
             .iter()
@@ -4423,7 +5173,10 @@ mod tests {
     #[test]
     fn brain_enable_note_agrees_with_the_memory_row() {
         let note = brain_enable_note();
-        let cfg = ChatConfig { brain: true, ..Default::default() };
+        let cfg = ChatConfig {
+            brain: true,
+            ..Default::default()
+        };
         let rows = welcome_panel_at(&cfg, "s-ab12", "/tmp/work", 120);
         let line = rows
             .iter()
@@ -4450,7 +5203,10 @@ mod tests {
 
         // Box frame: first row opens, the border row closes.
         assert!(rows[0].contains('╭'), "top border: {:?}", rows[0]);
-        assert!(rows.iter().any(|r| r.contains('╯')), "bottom border missing");
+        assert!(
+            rows.iter().any(|r| r.contains('╯')),
+            "bottom border missing"
+        );
 
         // Box rows fill the exact terminal width; the free-flowing tail
         // (after the bottom border) must stay inside it.
@@ -4481,7 +5237,11 @@ mod tests {
         let col = dir_row.find("/tmp/work").unwrap();
         assert_eq!(sess_row.find("s-ab12").unwrap(), col, "session col");
         assert_eq!(model_row.find("test-prov/tm-1").unwrap(), col, "model col");
-        assert_eq!(ver_row.find(env!("CARGO_PKG_VERSION")).unwrap(), col, "version col");
+        assert_eq!(
+            ver_row.find(env!("CARGO_PKG_VERSION")).unwrap(),
+            col,
+            "version col"
+        );
 
         // Unconfigured config renders honestly (no provider-shaped placeholder).
         let unconf = welcome_panel_at(&ChatConfig::defaults(), "", "/tmp/work", 80);
@@ -4497,7 +5257,11 @@ mod tests {
         for w in [30usize, 34, 40, 56, 80, 120] {
             let narrow = welcome_panel_at(&ChatConfig::defaults(), "s-ab12", "/tmp/work", w);
             assert!(!narrow.is_empty(), "w={w}: panel rendered nothing");
-            assert!(narrow[0].contains('╭'), "w={w}: no top border {:?}", narrow[0]);
+            assert!(
+                narrow[0].contains('╭'),
+                "w={w}: no top border {:?}",
+                narrow[0]
+            );
             assert!(
                 narrow.iter().any(|r| r.contains('╯')),
                 "w={w}: no bottom border in {narrow:?}"
@@ -4533,17 +5297,18 @@ mod tests {
         // Title and session-less copy.
         assert!(rows.iter().any(|r| r.contains("Welcome to Sofuu!")));
         let no_sess = welcome_panel_at(&cfg, "", "/tmp/work", 80);
+        assert!(no_sess.iter().any(|r| r.contains("No session here yet")));
         assert!(no_sess
             .iter()
-            .any(|r| r.contains("No session here yet")));
-        assert!(no_sess.iter().any(|r| r.contains("Session:") && r.contains("none")));
+            .any(|r| r.contains("Session:") && r.contains("none")));
     }
 
     #[test]
     fn welcome_panel_narrow_terminals() {
         let cfg = ChatConfig::defaults();
         for w in [40usize, 60, 120, 500] {
-            let rows = welcome_panel_at(&cfg, "", "/very/long/dir/that/keeps/going/past/the/box", w);
+            let rows =
+                welcome_panel_at(&cfg, "", "/very/long/dir/that/keeps/going/past/the/box", w);
             let expect = w.clamp(40, 400);
             for r in rows.iter().filter(|r| r.contains('│') || r.contains('╭')) {
                 assert_eq!(cell_w(r), expect, "width {} row: {:?}", w, r);
@@ -4570,7 +5335,11 @@ mod tests {
             let budget = term - GUTTER;
             let rows = welcome_panel_at(&cfg, "s-ab12", "/tmp/work", budget - 1);
             let is_box = |r: &String| r.contains('│') || r.contains('╭') || r.contains('╰');
-            let widths: Vec<usize> = rows.iter().filter(|r| is_box(r)).map(|r| cell_w(r)).collect();
+            let widths: Vec<usize> = rows
+                .iter()
+                .filter(|r| is_box(r))
+                .map(|r| cell_w(r))
+                .collect();
             assert!(!widths.is_empty(), "term {term}: no box rows");
             assert!(
                 widths.iter().all(|&x| x == widths[0]),
@@ -4591,11 +5360,20 @@ mod tests {
         };
         for term in [40usize, 60, 80, 100, 120] {
             let budget = term - GUTTER;
-            let rows = welcome_panel_at(&long_cfg, "s-5654", "/Users/priyanshuboruah/ai-native-js-runtime", budget - 1);
+            let rows = welcome_panel_at(
+                &long_cfg,
+                "s-5654",
+                "/Users/priyanshuboruah/ai-native-js-runtime",
+                budget - 1,
+            );
             let is_box = |r: &String| r.contains('│') || r.contains('╭') || r.contains('╰');
             for r in rows.iter().filter(|r| is_box(r)) {
                 let wrapped = wrap_row(r, budget);
-                assert_eq!(wrapped.len(), 1, "term {term}: box row torn by long model path: {r:?}");
+                assert_eq!(
+                    wrapped.len(),
+                    1,
+                    "term {term}: box row torn by long model path: {r:?}"
+                );
                 assert_eq!(cell_w(r), budget - 1, "term {term}: row width mismatch");
             }
         }
@@ -4633,7 +5411,10 @@ mod tests {
         // The same call against a real directory lands and moves the mark.
         save_config_atomic(&tmp, "{\"ok\":true}", 1.25)
             .expect("a real directory must accept the config");
-        assert!(tmp.join("config.json").exists(), "the config file must exist");
+        assert!(
+            tmp.join("config.json").exists(),
+            "the config file must exist"
+        );
         assert_eq!(
             SPEND_SAVED_BITS.load(std::sync::atomic::Ordering::Relaxed),
             1.25f64.to_bits(),
@@ -4701,63 +5482,62 @@ mod tests {
         assert_eq!(c.provider, "local");
         let _ = std::fs::remove_dir_all(&tmp);
     }
-
 }
 
-    /// Wide glyphs are 2 cells, so the panel's measure (cell_w) and its
-    /// clip (clip_cells/trunc_cells) MUST both count cells. They did not:
-    /// the clip side counted chars, letting a 60-cell row come out 102
-    /// cells wide — the right border landed far off-screen and the welcome
-    /// box tore open. Any overflowing CJK/emoji value hit this.
-    #[test]
-    fn panel_row_wide_glyphs_clip_to_the_box_width() {
-        let cases = [
-            "Directory: ".to_string() + &"素".repeat(60),
-            "Model: ".to_string() + &"🎉".repeat(60),
-            "Model: ".to_string() + &"a".repeat(60),
-            // mixed: wide and narrow interleaved, so the bug needs both
-            "Model: ".to_string() + &"素🎉ab".repeat(20),
-            // exactly at the boundary (no clip) and one cell over
-            "Model: ".to_string() + &"素".repeat(26),
-            "Model: ".to_string() + &"素".repeat(27),
-        ];
-        for width in [40usize, 60, 80] {
-            for content in &cases {
-                let row = panel_row(content, width, "\x1b[2;35m");
-                assert_eq!(
-                    cell_w(&row),
-                    width,
-                    "width {width}, content cells {} chars {}: {:?}",
-                    cell_w(content),
-                    content.chars().count(),
-                    &content.chars().take(16).collect::<String>()
-                );
-            }
-        }
-    }
-
-    /// trunc_cells is the standalone (escape-free) truncation used for the
-    /// Directory value. Same cell/char confusion as panel_row: it compared
-    /// `chars().count()` to a cell budget, so a wide-glyph path was kept
-    /// whole at ~2x the width it occupies.
-    #[test]
-    fn trunc_cells_counts_display_cells_not_chars() {
-        for max in [4usize, 10, 20] {
-            // 2x over budget in cells: must be cut.
-            let wide = "素".repeat(max);
-            let out = trunc_cells(&wide, max);
-            assert!(
-                cell_w(&out) <= max,
-                "wide {max}: got {} cells from {:?}",
-                cell_w(&out),
-                out
+/// Wide glyphs are 2 cells, so the panel's measure (cell_w) and its
+/// clip (clip_cells/trunc_cells) MUST both count cells. They did not:
+/// the clip side counted chars, letting a 60-cell row come out 102
+/// cells wide — the right border landed far off-screen and the welcome
+/// box tore open. Any overflowing CJK/emoji value hit this.
+#[test]
+fn panel_row_wide_glyphs_clip_to_the_box_width() {
+    let cases = [
+        "Directory: ".to_string() + &"素".repeat(60),
+        "Model: ".to_string() + &"🎉".repeat(60),
+        "Model: ".to_string() + &"a".repeat(60),
+        // mixed: wide and narrow interleaved, so the bug needs both
+        "Model: ".to_string() + &"素🎉ab".repeat(20),
+        // exactly at the boundary (no clip) and one cell over
+        "Model: ".to_string() + &"素".repeat(26),
+        "Model: ".to_string() + &"素".repeat(27),
+    ];
+    for width in [40usize, 60, 80] {
+        for content in &cases {
+            let row = panel_row(content, width, "\x1b[2;35m");
+            assert_eq!(
+                cell_w(&row),
+                width,
+                "width {width}, content cells {} chars {}: {:?}",
+                cell_w(content),
+                content.chars().count(),
+                &content.chars().take(16).collect::<String>()
             );
-            assert!(out.ends_with('…'), "wide {max}: expected a cut marker");
-            // Narrow text at the same budget must be untouched.
-            let narrow = "a".repeat(max);
-            assert_eq!(trunc_cells(&narrow, max), narrow, "narrow {max}");
-            // Under budget: returned verbatim, no ellipsis.
-            let short = "素".repeat(max / 2);
-            assert_eq!(trunc_cells(&short, max), short, "short {max}");
         }
     }
+}
+
+/// trunc_cells is the standalone (escape-free) truncation used for the
+/// Directory value. Same cell/char confusion as panel_row: it compared
+/// `chars().count()` to a cell budget, so a wide-glyph path was kept
+/// whole at ~2x the width it occupies.
+#[test]
+fn trunc_cells_counts_display_cells_not_chars() {
+    for max in [4usize, 10, 20] {
+        // 2x over budget in cells: must be cut.
+        let wide = "素".repeat(max);
+        let out = trunc_cells(&wide, max);
+        assert!(
+            cell_w(&out) <= max,
+            "wide {max}: got {} cells from {:?}",
+            cell_w(&out),
+            out
+        );
+        assert!(out.ends_with('…'), "wide {max}: expected a cut marker");
+        // Narrow text at the same budget must be untouched.
+        let narrow = "a".repeat(max);
+        assert_eq!(trunc_cells(&narrow, max), narrow, "narrow {max}");
+        // Under budget: returned verbatim, no ellipsis.
+        let short = "素".repeat(max / 2);
+        assert_eq!(trunc_cells(&short, max), short, "short {max}");
+    }
+}

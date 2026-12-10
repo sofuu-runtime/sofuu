@@ -4530,6 +4530,244 @@ export interface SofuuUiKit {
   Cluster(id: string, items?: UiNode[] | UiKitCatalogOptions, opts?: UiKitCatalogOptions): UiContainerHandle;
   SplitPane(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
   StickyHeader(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` token field: removable chips above a text entry. */
+  TagInput(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` swatch grid; the ring marks the selected color. */
+  ColorPicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` mono clock; each segment is a stepper. */
+  TimePicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` month grid; days report `select`, arrows `click`. */
+  DatePicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` filtered suggestion list; rows report `select`. */
+  Autocomplete(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` field + option list; the chevron toggles the list. */
+  Combobox(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` value that becomes its own editor; host owns the mode. */
+  InlineEdit(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` structural group: legend, rule, body. */
+  Fieldset(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` secret field; redacted unless the host reveals it. */
+  MaskedInput(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` body + validation panel + submit plate. */
+  Form(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` two-pane transfer; rows select, seam buttons move. */
+  Transfer(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` narrowing columns; the path is the value. */
+  Cascader(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` clamped, step-snapped numeric field with a track. */
+  StepperField(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` chip filters; chips select, Clear clicks. */
+  FilterGroup(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` money input; the symbol is part of the value. */
+  CurrencyField(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` phone input; the dial plate is a separate control. */
+  PhoneField(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` URL input; the scheme renders as a plate. */
+  UrlField(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` one-month grid with a start/end band. */
+  DateRangePicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` input with an inline save-state LED and retry. */
+  AutosaveField(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` multi-value select; the trigger summarizes. */
+  MultiSelect(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` icon grid; filtering keeps source-index handles. */
+  IconPicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` primary action + menu joined by a 1px notch. */
+  SplitButton(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` floating action plate; extended shows a label. */
+  Fab(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` checkbox with a drawn indeterminate state. */
+  TriStateCheckbox(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` inline link; the glyph marks external destinations. */
+  Link(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` copy affordance with an in-place confirmation. */
+  CopyButton(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` repeated loading placeholders (list/card/media/table). */
+  SkeletonGroup(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` two-exit confirmation plate. */
+  Popconfirm(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` one-line tone message with optional action. */
+  InlineMessage(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` pressable star row; each star is a click handle. */
+  RatingInput(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` file rows with mono sizes and optional removal. */
+  FileList(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` both-axis centering; `full` fills the viewport. */
+  Center(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` fill-the-parent box with a minimum height. */
+  Cover(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` mono log tail with level glyphs. */
+  LogViewer(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` shell transcript with a prompt gutter and caret. */
+  Terminal(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` indented JSON ledger with depth/row caps. */
+  JsonViewer(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` author/time header, body, reaction chips, replies. */
+  Comment(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` structural Markdown reader (no HTML). */
+  MarkdownView(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` follow-up prompt chips; each reports a click. */
+  SuggestionChips(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` source plate with open and dismiss. */
+  CitationInspector(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` step ledger with status LEDs and mono durations. */
+  AgentTrace(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` spend-vs-limit meter; the bar clamps, the numbers do not. */
+  BudgetMeter(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` single-choice model list with context stamps. */
+  ModelPicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` prompt/completion counts against the context window. */
+  TokenUsage(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` approve/reject plate for a risky action. */
+  ApprovalCard(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` saved prompts with filtering and source indices. */
+  PromptLibrary(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` editable key/value pairs with per-row removal. */
+  KeyValueEditor(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` read-only value with a copy affordance. */
+  CopyField(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` onboarding step plate with next and skip. */
+  Coachmark(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` notification rows with unread marks and clear-all. */
+  NotificationCenter(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` grouped settings rows with one trailing control each. */
+  SettingsList(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` identity card with stats and actions. */
+  ProfileCard(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` offline bar with retry, dismiss and a queued count. */
+  OfflineBanner(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` compact sync state with one LED. */
+  SyncStatus(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` screen masthead with overline, title and actions. */
+  PageHeader(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` table controls: search, filter chips, sort/columns/density. */
+  DataGridToolbar(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` one-step-at-a-time flow with Back/Next. */
+  Wizard(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` mono-numbered anchor list with an active rail. */
+  TableOfContents(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` grouped keyboard shortcuts with mono keycaps. */
+  HelpPanel(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` failure plate with code, trace and retry. */
+  ErrorBoundary(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` value segments; the host owns the selected value. */
+  SegmentedField(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` search field plus its empty state and suggestions. */
+  EmptySearch(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` column visibility/order list. */
+  ColumnPicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` transcript of `agent_message` rows, newest kept. */
+  ChatThread(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` list of approval cards with namespaced exits. */
+  ApprovalQueue(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` per-file +/- counts with a shared bar. */
+  DiffStat(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` feedback / regenerate / stop row under an answer. */
+  ChatControls(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` table range stamp, page arrows and size options. */
+  TableFooter(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` code-block bar: filename, language, lines, copy. */
+  CodeHeader(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` bottom action menu with a structural cancel. */
+  ActionSheet(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` one-number tile with delta, caption and bar. */
+  MetricTile(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` emoji grid; filtering keeps source-index handles. */
+  EmojiPicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` A-size ladder with mono numbers. */
+  FontSizePicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` dial-code list; matches code, name or dial. */
+  CountryPicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` zone list with mono signed offsets. */
+  TimezonePicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` people plates; initials are derived. */
+  AvatarPicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` breadcrumb + selectable file rows. */
+  FilePicker(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` keyboard-only focus rail around a body. */
+  FocusRing(id: string, body?: UiKitBody, opts?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` first-tab-stop link that is quiet until focused. */
+  SkipLink(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` code header + mono body + optional line gutter. */
+  CodeBlock(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` breadcrumb that collapses its middle. */
+  BreadcrumbOverflow(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` removable value chip; click on the pill, dismiss on the close. */
+  InputChip(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` button with a remembered pressed state. */
+  ToggleButton(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` icon spine with an ink rail on the active row. */
+  NavRail(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` tab row underlined only when active. */
+  TabStrip(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` one-line mono metadata with truncation. */
+  MetaStrip(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` person row: initials, handle, presence LED. */
+  AvatarLabel(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` work item with stamps, tags and assignee. */
+  KanbanCard(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` lane of namespaced kanban cards with an add plate. */
+  KanbanColumn(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` intensity grid scaled to the data's maximum. */
+  HeatmapRow(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` several shares of one total, one line each. */
+  ProgressSegments(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` unified-diff line with both gutters. */
+  DiffLine(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` five-step signal strength. */
+  SignalBars(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` minimal line/area chart on the real plot node. */
+  Sparkline(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` circular progress ring with its percentage. */
+  Gauge(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` minimal histogram on the real plot node. */
+  BarRow(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` series key: tone dots or dashed rules. */
+  LegendRow(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` grabber + title + close for a sheet. */
+  SheetHeader(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` right-aligned dialog action row. */
+  DialogFooter(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` template textarea with insertable variable chips. */
+  PromptEditor(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` model / context / cost pill strip. */
+  ContextBadges(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` tool output plate: status, duration and body. */
+  ToolResult(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` numbered plan with per-step status. */
+  AgentPlan(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` composer field with an @-mention list. */
+  MentionInput(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` attachment row with size, kind and upload progress. */
+  ChatAttachment(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` sortable column header with its caret. */
+  SortHeader(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` selection bar: count, actions, clear. */
+  BulkActionBar(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` checkbox whose whole card is the target. */
+  CheckboxCard(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` full-width tone message with action/dismiss. */
+  NoticeBar(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` run identity row: id, status, clock, actions. */
+  RunHeader(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` team roster with per-member status. */
+  AgentTeam(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` independent toggles on one plate. */
+  ToggleGroup(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` onboarding tour with the active step expanded. */
+  TourSteps(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` palette row with keycap shortcuts. */
+  CommandItem(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` shortcut as keycaps plus an action name. */
+  KbdCombo(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` slider with a mono playhead, marks and ticks. */
+  TimelineScrubber(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` condition rows joined by AND/OR. */
+  RuleBuilder(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` source quote with index, domain and score. */
+  ClipBadge(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
+  /** `kit-r2-ai-desktop` eval row: percent, delta and toned bar. */
+  EvalScore(id: string, props?: UiKitCatalogOptions): UiContainerHandle;
 
   /* ── Data display ─────────────────────────────────────────────── */
   StatRow(id: string, props?: UiKitCatalogOptions): UiNodeHandle;

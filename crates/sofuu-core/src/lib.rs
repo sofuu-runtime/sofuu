@@ -29,6 +29,8 @@ pub mod design_library; // D2 separate `sofuu-library` process + pick forwarding
 pub mod emu_mock; // backend-free fetch/sofuu.ai stubs for `sofuu ui --mock`
 pub mod ffi_exports; // C-ABI exports consumed by the remaining C core (Track D3)
 pub mod frontend; // AI-Native Frontend Engine (JSX/TSX transpiler + micro-runtime + dev server)
+pub mod lint_cmd; // `sofuu lint`: reliability, safety & contract linter (PLAN-SOFUU-LINT-AND-TEST-CLI)
+pub mod test_cmd; // `sofuu test`: isolated, Sofuu-native test runner + worker
 
 // M10: the runtime + bridge end-to-end test lives HERE (not in sofuu-ffi)
 // to keep sofuu-ffi free of a dev-dependency on this crate — with the

@@ -27,4 +27,11 @@ for js in src/js/*.js; do
     gzip -9 -n -k -f "src/js/$name.bc"
     echo "  compiled $name.js -> src/js/$name.bc ($(wc -c < "src/js/$name.bc" | tr -d ' ') B, gz: $(wc -c < "src/js/$name.bc.gz" | tr -d ' ') B)"
 done
+# The worker-backed memory shim is embedded gzipped beside its Rust binding;
+# keep its gzip atomic with the source.
+SHIM="crates/sofuu-core/src/rt/brain_worker_shim.js"
+if [ -f "$SHIM" ]; then
+    gzip -9 -n -k -f "$SHIM"
+    echo "  compressed $SHIM -> $SHIM.gz ($(wc -c < "$SHIM.gz" | tr -d ' ') B)"
+fi
 echo "GEN-DRIVER-BC: done - now run 'make' so the binary embeds them"

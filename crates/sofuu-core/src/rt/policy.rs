@@ -1422,6 +1422,21 @@ unsafe extern "C" fn js_policy_load(
     let mut sources: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
+    /* The already-installed document is the base layer. A host may set its
+     * R7 policy at create time (`sofuu_rt_new({policy})`), and the shipped
+     * drivers install themselves lazily — so `tools.js` calling `load()`
+     * after that set must layer the disk files ON TOP of the host's floor,
+     * never replace it with an empty merge. The base keys survive unless a
+     * file explicitly overrides them; a file can tighten the floor further. */
+    let installed = policy_json(ctx);
+    let installed_is_empty = installed
+        .as_object()
+        .map(|o| o.is_empty())
+        .unwrap_or(true);
+    if !installed_is_empty {
+        layers.push(installed);
+    }
+
     let mut paths: Vec<(String, std::path::PathBuf)> = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
         paths.push(("user".into(), std::path::PathBuf::from(home).join(".sofuu/policy.json")));

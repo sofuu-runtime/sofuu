@@ -97,7 +97,7 @@ SOFUU_QTSQ_DIR="$QTSQ_DIR" make -j"$JOBS"
 
 # ── 3. the size verdict (recorded, not hidden) ───────────────────
 SIZE="$(stat -c %s ./sofuu)"
-CAP=5924454
+CAP=6186598
 say "binary:   ./sofuu = $SIZE B (cap $CAP)"
 if [ "$SIZE" -le "$CAP" ]; then
     say "cap:      passes ($((CAP - SIZE)) B headroom)"

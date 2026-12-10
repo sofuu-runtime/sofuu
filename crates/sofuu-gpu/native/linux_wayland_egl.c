@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -308,6 +309,13 @@ struct wl_output_listener {
     wl_output_scale_fn scale;
 };
 
+typedef void (*wl_surface_enter_fn)(void*, struct wl_surface*, struct wl_output*);
+typedef void (*wl_surface_leave_fn)(void*, struct wl_surface*, struct wl_output*);
+struct wl_surface_listener {
+    wl_surface_enter_fn enter;
+    wl_surface_leave_fn leave;
+};
+
 typedef void (*wp_fractional_scale_preferred_fn)(void*, struct wp_fractional_scale_v1*, uint32_t);
 struct wp_fractional_scale_listener {
     wp_fractional_scale_preferred_fn preferred_scale;
@@ -463,6 +471,81 @@ typedef struct {
     } data;
 } SofuuXClientMessageEvent;
 
+/* XInput2 cookie + device-event layouts. Xlib's XEvent is 24 longs; the
+ * generic cookie lives at its head. These mirror XInput2.h without requiring
+ * the extension headers (and without a link-time libXi dependency). */
+typedef struct {
+    int type;
+    unsigned long serial;
+    int send_event;
+    void* display;
+    int extension;
+    int evtype;
+    unsigned int cookie;
+    void* data;
+} SofuuXGenericEventCookie;
+
+typedef struct {
+    int mask_len;
+    unsigned char* mask;
+} SofuuXIButtonState;
+
+typedef struct {
+    int mask_len;
+    unsigned char* mask;
+    double* values;
+} SofuuXIValuatorState;
+
+typedef struct {
+    int base;
+    int latched;
+    int locked;
+    int effective;
+} SofuuXIModifierState;
+
+typedef struct {
+    int base;
+    int latched;
+    int locked;
+    int effective;
+} SofuuXIGroupState;
+
+typedef struct {
+    int type;
+    unsigned long serial;
+    int send_event;
+    void* display;
+    int extension;
+    int evtype;
+    unsigned long time;
+    int deviceid;
+    int sourceid;
+    int detail;
+    unsigned long root;
+    unsigned long event;
+    unsigned long child;
+    double root_x;
+    double root_y;
+    double event_x;
+    double event_y;
+    int flags;
+    SofuuXIButtonState buttons;
+    SofuuXIValuatorState valuators;
+    SofuuXIModifierState mods;
+    SofuuXIGroupState group;
+} SofuuXIDeviceEvent;
+
+typedef struct {
+    int deviceid;
+    int mask_len;
+    unsigned char* mask;
+} SofuuXIEventMask;
+
+#define XEV_GENERIC_EVENT 35
+#define XEV_PROPERTY_NOTIFY 28
+#define XI_MOTION 6
+#define X11_PROPERTY_CHANGE_MASK (1L << 22)
+
 #define XEV_CLIENT_MESSAGE 33
 #define XEV_CONFIGURE_NOTIFY 22
 #define XEV_DESTROY_NOTIFY 17
@@ -516,6 +599,13 @@ typedef struct {
     void (*destroy_ic)(XIC);
     void (*close_im)(XIM);
     char* (*get_default)(Display*, const char*, const char*);
+    int (*query_extension)(Display*, const char*, int*, int*, int*);
+    int (*get_event_data)(Display*, void*);
+    void (*free_event_data)(Display*, void*);
+    int (*xi_select_events)(Display*, Window, SofuuXIEventMask*, int);
+    int (*rr_query_extension)(Display*, int*, int*);
+    void (*rr_select_input)(Display*, Window, int);
+    int (*rr_update_configuration)(Display*, void*);
 } X11Api;
 
 // ── Window state ───────────────────────────────────────────────────────────────────────────
@@ -558,6 +648,22 @@ typedef struct SofuuLinuxWindow {
     struct xdg_toplevel* wl_toplevel;
     struct wl_egl_window* wl_egl_window;
     int output_scale;
+    /// Every wl_output the registry exposed (bounded), plus whether the surface
+    /// currently enters it. `wp_fractional_scale_v1` wins when present; this is
+    /// the integer fallback for compositors without the protocol.
+    struct wl_output* monitor_outputs[8];
+    int monitor_scales[8];
+    int monitor_entered[8];
+    int monitor_count;
+    /// wl_keyboard.repeat_info state. Repeat is driven from the poll timeout so
+    /// a blocking wait still wakes at the next repeat deadline.
+    int repeat_rate;
+    int repeat_delay_ms;
+    uint64_t repeat_due_ms;
+    uint32_t repeat_key;
+    uint32_t repeat_norm;
+    uint32_t repeat_mods;
+    int repeat_active;
     int configured_w;
     int configured_h;
     int pointer_focus;
@@ -579,6 +685,11 @@ typedef struct SofuuLinuxWindow {
     XIM x11_im;
     XIC x11_ic;
     int x11_has_xim;
+    int xi2_opcode;
+    int rr_event_base;
+    int xi2_scroll_ready;
+    double xi2_scroll_v;
+    double xi2_scroll_h;
 } SofuuLinuxWindow;
 
 static SofuuLinuxWindow* g_window = NULL;
@@ -778,27 +889,55 @@ static void emit_utf8_codepoints(const char* s) {
 }
 
 // ── Wayland callbacks ──────────────────────────────────────────────────────────────────────
+static const struct wl_output_listener output_listener;
+static const struct wl_surface_listener surface_listener;
+
+static struct wl_proxy* wl_bind_global(SofuuLinuxWindow* w, struct wl_registry* registry,
+                                       uint32_t name, const struct wl_interface* iface,
+                                       uint32_t version) {
+    // libwayland 1.24 (Debian 13) no longer exports `wl_registry_bind`; the
+    // generated header implements it as a `wl_proxy_marshal_flags(..., 0, ...)`
+    // inline. Bind through the always-exported marshal entry point when the
+    // symbol is absent, so the window backend works on both old and new clients.
+    if (w->wl.registry_bind) {
+        return w->wl.registry_bind(registry, name, iface, version);
+    }
+    // WL_REGISTRY_BIND == 0; the new_id args are name, interface name and version.
+    return w->wl.proxy_marshal_flags((struct wl_proxy*)registry, 0, iface, version, 0, name,
+                                     iface->name, version, NULL);
+}
+
 static void wl_registry_global(void* data, struct wl_registry* registry, uint32_t name, const char* iface, uint32_t version) {
     SofuuLinuxWindow* w = (SofuuLinuxWindow*)data;
     if (strcmp(iface, "wl_compositor") == 0 && !w->wl_compositor) {
         uint32_t v = version < 4 ? version : 4;
-        w->wl_compositor = (struct wl_compositor*)w->wl.registry_bind(registry, name, w->wl.compositor_interface, v);
+        w->wl_compositor = (struct wl_compositor*)wl_bind_global(w, registry, name, w->wl.compositor_interface, v);
     } else if (strcmp(iface, "xdg_wm_base") == 0 && !w->wl_wm_base) {
         uint32_t v = version < 4 ? version : 4;
-        w->wl_wm_base = (struct xdg_wm_base*)w->wl.registry_bind(registry, name, &xdg_wm_base_interface, v);
+        w->wl_wm_base = (struct xdg_wm_base*)wl_bind_global(w, registry, name, &xdg_wm_base_interface, v);
     } else if (strcmp(iface, "wl_seat") == 0 && !w->wl_seat) {
         uint32_t v = version < 5 ? version : 5;
-        w->wl_seat = (struct wl_seat*)w->wl.registry_bind(registry, name, w->wl.seat_interface, v);
-    } else if (strcmp(iface, "wl_output") == 0 && !w->wl_output) {
+        w->wl_seat = (struct wl_seat*)wl_bind_global(w, registry, name, w->wl.seat_interface, v);
+    } else if (strcmp(iface, "wl_output") == 0 && w->monitor_count < 8) {
         uint32_t v = version < 3 ? version : 3;
-        w->wl_output = (struct wl_output*)w->wl.registry_bind(registry, name, w->wl.output_interface, v);
+        struct wl_output* output =
+            (struct wl_output*)wl_bind_global(w, registry, name, w->wl.output_interface, v);
+        if (output) {
+            int index = w->monitor_count++;
+            w->monitor_outputs[index] = output;
+            w->monitor_scales[index] = 1;
+            w->monitor_entered[index] = 0;
+            w->wl.proxy_add_listener((struct wl_proxy*)output,
+                (void (**)(void))&output_listener, w);
+            if (!w->wl_output) w->wl_output = output;
+        }
     } else if (strcmp(iface, "wp_viewporter") == 0 && !w->wl_viewporter) {
         uint32_t v = version < 1 ? version : 1;
-        w->wl_viewporter = (struct wp_viewporter*)w->wl.registry_bind(
+        w->wl_viewporter = (struct wp_viewporter*)wl_bind_global(w,
             registry, name, &wp_viewporter_interface, v);
     } else if (strcmp(iface, "wp_fractional_scale_manager_v1") == 0 && !w->wl_fractional_manager) {
         uint32_t v = version < 1 ? version : 1;
-        w->wl_fractional_manager = (struct wp_fractional_scale_manager_v1*)w->wl.registry_bind(
+        w->wl_fractional_manager = (struct wp_fractional_scale_manager_v1*)wl_bind_global(w,
             registry, name, &wp_fractional_scale_manager_v1_interface, v);
     }
 }
@@ -1020,21 +1159,47 @@ static void wl_keyboard_keymap(void* data, struct wl_keyboard* keyboard, uint32_
     if (w->xkb_keymap && w->xkb.state_new) w->xkb_state = w->xkb.state_new(w->xkb_keymap);
 }
 
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
 static void wl_keyboard_enter(void* data, struct wl_keyboard* keyboard, uint32_t serial, struct wl_surface* surface, struct wl_array* keys) {
-    (void)data; (void)keyboard; (void)serial; (void)surface; (void)keys;
+    (void)keyboard; (void)serial; (void)surface; (void)keys;
+    SofuuLinuxWindow* w = (SofuuLinuxWindow*)data;
+    w->repeat_active = 0;
 }
 static void wl_keyboard_leave(void* data, struct wl_keyboard* keyboard, uint32_t serial, struct wl_surface* surface) {
-    (void)data; (void)keyboard; (void)serial; (void)surface;
+    (void)keyboard; (void)serial; (void)surface;
+    SofuuLinuxWindow* w = (SofuuLinuxWindow*)data;
+    // Focus loss cancels any pending repeat so it cannot fire into another window.
+    w->repeat_active = 0;
 }
 
 static void wl_keyboard_key(void* data, struct wl_keyboard* keyboard, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
     (void)keyboard; (void)serial; (void)time;
     SofuuLinuxWindow* w = (SofuuLinuxWindow*)data;
-    if (state != 1) return;
+    if (state == 0) {
+        if (w->repeat_active && w->repeat_key == key) w->repeat_active = 0;
+        return;
+    }
     uint32_t sym = w->xkb_state && w->xkb.state_key_get_one_sym ? w->xkb.state_key_get_one_sym(w->xkb_state, key) : 0;
     uint32_t norm = key_enum_from_keysym(sym);
-    emit_event(EV_KEY_DOWN, 0, 0, (float)wayland_modifiers(w), 0,
+    uint32_t mods = wayland_modifiers(w);
+    emit_event(EV_KEY_DOWN, 0, 0, (float)mods, 0,
         norm ? norm : (1000u + (key > 8 ? key - 8 : key)));
+    // Arm auto-repeat only for mapped keys: an unmapped raw keycode yields no
+    // repeat because the engine would not know which logical key to hold.
+    if (norm && w->repeat_rate > 0) {
+        w->repeat_key = key;
+        w->repeat_norm = norm;
+        w->repeat_mods = mods;
+        w->repeat_due_ms = monotonic_ms() + (uint64_t)(w->repeat_delay_ms > 0 ? w->repeat_delay_ms : 400);
+        w->repeat_active = 1;
+    } else {
+        w->repeat_active = 0;
+    }
     if (w->xkb_state && w->xkb.state_key_get_utf8 && sym != 0) {
         if (xkb_mod_active(w, "Control") || xkb_mod_active(w, "Alt") || xkb_mod_active(w, "Super")) return;
         char buf[32];
@@ -1055,7 +1220,11 @@ static void wl_keyboard_modifiers(void* data, struct wl_keyboard* keyboard, uint
 }
 
 static void wl_keyboard_repeat(void* data, struct wl_keyboard* keyboard, int32_t rate, int32_t delay) {
-    (void)data; (void)keyboard; (void)rate; (void)delay;
+    (void)keyboard;
+    SofuuLinuxWindow* w = (SofuuLinuxWindow*)data;
+    w->repeat_rate = rate > 0 ? rate : 0;
+    w->repeat_delay_ms = delay > 0 ? delay : 400;
+    if (w->repeat_rate == 0) w->repeat_active = 0;
 }
 
 static const struct wl_keyboard_listener keyboard_listener = {
@@ -1070,29 +1239,77 @@ static void wl_output_mode(void* data, struct wl_output* output, uint32_t flags,
     (void)data; (void)output; (void)flags; (void)width; (void)height; (void)refresh;
 }
 static void wl_output_done(void* data, struct wl_output* output) { (void)data; (void)output; }
-static void wl_output_scale(void* data, struct wl_output* output, int32_t factor) {
-    (void)output;
-    SofuuLinuxWindow* w = (SofuuLinuxWindow*)data;
-    if (factor <= 0 || factor == w->output_scale) return;
-    w->output_scale = factor;
-    // With fractional-scale-v1 + wp_viewporter the preferred-scale event is exact; the
-    // integer output scale is only a fallback when viewporter is unavailable.
+/* Integer-scale fallback: pick the largest scale among the outputs the
+ * surface currently enters. Fractional scale already reports an exact factor,
+ * so this only runs when that protocol is absent. */
+static void wayland_apply_monitor_scale(SofuuLinuxWindow* w) {
     if (w->wl_fractional && w->wl_viewport) return;
-    if (w->wl_egl_window && w->wl.egl_window_resize) {
-        float next = wayland_env_scale_override((float)factor);
-        if (!w->wl_viewport) {
-            // Without viewporter the buffer size is the surface size; an integer buffer_scale
-            // must match the render scale exactly.
-            next = (float)lroundf(next);
+    int factor = 1;
+    int any_entered = 0;
+    for (int i = 0; i < w->monitor_count; i++) {
+        if (w->monitor_entered[i]) {
+            any_entered = 1;
+            if (w->monitor_scales[i] > factor) factor = w->monitor_scales[i];
         }
-        if (next < 1.0f) next = 1.0f;
-        w->scale = next;
-        wayland_apply_scale(w);
-        w->wl.egl_window_resize(w->wl_egl_window,
-            (int)lroundf(w->logical_w * w->scale), (int)lroundf(w->logical_h * w->scale), 0, 0);
-        emit_event(EV_RESIZE, w->logical_w, w->logical_h, w->scale, 0, 0);
     }
+    // Before `wl_surface.enter` (or while the surface is on no output) the
+    // current scale is the best answer; resetting to 1 would flash at startup.
+    if (!any_entered) return;
+    if (factor <= 0) factor = 1;
+    if (!w->wl_egl_window || !w->wl.egl_window_resize) return;
+    float next = wayland_env_scale_override((float)factor);
+    if (!w->wl_viewport) {
+        // Without viewporter the buffer size is the surface size; an integer buffer_scale
+        // must match the render scale exactly.
+        next = (float)lroundf(next);
+    }
+    if (next < 1.0f) next = 1.0f;
+    if (fabsf(next - w->scale) < 0.001f) return;
+    w->scale = next;
+    wayland_apply_scale(w);
+    w->wl.egl_window_resize(w->wl_egl_window,
+        (int)lroundf(w->logical_w * w->scale), (int)lroundf(w->logical_h * w->scale), 0, 0);
+    emit_event(EV_RESIZE, w->logical_w, w->logical_h, w->scale, 0, 0);
 }
+
+static void wl_output_scale(void* data, struct wl_output* output, int32_t factor) {
+    SofuuLinuxWindow* w = (SofuuLinuxWindow*)data;
+    if (factor <= 0) return;
+    for (int i = 0; i < w->monitor_count; i++) {
+        if (w->monitor_outputs[i] == output) {
+            w->monitor_scales[i] = factor;
+            break;
+        }
+    }
+    w->output_scale = factor;
+    wayland_apply_monitor_scale(w);
+}
+
+static void wl_surface_enter(void* data, struct wl_surface* surface, struct wl_output* output) {
+    (void)surface;
+    SofuuLinuxWindow* w = (SofuuLinuxWindow*)data;
+    for (int i = 0; i < w->monitor_count; i++) {
+        if (w->monitor_outputs[i] == output) {
+            w->monitor_entered[i] = 1;
+            break;
+        }
+    }
+    wayland_apply_monitor_scale(w);
+}
+
+static void wl_surface_leave(void* data, struct wl_surface* surface, struct wl_output* output) {
+    (void)surface;
+    SofuuLinuxWindow* w = (SofuuLinuxWindow*)data;
+    for (int i = 0; i < w->monitor_count; i++) {
+        if (w->monitor_outputs[i] == output) {
+            w->monitor_entered[i] = 0;
+            break;
+        }
+    }
+    wayland_apply_monitor_scale(w);
+}
+
+static const struct wl_surface_listener surface_listener = {wl_surface_enter, wl_surface_leave};
 
 static const struct wl_output_listener output_listener = {
     wl_output_geometry, wl_output_mode, wl_output_done, wl_output_scale,
@@ -1133,7 +1350,10 @@ static int fullscreen_requested(void) {
 static int wayland_init(SofuuLinuxWindow* w, const char* title, float width, float height, float min_w, float min_h) {
     const char* names[] = {"libwayland-client.so.0", "libwayland-client.so"};
     w->wl.lib = load_first(names, 2);
-    if (!w->wl.lib) return 0;
+    if (!w->wl.lib) {
+        set_error("E_UI_WAYLAND_INIT: libwayland-client.so.0 not found");
+        return 0;
+    }
 #define SYM(field, name) do { *(void**)(&w->wl.field) = dlsym(w->wl.lib, name); } while (0)
     SYM(display_connect, "wl_display_connect");
     SYM(display_disconnect, "wl_display_disconnect");
@@ -1164,32 +1384,71 @@ static int wayland_init(SofuuLinuxWindow* w, const char* title, float width, flo
     w->wl.output_interface = (const struct wl_interface*)dlsym(w->wl.lib, "wl_output_interface");
     if (!w->wl.display_connect || !w->wl.display_disconnect || !w->wl.display_dispatch ||
         !w->wl.display_dispatch_pending || !w->wl.display_flush || !w->wl.display_roundtrip ||
-        !w->wl.display_get_fd || !w->wl.registry_bind || !w->wl.proxy_marshal_flags ||
+        !w->wl.display_get_fd || !w->wl.proxy_marshal_flags ||
         !w->wl.proxy_add_listener || !w->wl.proxy_get_version ||
         !w->wl.compositor_interface || !w->wl.surface_interface || !w->wl.seat_interface ||
         !w->wl.output_interface || !w->wl.egl_window_create) {
+#define WL_MISSING(field) (!w->wl.field)
+        const char* missing = WL_MISSING(display_connect)            ? "wl_display_connect"
+                            : WL_MISSING(display_disconnect)          ? "wl_display_disconnect"
+                            : WL_MISSING(display_dispatch)            ? "wl_display_dispatch"
+                            : WL_MISSING(display_dispatch_pending)    ? "wl_display_dispatch_pending"
+                            : WL_MISSING(display_flush)               ? "wl_display_flush"
+                            : WL_MISSING(display_roundtrip)           ? "wl_display_roundtrip"
+                            : WL_MISSING(display_get_fd)              ? "wl_display_get_fd"
+                            : WL_MISSING(proxy_marshal_flags)         ? "wl_proxy_marshal_flags"
+                            : WL_MISSING(proxy_add_listener)          ? "wl_proxy_add_listener"
+                            : WL_MISSING(proxy_get_version)           ? "wl_proxy_get_version"
+                            : WL_MISSING(compositor_interface)        ? "wl_compositor_interface"
+                            : WL_MISSING(surface_interface)           ? "wl_surface_interface"
+                            : WL_MISSING(seat_interface)              ? "wl_seat_interface"
+                            : WL_MISSING(output_interface)            ? "wl_output_interface"
+                            : WL_MISSING(egl_window_create)           ? "wl_egl_window_create (libwayland-egl)"
+                                                                      : "unknown";
+#undef WL_MISSING
+        char msg[160];
+        snprintf(msg, sizeof(msg), "E_UI_WAYLAND_INIT: missing Wayland entry point %s", missing);
+        set_error(msg);
         return 0;
     }
     w->wl_display = w->wl.display_connect(NULL);
-    if (!w->wl_display) return 0;
+    if (!w->wl_display) {
+        set_error("E_UI_WAYLAND_INIT: wl_display_connect failed");
+        return 0;
+    }
 
     struct wl_proxy* registry_proxy = w->wl.proxy_marshal_flags((struct wl_proxy*)w->wl_display, 1,
         w->wl.registry_interface, w->wl.proxy_get_version((struct wl_proxy*)w->wl_display), 0, NULL);
     w->wl_registry = (struct wl_registry*)registry_proxy;
-    if (!w->wl_registry) return 0;
-    if (w->wl.proxy_add_listener(registry_proxy, (void (**)(void))&registry_listener, w) != 0) return 0;
-    if (w->wl.display_roundtrip(w->wl_display) < 0) return 0;
-    if (!w->wl_compositor || !w->wl_wm_base) return 0;
+    if (!w->wl_registry) {
+        set_error("E_UI_WAYLAND_INIT: wl_registry proxy creation failed");
+        return 0;
+    }
+    if (w->wl.proxy_add_listener(registry_proxy, (void (**)(void))&registry_listener, w) != 0) {
+        set_error("E_UI_WAYLAND_INIT: wl_registry listener registration failed");
+        return 0;
+    }
+    if (w->wl.display_roundtrip(w->wl_display) < 0) {
+        set_error("E_UI_WAYLAND_INIT: wl_display_roundtrip failed");
+        return 0;
+    }
+    if (!w->wl_compositor || !w->wl_wm_base) {
+        set_error(!w->wl_compositor
+                      ? "E_UI_WAYLAND_INIT: compositor global unavailable"
+                      : "E_UI_WAYLAND_INIT: xdg_wm_base global unavailable");
+        return 0;
+    }
 
     w->wl.proxy_add_listener((struct wl_proxy*)w->wl_wm_base, (void (**)(void))&wm_base_listener, w);
     if (w->wl_seat) w->wl.proxy_add_listener((struct wl_proxy*)w->wl_seat, (void (**)(void))&seat_listener, w);
-    if (w->wl_output) w->wl.proxy_add_listener((struct wl_proxy*)w->wl_output, (void (**)(void))&output_listener, w);
     w->wl.display_roundtrip(w->wl_display);
 
     w->wl_surface = (struct wl_surface*)w->wl.proxy_marshal_flags((struct wl_proxy*)w->wl_compositor, 0,
         w->wl.surface_interface, w->wl.proxy_get_version((struct wl_proxy*)w->wl_compositor), 0, NULL);
     if (!w->wl_surface) return 0;
     w->wl_surface_created = 1;
+    w->wl.proxy_add_listener((struct wl_proxy*)w->wl_surface,
+        (void (**)(void))&surface_listener, w);
     if (w->wl_viewporter) {
         w->wl_viewport = (struct wp_viewport*)w->wl.proxy_marshal_flags(
             (struct wl_proxy*)w->wl_viewporter, 1, &wp_viewport_interface,
@@ -1266,6 +1525,22 @@ static int wayland_poll(SofuuLinuxWindow* w, int wait_forever, double timeout_se
     fds[1].events = POLLIN;
     int timeout_ms = wait_forever ? -1 : (int)ceil(timeout_sec * 1000.0);
     if (timeout_ms < 0 && !wait_forever) timeout_ms = 0;
+    // Auto-repeat is timer-driven from this poll deadline; a blocking wait must
+    // still wake for the next held-key repeat.
+    uint64_t now = monotonic_ms();
+    if (w->repeat_active) {
+        if (now >= w->repeat_due_ms) {
+            emit_event(EV_KEY_DOWN, 0, 0, (float)w->repeat_mods, 0, w->repeat_norm);
+            uint64_t step = (uint64_t)(1000 / (w->repeat_rate > 0 ? w->repeat_rate : 1));
+            if (step == 0) step = 1;
+            w->repeat_due_ms = now + step;
+            now = w->repeat_due_ms;
+        }
+        uint64_t due = w->repeat_due_ms > now ? w->repeat_due_ms - now : 0;
+        if (due > 0x7FFFFFFFull) due = 0x7FFFFFFFull;
+        int repeat_timeout = (int)due;
+        if (timeout_ms < 0 || repeat_timeout < timeout_ms) timeout_ms = repeat_timeout;
+    }
     int r = poll(fds, 2, timeout_ms);
     if (r < 0) {
         if (errno == EINTR) return 1;
@@ -1329,9 +1604,76 @@ static int x11_scale_from_display(SofuuLinuxWindow* w) {
     return 96;
 }
 
+/* Dense index of `bit` inside an XI2 valuator mask, or -1 when unset. */
+static int x11_xi2_index(const unsigned char* mask, int mask_len, int bit) {
+    if (!mask || mask_len <= 0 || bit < 0 || bit >= mask_len * 8) return -1;
+    if (!(mask[bit >> 3] & (1u << (bit & 7)))) return -1;
+    int index = 0;
+    for (int b = 0; b < bit; b++) {
+        if (mask[b >> 3] & (1u << (b & 7))) index++;
+    }
+    return index;
+}
+
+/* Smooth scroll from XI2 `XI_Motion` valuators. libinput exposes relative
+ * scroll on valuator 2 (vertical) and 3 (horizontal); one notch is ~1.0. If
+ * the device has no scroll valuators this is a no-op and the button 4..7
+ * fallback stays authoritative. */
+static void x11_handle_xi2(SofuuLinuxWindow* w, SofuuXGenericEventCookie* cookie) {
+    if (cookie->extension != w->xi2_opcode) return;
+    if (!w->x11.get_event_data || !w->x11.get_event_data(w->x11_display, cookie)) return;
+    if (cookie->evtype == XI_MOTION && cookie->data) {
+        const SofuuXIDeviceEvent* de = (const SofuuXIDeviceEvent*)cookie->data;
+        int vi = x11_xi2_index(de->valuators.mask, de->valuators.mask_len, 2);
+        int hi = x11_xi2_index(de->valuators.mask, de->valuators.mask_len, 3);
+        if (vi >= 0 && de->valuators.values && de->valuators.mask_len > 0) {
+            double v = de->valuators.values[vi];
+            double h = hi >= 0 ? de->valuators.values[hi] : 0.0;
+            if (!w->xi2_scroll_ready || fabs(v - w->xi2_scroll_v) > 1e4 ||
+                fabs(h - w->xi2_scroll_h) > 1e4) {
+                // First event (or a device reset) establishes the baseline.
+                w->xi2_scroll_v = v;
+                w->xi2_scroll_h = h;
+                w->xi2_scroll_ready = 1;
+            } else {
+                double dv = v - w->xi2_scroll_v;
+                double dh = h - w->xi2_scroll_h;
+                if (fabs(dv) > 1e-6 || fabs(dh) > 1e-6) {
+                    float x = (float)(de->event_x / w->scale);
+                    float y = (float)(de->event_y / w->scale);
+                    emit_event(EV_SCROLL, x, y, (float)(-dh * 40.0), (float)(-dv * 40.0), 0);
+                    w->xi2_scroll_v = v;
+                    w->xi2_scroll_h = h;
+                }
+            }
+        }
+    }
+    if (w->x11.free_event_data) w->x11.free_event_data(w->x11_display, cookie);
+}
+
 static void x11_handle_event(SofuuLinuxWindow* w, const SofuuXEvent* e) {
     const char* p = (const char*)e;
     int type = x11_ev_type(e);
+    if (type == XEV_GENERIC_EVENT) {
+        x11_handle_xi2(w, (SofuuXGenericEventCookie*)e);
+        return;
+    }
+    if (w->rr_event_base > 0 && type == w->rr_event_base) {
+        // RRScreenChangeNotify (event_base + 0): refresh Xlib's cached screen
+        // metrics, then re-read Xft.dpi and relayout at the new density.
+        if (w->x11.rr_update_configuration) {
+            w->x11.rr_update_configuration(w->x11_display, (void*)e);
+        }
+        int dpi = x11_scale_from_display(w);
+        float next_scale = (float)dpi / 96.0f;
+        if (next_scale < 1.0f) next_scale = 1.0f;
+        if (next_scale > 4.0f) next_scale = 4.0f;
+        if (fabsf(next_scale - w->scale) > 0.01f) {
+            w->scale = next_scale;
+            emit_event(EV_RESIZE, w->logical_w, w->logical_h, w->scale, 0, 0);
+        }
+        return;
+    }
     if (type == XEV_CLIENT_MESSAGE) {
         const SofuuXClientMessageEvent* cm = (const SofuuXClientMessageEvent*)e;
         if (cm->message_type == w->x11_wm_delete) {
@@ -1343,6 +1685,21 @@ static void x11_handle_event(SofuuLinuxWindow* w, const SofuuXEvent* e) {
     if (type == XEV_CONFIGURE_NOTIFY) {
         int32_t width = *(const int32_t*)(p + X11_OFF_CONFIGURE_WIDTH);
         int32_t height = *(const int32_t*)(p + X11_OFF_CONFIGURE_HEIGHT);
+        // Re-read Xft.dpi when the window changes screens/outputs; RandR DPI
+        // transitions surface as a configure on the affected window.
+        int dpi = x11_scale_from_display(w);
+        float next_scale = (float)dpi / 96.0f;
+        if (next_scale < 1.0f) next_scale = 1.0f;
+        if (next_scale > 4.0f) next_scale = 4.0f;
+        if (fabsf(next_scale - w->scale) > 0.01f) {
+            w->scale = next_scale;
+            if (width > 0 && height > 0) {
+                w->logical_w = (float)width / w->scale;
+                w->logical_h = (float)height / w->scale;
+            }
+            emit_event(EV_RESIZE, w->logical_w, w->logical_h, w->scale, 0, 0);
+            return;
+        }
         if (width > 0 && height > 0) {
             float lw = (float)width / w->scale;
             float lh = (float)height / w->scale;
@@ -1372,6 +1729,8 @@ static void x11_handle_event(SofuuLinuxWindow* w, const SofuuXEvent* e) {
             uint32_t button = *(const uint32_t*)(p + X11_OFF_BUTTON);
             if (button == 4 || button == 5 || button == 6 || button == 7) {
                 // Scroll wheel button press/release pairs are not real pointer buttons.
+                // When XI2 valuators are active they already produced smooth deltas.
+                if (w->xi2_scroll_ready) return;
                 if (type == XEV_BUTTON_PRESS) {
                     float d = 40.0f;
                     if (button == 4) emit_event(EV_SCROLL, x, y, 0, d, 0);
@@ -1496,7 +1855,29 @@ static int x11_init(SofuuLinuxWindow* w, const char* title, float width, float h
     SYM(destroy_ic, "XDestroyIC");
     SYM(close_im, "XCloseIM");
     SYM(get_default, "XGetDefault");
+    SYM(query_extension, "XQueryExtension");
+    SYM(get_event_data, "XGetEventData");
+    SYM(free_event_data, "XFreeEventData");
 #undef SYM
+    // libXi is optional: without it the button 4..7 wheel fallback remains.
+    {
+        const char* xi_names[] = {"libXi.so.6", "libXi.so"};
+        void* xi_lib = load_first(xi_names, 2);
+        if (xi_lib) {
+            *(void**)(&w->x11.xi_select_events) = dlsym(xi_lib, "XISelectEvents");
+        }
+    }
+    // libXrandr is optional: live DPI notifications when the window moves
+    // between outputs, with the Xft.dpi re-read on ConfigureNotify as fallback.
+    {
+        const char* rr_names[] = {"libXrandr.so.2", "libXrandr.so"};
+        void* rr_lib = load_first(rr_names, 2);
+        if (rr_lib) {
+            *(void**)(&w->x11.rr_query_extension) = dlsym(rr_lib, "XRRQueryExtension");
+            *(void**)(&w->x11.rr_select_input) = dlsym(rr_lib, "XRRSelectInput");
+            *(void**)(&w->x11.rr_update_configuration) = dlsym(rr_lib, "XRRUpdateConfiguration");
+        }
+    }
     if (!w->x11.open_display || !w->x11.create_simple_window || !w->x11.next_event) return 0;
     w->x11_display = w->x11.open_display(NULL);
     if (!w->x11_display) return 0;
@@ -1518,6 +1899,28 @@ static int x11_init(SofuuLinuxWindow* w, const char* title, float width, float h
         X11_BUTTON_PRESS_MASK | X11_BUTTON_RELEASE_MASK | X11_POINTER_MOTION_MASK |
         X11_EXPOSURE_MASK | X11_FOCUS_CHANGE_MASK);
     w->x11.store_name(w->x11_display, w->x11_window, title);
+    // Opt into XI2 motion only (smooth scroll valuators). Core motion events
+    // keep driving hover; this never replaces pointer-button routing.
+    if (w->x11.query_extension && w->x11.xi_select_events) {
+        int opcode = 0, first_event = 0, first_error = 0;
+        if (w->x11.query_extension(w->x11_display, "XInputExtension", &opcode,
+                                   &first_event, &first_error)) {
+            unsigned char xi_mask = (unsigned char)(1u << XI_MOTION);
+            SofuuXIEventMask mask = {1 /* XIAllMasterDevices */, 1, &xi_mask};
+            if (w->x11.xi_select_events(w->x11_display, w->x11_window, &mask, 1) == 0) {
+                w->xi2_opcode = opcode;
+            }
+        }
+    }
+    // RRScreenChangeNotifyMask = 1 << 0. RandR updates Xlib's screen metrics
+    // before our handler reads Xft.dpi again below.
+    if (w->x11.rr_query_extension && w->x11.rr_select_input) {
+        int event_base = 0, error_base = 0;
+        if (w->x11.rr_query_extension(w->x11_display, &event_base, &error_base)) {
+            w->rr_event_base = event_base;
+            w->x11.rr_select_input(w->x11_display, root, 1);
+        }
+    }
     if (w->x11.intern_atom && w->x11.change_property) {
         Atom net_name = w->x11.intern_atom(w->x11_display, "_NET_WM_NAME", X11_FALSE);
         Atom utf8 = w->x11.intern_atom(w->x11_display, "UTF8_STRING", X11_FALSE);

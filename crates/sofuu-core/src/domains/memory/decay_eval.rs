@@ -139,7 +139,7 @@ fn decay_eval_death_ledger_records_retain_prunes_and_survives_reload() {
     let n = cma.len();
     let mut vecs = Vec::with_capacity(n * DIM);
     for idx in 0..n {
-        vecs.extend_from_slice(cma.index.vector(idx as u32));
+        vecs.extend_from_slice(&cma.index.vector(idx as u32));
     }
     assert!(reloaded.hydrate(&vecs, n, DIM, &cma.records_json()), "hydrate");
     assert_eq!(reloaded.deaths.len(), snap.len(), "ledger survives reload");

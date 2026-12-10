@@ -8418,7 +8418,7 @@ impl TransformerModel {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod tests {
     use super::*;
 
@@ -8914,7 +8914,7 @@ mod tests {
         let src = include_str!("model.rs");
         // Only the prefill code, never this test's own needle (the string below
         // occurs in here too): everything from the first test module on is out.
-        let src = &src[..src.find("\n#[cfg(test)]").unwrap_or(src.len())];
+        let src = &src[..src.find("\n#[cfg(all(test, feature = \"infer-tests\"))]").or_else(|| src.find("\n#[cfg(test)]")).unwrap_or(src.len())];
         let calls: Vec<usize> = src
             .match_indices("g.engine.batch_llama_attn_1c_b4(")
             .map(|(i, _)| i)
@@ -9815,7 +9815,7 @@ const SPEC_B: usize = 128;
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod kivi_compact_tests {
     use super::tests::synth_gguf;
     use super::*;
@@ -9900,7 +9900,7 @@ mod kivi_compact_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod kivi_ring_tests {
     use super::*;
 

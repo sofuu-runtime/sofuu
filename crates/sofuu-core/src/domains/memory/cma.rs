@@ -1338,6 +1338,42 @@ impl Cma {
         self.hydrate_records(vecs, n, dim, records, Vec::new(), snapshot)
     }
 
+    /// MS2.7: hydrate the record table from metadata-only segment records.
+    /// The coordinates live in the adopted snapshot (Q12, mmap-backed), so
+    /// this path never materializes a flat f32 table.
+    pub fn hydrate_from_values_paged(
+        &mut self,
+        n: usize,
+        dim: usize,
+        values: Vec<serde_json::Value>,
+        snapshot: crate::memory::hnsw::Hnsw,
+    ) -> bool {
+        let prof = std::env::var_os("SOFUU_PROFILE").is_some();
+        let snap_len = snapshot.len();
+        let snap_dim = snapshot.dim();
+        let snap_hydrated = snapshot.is_hydrated();
+        let mut records: Vec<RecordJson> = Vec::with_capacity(values.len());
+        for (i, v) in values.into_iter().enumerate() {
+            match serde_json::from_value::<RecordJson>(v) {
+                Ok(r) => records.push(r),
+                Err(e) => {
+                    if prof {
+                        eprintln!(
+                            "[prof] paged hydrate: record {i} unparseable: {e}; n={n} dim={dim} snap_len={snap_len} snap_dim={snap_dim} snap_hydrated={snap_hydrated}"
+                        );
+                    }
+                    return false;
+                }
+            }
+        }
+        if prof && (snap_len != n || !snap_hydrated || snap_dim != dim) {
+            eprintln!(
+                "[prof] paged hydrate mismatch: n={n} dim={dim} snap_len={snap_len} snap_dim={snap_dim} snap_hydrated={snap_hydrated}"
+            );
+        }
+        self.hydrate_records_inner(None, n, dim, records, Vec::new(), Some(snapshot))
+    }
+
     fn hydrate_records(
         &mut self,
         vecs: &[f32],
@@ -1347,7 +1383,19 @@ impl Cma {
         deaths: Vec<DeathEntry>,
         snapshot: Option<crate::memory::hnsw::Hnsw>,
     ) -> bool {
-        if dim != self.vec_dim || vecs.len() != n * dim {
+        self.hydrate_records_inner(Some(vecs), n, dim, records, deaths, snapshot)
+    }
+
+    fn hydrate_records_inner(
+        &mut self,
+        vecs: Option<&[f32]>,
+        n: usize,
+        dim: usize,
+        records: Vec<RecordJson>,
+        deaths: Vec<DeathEntry>,
+        snapshot: Option<crate::memory::hnsw::Hnsw>,
+    ) -> bool {
+        if dim != self.vec_dim || vecs.is_some_and(|v| v.len() != n * dim) {
             return false;
         }
         let prof = std::env::var_os("SOFUU_PROFILE").is_some();
@@ -1355,10 +1403,18 @@ impl Cma {
         let t_parse = 0.0f64;
         /* W3.1: with a valid snapshot the index comes from the file; only the
          * record table needs building. */
-        let adopt = snapshot.filter(|snap| snap.len() == n);
+        let adopt = snapshot.filter(|snap| {
+            snap.len() == n && snap.is_hydrated() && snap.dim() == dim
+        });
         let rebuild_index = adopt.is_none();
+        /* A paged hydrate hands no flat table: only an adopted snapshot can
+         * supply coordinates. Refuse rather than build an empty index. */
+        if rebuild_index && vecs.is_none() {
+            return false;
+        }
         for i in 0..n {
             if rebuild_index {
+                let vecs = vecs.expect("checked above");
                 self.index.add_vector(&vecs[i * dim..(i + 1) * dim]);
             }
             let mut rec = Record::new(i as u32, "", "", 0);
@@ -1646,7 +1702,7 @@ impl Cma {
              * vector gate is DUAL-KEY here too — a close vector alone must
              * not swallow a card's different fact. */
             if let Some(dup_id) = self.live_id_for_text(text) {
-                if sq_dist(self.index.vector(dup_id), v).sqrt() < DUP_DISTANCE {
+                if sq_dist(&self.index.vector(dup_id), v).sqrt() < DUP_DISTANCE {
                     let rec = &mut self.records[dup_id as usize];
                     if their_strength > rec.strength {
                         rec.strength = their_strength;
@@ -1733,7 +1789,7 @@ impl Cma {
     pub fn flat_vectors(&self) -> Vec<f32> {
         let mut out = Vec::with_capacity(self.records.len() * self.vec_dim);
         for i in 0..self.records.len() {
-            out.extend_from_slice(self.index.vector(i as u32));
+            out.extend_from_slice(&self.index.vector(i as u32));
         }
         out
     }
@@ -1748,7 +1804,7 @@ impl Cma {
             Some(t) => r.tier == t,
             None => r.tier != TIER_FORGOTTEN,
         }) {
-            out.extend_from_slice(self.index.vector(r.id));
+            out.extend_from_slice(&self.index.vector(r.id));
         }
         out
     }
@@ -1871,7 +1927,7 @@ impl Cma {
         debug_assert_eq!(vec.len(), self.vec_dim);
         /* Stage 1: exact text. */
         if let Some(dup_id) = self.live_id_for_text(text) {
-            let same_place = sq_dist(self.index.vector(dup_id), vec).sqrt() < DUP_DISTANCE;
+            let same_place = sq_dist(&self.index.vector(dup_id), vec).sqrt() < DUP_DISTANCE;
             if same_place {
                 self.reinforce_duplicate(dup_id);
                 return (
@@ -2396,15 +2452,15 @@ impl Cma {
     /// B6: the vector behind a recall id — the HNSW store for persistent
     /// records, the working record's own copy for working ids (the
     /// diversity re-rank compares across both tiers).
-    fn vector_of(&self, id: u32) -> &[f32] {
+    fn vector_of(&self, id: u32) -> Vec<f32> {
         if is_working_id(id) {
-            /* An evicted working id reads as unrelated (empty slice). */
+            /* An evicted working id reads as unrelated (empty vector). */
             return self
                 .working
                 .iter()
                 .find(|w| w.id == id)
-                .map(|w| w.vector.as_slice())
-                .unwrap_or(&[]);
+                .map(|w| w.vector.clone())
+                .unwrap_or_default();
         }
         self.index.vector(id)
     }
@@ -2437,7 +2493,7 @@ impl Cma {
                 break;
             }
             let dup = out.iter().any(|(sid, _, _)| {
-                cosine_sim(self.vector_of(cand.0), self.vector_of(*sid)) >= floor
+                cosine_sim(&self.vector_of(cand.0), &self.vector_of(*sid)) >= floor
             });
             if dup {
                 deferred.push(cand);
@@ -2954,7 +3010,7 @@ impl Cma {
                 let mut best = 0usize;
                 let mut best_d = f32::MAX;
                 for (ci, c) in centroids.iter().enumerate() {
-                    let d = sq_dist(v, c);
+                    let d = sq_dist(&v, c);
                     if d < best_d {
                         best_d = d;
                         best = ci;
@@ -3855,7 +3911,7 @@ mod tests {
             let n = cma.len();
             let mut vecs = Vec::with_capacity(n * 8);
             for i in 0..n {
-                vecs.extend_from_slice(cma.index.vector(i as u32));
+                vecs.extend_from_slice(&cma.index.vector(i as u32));
             }
             let mut reloaded = Cma::new(8);
             assert!(reloaded.hydrate(&vecs, n, 8, &cma.records_json()));
@@ -4915,7 +4971,7 @@ mod ffi_format_tests {
         let mut c2 = Cma::new(4);
         let mut vecs: Vec<f32> = Vec::new();
         for i in 0..c.len() {
-            vecs.extend_from_slice(c.index.vector(i as u32));
+            vecs.extend_from_slice(&c.index.vector(i as u32));
         }
         assert!(c2.hydrate(&vecs, c.len(), 4, &json), "hydrate failed");
         assert_eq!(c2.len(), 1);
@@ -5154,7 +5210,7 @@ mod ffi_format_tests {
         let mut c2 = Cma::new(4);
         let mut vecs: Vec<f32> = Vec::new();
         for i in 0..c.len() {
-            vecs.extend_from_slice(c.index.vector(i as u32));
+            vecs.extend_from_slice(&c.index.vector(i as u32));
         }
         assert!(c2.hydrate(&vecs, c.len(), 4, &json), "hydrate failed: {}", json);
         assert_eq!(c2.records[0].tier, TIER_ENTITY);

@@ -30,15 +30,25 @@ async function main() {
     // Orphan detection must look at OUR child only: any unrelated `sleep` on
     // the machine (a loaded runner, another agent's wait loop) would
     // otherwise make the case fail. `exec -a` gives the child a unique
-    // argv[0], so pgrep -f matches exactly this process.
+    // argv[0], so the process-table scan matches exactly this process.
+    //
+    // The scan uses `ps`, not `pgrep`: the test runner's sandbox denies
+    // `pgrep` here (EPERM), and a missing binary is an environment fact, not
+    // a failure of the deadline being tested. `ps -Ao pid=,args=` reads the
+    // same table and keeps the assertion identical.
     const MARKER = "sofuu-t21-child";
     function pgrepChild() {
         return new Promise((resolve) => {
             let out = "";
             sofuu.spawn({
-                command: "pgrep", args: ["-f", MARKER],
+                command: "ps", args: ["-Ao", "pid=,args="],
                 onStdout: (c) => { out += String(c); },
-                onExit: () => resolve(out.trim().split(/\s+/).filter(Boolean)),
+                onExit: () => resolve(
+                    out.split("\n")
+                        .filter((line) => line.indexOf(MARKER) >= 0)
+                        .map((line) => line.trim().split(/\s+/)[0])
+                        .filter(Boolean)
+                ),
             });
         });
     }

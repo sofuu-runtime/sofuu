@@ -72,6 +72,9 @@ extern "C" {
     fn sofuu_android_get_proc_address(name: *const libc::c_char) -> *mut c_void;
     fn sofuu_android_wake();
     fn sofuu_android_push_motion(action: libc::c_int, x: f32, y: f32);
+    fn sofuu_android_push_motion_id(action: libc::c_int, pointer_id: libc::c_int, x: f32, y: f32);
+    fn sofuu_android_attach_input_queue(queue: *mut c_void) -> libc::c_int;
+    fn sofuu_android_pump_input_queue() -> libc::c_int;
     fn sofuu_android_push_scroll(x: f32, y: f32, dx: f32, dy: f32);
     fn sofuu_android_push_key(keycode: libc::c_int, modifiers: libc::c_int);
     fn sofuu_android_push_text(utf8: *const libc::c_char);
@@ -95,17 +98,26 @@ extern "C" fn on_native_event(ctx: *mut c_void, kind: u32, x: f32, y: f32, a: f3
     }
     let state = unsafe { &mut *(ctx as *mut EventCollector) };
     match kind {
-        EV_POINTER_MOVE => state.raw_events.push(InputEvent::PointerMove { x, y }),
+        // Pointer ids ride in the high 24 bits of `u`; the low byte is the
+        // mouse button. `sofuu_android_push_motion` passes id 0, so every
+        // legacy JNI host keeps the single-pointer contract.
+        EV_POINTER_MOVE => state.raw_events.push(InputEvent::PointerMove {
+            x,
+            y,
+            pointer_id: u >> 8,
+        }),
         EV_POINTER_DOWN => state.raw_events.push(InputEvent::PointerDown {
             x,
             y,
-            button: u as u8,
+            button: (u & 0xff) as u8,
             modifiers: 0,
+            pointer_id: u >> 8,
         }),
         EV_POINTER_UP => state.raw_events.push(InputEvent::PointerUp {
             x,
             y,
-            button: u as u8,
+            button: (u & 0xff) as u8,
+            pointer_id: u >> 8,
         }),
         EV_SCROLL => state.raw_events.push(InputEvent::Scroll {
             x,
@@ -429,6 +441,32 @@ pub unsafe extern "C" fn sofuu_ui_android_surface_changed(
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_ui_android_push_motion(action: libc::c_int, x: f32, y: f32) {
     sofuu_android_push_motion(action, x, y);
+}
+
+/// Multi-touch variant of [`sofuu_ui_android_push_motion`]. `pointer_id` is the
+/// Android `MotionEvent` pointer id; `action` uses the same 0=down, 1=up,
+/// 2=move encoding. Ten concurrent contacts are tracked by `PointerTracker`.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_ui_android_push_motion_id(
+    action: libc::c_int,
+    pointer_id: libc::c_int,
+    x: f32,
+    y: f32,
+) {
+    sofuu_android_push_motion_id(action, pointer_id, x, y);
+}
+
+/// Attach a standalone-NDK `AInputQueue` (NativeActivity hosts). The host
+/// either lets the engine drain it on `poll_or_wait` or calls
+/// [`sofuu_ui_android_pump_input_queue`] from its own input thread.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_ui_android_attach_input_queue(queue: *mut c_void) -> libc::c_int {
+    sofuu_android_attach_input_queue(queue)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_ui_android_pump_input_queue() -> libc::c_int {
+    sofuu_android_pump_input_queue()
 }
 
 #[no_mangle]

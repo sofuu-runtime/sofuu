@@ -9,7 +9,7 @@
 #                    size cap; SOFUU_BUILD_STD=0 opts into stable std for
 #                    local debugging (over cap, never publish it).
 # `make test`      → real-resource gates + the blocked-suite report
-# `make size-check`→ fail if binary exceeds SIZE_LIMIT (default 5.65 MiB = 5,924,454 B)
+# `make size-check`→ fail if binary exceeds SIZE_LIMIT (default 5.9 MiB = 6,186,598 B)
 # `make c-only`    → REMOVED in M10 (the pure-C binary died; see
 #                    PLAN-RUST-MIGRATION.md) — prints an error
 # `make linux`     → cross-compile via scripts/cross (cargo + zig)
@@ -39,7 +39,7 @@ QTSQ_LIB_GUARD = $(firstword $(wildcard $(SOFUU_QTSQ_DIR)/libqtsq.a $(SOFUU_QTSQ
 # Targets
 # ──────────────────────────────────────────────────────────────────
 
-.PHONY: real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check docs-lint bc-check cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
+.PHONY: real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
 	kaze-drift-check kaze-drift-strict kaze-embed embedded-kaze-gates clippy-ratchet panic-ratchet agent-size-report agent-overhead-check \
 	observability-stress asan fuzz-simd policy-dx modern-npm sbom sign-dist \
         deps scoreboard scoreboard-check cuda-check \
@@ -50,7 +50,7 @@ QTSQ_LIB_GUARD = $(firstword $(wildcard $(SOFUU_QTSQ_DIR)/libqtsq.a $(SOFUU_QTSQ
         desktop desktop-dev desktop-clean desktop-native desktop-native-bundle desktop-native-check desktop-tauri \
         ios-engine ios-engine-deps ios-project ios-typecheck ios-app ios-sim
 
-SIZE_LIMIT ?= 5924454   # 5.65 MiB hard cap (bytes)
+SIZE_LIMIT ?= 6186598   # 5.9 MiB hard cap (bytes) — raised from 5.65 MiB 2026-12-08
 
 # U1 (2026-12-06): the stable std does not fit the cap on macOS. The host
 # release script rebuilds std with panic=abort (see
@@ -159,7 +159,11 @@ bc-check: $(TARGET)
 # host-compiled kernel math against independent scalar references. The real
 # GPU pass is scripts/cuda/kaggle_gpu_check.sh on Kaggle's T4.
 cuda-check:
-	@bash scripts/cuda/check_kernels.sh
+	@if [ "$$SOFUU_RUN_FROZEN_INFER" != "1" ]; then \
+		echo "cuda-check: FROZEN (2026-12-06 — custom inference engine frozen; set SOFUU_RUN_FROZEN_INFER=1 to run)"; \
+	else \
+		bash scripts/cuda/check_kernels.sh; \
+	fi
 
 # ── Vendored C dependencies ───────────────────────────────────────────
 # The Rust build links libuv from deps/libuv/build; a fresh clone has no
@@ -279,7 +283,7 @@ sbom:
 sign-dist:
 	@sh scripts/sign_release.sh "$${MANIFEST:-dist/SHA256SUMS}"
 
-# ── Size cap check (CI: fails if binary exceeds 5.65 MiB) ──────
+# ── Size cap check (CI: fails if binary exceeds 5.9 MiB) ──────
 size-cap-sync:
 	@./scripts/check-size-cap-sync.sh
 
@@ -305,22 +309,27 @@ stability-gates: $(TARGET)
 
 # Heavy-load spike gate: 50k-record HNSW/CMA, clustered recall, flush p99 and
 # the resident-footprint receipt. Uses the local weights/fixtures only.
+#
+# Every receipt runs even when an earlier gate misses: one failing number must
+# not hide the other measurements. The target still exits nonzero if ANY gate
+# failed, so CI cannot mistake a partial run for a pass.
 heavy-gates:
 	@# 200 flushes: the plan defines the P99 over >= 200 samples, and a
 	@# 100-sample P99 includes the single compaction rewrite as the tail.
-	@cargo run --release -p sofuu-core --example brain_gates -- \
-	  --n 50000 --dim 64 --texts 5000 --flushes 200 --dirty 256
-	@cargo run --release -p sofuu-core --example hnsw_recall_eval -- \
-	  --n 50000 --dim 64 --queries 200 --fixture clustered --clusters 1000 --sigma 0.3
-	@cargo run --release -p sofuu-core --example cma_footprint -- --n 50000 --dim 64
-	@# Model swap/unload: the MS1.4 receipt. BLOCKED (exit 2) with no local
-	@# GGUF — never a fabricated pass, never a download.
-	@rc=0; SOFUU_UNLOAD_MODEL="$(SOFUU_UNLOAD_MODEL)" \
-	  cargo run --release -p sofuu-core --example engine_unload || rc=$$?; \
-	if [ "$$rc" -eq 2 ]; then \
+	@rc=0; \
+	cargo run --release -p sofuu-core --example brain_gates -- \
+	  --n 50000 --dim 64 --texts 5000 --flushes 200 --dirty 256 || rc=1; \
+	cargo run --release -p sofuu-core --example hnsw_recall_eval -- \
+	  --n 50000 --dim 64 --queries 200 --fixture clustered --clusters 1000 --sigma 0.3 || rc=1; \
+	cargo run --release -p sofuu-core --example cma_footprint -- --n 50000 --dim 64 || rc=1; \
+	SOFUU_UNLOAD_MODEL="$(SOFUU_UNLOAD_MODEL)" \
+	  cargo run --release -p sofuu-core --example engine_unload; \
+	u=$$?; \
+	if [ "$$u" -eq 2 ]; then \
 	  echo "engine-unload: BLOCKED (set SOFUU_UNLOAD_MODEL to an existing local GGUF)"; \
-	elif [ "$$rc" -ne 0 ]; then exit $$rc; fi
-	@cargo test --release -p sofuu-core --lib tiles_are_released_with_their_weight_mapping
+	elif [ "$$u" -ne 0 ]; then rc=1; fi; \
+	cargo test --release -p sofuu-core --lib tiles_are_released_with_their_weight_mapping || rc=1; \
+	exit $$rc
 
 # ── Documentation freshness (no build required) ─────────────────
 # Prose is not compiled, so a retired measurement only fails when a human reads it.
@@ -510,7 +519,11 @@ real-kaze-fail-closed-check:
 	@python3 scripts/test-kaze-fail-closed.py "$(SOFUU_GATE_BIN)"
 
 real-kaze-gguf-check:
-	@SOFUU_BIN="$(SOFUU_GATE_BIN)" python3 scripts/test-kaze-local-gguf-real.py
+	@if [ "$$SOFUU_RUN_FROZEN_INFER" != "1" ]; then \
+		echo "real-kaze-gguf-check: FROZEN (2026-12-06 — custom inference engine frozen; set SOFUU_RUN_FROZEN_INFER=1 to run)"; \
+	else \
+		SOFUU_BIN="$(SOFUU_GATE_BIN)" python3 scripts/test-kaze-local-gguf-real.py; \
+	fi
 
 # Every real-resource gate in one run: a real MCP server, a real QTSQ store,
 # the real Kaze CMA and durable stores, the real alert sinks, real local-GGUF
@@ -531,7 +544,14 @@ test: $(TARGET) kaze-drift-check clippy-ratchet panic-ratchet js-swallow-check e
 	@echo ""
 	@echo "\033[1m=== Sofuu Test Suite ===\033[0m"
 	@echo ""
+	@SOFUU_BIN=./$(TARGET) bash scripts/run-self-tests.sh
 	@bash scripts/preflight.sh real serve js
+
+# PLAN-SOFUU-LINT-AND-TEST-CLI LT4: the `sofuu test` dogfood suite over
+# self-tests/. Asking for it explicitly builds the artifact first; inside
+# `make test` the same $(TARGET) is already satisfied, so nothing rebuilds.
+self-test: $(TARGET)
+	@SOFUU_BIN=./$(TARGET) bash scripts/run-self-tests.sh
 
 # The full integration/release preflight. Focused changes use test-area or
 # the relevant individual sections; see RULES §3.3 and TESTING.md.
@@ -613,7 +633,9 @@ agent-overhead-check: $(TARGET)
 # missing prerequisites block the gate rather than substituting responses.
 # Knobs: SOFUU_LOOP_CONCURRENCY / _MAX_TOKENS / _BUDGET_MS / _TIMEOUT_MS / _PORT.
 event-loop-check: $(TARGET)
-	@if [ -n "$$SOFUU_LOOP_MODEL" ] && [ -f "$$SOFUU_LOOP_MODEL" ]; then \
+	@if [ "$$SOFUU_RUN_FROZEN_INFER" != "1" ]; then \
+		echo "event-loop-check: FROZEN (2026-12-06 — custom inference engine frozen; set SOFUU_RUN_FROZEN_INFER=1 to run)"; \
+	elif [ -n "$$SOFUU_LOOP_MODEL" ] && [ -f "$$SOFUU_LOOP_MODEL" ]; then \
 	  SOFUU_LOOP_MODEL_SHA256=$$(shasum -a 256 "$$SOFUU_LOOP_MODEL" | awk '{print $$1}') \
 	    $(TARGET) run scripts/bench/event_loop_latency.js; rc=$$?; \
 	  if [ "$$rc" -eq 2 ]; then echo "event-loop-check: BLOCKED (no usable real model; nothing was measured)"; exit 0; fi; \

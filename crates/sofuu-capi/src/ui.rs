@@ -1533,15 +1533,20 @@ pub unsafe extern "C" fn sofuu_ui_dispatch_input(
             SOFUU_INPUT_POINTER_MOVE => InputEvent::PointerMove {
                 x: evt.x,
                 y: evt.y,
+                pointer_id: 0,
             },
             SOFUU_INPUT_POINTER_DOWN => InputEvent::PointerDown {
                 x: evt.x,
                 y: evt.y,
-                button: evt.button.min(u8::MAX as u32) as u8, modifiers: 0 },
+                button: evt.button.min(u8::MAX as u32) as u8,
+                modifiers: 0,
+                pointer_id: 0,
+            },
             SOFUU_INPUT_POINTER_UP => InputEvent::PointerUp {
                 x: evt.x,
                 y: evt.y,
                 button: evt.button.min(u8::MAX as u32) as u8,
+                pointer_id: 0,
             },
             SOFUU_INPUT_SCROLL => InputEvent::Scroll {
                 x: evt.x,

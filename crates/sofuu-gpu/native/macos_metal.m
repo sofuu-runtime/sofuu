@@ -1396,6 +1396,20 @@ typedef struct {
     uint32_t _pad;
 } SofuuBackdropRegion;
 
+/* One entry of the static-backdrop LRU. The snapshot dimensions are baked in,
+ * so a surface resize drops every slot (see ensure_blur_textures). */
+@interface SofuuBlurSlot : NSObject
+@property (nonatomic, strong) id<MTLTexture> snapshotTexture;
+@property (nonatomic, strong) id<MTLTexture> blurTextureA;
+@property (nonatomic, strong) id<MTLTexture> blurTextureB;
+@property (nonatomic, assign) BOOL valid;
+@property (nonatomic, assign) uint64_t key;
+@property (nonatomic, assign) uint64_t lastUsed;
+@end
+
+@implementation SofuuBlurSlot
+@end
+
 @interface SofuuMacWindow : NSObject
 @property (nonatomic, strong) NSWindow* window;
 @property (nonatomic, strong) SofuuMetalView* view;
@@ -1416,11 +1430,13 @@ typedef struct {
 @property (nonatomic, strong) id<MTLTexture> iconTexture;
 @property (nonatomic, strong) id<MTLTexture> emojiTexture;
 @property (nonatomic, strong) id<MTLSamplerState> atlasSampler;
-@property (nonatomic, strong) id<MTLTexture> snapshotTexture;
-@property (nonatomic, strong) id<MTLTexture> blurTextureA;
-@property (nonatomic, strong) id<MTLTexture> blurTextureB;
+@property (nonatomic, strong) NSMutableArray<SofuuBlurSlot*>* blurSlots;
 @property (nonatomic, assign) NSUInteger blurWidth;
 @property (nonatomic, assign) NSUInteger blurHeight;
+@property (nonatomic, assign) uint64_t atlasRevision;
+@property (nonatomic, assign) uint64_t blurClock;
+@property (nonatomic, assign) uint64_t blurCacheHits;
+@property (nonatomic, assign) uint64_t blurCacheMisses;
 @property (nonatomic, strong) id<MTLBuffer> clipBuf;
 @property (nonatomic, strong) id<MTLBuffer> quadBuf;
 @property (nonatomic, strong) id<MTLBuffer> ribbonBuf;
@@ -1495,15 +1511,146 @@ static id<MTLTexture> make_texture(
     return [device newTextureWithDescriptor:desc];
 }
 
+static const NSUInteger kSofuuMaxCachedBackdrops = 4;
+
+static void invalidate_blur_cache(SofuuMacWindow* win) {
+    for (SofuuBlurSlot* slot in win.blurSlots) slot.valid = NO;
+}
+
+/* Drop every slot when the drawable size changes: snapshot/blur textures are
+ * allocated at the surface size and cannot be resized in place. */
 static void ensure_blur_textures(SofuuMacWindow* win, NSUInteger width, NSUInteger height) {
-    if (win.snapshotTexture && win.blurWidth == width && win.blurHeight == height) return;
+    if (win.blurSlots.count > 0 && win.blurWidth == width && win.blurHeight == height) return;
     win.blurWidth = width;
     win.blurHeight = height;
-    win.snapshotTexture = make_texture(win.device, width, height, MTLTextureUsageShaderRead);
-    win.blurTextureA = make_texture(win.device, width / 2, height / 2,
-                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-    win.blurTextureB = make_texture(win.device, width / 2, height / 2,
-                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    win.blurSlots = [NSMutableArray arrayWithCapacity:kSofuuMaxCachedBackdrops];
+}
+
+/* LRU lookup: return the slot that already holds `key`, else the least
+ * recently used slot (or a newly allocated one until all 4 exist). A miss
+ * leaves `valid = NO` so the caller re-runs the blur chain. */
+static SofuuBlurSlot* blur_slot_for_key(
+    SofuuMacWindow* win,
+    NSUInteger width,
+    NSUInteger height,
+    uint64_t key
+) {
+    ensure_blur_textures(win, width, height);
+    win.blurClock += 1;
+    uint64_t now = win.blurClock;
+    for (SofuuBlurSlot* slot in win.blurSlots) {
+        if (slot.valid && slot.key == key) {
+            slot.lastUsed = now;
+            win.blurCacheHits += 1;
+            return slot;
+        }
+    }
+    win.blurCacheMisses += 1;
+    SofuuBlurSlot* slot = nil;
+    if (win.blurSlots.count < kSofuuMaxCachedBackdrops) {
+        slot = [[SofuuBlurSlot alloc] init];
+        slot.snapshotTexture = make_texture(win.device, width, height,
+                                            MTLTextureUsageShaderRead);
+        slot.blurTextureA = make_texture(win.device, width / 2, height / 2,
+                                         MTLTextureUsageShaderRead |
+                                             MTLTextureUsageShaderWrite);
+        slot.blurTextureB = make_texture(win.device, width / 2, height / 2,
+                                         MTLTextureUsageShaderRead |
+                                             MTLTextureUsageShaderWrite);
+        [win.blurSlots addObject:slot];
+    } else {
+        slot = win.blurSlots[0];
+        for (SofuuBlurSlot* candidate in win.blurSlots) {
+            if (candidate.lastUsed < slot.lastUsed) slot = candidate;
+        }
+    }
+    slot.lastUsed = now;
+    slot.valid = NO;
+    return slot;
+}
+
+static inline uint64_t fnv1a_bytes(uint64_t h, const void* ptr, size_t len) {
+    if (!ptr || len == 0) return h;
+    const uint8_t* p = (const uint8_t*)ptr;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t compute_backdrop_cache_key(
+    SofuuMacWindow* win,
+    uint32_t target_w,
+    uint32_t target_h,
+    float blur_scale,
+    uint32_t cmd_idx,
+    const SofuuFrameUniforms* uniforms,
+    const void* clips,
+    uint32_t clips_count,
+    const void* quads,
+    uint32_t quads_count,
+    const void* ribbons,
+    uint32_t ribbons_count,
+    const void* strokes,
+    uint32_t strokes_count,
+    const void* glyphs,
+    uint32_t glyphs_count,
+    const void* icons,
+    uint32_t icons_count,
+    const void* effects,
+    uint32_t effects_count,
+    const void* particles,
+    uint32_t particles_count,
+    const void* backdrops,
+    uint32_t backdrops_count,
+    const SofuuDrawCmd* cmds
+) {
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_bytes(h, &target_w, sizeof(target_w));
+    h = fnv1a_bytes(h, &target_h, sizeof(target_h));
+    uint64_t rev = win.atlasRevision;
+    h = fnv1a_bytes(h, &rev, sizeof(rev));
+    h = fnv1a_bytes(h, &blur_scale, sizeof(blur_scale));
+    if (uniforms) {
+        h = fnv1a_bytes(h, uniforms->viewport_size, sizeof(uniforms->viewport_size));
+        h = fnv1a_bytes(h, uniforms->atlas_size, sizeof(uniforms->atlas_size));
+        h = fnv1a_bytes(h, &uniforms->scale_factor, sizeof(uniforms->scale_factor));
+    }
+    h = fnv1a_bytes(h, &clips_count, sizeof(clips_count));
+    if (clips && clips_count > 0) {
+        h = fnv1a_bytes(h, clips, (size_t)clips_count * 16);
+    }
+    BOOL uses_time = NO;
+    for (uint32_t j = 0; j < cmd_idx; j++) {
+        SofuuDrawCmd pc = cmds[j];
+        if (pc.count == 0) continue;
+        h = fnv1a_bytes(h, &pc, sizeof(pc));
+        const void* buf = NULL;
+        size_t stride = 0;
+        uint32_t total = 0;
+        switch (pc.kind) {
+            case 0: buf = quads; stride = 80; total = quads_count; break;
+            case 1: buf = ribbons; stride = 48; total = ribbons_count; break;
+            case 2: buf = strokes; stride = 48; total = strokes_count; break;
+            case 3: buf = glyphs; stride = 48; total = glyphs_count; break;
+            case 4: buf = icons; stride = 48; total = icons_count; break;
+            case 5: buf = effects; stride = 80; total = effects_count; uses_time = YES; break;
+            case 6: buf = particles; stride = 32; total = particles_count; uses_time = YES; break;
+            case 7: buf = backdrops; stride = 64; total = backdrops_count; break;
+            default: break;
+        }
+        if (buf && stride > 0 && pc.start < total) {
+            uint32_t avail = total - pc.start;
+            uint32_t n = pc.count < avail ? pc.count : avail;
+            const uint8_t* base = (const uint8_t*)buf + (size_t)pc.start * stride;
+            h = fnv1a_bytes(h, base, (size_t)n * stride);
+        }
+    }
+    if (uses_time && uniforms) {
+        h = fnv1a_bytes(h, &uniforms->time_sec, sizeof(uniforms->time_sec));
+    }
+    return h;
 }
 
 /* Upload `data` into one slot of a persistent three-slot ring.
@@ -1658,6 +1805,7 @@ static SofuuMacWindow* create_renderer(
         r.iconTexture = iconTex;
         r.emojiTexture = emojiTex;
         r.atlasSampler = atlasSampler;
+        r.blurSlots = [NSMutableArray arrayWithCapacity:kSofuuMaxCachedBackdrops];
         return r;
     }
 }
@@ -1875,9 +2023,7 @@ void sofuu_macos_destroy_window(void* winPtr) {
         win.effectBuf = nil;
         win.particleBuf = nil;
         win.backdropBuf = nil;
-        win.snapshotTexture = nil;
-        win.blurTextureA = nil;
-        win.blurTextureB = nil;
+        [win.blurSlots removeAllObjects];
         win.atlasSampler = nil;
         win.atlasTexture = nil;
         win.iconTexture = nil;
@@ -1990,6 +2136,8 @@ void sofuu_macos_update_atlas(void* winPtr, const uint8_t* pixels, uint32_t w, u
                mipmapLevel:0
                  withBytes:pixels
                bytesPerRow:w];
+        win.atlasRevision += 1;
+        invalidate_blur_cache(win);
     }
 }
 
@@ -2028,7 +2176,16 @@ void sofuu_macos_update_emoji(
                  withBytes:pixels
                bytesPerRow:(NSUInteger)w * 4
              bytesPerImage:(NSUInteger)w * (NSUInteger)h * 4];
+        win.atlasRevision += 1;
+        invalidate_blur_cache(win);
     }
+}
+
+void sofuu_macos_blur_cache_stats(void* winPtr, uint64_t* hitsOut, uint64_t* missesOut) {
+    if (!winPtr) return;
+    SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
+    if (hitsOut) *hitsOut = win.blurCacheHits;
+    if (missesOut) *missesOut = win.blurCacheMisses;
 }
 
 static int render_drawlist(
@@ -2141,25 +2298,8 @@ static int render_drawlist(
                 if (!backdropB || !win.blurDownPipeline || !win.blurKawasePipeline) {
                     continue;
                 }
-                [enc endEncoding];
                 ensure_blur_textures(win, target.width, target.height);
 
-                id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-                [blit copyFromTexture:target
-                          sourceSlice:0
-                          sourceLevel:0
-                         sourceOrigin:MTLOriginMake(0, 0, 0)
-                           sourceSize:MTLSizeMake(target.width, target.height, 1)
-                            toTexture:win.snapshotTexture
-                     destinationSlice:0
-                     destinationLevel:0
-                    destinationOrigin:MTLOriginMake(0, 0, 0)];
-                [blit endEncoding];
-
-                NSUInteger hw = MAX(1, target.width / 2);
-                NSUInteger hh = MAX(1, target.height / 2);
-                MTLSize threads = MTLSizeMake(8, 8, 1);
-                MTLSize groups = MTLSizeMake((hw + 7) / 8, (hh + 7) / 8, 1);
                 float blur_scale = 1.0f;
                 if (backdrops && dc.start < backdrops_count) {
                     const SofuuBackdropRegion* regions =
@@ -2169,37 +2309,83 @@ static int render_drawlist(
                     if (blur_scale > 3.0f) blur_scale = 3.0f;
                 }
 
-                id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
-                [ce setComputePipelineState:win.blurDownPipeline];
-                [ce setTexture:win.snapshotTexture atIndex:0];
-                [ce setTexture:win.blurTextureA atIndex:1];
-                [ce setSamplerState:win.atlasSampler atIndex:0];
-                [ce dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+                uint64_t blur_key = compute_backdrop_cache_key(
+                    win,
+                    (uint32_t)target.width,
+                    (uint32_t)target.height,
+                    blur_scale,
+                    i,
+                    uniforms,
+                    clips, clips_count,
+                    quads, quads_count,
+                    ribbons, ribbons_count,
+                    strokes, strokes_count,
+                    glyphs, glyphs_count,
+                    icons, icons_count,
+                    effects, effects_count,
+                    particles, particles_count,
+                    backdrops, backdrops_count,
+                    cmds
+                );
+                SofuuBlurSlot* blur_slot = blur_slot_for_key(
+                    win, (NSUInteger)target.width, (NSUInteger)target.height, blur_key);
+                BOOL cache_hit = blur_slot.valid;
 
-                float offset = 1.5f * blur_scale;
-                [ce setComputePipelineState:win.blurKawasePipeline];
-                [ce setTexture:win.blurTextureA atIndex:0];
-                [ce setTexture:win.blurTextureB atIndex:1];
-                [ce setBytes:&offset length:sizeof(offset) atIndex:0];
-                [ce dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+                if (!cache_hit) {
+                    [enc endEncoding];
 
-                offset = 2.5f * blur_scale;
-                [ce setTexture:win.blurTextureB atIndex:0];
-                [ce setTexture:win.blurTextureA atIndex:1];
-                [ce setBytes:&offset length:sizeof(offset) atIndex:0];
-                [ce dispatchThreadgroups:groups threadsPerThreadgroup:threads];
-                [ce endEncoding];
+                    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+                    [blit copyFromTexture:target
+                              sourceSlice:0
+                              sourceLevel:0
+                             sourceOrigin:MTLOriginMake(0, 0, 0)
+                               sourceSize:MTLSizeMake(target.width, target.height, 1)
+                                toTexture:blur_slot.snapshotTexture
+                         destinationSlice:0
+                         destinationLevel:0
+                        destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    [blit endEncoding];
 
-                MTLRenderPassDescriptor* resume = [MTLRenderPassDescriptor renderPassDescriptor];
-                resume.colorAttachments[0].texture = target;
-                resume.colorAttachments[0].loadAction = MTLLoadActionLoad;
-                resume.colorAttachments[0].storeAction = MTLStoreActionStore;
-                enc = [cmd renderCommandEncoderWithDescriptor:resume];
-                bind_common(enc);
+                    NSUInteger hw = MAX(1, target.width / 2);
+                    NSUInteger hh = MAX(1, target.height / 2);
+                    MTLSize threads = MTLSizeMake(8, 8, 1);
+                    MTLSize groups = MTLSizeMake((hw + 7) / 8, (hh + 7) / 8, 1);
+
+                    id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
+                    [ce setComputePipelineState:win.blurDownPipeline];
+                    [ce setTexture:blur_slot.snapshotTexture atIndex:0];
+                    [ce setTexture:blur_slot.blurTextureA atIndex:1];
+                    [ce setSamplerState:win.atlasSampler atIndex:0];
+                    [ce dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+
+                    float offset = 1.5f * blur_scale;
+                    [ce setComputePipelineState:win.blurKawasePipeline];
+                    [ce setTexture:blur_slot.blurTextureA atIndex:0];
+                    [ce setTexture:blur_slot.blurTextureB atIndex:1];
+                    [ce setBytes:&offset length:sizeof(offset) atIndex:0];
+                    [ce dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+
+                    offset = 2.5f * blur_scale;
+                    [ce setTexture:blur_slot.blurTextureB atIndex:0];
+                    [ce setTexture:blur_slot.blurTextureA atIndex:1];
+                    [ce setBytes:&offset length:sizeof(offset) atIndex:0];
+                    [ce dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+                    [ce endEncoding];
+
+                    MTLRenderPassDescriptor* resume = [MTLRenderPassDescriptor renderPassDescriptor];
+                    resume.colorAttachments[0].texture = target;
+                    resume.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                    resume.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    enc = [cmd renderCommandEncoderWithDescriptor:resume];
+                    bind_common(enc);
+
+                    blur_slot.key = blur_key;
+                    blur_slot.valid = YES;
+                }
 
                 [enc setRenderPipelineState:win.backdropPipeline];
                 [enc setVertexBuffer:backdropB offset:backdropOff + (NSUInteger)dc.start * 64 atIndex:1];
-                [enc setFragmentTexture:win.blurTextureA atIndex:0];
+                [enc setFragmentTexture:blur_slot.blurTextureA atIndex:0];
                 [enc setFragmentSamplerState:win.atlasSampler atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle
                         vertexStart:0

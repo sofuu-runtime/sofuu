@@ -676,6 +676,16 @@ pub unsafe extern "C" fn sofuu_rust_register_engine_js(ctx: *mut c_void) {
         // `__sofuu_driver_load` for the bytecode on first touch, so a
         // `sofuu eval "1+1"` pays for rlm/agent/tools only.
         install_lazy_drivers(ctx);
+        /* PLAN-ADAPTIVE-COORDINATOR L3: a QTSQ-free build has no in-process
+         * `sofuu.memory`, so the portable W_BRAIN worker is the memory
+         * backend. The shim installs the same open/remember/recall shape the
+         * drivers already probe; the first access spawns the child. A QTSQ
+         * release keeps the native store and compiles this out; a debug
+         * QTSQ build can force the worker with `SOFUU_BRAIN_WORKER=1`. */
+        #[cfg(all(unix, any(not(has_qtsq), debug_assertions)))]
+        unsafe {
+            crate::rt::brain_binding::install(ctx)
+        };
     }
 }
 
@@ -722,6 +732,33 @@ unsafe extern "C" fn js_driver_load(
         None => return qjs::sofuu_js_undefined(),
     };
     let ok = unsafe { load_lazy_driver(ctx, &key) };
+    // SAFETY: pure value constructor.
+    unsafe { sofuu_ffi::bridge::js_new_bool(ctx, ok) }
+}
+
+/// `__sofuu_agent_extras_load() -> bool` — MS3: evaluate the optional half
+/// of the agent driver (durable execution, OTel, workflows, eval harness).
+///
+/// agent.js installs forwarding wrappers and only calls this when an opt-in
+/// asks for one of those surfaces, so a normal turn never pays for the
+/// 42 KB extras module. The module merges into the live `sofuu.agent`
+/// namespace; a failure leaves the wrappers in place and returns false, so
+/// the caller gets a typed `E_CAP_MISSING` instead of a half-installed API.
+unsafe extern "C" fn js_agent_extras_load(
+    ctx: *mut JSContext,
+    _this: JSValueConst,
+    _argc: c_int,
+    _argv: *const JSValueConst,
+) -> JSValue {
+    // SAFETY: ctx is the engine context and the payload is 'static.
+    let ok = unsafe {
+        crate::shipped::eval_shipped_with_bytecode(
+            ctx as *mut c_void,
+            crate::shipped::AGENT_EXTRAS_JS,
+            Some(crate::shipped::AGENT_EXTRAS_BC),
+            "<agent-extras>",
+        )
+    };
     // SAFETY: pure value constructor.
     unsafe { sofuu_ffi::bridge::js_new_bool(ctx, ok) }
 }
@@ -773,6 +810,7 @@ unsafe fn install_lazy_drivers(ctx: *mut JSContext) {
     unsafe {
         register_global_fn(ctx, "__sofuu_driver_load", js_driver_load as JSCFunction);
         register_global_fn(ctx, "__sofuu_native_load", js_native_load as JSCFunction);
+        register_global_fn(ctx, "__sofuu_agent_extras_load", js_agent_extras_load as JSCFunction);
     }
     let mut props = String::new();
     for d in crate::shipped::LAZY_DRIVERS {
@@ -880,7 +918,13 @@ unsafe fn install_lazy_drivers(ctx: *mut JSContext) {
   lazyNative(['kaze', 'sfs'], 'sfs');
   function lazyAgent(key) {{
     var agent = S.agent;
-    if (!agent || typeof agent !== 'object') return;
+    if (!agent || typeof agent !== 'object') {{
+      /* A codec-less build has no memory.rs to create the namespace before
+       * this seam; create it so the agent driver still loads and its memory
+       * calls reach the worker-backed `sofuu.memory` surface. */
+      agent = {{}};
+      try {{ S.agent = agent; }} catch (e) {{ return; }}
+    }}
     var loading = false, loaded = false;
     function ensure() {{
       if (loaded || loading) return;

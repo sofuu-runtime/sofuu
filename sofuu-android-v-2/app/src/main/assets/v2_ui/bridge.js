@@ -1,18 +1,24 @@
 /*
- * v2_ui/bridge.js — the one JS <-> Android channel.
+ * v2_ui/bridge.js — the shared JS <-> native host channel.
  *
- * Two host layouts speak the same envelope:
+ * `__sofuu_host_invoke(action, argsJson)` is the canonical ABI. Two host
+ * layouts speak the same envelope:
  *
- *   emulator  `__sofuu_android_invoke` is a native QuickJS function installed
- *             by `sofuu ui emu --host-bridge`; every action answers inline.
- *   Android   the same name is a small JS queue (installed below when
- *             `__v2.host === "android"`); MainActivity drains it once per pump
- *             tick, performs the real OS call, and resolves the entry through
- *             `__sofuu_host_resolve`. This is a host-function ABI implemented
- *             as a polled queue because the embedded QuickJS wrapper does not
- *             register per-object Java callbacks.
+ *   emulator  the native QuickJS function installed by
+ *             `sofuu ui emu --host-bridge`; every action answers inline.
+ *   native    a small JS queue (installed below when the host seeds
+ *             `__v2.hostBridge === "queue"` or `__v2.host === "android"`);
+ *             the host drains it once per pump tick, performs the real OS
+ *             call, and resolves the entry through `__sofuu_host_resolve`.
+ *             This is a host-function ABI implemented as a polled queue
+ *             because the embedded QuickJS wrapper does not register
+ *             per-object Java/Swift callbacks.
  *
- * When neither is present (desktop eval without --host-bridge) calls return a
+ * `__sofuu_android_invoke` and `SofuuAndroid` remain backwards-compatible
+ * aliases for the shipped Android bundle; new hosts should use
+ * `__sofuu_host_invoke` / `SofuuHost`, which are the same object.
+ *
+ * When no host is present (desktop eval without a bridge) calls return a
  * typed `E_HOST_UNAVAILABLE` envelope. Nothing fabricates success
  * (RULES.md §1.9): an unwired OS action is an error the UI can render.
  */
@@ -21,6 +27,7 @@
   var g = globalThis;
 
   function hostFn() {
+    if (typeof g.__sofuu_host_invoke === 'function') return g.__sofuu_host_invoke;
     if (typeof g.__sofuu_android_invoke === 'function') return g.__sofuu_android_invoke;
     return null;
   }
@@ -33,18 +40,19 @@
   }
 
   /** Hosts that service the polled queue instead of a synchronous native
-   *  function: Android sets `host: "android"`; the Apple hosts opt in with
-   *  `hostBridge: "queue"` and drain it from SofuuV2Host. */
+   *  function: Android sets `host: "android"`; Apple, desktop and any other
+   *  native shell opt in with `hostBridge: "queue"` and drain it themselves. */
   function queuedHost() {
     return !!(g.__v2 && (g.__v2.host === 'android' || g.__v2.hostBridge === 'queue'));
   }
 
   /** Install the polled queue the native bridge drains (idempotent). */
   function installQueue() {
-    if (typeof g.__sofuu_android_invoke === 'function') return;
+    if (typeof g.__sofuu_host_invoke === 'function' ||
+        typeof g.__sofuu_android_invoke === 'function') return;
     if (!queuedHost()) return;
     if (!Array.isArray(g.__sofuu_host_queue)) g.__sofuu_host_queue = [];
-    g.__sofuu_android_invoke = function (action, argsJson) {
+    var invoke = function (action, argsJson) {
       var id = 'h' + (++queueSeq);
       g.__sofuu_host_queue.push({
         id: id,
@@ -59,6 +67,8 @@
         action: String(action)
       });
     };
+    g.__sofuu_host_invoke = invoke;
+    g.__sofuu_android_invoke = invoke;
     g.__sofuu_host_take = function () {
       var out = g.__sofuu_host_queue.splice(0, g.__sofuu_host_queue.length);
       return JSON.stringify(out);
@@ -66,6 +76,17 @@
   }
 
   installQueue();
+
+  /* A native host that only registered the legacy name still gets the
+   * canonical entry point (and vice versa), so callers never guess. */
+  if (typeof g.__sofuu_host_invoke !== 'function' &&
+      typeof g.__sofuu_android_invoke === 'function') {
+    g.__sofuu_host_invoke = g.__sofuu_android_invoke;
+  }
+  if (typeof g.__sofuu_android_invoke !== 'function' &&
+      typeof g.__sofuu_host_invoke === 'function') {
+    g.__sofuu_android_invoke = g.__sofuu_host_invoke;
+  }
 
   /* Kotlin -> JS events: voice amplitude, host state, transcript chunks. */
   var listeners = {};
@@ -137,7 +158,7 @@
         return {
           ok: false,
           code: 'E_HOST_UNAVAILABLE',
-          message: 'Android host bridge is not attached (' + String(action) + ')'
+          message: 'host bridge is not attached (' + String(action) + ')'
         };
       }
       try {
@@ -171,5 +192,6 @@
     }
   };
 
+  g.SofuuHost = api;
   g.SofuuAndroid = api;
 })();

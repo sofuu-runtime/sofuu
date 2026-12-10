@@ -1681,13 +1681,34 @@
    * `<project>/.sofuu/sessions/<id>.serve.json` first, and re-read lazily, so
    * inactive sessions cost zero resident RAM. Host rings only mirror chat.js
    * turns (which already persist under `.sofuu/sessions/`) and are dropped. */
-  var H3_SESSION_MAX = 128;
-  var H3_SESSION_TTL_MS = 30 * 60 * 1000;
-  var HOST_RING_SESSIONS_MAX = 64;
-  var HOST_RING_TTL_MS = 30 * 60 * 1000;
+  /* The tier rules live in rt/budget_governor.rs; this host asks for them
+   * instead of duplicating 128/64/32 and 600/300/0. The override exists for
+   * the lifecycle gate, which simulates the Critical row without driving the
+   * whole machine into memory pressure. */
+  var SERVE_RULE_OVERRIDE = null;
+
+  function serveRule(name, fallback) {
+    if (SERVE_RULE_OVERRIDE && Object.prototype.hasOwnProperty.call(SERVE_RULE_OVERRIDE, name)) {
+      return SERVE_RULE_OVERRIDE[name];
+    }
+    try {
+      if (typeof __sofuu_budget_rule === 'function') {
+        var v = Number(__sofuu_budget_rule(name));
+        if (isFinite(v) && v >= 0) return v;
+      }
+    } catch (e) { /* an older host keeps the documented defaults */ }
+    return fallback;
+  }
+
+  function serveSessionCap() { return serveRule('serve_session_cap', 128) | 0; }
+  function serveIdleTtlMs() { return serveRule('serve_idle_ttl_secs', 600) * 1000; }
+  function hostRingCap() { return Math.min(64, serveSessionCap() || 64); }
 
   function h3SessionsDir() {
-    var base = (cfg && (cfg.project || cfg.workspace)) || '.';
+    /* `cfg` here is the module-level snapshot written by start(); a bare
+     * handler-local `cfg` used to leave this reference unresolved, so every
+     * eviction silently failed to persist its snapshot. */
+    var base = (S.cfg && (S.cfg.project || S.cfg.workspace)) || '.';
     return base.replace(/\/+$/, '') + '/.sofuu/sessions';
   }
 
@@ -1715,7 +1736,7 @@
 
   function h3Restore(sid) {
     try {
-      var raw = sofuu.fs.readFileSync(h3SnapshotPath(sid));
+      var raw = sofuu.fs.readFileSync(h3SnapshotPath(sid), 'utf8');
       if (!raw) return null;
       var o = JSON.parse(String(raw));
       if (!o || o.id !== sid || !Array.isArray(o.turns)) return null;
@@ -1754,18 +1775,20 @@
     ids.sort(function (a, b) {
       return (S.sessions[a].__last_used || 0) - (S.sessions[b].__last_used || 0);
     });
-    var overCap = ids.length > H3_SESSION_MAX;
+    var cap = serveSessionCap();
+    var ttl = serveIdleTtlMs();
+    var overCap = ids.length > cap;
     for (var i = 0; i < ids.length; i++) {
       var sess = S.sessions[ids[i]];
       if (!sess) continue;
-      var idle = now - (sess.__last_used || sess.created_at * 1000 || 0) > H3_SESSION_TTL_MS;
+      var idle = now - (sess.__last_used || sess.created_at * 1000 || 0) >= ttl;
       var evictForCap = overCap && now - (sess.__last_used || 0) > 60 * 1000;
       /* Never evict a session whose turns are actively being written by a
        * running request: the handler touches it on entry. */
       if (!idle && !evictForCap) continue;
       h3Persist(ids[i]);
       delete S.sessions[ids[i]];
-      if (evictForCap) overCap = Object.keys(S.sessions).length > H3_SESSION_MAX;
+      if (evictForCap) overCap = Object.keys(S.sessions).length > cap;
     }
   }
 
@@ -1775,16 +1798,18 @@
     ids.sort(function (a, b) {
       return (H.ring[a].last || 0) - (H.ring[b].last || 0);
     });
-    var overCap = ids.length > HOST_RING_SESSIONS_MAX;
+    var cap = hostRingCap();
+    var ttl = serveIdleTtlMs();
+    var overCap = ids.length > cap;
     for (var i = 0; i < ids.length; i++) {
       var sid = ids[i];
       var r = H.ring[sid];
       if (!r) continue;
       var hasSubs = !!(H.subs[sid] && H.subs[sid].length);
-      var idle = now - (r.last || 0) > HOST_RING_TTL_MS;
+      var idle = now - (r.last || 0) >= ttl;
       if (!hasSubs && (idle || overCap)) {
         delete H.ring[sid];
-        overCap = Object.keys(H.ring).length > HOST_RING_SESSIONS_MAX;
+        overCap = Object.keys(H.ring).length > cap;
       }
     }
   }
@@ -1793,6 +1818,15 @@
 
   function createHandler(opts) {
     var cfg = normalize(opts);
+
+    /* An idle server sees no requests, so the per-request sweep never runs;
+     * a light timer still applies the pressure/TTL rules. unref() keeps a
+     * thrown-away handler from pinning the process. */
+    try {
+      var sweep = setInterval(function () { h3Evict(); hostEvictRings(); }, 15000);
+      if (sweep && typeof sweep.unref === 'function') sweep.unref();
+      S.sweep = sweep;
+    } catch (eTimer) { /* a timer-less host still sweeps at request boundaries */ }
 
     return async function handler(req, res) {
       /* MS1.5: bounded LRU/TTL sweep, once per request. Both are O(#sessions)
@@ -2302,6 +2336,10 @@
         } catch (e2) { /* headers already sent mid-stream — nothing to add */ }
       } finally {
         if (heavy) reclaimRequestMemory();
+        /* Rule B: a pressure tier spills idle sessions at request exit, not
+         * on the old 30-minute timer. Normal keeps the documented grace. */
+        h3Evict();
+        hostEvictRings();
       }
     };
   }
@@ -2376,6 +2414,36 @@
       activeRun: H.run ? { runId: H.run.runId, sessionId: H.run.sid } : null,
       subscribers: Object.keys(H.subs).reduce(function (n, k) { return n + (H.subs[k] ? H.subs[k].length : 0); }, 0),
     };
+  };
+  /* L5 test surface: the lifecycle gate drives the real eviction code with a
+   * simulated governor row instead of reimplementing the cache in Python. */
+  sofuu.serve._testHooks = {
+    sessionCap: serveSessionCap,
+    idleTtlMs: serveIdleTtlMs,
+    hostRingCap: hostRingCap,
+    setRules: function (rules) { SERVE_RULE_OVERRIDE = rules || null; },
+    evict: h3Evict,
+    evictRings: hostEvictRings,
+    sessionCount: function () { return Object.keys(S.sessions).length; },
+    ringCount: function () { return Object.keys(H.ring).length; },
+    hasRing: function (sid) { return !!H.ring[sid]; },
+    getSession: h3Get,
+    seedSession: function (sid, ageMs, turns) {
+      S.sessions[sid] = {
+        id: sid, object: 'session', title: sid,
+        created_at: Math.floor((Date.now() - ageMs) / 1000),
+        turns: turns || [{ index: 0, prompt: 'p', answer: 'a', usage: {}, created_at: 0 }],
+        __last_used: Date.now() - ageMs,
+      };
+    },
+    seedRing: function (sid, ageMs, hasSubscriber) {
+      H.ring[sid] = { last: Date.now() - ageMs, events: [] };
+      H.subs[sid] = hasSubscriber ? [function () {}] : [];
+    },
+    snapshotPath: h3SnapshotPath,
+    snapshotExists: function (sid) {
+      try { return sofuu.fs.existsSync(h3SnapshotPath(sid)); } catch (e) { return false; }
+    },
   };
   sofuu.serve.VERSION = '1';
 })();

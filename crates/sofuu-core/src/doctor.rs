@@ -231,7 +231,9 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     }
     if let Some(m) = model_override {
         let is_gguf = m.ends_with(".gguf")
-            || sofuu_core::infer::clean_model_path(&m).extension().map_or(false, |e| e == "gguf");
+            || sofuu_core::infer::clean_model_path(&m)
+                .extension()
+                .map_or(false, |e| e == "gguf");
         if is_gguf {
             cfg.provider = "local".into();
             cfg.base_url.clear();
@@ -261,7 +263,9 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     let header = format!(
         "sofuu doctor — v{} · {}",
         crate::VERSION,
-        std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into())
+        std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "?".into())
     );
     if json {
         /* The JSON document must be the only thing on stdout. */
@@ -273,7 +277,13 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
             }))
         });
     } else {
-        println!("\x1b[1msofuu doctor\x1b[0m — v{} · {}", crate::VERSION, std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into()));
+        println!(
+            "\x1b[1msofuu doctor\x1b[0m — v{} · {}",
+            crate::VERSION,
+            std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "?".into())
+        );
     }
 
     /* CLI-025: the probes below are this build's own diagnostics — a
@@ -283,7 +293,10 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
      * failed on a healthy install. Diagnostics run in their own realm: park
      * the effective policy on the global, install the permissive default for
      * the probes, and restore the operator's document before the verdict. */
-    rt.eval_string("globalThis.__sofuu_doctor_policy = sofuu.policy.get()", "<doctor>");
+    rt.eval_string(
+        "globalThis.__sofuu_doctor_policy = sofuu.policy.get()",
+        "<doctor>",
+    );
     rt.eval_string("sofuu.policy.clear()", "<doctor>");
 
     // ── 1. QTSQ + brain (the silent-failure pair) ──────────────────
@@ -316,7 +329,10 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     let _ = std::fs::remove_dir_all(&probe_dir);
     let _ = std::fs::create_dir_all(&probe_dir);
     let tmp_brain = probe_dir.join("probe.qtsq");
-    let tmp_brain_js = tmp_brain.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let tmp_brain_js = tmp_brain
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let probe = format!(
         r#"(function () {{
   var PATH = "{path}";
@@ -354,7 +370,11 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
 
     let qtsq_linked = sofuu_ffi::qtsq_linked();
     let round_trip = probe_out.contains("\"roundTrip\":true");
-    let mem_type = if probe_out.contains("\"memory\":\"object\"") { "object" } else { "missing" };
+    let mem_type = if probe_out.contains("\"memory\":\"object\"") {
+        "object"
+    } else {
+        "missing"
+    };
 
     if qtsq_linked {
         ok("QTSQ linked into this binary (brain persistence available)");
@@ -363,11 +383,17 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
         info("rebuild with SOFUU_QTSQ_DIR=<qtsq checkout> make (see cli/README.md)");
         failures += 1;
     }
-    info(&format!("sofuu.memory={mem_type} · sofuu.kv present={}", probe_out.contains("\"kv\":\"object\"")));
+    info(&format!(
+        "sofuu.memory={mem_type} · sofuu.kv present={}",
+        probe_out.contains("\"kv\":\"object\"")
+    ));
 
     if round_trip {
         let size = file_len(&tmp_brain).unwrap_or(0);
-        ok(&format!("brain write→read round-trip passed (temp store {human_bytes})", human_bytes = human(size)));
+        ok(&format!(
+            "brain write→read round-trip passed (temp store {human_bytes})",
+            human_bytes = human(size)
+        ));
     } else if qtsq_linked {
         warn("brain round-trip FAILED — QTSQ is linked but a write did not read back");
         if let Some(msg) = js_error(&probe_out) {
@@ -384,11 +410,21 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     // ── 2. The real brain file ──────────────────────────────────────
     let bp = brain_path(&cfg);
     match file_len(&bp) {
-        Some(n) => ok(&format!("brain file present: {} ({})", bp.display(), human(n))),
-        None => info(&format!("brain file not created yet: {} (first /remember writes it)", bp.display())),
+        Some(n) => ok(&format!(
+            "brain file present: {} ({})",
+            bp.display(),
+            human(n)
+        )),
+        None => info(&format!(
+            "brain file not created yet: {} (first /remember writes it)",
+            bp.display()
+        )),
     }
     if !cfg.brain_path.is_empty() {
-        info(&format!("brain_path override from config: {}", cfg.brain_path));
+        info(&format!(
+            "brain_path override from config: {}",
+            cfg.brain_path
+        ));
     } else {
         info("no brain_path override — using the project-local default");
     }
@@ -513,7 +549,11 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
                     .get("id")
                     .and_then(|v: &serde_json::Value| v.as_str())
                     .unwrap_or("unknown");
-                let dim = m.embedding.get("dimension").and_then(|v: &serde_json::Value| v.as_i64()).unwrap_or(0);
+                let dim = m
+                    .embedding
+                    .get("dimension")
+                    .and_then(|v: &serde_json::Value| v.as_i64())
+                    .unwrap_or(0);
                 let bytes: u64 = m
                     .segments
                     .iter()
@@ -585,7 +625,10 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
         // Live stats + tier histogram through the REAL store (the same
         // surface /brain info reads). Open runs the recovery + decay
         // replay; nothing here flushes, so doctor never writes.
-        let bp_js = bp.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let bp_js = bp
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         /* P1 (audit 2026-10-14): open the real brain with the shape the
          * manifest declares — the probe used to call sofuu.memory.open(path)
          * with ONE argument, which the native binding rejects (it needs a
@@ -761,7 +804,11 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
         warn("no model configured — set one with /model (or --model) to check its window");
     } else {
         let model = cfg.model.clone();
-        let base = if cfg.base_url.is_empty() { None } else { Some(cfg.base_url.clone()) };
+        let base = if cfg.base_url.is_empty() {
+            None
+        } else {
+            Some(cfg.base_url.clone())
+        };
         let r = policy::resolve_explicit(
             Some(model.as_str()),
             cfg.ctx_window,
@@ -788,7 +835,9 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
                     r.win_source.as_str()
                 ));
             } else {
-                info(&format!("inherited ctx value clamped to the model's real bound: {bound} tokens"));
+                info(&format!(
+                    "inherited ctx value clamped to the model's real bound: {bound} tokens"
+                ));
             }
         }
         if !r.known {
@@ -802,7 +851,11 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
         let n = sofuu_core::rt::model_caps_discovered::len();
         info(&format!(
             "discovered model caps: {n} entries cached{}",
-            if n == 0 { " (run /model in chat to harvest the endpoint listing)" } else { "" }
+            if n == 0 {
+                " (run /model in chat to harvest the endpoint listing)"
+            } else {
+                ""
+            }
         ));
     }
 
@@ -811,7 +864,10 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     let cfg_path = ChatConfig::config_path();
     match file_len(&cfg_path) {
         Some(n) => ok(&format!("{} ({})", cfg_path.display(), human(n))),
-        None => warn(&format!("{} not found — provider keys must be set before chatting", cfg_path.display())),
+        None => warn(&format!(
+            "{} not found — provider keys must be set before chatting",
+            cfg_path.display()
+        )),
     }
     if cfg.api_key.is_empty() {
         /* The providers that carry no key at all: the local engine and a
@@ -841,7 +897,11 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
         }
     } else {
         let masked = if cfg.api_key.len() > 8 {
-            format!("{}…{}", &cfg.api_key[..4], &cfg.api_key[cfg.api_key.len() - 2..])
+            format!(
+                "{}…{}",
+                &cfg.api_key[..4],
+                &cfg.api_key[cfg.api_key.len() - 2..]
+            )
         } else {
             "set".to_string()
         };
@@ -853,8 +913,14 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     /* A probe, not a claim. This line used to report a number of "embed
      * spaces" that no probe produced; the engine is now asked something and
      * its answer is checked. */
-    let engine_probe = rt.eval_repl("(function () { return 40 + 2; })()").unwrap_or_default();
-    let engine_probe = strip_ansi(&engine_probe).trim().trim_matches('\'').trim().to_string();
+    let engine_probe = rt
+        .eval_repl("(function () { return 40 + 2; })()")
+        .unwrap_or_default();
+    let engine_probe = strip_ansi(&engine_probe)
+        .trim()
+        .trim_matches('\'')
+        .trim()
+        .to_string();
     if engine_probe == "42" {
         ok("engine initialized: the JavaScript engine evaluated 40 + 2");
     } else {
@@ -906,7 +972,9 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
                 warn(
                     "policy: no document is in force — the default posture applies (tools are ALLOWED unless a policy denies them); write .sofuu/policy.json or pass --policy to confine tools/fs/http",
                 );
-                unavailable("policy document: absent or empty — the default ALLOW posture is in force");
+                unavailable(
+                    "policy document: absent or empty — the default ALLOW posture is in force",
+                );
             } else {
                 ok(&format!(
                     "policy document: {sections} top-level section(s) in the layer(s) above"
@@ -973,7 +1041,11 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     let missing: Vec<String> = caps
         .pointer("/build/missing")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     // A feature the target platform cannot provide (Metal on Linux/Windows) is
     // not a degraded build. Counting it as a failure made `doctor` exit 1 on
@@ -983,7 +1055,11 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     let platform_absent: Vec<String> = caps
         .pointer("/build/platform_absent")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let real_missing: Vec<&String> = missing
         .iter()
@@ -1025,9 +1101,15 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     ));
     info(&format!(
         "runtime: {} {} · {} threads · gpu available: {}",
-        caps.pointer("/runtime/os").and_then(|v| v.as_str()).unwrap_or("?"),
-        caps.pointer("/runtime/arch").and_then(|v| v.as_str()).unwrap_or("?"),
-        caps.pointer("/runtime/threads").and_then(|v| v.as_u64()).unwrap_or(0),
+        caps.pointer("/runtime/os")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?"),
+        caps.pointer("/runtime/arch")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?"),
+        caps.pointer("/runtime/threads")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
         gpu_available
     ));
 
@@ -1119,7 +1201,9 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     // "not measured" instead of a number nobody computed.
     section("scouter");
     let sc = sofuu_core::rt::scouter::global_scouter_state();
-    let ctx_measured = sc.context_measured.load(std::sync::atomic::Ordering::Relaxed);
+    let ctx_measured = sc
+        .context_measured
+        .load(std::sync::atomic::Ordering::Relaxed);
     let brain_measured = sc.brain_measured.load(std::sync::atomic::Ordering::Relaxed);
     if ctx_measured {
         info(&format!(
@@ -1160,7 +1244,9 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     } else if failures == 0 {
         ok("install healthy — brain persistence, caps resolution and the protocol floors are operational");
     } else {
-        bad(&format!("{failures} problem(s) found — see the ⚠/✗ lines above"));
+        bad(&format!(
+            "{failures} problem(s) found — see the ⚠/✗ lines above"
+        ));
     }
     if json {
         let report = serde_json::json!({
@@ -1180,16 +1266,24 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
             "scouter": scouter_report,
             "entries": REPORT.with(|r| r.borrow().clone()),
         });
-        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into()));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+        );
     }
-    if failures == 0 { 0 } else { 1 }
+    if failures == 0 {
+        0
+    } else {
+        1
+    }
 }
 
 /// D2: the probes the protocol tests use, run in doctor so "doctor green"
 /// and "tests green" cannot diverge. Returns whether the reader jail held.
 fn protocol_probes(rt: &sofuu_ffi::SofuuRuntime, failures: &mut usize) -> bool {
     let dir = std::env::temp_dir().join(format!("sofuu-doctor-jail-{}", std::process::id()));
-    let outside = std::env::temp_dir().join(format!("sofuu-doctor-outside-{}.txt", std::process::id()));
+    let outside =
+        std::env::temp_dir().join(format!("sofuu-doctor-outside-{}.txt", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join("inside.txt"), "INSIDE-OK\n");
@@ -1197,10 +1291,16 @@ fn protocol_probes(rt: &sofuu_ffi::SofuuRuntime, failures: &mut usize) -> bool {
     #[cfg(unix)]
     let link = std::os::unix::fs::symlink(&outside, dir.join("escape"));
     #[cfg(not(unix))]
-    let link: std::io::Result<()> =
-        Err(std::io::Error::new(std::io::ErrorKind::Other, "no symlink support"));
+    let link: std::io::Result<()> = Err(std::io::Error::new(
+        std::io::ErrorKind::Other,
+        "no symlink support",
+    ));
 
-    let esc = |p: &Path| p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let esc = |p: &Path| {
+        p.to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    };
     let script = format!(
         r#"(async function () {{
   var out = {{}};
@@ -1247,10 +1347,13 @@ fn protocol_probes(rt: &sofuu_ffi::SofuuRuntime, failures: &mut usize) -> bool {
         return false;
     }
     rt.run_jobs();
-    let raw = rt.eval_repl("globalThis.__sofuu_doctor_proto || ''").unwrap_or_default();
+    let raw = rt
+        .eval_repl("globalThis.__sofuu_doctor_proto || ''")
+        .unwrap_or_default();
     let clean = strip_ansi(&raw);
     let clean = clean.trim().trim_matches('\'');
-    let v: serde_json::Value = serde_json::from_str(clean).unwrap_or_else(|_| serde_json::json!({}));
+    let v: serde_json::Value =
+        serde_json::from_str(clean).unwrap_or_else(|_| serde_json::json!({}));
 
     let inside = v.get("inside").and_then(|b| b.as_bool()) == Some(true);
     let escape_blocked = v.get("escapeBlocked").and_then(|b| b.as_bool()) == Some(true);
@@ -1298,7 +1401,10 @@ fn protocol_probes(rt: &sofuu_ffi::SofuuRuntime, failures: &mut usize) -> bool {
     /* A parsed config is not a reachable server. The distinction is the point:
      * the config is read, the servers are not contacted. */
     if v.get("mcpOk").and_then(|b| b.as_bool()) == Some(true) {
-        let path = v.get("mcpPath").and_then(|s| s.as_str()).unwrap_or("(no path)");
+        let path = v
+            .get("mcpPath")
+            .and_then(|s| s.as_str())
+            .unwrap_or("(no path)");
         let servers = v.get("mcpServers").and_then(|n| n.as_i64()).unwrap_or(0);
         if servers > 0 {
             ok(&format!("MCP config parsed: {}", path));
@@ -1312,21 +1418,27 @@ fn protocol_probes(rt: &sofuu_ffi::SofuuRuntime, failures: &mut usize) -> bool {
     } else {
         bad(&format!(
             "MCP config FAILED: {}",
-            v.get("mcpError").and_then(|s| s.as_str()).unwrap_or("unreadable")
+            v.get("mcpError")
+                .and_then(|s| s.as_str())
+                .unwrap_or("unreadable")
         ));
         *failures += 1;
     }
 
     if v.get("toolsList").and_then(|b| b.as_bool()) == Some(true) {
         ok("tool inventory reachable (sofuu.tools.list)");
-        unverified("tool backends: the inventory was listed, not run — no tool was executed by this check");
+        unverified(
+            "tool backends: the inventory was listed, not run — no tool was executed by this check",
+        );
     } else {
         bad("tool inventory MISSING (sofuu.tools.list is not a function)");
         *failures += 1;
     }
     if v.get("serveRoutes").and_then(|b| b.as_bool()) == Some(true) {
         ok("serve routes registered (sofuu.serve.start/createHandler)");
-        unverified("HTTP routes: the handlers are registered, not exercised — this check sent no request");
+        unverified(
+            "HTTP routes: the handlers are registered, not exercised — this check sent no request",
+        );
     } else {
         bad("serve routes MISSING (sofuu.serve.start/createHandler not registered)");
         *failures += 1;

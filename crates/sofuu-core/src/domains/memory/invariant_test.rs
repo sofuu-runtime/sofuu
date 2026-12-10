@@ -411,7 +411,7 @@ fn run_fuzz(seed: u32) {
             let n = cma.len();
             let mut vecs = Vec::with_capacity(n * DIM);
             for idx in 0..n {
-                vecs.extend_from_slice(cma.index.vector(idx as u32));
+                vecs.extend_from_slice(&cma.index.vector(idx as u32));
             }
             let json = cma.records_json();
             let mut reloaded = Cma::new(DIM);

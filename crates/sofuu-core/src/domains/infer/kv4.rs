@@ -327,7 +327,7 @@ pub fn kv4_get_v(data: &[u8], scales: &[f32], mins: &[f32], head_dim: usize, bit
     code as f32 * scales[t_abs * ng + g] + mins[t_abs * ng + g]
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod tests {
     use super::*;
     use crate::infer::kivi::{KiviBits, QuantizedKBlock, QuantizedVBlock};

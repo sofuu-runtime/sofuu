@@ -4207,7 +4207,7 @@ impl MetalEngine {
 }
 
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, feature = "infer-tests", target_os = "macos"))]
 mod batch_gguf_parity_tests {
     use super::*;
 
@@ -5249,7 +5249,7 @@ mod batch_gguf_parity_tests {
 }
 
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, feature = "infer-tests", target_os = "macos"))]
 mod q4k_crafted_probe {
     use super::*;
 
@@ -8499,7 +8499,7 @@ mod q4k_crafted_probe {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, feature = "infer-tests", target_os = "macos"))]
 mod q6k_crafted_probe {
     use super::*;
 
@@ -8596,7 +8596,7 @@ mod q6k_crafted_probe {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, feature = "infer-tests", target_os = "macos"))]
 mod batch_g0_tests {
     use super::*;
 
@@ -8759,6 +8759,7 @@ mod batch_g0_tests {
 // (1B), q6_K attn_v 1024×1024 (0.6B), B=5 parity + B=32/B=128 rates (128
 // maxed-tile = the chunk-128 operating point).
 
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore] // GPU bench class: run with `cargo test -- --ignored`
 fn gemm_q8_0_matches_cpu() {
@@ -8865,6 +8866,7 @@ fn gemm_q8_0_matches_cpu() {
     }
 }
 
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore] // GPU bench class: run with `cargo test -- --ignored`
 fn gemm_q6_k_matches_cpu() {
@@ -8982,6 +8984,7 @@ fn gemm_q6_k_matches_cpu() {
 /// shape (0.6B gate/up 3072x1024 at B=128 — the prefill route's biggest
 /// single tensor). Run:
 ///   cargo test --release -p sofuu-core -- --ignored --nocapture gemm_q4_k_tiled
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore] // GPU bench class
 fn gemm_q4_k_tiled_matches_cpu() {
@@ -9158,6 +9161,7 @@ fn gemm_q4_k_tiled_matches_cpu() {
     /// vec_dot references. Isolated because the tiled class is one kernel per
     /// dtype and a single bad staging expression shows up as NaN logits only
     /// two layers away.
+    #[cfg(feature = "infer-tests")]
     #[test]
     #[ignore]
     fn gemm_tiled_q6_k_matches_cpu() {
@@ -9289,6 +9293,7 @@ fn gemm_q4_k_tiled_matches_cpu() {
 /// effective GEMM throughput on this box; this prints what the shipped class
 /// actually delivers. Run:
 ///   cargo test --release -p sofuu-core -- --ignored --nocapture bench_gemm_rate_bands
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore] // GPU bench class
 fn bench_gemm_rate_bands() {
@@ -9442,6 +9447,7 @@ fn bench_gemm_rate_bands() {
 /// reference and tolerances as gemm_q8_0_matches_cpu; run ignored tests
 /// with --test-threads=1 (the SOFUU_GEMM_TILE env selection is process-
 /// global and read at engine init).
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore] // GPU bench class: `cargo test -- --ignored --test-threads=1`
 fn gemm_q8_0_t32_matches_cpu() {
@@ -9552,6 +9558,7 @@ fn gemm_q8_0_t32_matches_cpu() {
 /// Phase 3b: tile-32 q6_K GEMM oracle (0.6B attn_v shape), same fixture and
 /// tolerances as gemm_q6_k_matches_cpu; run with --test-threads=1 (the
 /// SOFUU_GEMM_TILE env selection is process-global at engine init).
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore] // GPU bench class: `cargo test -- --ignored --test-threads=1`
 fn gemm_q6_k_t32_matches_cpu() {
@@ -9674,6 +9681,7 @@ fn gemm_q6_k_t32_matches_cpu() {
 /// MTL_SHADER_VALIDATION=1 makes the GPU reject OOB shader accesses with a
 /// named kernel instead of a queue restart. Run:
 /// cargo test -- --ignored --test-threads=1
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore]
 fn attn_glue_b4_fault_isolation_1b() {
@@ -9812,6 +9820,7 @@ fn attn_glue_b4_fault_isolation_1b() {
 /// delta pattern; the quantizer diff shows up as a d-column delta. This is
 /// the byte-identity receipt for the 8x4-tile mirror. Run: cargo test --
 /// --ignored --nocapture --test-threads=1
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore]
 fn mmq_tile_value_probe() {
@@ -10255,6 +10264,7 @@ fn half_to_f32(h: u16) -> f32 {
 /// attention. Two shapes: (2 rows, 2 priors) covers the row-guard tile and a
 /// single softmax block; (5 rows, 200 priors) covers multi-block online
 /// softmax with mixed per-row causality inside one 4-row tile.
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore]
 fn attn_flash_matches_cpu_reference() {
@@ -10368,6 +10378,7 @@ fn attn_flash_matches_cpu_reference() {
 /// fp16 staging is a different arithmetic class than the f32 SIMT path, so
 /// the reference tolerance is the fp16 rounding class (2e-4 relative), not
 /// the SIMT 1e-5 — the text gate is what judges the class change.
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore]
 fn gemm_q4_k_mma_matches_cpu_and_rates() {
@@ -10524,6 +10535,7 @@ fn gemm_q4_k_mma_matches_cpu_and_rates() {
 /// Arm-E probe: the tiled class at the REAL 0.6B prefill shapes, to see how
 /// much of the 489 ms pass the GEMMs actually explain. Each shape is timed
 /// alone (5 reps) after a warmup, buffers reused, no CPU reference.
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore]
 fn bench_tiled_real_shapes() {
@@ -10649,6 +10661,7 @@ fn bench_tiled_real_shapes() {
 /// textbook serial attention: causal softmax(q·k/√hd) × v over priors.
 /// Deviation beyond f32-noise = the divergence the KV diff attributed to
 /// the attention output. Run: cargo test -- --ignored --test-threads=1
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore]
 fn attn_1c_values_micro_shape() {
@@ -10771,6 +10784,7 @@ pub unsafe fn buffer_contents_raw(buf: &MetalBuffer) -> *mut u8 {
 // the table in metal_engine.mm. Both are read here through the C ABI, so these
 // tests exercise the SHIPPED rule rather than a Rust copy of it.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(feature = "infer-tests")]
 #[test]
 fn gqa_shape_table_covers_every_supported_ratio() {
     let n = unsafe { sofuu_metal_attn_gqa_count() } as i32;
@@ -10844,6 +10858,7 @@ fn gqa_shape_table_covers_every_supported_ratio() {
 //    only in that second case). That conflation is exactly what let a dead
 //    shape table hide behind the per-head kernel.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(feature = "infer-tests")]
 #[test]
 fn gqa_picker_never_leaves_the_live_mask() {
     let n = unsafe { sofuu_metal_attn_gqa_count() } as i32;
@@ -10909,6 +10924,7 @@ fn gqa_picker_never_leaves_the_live_mask() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(feature = "infer-tests")]
 #[test]
 fn gqa_picker_reports_a_ratio_whose_shapes_are_all_dead() {
     let n = unsafe { sofuu_metal_attn_gqa_count() } as i32;
@@ -10954,6 +10970,7 @@ fn gqa_picker_reports_a_ratio_whose_shapes_are_all_dead() {
 //   the widest live form and a 256-thread entry never wins on a GPU that allows
 //   1024. Run: cargo test --release -p sofuu-core --lib -- --ignored --test-threads=1
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(feature = "infer-tests")]
 #[test]
 #[ignore]
 fn gqa_each_shape_matches_per_head_kernel() {
@@ -11112,6 +11129,7 @@ fn gqa_each_shape_matches_per_head_kernel() {
 // dispatch per token (SmolLM2 q8_0 at cols=960 ran 3x slower than the CPU
 // tile path); too fine and a kernel silently drops the tail of every row.
 // Both directions are wrong answers, so both are pinned here.
+#[cfg(feature = "infer-tests")]
 #[test]
 fn gemm_cols_floor_matches_the_kernel_block_size() {
     // q4_0 is the 18-byte / 32-value block family: same floor as q8_0, and
@@ -11128,6 +11146,7 @@ fn gemm_cols_floor_matches_the_kernel_block_size() {
     assert_eq!(gemm_cols_floor(99), None);
 }
 
+#[cfg(feature = "infer-tests")]
 #[test]
 fn gemm_cols_ok_accepts_the_fleet_widths_and_refuses_every_tail() {
     // every projection width in the model fleet (960 is SmolLM2's hidden
@@ -11173,6 +11192,7 @@ fn gemm_cols_ok_accepts_the_fleet_widths_and_refuses_every_tail() {
 /// hold was really seeing (cols 1024 was only ever measured on the mma64
 /// twin, which always had the term). Numeric receipt:
 /// gemm_q8_0_multi_matches_dequant_oracle below.
+#[cfg(feature = "infer-tests")]
 #[test]
 fn gemm_multi_kernels_store_the_subtile_token_offset() {
     fn kernel_body<'a>(all: &'a str, name: &str) -> &'a str {
@@ -11232,6 +11252,7 @@ fn gemm_multi_kernels_store_the_subtile_token_offset() {
 /// widths, so pin the source text to the 32-block form (and pin the q6_K twin
 /// to its 256-value blocks): an edit that changes the tile granularity without
 /// changing the host floor fails here instead of on a 960-wide model.
+#[cfg(feature = "infer-tests")]
 #[test]
 fn q8_0_tiled_fused_strides_rows_by_32_value_blocks() {
     fn kernel_body<'a>(all: &'a str, name: &str) -> &'a str {
@@ -11278,7 +11299,7 @@ fn q8_0_tiled_fused_strides_rows_by_32_value_blocks() {
 
 
 // ─── Qwen2/2.5 bias epilogue: value + organisation gates ───────────────────
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, feature = "infer-tests", target_os = "macos"))]
 mod chan_bias_tests {
     use super::*;
 
@@ -11612,7 +11633,7 @@ mod chan_bias_tests {
 //     compared against a per-element rounding budget instead of bit-for-bit.
 // The default-profile case covers the on-device theta path (no table) that
 // every pre-existing model runs.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, feature = "infer-tests", target_os = "macos"))]
 mod rope_profile_tests {
     use super::*;
     use crate::infer::quant;
@@ -12009,7 +12030,7 @@ mod rope_profile_tests {
 // the shape the phi3 GPU route actually needs. Interleaved ABBA (A B B A per
 // round, 5 rounds) so a load drift hits both arms equally, median AND min
 // reported, and the machine's load average quoted with the numbers.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, feature = "infer-tests", target_os = "macos"))]
 mod gqa_cost_tests {
     use super::*;
 

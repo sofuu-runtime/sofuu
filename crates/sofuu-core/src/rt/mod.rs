@@ -15,6 +15,23 @@
 #[path = "loop.rs"]
 pub mod event_loop; // `loop` is a Rust keyword; the file stays loop.rs per the plan.
 pub mod promise;
+pub mod budget_governor; // PLAN-ADAPTIVE-COORDINATOR L1: adaptive memory sizing
+pub mod continuity; // PLAN-ADAPTIVE-COORDINATOR L3: two-tier warm context
+pub mod supervisor; // PLAN-ADAPTIVE-COORDINATOR L2: leases, teardown, recovery
+#[cfg(unix)]
+pub mod brain_worker; // PLAN-ADAPTIVE-COORDINATOR L3: Rust-only W_BRAIN process
+#[cfg(unix)]
+pub mod ui_worker; // PLAN-ADAPTIVE-COORDINATOR L4: isolated W_UI renderer process
+#[cfg(unix)]
+pub mod agent_worker; // PLAN-ADAPTIVE-COORDINATOR L5: task-scoped W_AGENT child
+#[cfg(unix)]
+pub mod runtime_control; // PLAN-ADAPTIVE-COORDINATOR: coordinator socket + `runtime` CLI
+// A QTSQ release keeps the in-process brain: the worker's portable store is
+// not `.qtsq`, so the binding must never be the default owner there. Debug
+// QTSQ builds include it as the `SOFUU_BRAIN_WORKER=1` verification seam;
+// codec-less builds include it as the only available backend.
+#[cfg(all(unix, any(not(has_qtsq), debug_assertions)))]
+pub mod brain_binding; // PLAN-ADAPTIVE-COORDINATOR L3: worker-backed `sofuu.memory`
 pub mod timer; // M2: setTimeout/setInterval/clearX/sofuu.sleep
 pub mod fs; // M2: sofuu.fs.* (async libuv file I/O)
 pub mod process_spawn; // M2: sofuu.spawn + sofuu.exec

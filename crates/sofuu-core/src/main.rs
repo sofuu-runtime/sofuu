@@ -180,6 +180,8 @@ fn print_help() {
     println!("  sofuu logs --last-error  Post-mortem diagnostics box for the newest crash");
     println!("  sofuu runs               Trace-derived run index: list | show <id> | events <id> | gc");
     println!("  sofuu resume <id>        Resume an interrupted agent run from its last state checkpoint");
+    println!("  sofuu runtime status     Show live on-demand workers, leases, idle time and TTLs");
+    println!("  sofuu runtime drain      Stop every idle worker now instead of waiting for its TTL");
     println!();
     println!("\x1b[1mModel Context Protocol (MCP):\x1b[0m");
     println!("  sofuu mcp list           List configured MCP servers, active tools, and transports");
@@ -229,6 +231,10 @@ fn print_help() {
     println!("  sofuu drone mission <f>  Upload and execute a waypoint mission file");
     println!("  sofuu drone init         Scaffold an autonomous drone mission profile");
     println!("  sofuu drone why          Explain active hardware policy and flight boundary constraints");
+    println!();
+    println!("\x1b[1mDeveloper Workflow (Lint & Test):\x1b[0m");
+    println!("  sofuu lint [paths]       Static reliability/safety/contract checks (JS/TS, Kaze, plugins, configs)");
+    println!("  sofuu test [paths]       Isolated per-file test runner (*.test.* / *.spec.*) with native assertions");
     println!();
     println!("\x1b[1mPlugins & Extensibility (5-Shield Safety):\x1b[0m");
     println!("  sofuu plugin list        List installed plugins in ./plugins/ and ~/.sofuu/plugins/");
@@ -407,6 +413,8 @@ fn print_subcommand_help(cmd: &str) -> bool {
                --errors             print the runtime error catalogue as JSON\n"
         ),
         "script" => sofuu_core::script_cmd::print_help(),
+        "lint" => sofuu_core::lint_cmd::print_help(),
+        "test" => sofuu_core::test_cmd::print_help(),
         "daemon" => sofuu_core::daemon_cmd::print_help(),
         "capabilities" => println!(
             "Usage: sofuu capabilities\n\n\
@@ -833,9 +841,7 @@ fn looks_like_typescript(code: &str) -> bool {
 fn cmd_eval(rt: &SofuuRuntime, code: &str, print_value: bool) -> i32 {
     let rc = eval_impl(rt, code, print_value);
     if rc != 0 && looks_like_typescript(code) {
-        eprintln!(
-            "Note: sofuu eval evaluates JS. For TS, use sofuu run <file.ts>."
-        );
+        eprintln!("Note: sofuu eval evaluates JS. For TS, use sofuu run <file.ts>.");
     }
     rc
 }
@@ -2291,9 +2297,7 @@ fn cmd_plugin(rt: &SofuuRuntime, args: &[String]) -> i32 {
             rt.eval_string(&code, "<plugin-add>")
         }
         other => {
-            eprintln!(
-                "\x1b[31mError:\x1b[0m unknown plugin subcommand '{other}' (list | validate | run | test | init | add)"
-            );
+            eprintln!("\x1b[31mError:\x1b[0m unknown plugin subcommand '{other}' (list | validate | run | test | init | add)");
             1
         }
     }
@@ -2854,6 +2858,10 @@ fn run_chat(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // PLAN-ADAPTIVE-COORDINATOR L1/L4: a managed command owns the always-on
+    // coordinator (idle workers are reaped on their TTL; `sofuu runtime` can
+    // reach it). One-shot commands (eval/run) never install one.
+    let _coordinator = install_coordinator();
     if let Err(e) = install_command_policy(&rt, policy.as_deref(), guard) {
         eprintln!("\x1b[31mError:\x1b[0m {e}");
         return ExitCode::FAILURE;
@@ -2978,9 +2986,7 @@ fn cmd_chat(rt: &SofuuRuntime, args: &[String]) -> i32 {
                             cfg.provider = p;
                             i += 2;
                         } else {
-                            eprintln!(
-                                "\x1b[31mError:\x1b[0m unknown provider '{p}' (known: openai, anthropic, local, ollama, llamacpp, lmstudio, vllm)."
-                            );
+                            eprintln!("\x1b[31mError:\x1b[0m unknown provider '{p}' (known: openai, anthropic, local, ollama, llamacpp, lmstudio, vllm).");
                             eprintln!("  Add it in the TUI (/provider) or use --base-url for a custom endpoint.");
                             return 1;
                         }
@@ -3048,9 +3054,7 @@ fn cmd_chat(rt: &SofuuRuntime, args: &[String]) -> i32 {
                      * persist into config.json. Warn, honor it for this
                      * session, and mark it CLI-only — save() never writes
                      * it (see ChatConfig::api_key_from_cli). */
-                    eprintln!(
-                        "\x1b[33mWarning:\x1b[0m -k/--apikey exposes the key in the process list; prefer the keychain, config.json, or SOFUU_API_KEY."
-                    );
+                    eprintln!("\x1b[33mWarning:\x1b[0m -k/--apikey exposes the key in the process list; prefer the keychain, config.json, or SOFUU_API_KEY.");
                     cfg.api_key = v;
                     cfg.api_key_from_cli = true;
                     i += 2;
@@ -3074,9 +3078,7 @@ fn cmd_chat(rt: &SofuuRuntime, args: &[String]) -> i32 {
                 Some(v) => {
                     if let Some(n) = chat::parse_token_count(&v) {
                         if n > 4_194_304 {
-                            eprintln!(
-                                "\x1b[33mWarning:\x1b[0m --ctx-window must be 0–4194304 (accepts 1m, 128k); ignoring '{v}'"
-                            );
+                            eprintln!("\x1b[33mWarning:\x1b[0m --ctx-window must be 0–4194304 (accepts 1m, 128k); ignoring '{v}'");
                         } else {
                             cfg.ctx_window = n;
                             cfg.ctx_window_explicit = n > 0;
@@ -3095,9 +3097,7 @@ fn cmd_chat(rt: &SofuuRuntime, args: &[String]) -> i32 {
                 Some(v) => {
                     if let Some(n) = chat::parse_token_count(&v) {
                         if n > 384_000 {
-                            eprintln!(
-                                "\x1b[33mWarning:\x1b[0m --max-output must be 0–384000 (0 = provider default); ignoring '{v}'"
-                            );
+                            eprintln!("\x1b[33mWarning:\x1b[0m --max-output must be 0–384000 (0 = provider default); ignoring '{v}'");
                         } else {
                             cfg.max_output = n;
                         }
@@ -4215,6 +4215,21 @@ fn take_js_gc_threshold(args: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// PLAN-ADAPTIVE-COORDINATOR: managed commands own the always-on coordinator.
+/// One-shot commands never call this, and non-Unix targets (no UDS control
+/// socket) start nothing.
+#[cfg(unix)]
+type CoordinatorHandle =
+    Option<std::sync::Arc<sofuu_core::rt::runtime_control::CoordinatorRuntime>>;
+
+#[cfg(unix)]
+fn install_coordinator() -> CoordinatorHandle {
+    sofuu_core::rt::runtime_control::install()
+}
+
+#[cfg(not(unix))]
+fn install_coordinator() {}
+
 fn main() -> ExitCode {
     // conhost (cmd.exe) prints ANSI escapes as literal text until the
     // process opts in — enable VT processing before anything prints
@@ -4251,6 +4266,41 @@ fn main() -> ExitCode {
     if let Err(e) = take_js_gc_threshold(&mut args) {
         eprintln!("\x1b[31mError:\x1b[0m {e}");
         return ExitCode::FAILURE;
+    }
+
+    /* PLAN-ADAPTIVE-COORDINATOR L1: declare this process's worker class
+     * before any SofuuRuntime::init(), so rt::engine sizes the QuickJS heap
+     * and GC threshold from the BudgetGovernor instead of the legacy
+     * quarter-of-RAM default. An explicit SOFUU_RUNTIME_ROLE always wins;
+     * task-shaped commands are agent-sized, host-shaped commands are
+     * coordinator-sized, and the hidden workers name themselves. */
+    let role_was_explicit = env::var_os("SOFUU_RUNTIME_ROLE").is_some();
+    if !role_was_explicit {
+        let role = sofuu_core::rt::budget_governor::WorkerClass::for_cli(&args);
+        env::set_var("SOFUU_RUNTIME_ROLE", role.as_str());
+    }
+
+    /* PLAN-ADAPTIVE-COORDINATOR L4: publish the governor's UI atlas budget
+     * before any UI engine is constructed. `sofuu-ui` deliberately has no
+     * dependency on `sofuu-core`, so the environment is the boundary between
+     * them; an explicit operator value always wins. The security cap inside
+     * GlyphAtlas still applies, so this can only shrink the fonts. */
+    {
+        use sofuu_core::rt::budget_governor::BudgetGovernor;
+        let tier = BudgetGovernor::global().tier();
+        let mib = |bytes: usize| (bytes / (1024 * 1024)).max(1).to_string();
+        if env::var_os("SOFUU_IMAGE_ATLAS_MB").is_none() {
+            env::set_var(
+                "SOFUU_IMAGE_ATLAS_MB",
+                mib(BudgetGovernor::image_atlas_bytes(tier)),
+            );
+        }
+        if env::var_os("SOFUU_FONT_ATLAS_MB").is_none() {
+            env::set_var(
+                "SOFUU_FONT_ATLAS_MB",
+                mib(BudgetGovernor::font_atlas_bytes(tier)),
+            );
+        }
     }
 
     // M3: give the JS side process.argv (the ported mod_process_set_args;
@@ -4305,6 +4355,11 @@ fn main() -> ExitCode {
                     ptrs.as_mut_ptr(),
                 );
             }
+            /* A compiled artifact is a task-scoped agent, never the
+             * coordinator, unless the operator named a role explicitly. */
+            if !role_was_explicit {
+                env::set_var("SOFUU_RUNTIME_ROLE", "agent");
+            }
             return run_compiled_payload(&payload);
         }
         Ok(None) => {}
@@ -4349,6 +4404,41 @@ fn main() -> ExitCode {
     }
 
     match cmd {
+        /* PLAN-ADAPTIVE-COORDINATOR L3: the Rust-only brain worker is a
+         * subprocess entry point, not a user command. It must take the
+         * shortest path from argv to a listening socket: no runtime init, no
+         * QuickJS context, no GPU library, no policy load. */
+        #[cfg(unix)]
+        "__worker" => {
+            /* `ui` is the isolated GPU renderer (PLAN-ADAPTIVE-COORDINATOR
+             * L4); everything else stays the Rust-only brain worker. A UI
+             * worker must not initialise QuickJS, policy or the coordinator,
+             * so it is dispatched here before any runtime setup. */
+            let code = match args.get(2).map(String::as_str) {
+                Some("ui") => sofuu_core::rt::ui_worker::run_worker_cli(&args),
+                Some("agent") => sofuu_core::rt::agent_worker::run_worker_cli(&args),
+                _ => sofuu_core::rt::brain_worker::run_worker_cli(&args),
+            };
+            ExitCode::from(code.clamp(0, 255) as u8)
+        }
+        #[cfg(not(unix))]
+        "__worker" => {
+            eprintln!("__worker is only available on Unix (Unix domain sockets)");
+            ExitCode::FAILURE
+        }
+        /* PLAN-ADAPTIVE-COORDINATOR §4.4: `sofuu runtime drain|status` is a
+         * thin client of the coordinator control socket; it never starts a
+         * runtime of its own. */
+        #[cfg(unix)]
+        "runtime" => {
+            let code = sofuu_core::rt::runtime_control::run_cli(&args);
+            ExitCode::from(code.clamp(0, 255) as u8)
+        }
+        #[cfg(not(unix))]
+        "runtime" => {
+            eprintln!("'sofuu runtime' is only available on Unix");
+            ExitCode::FAILURE
+        }
         "version" | "--version" | "-v" => {
             print_version();
             ExitCode::SUCCESS
@@ -4765,9 +4855,7 @@ fn main() -> ExitCode {
                         std::process::exit(2);
                     }
                     if kivi && v != "f32" {
-                        eprintln!(
-                            "[sofuu] --kivi cannot run on a quantized GPU KV cache: pass --kv-dtype f32 (or drop one of the two flags)"
-                        );
+                        eprintln!("[sofuu] --kivi cannot run on a quantized GPU KV cache: pass --kv-dtype f32 (or drop one of the two flags)");
                         std::process::exit(2);
                     }
                     let canonical = match v.as_str() {
@@ -4787,16 +4875,12 @@ fn main() -> ExitCode {
                     // operator asked for a specific dtype.
                     if kv_dtype_explicit {
                         if std::env::var("SOFUU_KV_DTYPE").ok().as_deref() != Some("f32") {
-                            eprintln!(
-                                "[sofuu] --kivi cannot run on a quantized GPU KV cache: pass --kv-dtype f32 (or drop one of the two flags)"
-                            );
+                            eprintln!("[sofuu] --kivi cannot run on a quantized GPU KV cache: pass --kv-dtype f32 (or drop one of the two flags)");
                             std::process::exit(2);
                         }
                     } else {
                         std::env::set_var("SOFUU_KV_DTYPE", "f32");
-                        eprintln!(
-                            "[sofuu infer] --kivi: keeping the f32 KV cache (the CPU KIVI stream does its own quantization)"
-                        );
+                        eprintln!("[sofuu infer] --kivi: keeping the f32 KV cache (the CPU KIVI stream does its own quantization)");
                     }
                     i += 1;
                 } else if args[i] == "--kivi-bits" && i + 1 < args.len() {
@@ -4852,9 +4936,7 @@ fn main() -> ExitCode {
             //      learns to feed the KIVI stream, speculation stays off here.
             if kivi && lookahead {
                 lookahead = false;
-                eprintln!(
-                    "[sofuu infer] --kivi: speculative lookahead does not feed the quantized KV cache (its tree commit bypasses the KIVI stream) — running serial decode"
-                );
+                eprintln!("[sofuu infer] --kivi: speculative lookahead does not feed the quantized KV cache (its tree commit bypasses the KIVI stream) — running serial decode");
             }
 
             // --kivi honesty gate (2026-10-28). The flag sets gpu_layers = 0 and
@@ -4976,9 +5058,7 @@ fn main() -> ExitCode {
                         "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
                     )
                 } else {
-                    eprintln!(
-                        "[sofuu infer] --chat: no known chat template in this GGUF; passing the prompt raw"
-                    );
+                    eprintln!("[sofuu infer] --chat: no known chat template in this GGUF; passing the prompt raw");
                     prompt
                 };
             }
@@ -5225,6 +5305,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let _coordinator = install_coordinator();
             let policy_result = match policy {
                 Some(path) => sofuu_core::rt::policy::install_file(&rt, &path),
                 None => sofuu_core::rt::policy::layered_policy_from_disk()
@@ -5252,9 +5333,7 @@ fn main() -> ExitCode {
             let (use_ui, clean) = sofuu_core::ui_bridge::take_ui_arg(&clean);
             if clean.len() < 3 {
                 eprintln!("\x1b[31mError:\x1b[0m 'sofuu run' requires a file argument");
-                eprintln!(
-                    "\x1b[90m  flags: --ui --policy <file> --read-only --no-net --confirm-all --setup-model --edit-model --list-models\x1b[0m"
-                );
+                eprintln!("\x1b[90m  flags: --ui --policy <file> --read-only --no-net --confirm-all --setup-model --edit-model --list-models\x1b[0m");
                 return ExitCode::FAILURE;
             }
             let is_file_script = clean[2] != "-e" && clean[2] != "--eval" && clean[2] != "-";
@@ -5501,6 +5580,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let _coordinator = install_coordinator();
             if let Some(p) = policy {
                 if let Err(e) = apply_policy_file(&rt, &p) {
                     eprintln!("\x1b[31mError:\x1b[0m {e}");
@@ -5591,6 +5671,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let _coordinator = install_coordinator();
             if let Some(p) = policy {
                 if let Err(e) = apply_policy_file(&rt, &p) {
                     eprintln!("\x1b[31mError:\x1b[0m {e}");
@@ -5659,6 +5740,25 @@ fn main() -> ExitCode {
             } else {
                 ExitCode::FAILURE
             }
+        }
+        "lint" => {
+            /* PLAN-SOFUU-LINT-AND-TEST-CLI Part I: static checks only. The
+             * command lazily boots the engine for JS parsing; Kaze/config
+             * targets need no runtime at all. */
+            let rc = sofuu_core::lint_cmd::run(&args[2..]);
+            ExitCode::from(rc as u8)
+        }
+        "test" => {
+            /* Part II: each test file runs in its own worker process; the
+             * parent only schedules, parses markers and reports. */
+            let rc = sofuu_core::test_cmd::run(&args[2..]);
+            ExitCode::from(rc as u8)
+        }
+        sofuu_core::test_cmd::WORKER_CMD => {
+            /* Internal: spawned by `sofuu test` only; not part of the CLI
+             * surface (hidden from help). */
+            let rc = sofuu_core::test_cmd::worker_main(&args[2..]);
+            ExitCode::from(rc as u8)
         }
         "daemon" => {
             let sub: Vec<String> = args.get(2..).unwrap_or(&[]).to_vec();

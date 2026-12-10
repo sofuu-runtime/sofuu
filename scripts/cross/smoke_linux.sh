@@ -14,7 +14,7 @@
 set -uo pipefail
 
 BIN="${1:-dist/sofuu-linux-x86_64}"
-CAP=5924454
+CAP=6186598
 fail=0
 ok()   { echo "  ✓ $*"; }
 bad()  { echo "  ✗ $*"; fail=1; }

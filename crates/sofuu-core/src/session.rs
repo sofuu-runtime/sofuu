@@ -309,7 +309,12 @@ fn with_registry_lock<T>(project: &Path, f: impl FnOnce() -> T) -> Result<T, Str
         .read(true)
         .write(true)
         .open(&lock)
-        .map_err(|e| format!("cannot open session registry lock ({}): {e}", lock.display()))?;
+        .map_err(|e| {
+            format!(
+                "cannot open session registry lock ({}): {e}",
+                lock.display()
+            )
+        })?;
     // Blocks until we hold the exclusive lock (flock / LockFileEx).
     file.lock()
         .map_err(|e| format!("cannot lock session registry ({}): {e}", lock.display()))?;
@@ -333,9 +338,14 @@ impl Registry {
             Ok(text) => match serde_json::from_str(&text) {
                 Ok(v) => v,
                 Err(e) => {
-                    let corrupt = format!("{}.corrupt-{}", path.display(),
-                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs()).unwrap_or(0));
+                    let corrupt = format!(
+                        "{}.corrupt-{}",
+                        path.display(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0)
+                    );
                     eprintln!("\x1b[33mWarning:\x1b[0m session registry {} is corrupt ({e}) — backed up to {corrupt}; starting from an empty registry",
                         path.display());
                     let _ = std::fs::copy(&path, &corrupt);
@@ -372,8 +382,8 @@ impl Registry {
          * 0600 (not the 0644 default) even though content is non-secret. */
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
             let Ok(mut f) = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -403,7 +413,6 @@ impl Registry {
             self.sessions.push(info);
         }
     }
-
 }
 
 // ── A session (one chat terminal) ──────────────────────────────────
@@ -508,9 +517,12 @@ impl Session {
     fn log_event(&mut self, kind: &str, text: &str) {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        self.data
-            .events
-            .push(SessionEvent { seq, t: unix(), kind: kind.into(), text: text.into() });
+        self.data.events.push(SessionEvent {
+            seq,
+            t: unix(),
+            kind: kind.into(),
+            text: text.into(),
+        });
         self.info.last_seen = unix();
     }
 
@@ -569,7 +581,10 @@ impl Session {
     /// markers, which only ever accompany real turns.
     pub fn has_content(&self) -> bool {
         self.data.events.iter().any(|e| {
-            matches!(e.kind.as_str(), "prompt" | "answer" | "task" | "note" | "critical")
+            matches!(
+                e.kind.as_str(),
+                "prompt" | "answer" | "task" | "note" | "critical"
+            )
         })
     }
 
@@ -636,7 +651,6 @@ pub fn load_session_data(project: &Path, id: &str) -> Option<SessionData> {
     serde_json::from_slice(&bytes).ok()
 }
 
-
 /// GL-03b (AUDIT-2026-11-08): the schema this build writes and can read.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -668,11 +682,18 @@ pub fn load_session_checked(project: &Path, id: &str) -> Result<SessionData, Str
     }
     let path = session_file(project, id);
     let path_s = path.to_string_lossy();
-    let bytes = sofuu_ffi::qtsq_session_load(&path_s, &session_password(project)).ok_or_else(|| {
-        format!("E_SCHEMA: session '{}' could not be decoded (missing key or corrupted payload)", id)
-    })?;
+    let bytes =
+        sofuu_ffi::qtsq_session_load(&path_s, &session_password(project)).ok_or_else(|| {
+            format!(
+                "E_SCHEMA: session '{}' could not be decoded (missing key or corrupted payload)",
+                id
+            )
+        })?;
     let data: SessionData = serde_json::from_slice(&bytes).map_err(|e| {
-        format!("E_SCHEMA: session '{}' is not a valid session document: {}", id, e)
+        format!(
+            "E_SCHEMA: session '{}' is not a valid session document: {}",
+            id, e
+        )
     })?;
     validate_schema(&data)?;
     Ok(data)
@@ -747,7 +768,8 @@ impl PeerWatch {
                     }
                     delivered = delivered.max(ev.seq);
                 }
-                self.seen.insert(info.id.clone(), if capped { delivered } else { latest });
+                self.seen
+                    .insert(info.id.clone(), if capped { delivered } else { latest });
                 if capped {
                     break;
                 }
@@ -780,8 +802,10 @@ impl PeerWatch {
                 }
                 delivered_idx = i + 1;
             }
-            self.seen
-                .insert(info.id.clone(), if capped { delivered_idx as u64 } else { total });
+            self.seen.insert(
+                info.id.clone(),
+                if capped { delivered_idx as u64 } else { total },
+            );
             if capped {
                 break;
             }
@@ -809,9 +833,7 @@ pub fn shared_context(project: &Path, own_id: &str) -> String {
         .sessions
         .iter()
         .filter(|s| {
-            s.id != own_id
-                && !s.ended
-                && now.saturating_sub(s.last_seen) < STALE_AFTER_SECS
+            s.id != own_id && !s.ended && now.saturating_sub(s.last_seen) < STALE_AFTER_SECS
         })
         .take(MAX_SHARED_PEERS)
         .collect();
@@ -876,7 +898,13 @@ pub fn past_turns(project: &Path, id: &str) -> Vec<(String, String)> {
             _ => {}
         }
     }
-    out.into_iter().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect()
+    out.into_iter()
+        .rev()
+        .take(10)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
 }
 
 /// Full context of one session (own or peer): task, notes, recent events.
@@ -940,7 +968,6 @@ fn short_time_ago(t: u64) -> String {
 
 // ── `sofuu session` CLI ────────────────────────────────────────────
 
-
 /// Print through the TUI conversation area when the chat screen is
 /// active; otherwise plain stdout.
 fn sout(s: &str) {
@@ -959,7 +986,10 @@ pub fn cmd_list(project: &Path) -> i32 {
         sout("  Start `sofuu chat` in this folder to create one.\n");
         return 0;
     }
-    sout(&format!("\n\x1b[1mSessions for {}\x1b[0m", project.display()));
+    sout(&format!(
+        "\n\x1b[1mSessions for {}\x1b[0m",
+        project.display()
+    ));
     sout(&format!(
         "  {:<14} {:<9} {:<7} {:<24} {:<10} task\n",
         "id", "status", "model", "started", "age"
@@ -1017,10 +1047,14 @@ pub fn resolve_session_id(project: &Path, id: &str) -> Result<String, String> {
             if legacy.is_file() || segmented {
                 Ok(id.to_string())
             } else {
-                Err(format!("No session matching '{id}' (try sofuu session list)."))
+                Err(format!(
+                    "No session matching '{id}' (try sofuu session list)."
+                ))
             }
         }
-        [] => Err(format!("No session matching '{id}' (try sofuu session list).")),
+        [] => Err(format!(
+            "No session matching '{id}' (try sofuu session list)."
+        )),
         _ => Err(format!(
             "Session id '{id}' is ambiguous; use the full session id from sofuu session list."
         )),
@@ -1057,7 +1091,11 @@ fn human_bytes(bytes: u64) -> String {
 fn print_segmented_stats(full: &str, stats: &session_store::StorageStats) {
     sout(&format!(
         "  storage: {} (.store), manifest schema {}\n",
-        if stats.segmented { "segmented" } else { "unknown" },
+        if stats.segmented {
+            "segmented"
+        } else {
+            "unknown"
+        },
         stats.manifest_schema
     ));
     sout(&format!(
@@ -1080,7 +1118,10 @@ fn print_segmented_stats(full: &str, stats: &session_store::StorageStats) {
         stats.next_seq.saturating_sub(1),
         stats.event_count
     ));
-    sout(&format!("  payload bytes: {}\n", human_bytes(stats.payload_bytes)));
+    sout(&format!(
+        "  payload bytes: {}\n",
+        human_bytes(stats.payload_bytes)
+    ));
     if let Some(hash) = &stats.source_sha256 {
         sout(&format!("  migrated legacy source sha256: {hash}\n"));
     }
@@ -1153,7 +1194,10 @@ fn print_legacy_stats(project: &Path, full: &str) -> i32 {
     sout(&format!(
         "  encrypted: {encrypted} · new Sofuu writes use plaintext segmented records\n"
     ));
-    sout(&format!("  migration: sofuu session migrate {}\n", short_id(full)));
+    sout(&format!(
+        "  migration: sofuu session migrate {}\n",
+        short_id(full)
+    ));
     0
 }
 
@@ -1209,7 +1253,9 @@ pub fn cmd_repair(project: &Path, id: &str) -> i32 {
         ));
         return 1;
     }
-    sout(&format!("  Repaired/validated segmented store for {full}.\n"));
+    sout(&format!(
+        "  Repaired/validated segmented store for {full}.\n"
+    ));
     if let Some(stats) = session_store::stats(project, &full) {
         print_segmented_stats(&full, &stats);
         if stats.missing_count > 0 || stats.corrupt_count > 0 {
@@ -1302,7 +1348,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "sofuu-session-test-{}-{}-{name}",
             std::process::id(),
-            std::thread::current().name().unwrap_or("t").replace(' ', "_")
+            std::thread::current()
+                .name()
+                .unwrap_or("t")
+                .replace(' ', "_")
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
@@ -1327,7 +1376,9 @@ mod tests {
             "an unspoken session must not survive exit"
         );
         assert!(
-            !session_store::store_dir(&proj, &id).map(|d| d.exists()).unwrap_or(false),
+            !session_store::store_dir(&proj, &id)
+                .map(|d| d.exists())
+                .unwrap_or(false),
             "an unspoken session must leave no store dir behind"
         );
     }
@@ -1359,7 +1410,13 @@ mod tests {
         assert!(a.starts_with("s-"), "a={a}");
         assert_eq!(a.len(), 26, "a={a}"); // s- + 13 + 1 + 5 + 1 + 4
         assert_ne!(a, b);
-        assert_ne!(short_id(&a), short_id(&b), "sa={} sb={}", short_id(&a), short_id(&b));
+        assert_ne!(
+            short_id(&a),
+            short_id(&b),
+            "sa={} sb={}",
+            short_id(&a),
+            short_id(&b)
+        );
         assert_eq!(short_id(&a).len(), 6, "short={}", short_id(&a)); // "s-" + 4 hex
     }
 
@@ -1397,13 +1454,22 @@ mod tests {
         let out = sanitize_peer_text(evil);
         assert!(!out.contains('\u{1b}'), "ESC removed: {out:?}");
         assert!(!out.contains('\u{7}'), "BEL removed: {out:?}");
-        assert!(!out.contains("31m") && !out.contains("0m"), "CSI codes removed: {out:?}");
+        assert!(
+            !out.contains("31m") && !out.contains("0m"),
+            "CSI codes removed: {out:?}"
+        );
         assert!(!out.contains("]0;"), "OSC payload removed: {out:?}");
-        assert!(!out.contains('\u{1}') && !out.contains('\u{2}'), "C0 control removed");
+        assert!(
+            !out.contains('\u{1}') && !out.contains('\u{2}'),
+            "C0 control removed"
+        );
         // The visible text survives as plain text (no color, no injection).
         assert!(out.contains("RED") && out.contains("check"));
         assert!(out.contains("auth") && out.contains("flow"));
-        assert!(out.contains('\n') && out.contains('\t'), "printable ws kept");
+        assert!(
+            out.contains('\n') && out.contains('\t'),
+            "printable ws kept"
+        );
         assert!(out.contains("keep"));
     }
 
@@ -1468,7 +1534,13 @@ mod tests {
 
         s1.finish();
         let reg2 = Registry::read(&proj);
-        assert!(reg2.sessions.iter().find(|s| s.id == s1.id()).unwrap().ended);
+        assert!(
+            reg2.sessions
+                .iter()
+                .find(|s| s.id == s1.id())
+                .unwrap()
+                .ended
+        );
         let _ = std::fs::remove_dir_all(&proj);
     }
 
@@ -1485,7 +1557,10 @@ mod tests {
         let turns = past_turns(&proj, s1.id());
         assert_eq!(turns.len(), 1, "one turn persisted");
         assert_eq!(turns[0].0, "hello");
-        assert_eq!(turns[0].1, "MOCK ANSWER TEXT", "answer must survive the round-trip");
+        assert_eq!(
+            turns[0].1, "MOCK ANSWER TEXT",
+            "answer must survive the round-trip"
+        );
 
         // Two turns → oldest first.
         s1.log_prompt("second");
@@ -1511,9 +1586,18 @@ mod tests {
         assert!(!session_file(&proj, session.id()).exists());
         let stats = session_store::stats(&proj, session.id()).expect("segmented stats");
         assert!(stats.segmented);
-        assert!(stats.sealed_count >= 1, "rotation should seal the first segment");
-        assert!(stats.segment_count <= 6, "bounded session should stay compact: {stats:?}");
-        assert_eq!(stats.encrypted_record_count, 0, "new records are never encrypted");
+        assert!(
+            stats.sealed_count >= 1,
+            "rotation should seal the first segment"
+        );
+        assert!(
+            stats.segment_count <= 6,
+            "bounded session should stay compact: {stats:?}"
+        );
+        assert_eq!(
+            stats.encrypted_record_count, 0,
+            "new records are never encrypted"
+        );
         assert_eq!(stats.event_count, 71);
 
         let loaded = load_session_data(&proj, session.id()).expect("segmented round-trip");
@@ -1566,7 +1650,10 @@ mod tests {
 
         let loaded = load_session_data(&proj, &id).expect("legacy reader");
         assert_eq!(loaded.events.len(), 2);
-        assert_eq!(loaded.events[0].seq, 0, "legacy flat data stays source-shaped");
+        assert_eq!(
+            loaded.events[0].seq, 0,
+            "legacy flat data stays source-shaped"
+        );
         assert!(!session_store::has_manifest(&proj, &id));
 
         session_store::migrate_legacy(&proj, &id).expect("explicit migration");
@@ -1619,7 +1706,9 @@ mod tests {
         // (last_scan starts 0; unix() is large, so the first poll proceeds.)
         let notices = watch.poll(&proj, s1.id());
         assert!(
-            notices.iter().any(|n| n.text.contains("/v2") && n.kind == "critical"),
+            notices
+                .iter()
+                .any(|n| n.text.contains("/v2") && n.kind == "critical"),
             "s1 should see s2's critical: {notices:?}"
         );
         assert!(notices.iter().any(|n| n.kind == "task"));
@@ -1629,7 +1718,10 @@ mod tests {
         assert!(again.is_empty());
 
         let ctx = shared_context(&proj, s1.id());
-        assert!(ctx.contains("auth flow"), "peer task visible in shared context: {ctx}");
+        assert!(
+            ctx.contains("auth flow"),
+            "peer task visible in shared context: {ctx}"
+        );
 
         // Even after s2 ENDS, a fresh watcher must still learn its notices
         // (a critical broadcast right before a session closes must not vanish).
@@ -1637,7 +1729,9 @@ mod tests {
         let mut watch2 = PeerWatch::new();
         let notices2 = watch2.poll(&proj, s1.id());
         assert!(
-            notices2.iter().any(|n| n.kind == "critical" && n.text.contains("/v2")),
+            notices2
+                .iter()
+                .any(|n| n.kind == "critical" && n.text.contains("/v2")),
             "critical from an ended session must still be delivered: {notices2:?}"
         );
         let _ = std::fs::remove_dir_all(&proj);
@@ -1657,18 +1751,26 @@ mod tests {
             s.log_event("user", &format!("filler event {i}"));
         }
         assert!(s.persist(), "first persist should succeed");
-        assert_eq!(s.data.events.len(), EVENT_CAP, "a successful persist trims to the cap");
+        assert_eq!(
+            s.data.events.len(),
+            EVENT_CAP,
+            "a successful persist trims to the cap"
+        );
 
         // Break the store: a read-only store dir cannot take new segment
         // files, so persist must report failure.
-        let store = session_store::store_dir(&proj, s.id()).expect("store dir exists after persist");
+        let store =
+            session_store::store_dir(&proj, s.id()).expect("store dir exists after persist");
         let mut perms = std::fs::metadata(&store).unwrap().permissions();
         perms.set_mode(0o500);
         std::fs::set_permissions(&store, perms.clone()).unwrap();
         for i in 0..5 {
             s.log_event("user", &format!("post-failure event {i}"));
         }
-        assert!(!s.persist(), "persist must fail while the store is unwritable");
+        assert!(
+            !s.persist(),
+            "persist must fail while the store is unwritable"
+        );
         assert_eq!(
             s.data.events.len(),
             EVENT_CAP + 5,
@@ -1678,7 +1780,11 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&store, perms).unwrap();
         assert!(s.persist(), "recovered persist should succeed");
-        assert_eq!(s.data.events.len(), EVENT_CAP, "post-recovery persist trims back to the cap");
+        assert_eq!(
+            s.data.events.len(),
+            EVENT_CAP,
+            "post-recovery persist trims back to the cap"
+        );
         let _ = std::fs::remove_dir_all(&proj);
     }
 

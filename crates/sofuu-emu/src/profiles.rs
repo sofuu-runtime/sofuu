@@ -186,6 +186,7 @@ impl PlatformProfile {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dev(
     id: &str,
     name: &str,

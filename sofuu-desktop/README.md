@@ -36,6 +36,15 @@ appends `app/desktop.js` after the shared app; the Tauri build below remains an
 optional companion for keychain/settings/diff-view features and is no longer
 the only desktop host.
 
+The native shell also drains the same `v2_ui` host queue (`hostBridge: "queue"`).
+It implements `file.save` (native save dialog on macOS/Windows, `zenity`/`kdialog`
+on Linux, with a documented Downloads fallback on headless Linux), clipboard
+read/write, non-secret `settings.get`/`settings.set` (`E_SETTINGS_SECRET` for
+secret-looking keys), `device.info`, and R7-gated `http.request`/`lan.request`.
+`lan.request` rejects public addresses with `E_CAP_DENIED` before any network call;
+`cargo test -p sofuu-desktop-shell` covers the save path, secret-key refusal,
+private-LAN gate and R7 denial (`9 passed`).
+
 ## macOS
 
 ```sh

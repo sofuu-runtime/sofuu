@@ -8,6 +8,10 @@ members = [
     "crates/sofuu-emu",
     "crates/sofuu-raster",
     "crates/sofuu-kernels",
+    "crates/sofuu-pqc",
+    # The native desktop shell is the third v2 host (next to Android and the
+    # Apple apps); `make desktop-native-check` builds it by package name.
+    "sofuu-desktop/native-shell",
 ]
 # The standalone `sofuu-ui` repository is a sibling checkout (gitignored by
 # this repo) and is consumed as a path dependency. It has its own `[workspace]`

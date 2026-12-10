@@ -202,16 +202,24 @@ int main(int argc, char **argv) {
         char *out = NULL;
         CHECK(sofuu_rt_eval(rt,
                   "(function(){var g=globalThis;"
-                  "var T=g.__v2_test={available:!!(g.SofuuAndroid&&g.SofuuAndroid.available),"
+                  "var T=g.__v2_test={available:!!(g.SofuuHost&&g.SofuuHost.available),"
+                  "canonical:typeof g.__sofuu_host_invoke==='function',"
+                  "alias:g.SofuuHost===g.SofuuAndroid,"
                   "done:{},take:[],level:null};"
-                  "g.SofuuAndroid.on('voice_amplitude',function(p){T.level=p&&p.amplitude;});"
-                  "['file.pick','mic.start','notify','models.listLocal'].forEach(function(a){"
-                  "g.SofuuAndroid.request(a,{},function(env){T.done[a]=env;});});"
+                  "g.SofuuHost.on('voice_amplitude',function(p){T.level=p&&p.amplitude;});"
+                  "['file.pick','mic.start','notify','models.listLocal',"
+                  "'file.save','clipboard.set','clipboard.get','settings.get',"
+                  "'settings.set','device.info','http.request','lan.request'].forEach(function(a){"
+                  "g.SofuuHost.request(a,{},function(env){T.done[a]=env;});});"
                   "T.take=JSON.parse(g.__sofuu_host_take());"
                   "return T;})()", &out) == SOFUU_OK && out != NULL,
               "host-action queue probe failed");
         CHECK(out != NULL && strstr(out, "\"available\":true") != NULL,
-              "SofuuAndroid.available was false on the Apple host");
+              "SofuuHost.available was false on the Apple host");
+        CHECK(out != NULL && strstr(out, "\"canonical\":true") != NULL,
+              "canonical __sofuu_host_invoke was not installed");
+        CHECK(out != NULL && strstr(out, "\"alias\":true") != NULL,
+              "SofuuHost and SofuuAndroid diverged");
         CHECK(out != NULL && strstr(out, "\"action\":\"file.pick\"") != NULL,
               "file.pick never entered the host queue");
         CHECK(out != NULL && strstr(out, "\"action\":\"mic.start\"") != NULL,
@@ -220,6 +228,18 @@ int main(int argc, char **argv) {
               "notify never entered the host queue");
         CHECK(out != NULL && strstr(out, "\"action\":\"models.listLocal\"") != NULL,
               "models.listLocal never entered the host queue");
+        CHECK(out != NULL && strstr(out, "\"action\":\"file.save\"") != NULL,
+              "file.save never entered the host queue");
+        CHECK(out != NULL && strstr(out, "\"action\":\"clipboard.set\"") != NULL,
+              "clipboard.set never entered the host queue");
+        CHECK(out != NULL && strstr(out, "\"action\":\"settings.get\"") != NULL,
+              "settings.get never entered the host queue");
+        CHECK(out != NULL && strstr(out, "\"action\":\"device.info\"") != NULL,
+              "device.info never entered the host queue");
+        CHECK(out != NULL && strstr(out, "\"action\":\"http.request\"") != NULL,
+              "http.request never entered the host queue");
+        CHECK(out != NULL && strstr(out, "\"action\":\"lan.request\"") != NULL,
+              "lan.request never entered the host queue");
         CHECK(out != NULL && strstr(out, "\"id\":\"h") != NULL,
               "host queue entries lost their request ids");
         sofuu_free(out);
@@ -231,7 +251,15 @@ int main(int argc, char **argv) {
                   "'file.pick':{ok:true,path:'/tmp/sofuu-test.gguf',name:'sofuu-test.gguf'},"
                   "'mic.start':{ok:true,format:'s16le',sampleRate:16000,channels:1,streaming:true},"
                   "'notify':{ok:true,delivered:true},"
-                  "'models.listLocal':{ok:true,items:[{name:'sofuu-test.gguf',size:'1.2 GB',ctx:'8k'}]}};"
+                  "'models.listLocal':{ok:true,items:[{name:'sofuu-test.gguf',size:'1.2 GB',ctx:'8k'}]},"
+                  "'file.save':{ok:true,path:'/tmp/sofuu-save.txt',name:'sofuu-save.txt',cancelled:false},"
+                  "'clipboard.set':{ok:true,bytes:5},"
+                  "'clipboard.get':{ok:true,text:'hello'},"
+                  "'settings.get':{ok:true,settings:{theme:'dark'}},"
+                  "'settings.set':{ok:true,count:1},"
+                  "'device.info':{ok:true,model:'test-host',os:'macOS',arch:'arm64'},"
+                  "'http.request':{ok:true,status:200,url:'https://example.test/state',body:'{}'},"
+                  "'lan.request':{ok:false,code:'E_CAP_DENIED',message:'public host'}};"
                   "T.take.forEach(function(r){"
                   "g.__sofuu_host_resolve(r.id,JSON.stringify(envs[r.action]||{ok:false,code:'E_HOST_UNKNOWN'}));"
                   "});"
@@ -242,6 +270,16 @@ int main(int argc, char **argv) {
                   "notify:!!(T.done['notify']&&T.done['notify'].ok&&T.done['notify'].delivered===true),"
                   "models:!!(T.done['models.listLocal']&&T.done['models.listLocal'].ok&&"
                   "T.done['models.listLocal'].items&&T.done['models.listLocal'].items[0].name==='sofuu-test.gguf'),"
+                  "save:!!(T.done['file.save']&&T.done['file.save'].ok&&T.done['file.save'].name==='sofuu-save.txt'),"
+                  "clipSet:!!(T.done['clipboard.set']&&T.done['clipboard.set'].bytes===5),"
+                  "clipGet:!!(T.done['clipboard.get']&&T.done['clipboard.get'].text==='hello'),"
+                  "settingsGet:!!(T.done['settings.get']&&T.done['settings.get'].settings&&"
+                  "T.done['settings.get'].settings.theme==='dark'),"
+                  "settingsSet:!!(T.done['settings.set']&&T.done['settings.set'].ok===true),"
+                  "device:!!(T.done['device.info']&&T.done['device.info'].model==='test-host'),"
+                  "http:!!(T.done['http.request']&&T.done['http.request'].status===200),"
+                  "lanDenied:!!(T.done['lan.request']&&T.done['lan.request'].ok===false&&"
+                  "T.done['lan.request'].code==='E_CAP_DENIED'),"
                   "level:T.level,"
                   "emptyStore:!!(g.SofuuV2&&g.SofuuV2.sessions&&"
                   "g.SofuuV2.sessions.current().messages.length===0),"
@@ -255,6 +293,22 @@ int main(int argc, char **argv) {
               "notify pending callback did not resolve delivered");
         CHECK(out != NULL && strstr(out, "\"models\":true") != NULL,
               "models.listLocal pending callback did not carry items");
+        CHECK(out != NULL && strstr(out, "\"save\":true") != NULL,
+              "file.save pending callback did not resolve path/name");
+        CHECK(out != NULL && strstr(out, "\"clipSet\":true") != NULL,
+              "clipboard.set pending callback lost the byte count");
+        CHECK(out != NULL && strstr(out, "\"clipGet\":true") != NULL,
+              "clipboard.get pending callback lost the text");
+        CHECK(out != NULL && strstr(out, "\"settingsGet\":true") != NULL,
+              "settings.get pending callback lost the settings object");
+        CHECK(out != NULL && strstr(out, "\"settingsSet\":true") != NULL,
+              "settings.set pending callback lost the count");
+        CHECK(out != NULL && strstr(out, "\"device\":true") != NULL,
+              "device.info pending callback lost the model");
+        CHECK(out != NULL && strstr(out, "\"http\":true") != NULL,
+              "http.request pending callback lost the status");
+        CHECK(out != NULL && strstr(out, "\"lanDenied\":true") != NULL,
+              "lan.request denied envelope did not reach the callback");
         CHECK(out != NULL && strstr(out, "\"level\":0.5") != NULL,
               "voice_amplitude event did not reach the JS listener");
         CHECK(out != NULL && strstr(out, "\"emptyStore\":true") != NULL,

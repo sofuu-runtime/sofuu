@@ -1,0 +1,11 @@
+[package]
+name = "sofuu-pqc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hybrid post-quantum primitives (ML-KEM, ML-DSA, X25519, Ed25519) for the sofuu UI and host boundary."
+
+# No dependencies: everything is in-tree so the crate builds offline and does
+# not move the CLI size cap. Vetted RustCrypto crates can be swapped in behind
+# the same API once the build environment can fetch them.
+[dependencies]

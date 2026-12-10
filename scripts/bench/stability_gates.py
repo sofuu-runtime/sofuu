@@ -180,7 +180,10 @@ def gate_endurance(binary, turns):
                 latencies.append(ms)
             elif line.startswith("RSS "):
                 parts = line.split()
-                key = "final" if parts[1] == "final" else int(parts[1])
+                # Numeric turn keys drive the sawtooth; named stage markers
+                # (preflush/postflush/postclose/final) are diagnostics the
+                # receipt keeps but the gate does not compare.
+                key = int(parts[1]) if parts[1].isdigit() else parts[1]
                 samples[key] = int(parts[2]) // 1024
                 if len(parts) > 3:
                     footprints[key] = int(parts[3]) // 1024

@@ -1566,6 +1566,18 @@
       }
 
       var key = codeSessionKey(args);
+      /* W_AGENT (PLAN-ADAPTIVE-COORDINATOR L5): a large, stateless eval runs
+       * in the task-scoped `sofuu __worker agent` child, so the sandbox burst
+       * never lands in the host heap. Small evals and named/persistent
+       * session realms stay in-process: they beat a child boot and a session
+       * cannot cross a process boundary. */
+      if (!key) {
+        var aw = (typeof globalThis !== 'undefined') ? globalThis.__sofuu_agent_worker : null;
+        if (aw && typeof aw.runEval === 'function') {
+          var viaWorker = await aw.runEval(args, code);
+          if (viaWorker !== null && viaWorker !== undefined) return viaWorker;
+        }
+      }
       var res;
       if (key) {
         if (args && args.reset === true && CODE_SESSIONS[key]) {

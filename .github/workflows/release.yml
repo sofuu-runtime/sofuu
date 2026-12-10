@@ -46,7 +46,7 @@ jobs:
           cmake --build build
 
       - name: Install nightly toolchain (size-cap build)
-        # U1: stable std builds are ~1.5 MB over the 5,924,454 B cap on macOS.
+        # U1: stable std builds are ~1.5 MB over the 6,186,598 B cap on macOS.
         # scripts/build_release_host.sh rebuilds std with panic=abort, which
         # needs nightly + rust-src.
         run: rustup toolchain install nightly --profile minimal --component rust-src

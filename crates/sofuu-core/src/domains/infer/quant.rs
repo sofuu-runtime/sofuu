@@ -384,7 +384,7 @@ pub fn tile_release_range(ptr: *const u8, len: usize) {
 }
 
 /// Number of weight matrices currently holding a packed tile (test hook).
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 pub fn tile_count() -> usize {
     unsafe { sofuu_tile_count() }
 }
@@ -648,7 +648,7 @@ extern "C" {
     fn sofuu_pool_short_fallback() -> u64;
     fn sofuu_tile_warm(w: *const u8, rows: usize, cols: usize, ty: u32) -> i32;
     fn sofuu_tile_release_range(lo: *const u8, len: usize);
-    #[cfg(test)]
+    #[cfg(all(test, feature = "infer-tests"))]
     fn sofuu_tile_count() -> usize;
     fn sofuu_tile_scale_sidecar_mode(disable: i32);
     fn sofuu_bench_gemm(ty: u32, rows: i32, cols: i32, batch: i32, iters: i32);
@@ -1054,7 +1054,7 @@ extern "C" {
 // Test-gate harnesses live under cfg(test) so release builds don't carry
 // unused-FFI declarations (the C++ symbols are always compiled; the gate
 // tests link them from here alone).
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 extern "C" {
     fn sofuu_test_quant_q8_K_parity(cols: i32, iters: i32) -> i32;
     fn sofuu_test_gemm_resid_pair_parity(rows: i32, cols: i32, batch: i32) -> i32;
@@ -2262,7 +2262,7 @@ pub fn rope_style(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 pub(crate) mod tests {
     use super::*;
 
@@ -4160,7 +4160,7 @@ pub(crate) fn gemm_batched_f16(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod llama3_rope_tests {
     use super::*;
 

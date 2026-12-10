@@ -30,6 +30,16 @@ The explicit area names and Rust name filters are:
 | `diagnostics` | `rt::diag_contract::` |
 | `rlm` | `rlm::` |
 
+> **Custom inference freeze (`2026-12-06`):** Development and testing of the
+> in-tree local inference engine (`crates/sofuu-core/src/domains/infer/` and
+> `infer-tests`) are **frozen until explicitly resumed**. `scripts/preflight.sh`
+> and normal test targets skip frozen inference suites unless
+> `SOFUU_RUN_FROZEN_INFER=1` is set intentionally. Note also that
+> `cargo test -p sofuu-core --lib` currently has an open `E0061` compile break
+> in `crates/sofuu-core/src/rt/brain_worker.rs` (`reopened.recall(...)` missing
+> 3rd argument) tracked in
+> [REMAINING-MISSING-AND-BUGS.md](REMAINING-MISSING-AND-BUGS.md).
+
 These use the existing offline preflight Rust gate and its scripted-model
 exclusions. They compile the `sofuu-core` library test binary and execute only
 matching test names; `runtime` is intentionally broad. Cargo can still compile
@@ -52,11 +62,21 @@ several areas or the complete suite. Add a regression test for the actual bug.
 ## Integration And Contracts
 
 ```sh
+./sofuu test self-tests --strict
+./sofuu lint --strict
+python3 scripts/bench/whole_system_lifecycle_gate.py --bin ./sofuu --strict
 make test-contract-case CASE=T1.1
 SOFUU_BIN=/path/to/candidate make real-mcp-check
 SOFUU_BIN=/path/to/candidate make real-memory-check
 SOFUU_BIN=/path/to/candidate make real-kaze-fail-closed-check
 ```
+
+`sofuu test` executes isolated `*.test.{js,ts,kaze}` / `*.spec.*` files via
+per-file `sofuu __test-worker` processes (`scripts/run-self-tests.sh` runs
+`self-tests/`). `sofuu lint` runs static parse/import/policy/budget/secret
+checks (`--policy`, `--brain`, `--strict`, `--json`; note that ESM relative
+import parse probes currently hit an open `<sofuu-parse:...>` bug tracked in
+[REMAINING-MISSING-AND-BUGS.md](REMAINING-MISSING-AND-BUGS.md)).
 
 Contract case IDs are exact IDs from `scripts/contract/cases.tsv`; an unknown
 ID fails instead of running zero cases. A case exercises its declared real or

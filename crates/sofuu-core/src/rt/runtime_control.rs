@@ -1,0 +1,568 @@
+// rt/runtime_control.rs — the coordinator control socket, the runtime
+// registry behind `sofuu runtime drain|status`, and the process-wide
+// coordinator installation used by managed commands
+// (PLAN-ADAPTIVE-COORDINATOR-ON-DEMAND-LIFECYCLE §4.4/§7 L1–L2).
+//
+// A one-shot CLI command never installs a coordinator: it pays no supervisor
+// tax. Managed commands (`chat`, `serve`, `agent`, `ui`) install one, which:
+//
+//   * publishes a 0600 registry entry under `~/.sofuu/run/`,
+//   * serves `drain`/`status` on a 0600 Unix socket,
+//   * ticks the supervisor every 250 ms for TTL expiry and exit reaping.
+//
+// `sofuu runtime drain` and `sofuu runtime status` are thin clients of that
+// socket. They never guess a PID: the registry entry carries it, and a dead
+// entry is pruned.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::rt::supervisor::Supervisor;
+use crate::rt::wal;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegistryEntry {
+    pub pid: u32,
+    pub socket: String,
+    pub started_ms: u64,
+    pub version: u32,
+}
+
+pub const REGISTRY_VERSION: u32 = 1;
+
+pub fn runtime_dir() -> PathBuf {
+    crate::rt::brain_worker::runtime_dir()
+}
+
+fn registry_path(pid: u32) -> PathBuf {
+    runtime_dir().join(format!("coordinator-{pid}.json"))
+}
+
+fn control_socket_path(pid: u32) -> PathBuf {
+    crate::rt::brain_worker::socket_path_in_runtime(&format!("coordinator-{pid}.sock"))
+}
+
+fn restrict_dir(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::create_dir_all(path);
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+fn restrict_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+/// True while a PID exists (EPERM still means "alive, other user").
+pub fn pid_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: signal 0 performs existence/permission checking only.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Every registry entry whose process is still alive. Dead entries are
+/// removed from the registry directory as a side effect.
+pub fn live_coordinators() -> Vec<RegistryEntry> {
+    let dir = runtime_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("coordinator-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(body) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(reg) = serde_json::from_slice::<RegistryEntry>(&body) else {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        };
+        if pid_alive(reg.pid) && Path::new(&reg.socket).exists() {
+            out.push(reg);
+        } else {
+            let _ = std::fs::remove_file(entry.path());
+            let _ = std::fs::remove_file(&reg.socket);
+        }
+    }
+    out.sort_by_key(|r| r.pid);
+    out
+}
+
+fn now_ms() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+// ── Control server ───────────────────────────────────────────────────────
+
+pub struct ControlServer {
+    socket: PathBuf,
+    registry: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ControlServer {
+    pub fn start(supervisor: Arc<Supervisor>) -> Result<Self, String> {
+        let dir = runtime_dir();
+        restrict_dir(&dir);
+        let pid = std::process::id();
+        let socket = control_socket_path(pid);
+        let registry = registry_path(pid);
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket)
+            .map_err(|e| format!("bind coordinator control {}: {e}", socket.display()))?;
+        restrict_file(&socket);
+        let entry = RegistryEntry {
+            pid,
+            socket: socket.display().to_string(),
+            started_ms: now_ms(),
+            version: REGISTRY_VERSION,
+        };
+        let tmp = registry.with_extension("json.tmp");
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec_pretty(&entry).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("write registry: {e}"))?;
+        if !wal::publish_paths(&tmp, &registry) {
+            let _ = std::fs::remove_file(&socket);
+            return Err("publish coordinator registry failed".to_string());
+        }
+        restrict_file(&registry);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let thread_socket = socket.clone();
+        let handle = std::thread::Builder::new()
+            .name("sofuu-coordinator-control".to_string())
+            .spawn(move || control_loop(listener, supervisor, thread_stop))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&thread_socket);
+                format!("control thread: {e}")
+            })?;
+        Ok(Self {
+            socket,
+            registry,
+            stop,
+            thread: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+}
+
+impl Drop for ControlServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the blocking accept() with one throwaway connection.
+        let _ = UnixStream::connect(&self.socket);
+        if let Some(handle) = self.thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(&self.registry);
+    }
+}
+
+fn control_loop(listener: UnixListener, supervisor: Arc<Supervisor>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = handle_control(stream, &supervisor);
+            }
+            Err(_) => {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn handle_control(stream: UnixStream, supervisor: &Supervisor) -> Result<(), String> {
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("control read: {e}"))?;
+    let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
+    let cmd = req.get("cmd").and_then(|v| v.as_str()).unwrap_or("status");
+    let now = now_ms();
+    let reply = match cmd {
+        "ping" => serde_json::json!({ "ok": true, "pid": std::process::id() }),
+        "drain" => {
+            let report = supervisor.drain_idle(now);
+            serde_json::json!({
+                "ok": true,
+                "pid": std::process::id(),
+                "drained": report.drained,
+                "quarantined": report.quarantined,
+                "unexpected_exits": report.unexpected_exits,
+            })
+        }
+        "status" => {
+            let workers = supervisor.status(now);
+            serde_json::json!({
+                "ok": true,
+                "pid": std::process::id(),
+                // ri_phys_footprint on macOS; RSS on Linux. None when the
+                // platform cannot report it, never a fabricated zero.
+                "footprint_bytes": crate::rt::budget_governor::process_footprint_bytes(
+                    std::process::id()
+                ),
+                "quiescent": supervisor.is_quiescent(),
+                "workers": workers,
+            })
+        }
+        other => serde_json::json!({ "ok": false, "error": format!("unknown command {other}") }),
+    };
+    let mut writer = stream;
+    let body = serde_json::to_vec(&reply).map_err(|e| e.to_string())?;
+    writer
+        .write_all(&body)
+        .and_then(|_| writer.write_all(b"\n"))
+        .map_err(|e| format!("control reply: {e}"))
+}
+
+/// Ask one live coordinator to run a command. Returns its JSON reply.
+pub fn control_call(entry: &RegistryEntry, cmd: &str) -> Result<serde_json::Value, String> {
+    let mut stream =
+        UnixStream::connect(&entry.socket).map_err(|e| format!("connect {}: {e}", entry.socket))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    let req = serde_json::json!({ "cmd": cmd });
+    stream
+        .write_all(serde_json::to_vec(&req).unwrap_or_default().as_slice())
+        .and_then(|_| stream.write_all(b"\n"))
+        .map_err(|e| format!("send {cmd}: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("read {cmd} reply: {e}"))?;
+    serde_json::from_str(line.trim()).map_err(|e| format!("parse {cmd} reply: {e}"))
+}
+
+// ── Process-wide coordinator for managed commands ────────────────────────
+
+pub struct CoordinatorRuntime {
+    pub supervisor: Arc<Supervisor>,
+    control: ControlServer,
+    stop: Arc<AtomicBool>,
+    maintenance: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl CoordinatorRuntime {
+    pub fn start() -> Result<Self, String> {
+        let supervisor = Supervisor::new();
+        let control = ControlServer::start(supervisor.clone())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let sup = supervisor.clone();
+        let maintenance = std::thread::Builder::new()
+            .name("sofuu-coordinator-sweep".to_string())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if thread_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = sup.sweep(now_ms());
+                }
+            })
+            .map_err(|e| format!("maintenance thread: {e}"))?;
+        Ok(Self {
+            supervisor,
+            control,
+            stop,
+            maintenance: Mutex::new(Some(maintenance)),
+        })
+    }
+
+    pub fn control_socket(&self) -> &Path {
+        self.control.socket()
+    }
+}
+
+impl Drop for CoordinatorRuntime {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.maintenance.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        let _ = self.supervisor.drain_idle(now_ms());
+    }
+}
+
+static GLOBAL: Mutex<Option<Arc<CoordinatorRuntime>>> = Mutex::new(None);
+
+/// Install (or return) the process-wide coordinator. Managed commands call
+/// this once; a second call is a no-op. `SOFUU_COORDINATOR=0` opts out.
+pub fn install() -> Option<Arc<CoordinatorRuntime>> {
+    if std::env::var("SOFUU_COORDINATOR").ok().as_deref() == Some("0") {
+        return None;
+    }
+    let mut slot = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        match CoordinatorRuntime::start() {
+            Ok(rt) => *slot = Some(Arc::new(rt)),
+            Err(e) => {
+                eprintln!("[sofuu/coordinator] not installed: {e}");
+                return None;
+            }
+        }
+    }
+    slot.clone()
+}
+
+pub fn installed() -> Option<Arc<CoordinatorRuntime>> {
+    GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+// ── `sofuu runtime` CLI ──────────────────────────────────────────────────
+
+pub fn print_help() {
+    println!("Usage: sofuu runtime <drain|status> [--json]");
+    println!();
+    println!("  drain    Ask every running coordinator to stop its idle workers now.");
+    println!("  status   Show each coordinator's live workers, leases and TTLs.");
+    println!();
+    println!("Managed commands (chat/serve/agent/ui) install a coordinator; one-shot");
+    println!("commands (eval/run) do not. Set SOFUU_COORDINATOR=0 to opt out.");
+}
+
+pub fn run_cli(args: &[String]) -> i32 {
+    let sub = args.get(2).map(String::as_str).unwrap_or("");
+    let json = args.iter().any(|a| a == "--json");
+    match sub {
+        "drain" => {
+            let coordinators = live_coordinators();
+            if coordinators.is_empty() {
+                println!("no running coordinator");
+                return 0;
+            }
+            let mut total = 0usize;
+            let mut rows = Vec::new();
+            for entry in &coordinators {
+                match control_call(entry, "drain") {
+                    Ok(reply) => {
+                        let drained = reply
+                            .get("drained")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        total += drained.len();
+                        rows.push(serde_json::json!({
+                            "pid": entry.pid,
+                            "drained": drained,
+                            "reply": reply,
+                        }));
+                    }
+                    Err(e) => rows.push(serde_json::json!({ "pid": entry.pid, "error": e })),
+                }
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "drained_total": total,
+                        "coordinators": rows
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "drained {total} idle worker(s) across {} coordinator(s)",
+                    coordinators.len()
+                );
+                for row in &rows {
+                    if let Some(err) = row.get("error").and_then(|v| v.as_str()) {
+                        println!("  pid {}: error: {err}", row["pid"]);
+                    } else {
+                        let names = row["drained"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        println!("  pid {}: [{}]", row["pid"], names);
+                    }
+                }
+            }
+            if rows.iter().any(|r| r.get("error").is_some()) {
+                1
+            } else {
+                0
+            }
+        }
+        "status" => {
+            let coordinators = live_coordinators();
+            if json {
+                let mut out = Vec::new();
+                for entry in &coordinators {
+                    let reply = control_call(entry, "status")
+                        .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": e }));
+                    out.push(serde_json::json!({ "pid": entry.pid, "reply": reply }));
+                }
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                return 0;
+            }
+            if coordinators.is_empty() {
+                println!("no running coordinator");
+                return 0;
+            }
+            for entry in &coordinators {
+                match control_call(entry, "status") {
+                    Ok(reply) => {
+                        let workers = reply
+                            .get("workers")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        println!(
+                            "coordinator pid {} ({}) — {} worker(s), {}",
+                            entry.pid,
+                            entry.socket,
+                            workers.len(),
+                            if reply.get("quiescent").and_then(|v| v.as_bool()) == Some(true) {
+                                "quiescent"
+                            } else {
+                                "active"
+                            }
+                        );
+                        for w in workers {
+                            println!(
+                                "  {:<9} {:<10} leases={} idle={}ms ttl={}ms pid={}",
+                                w.get("kind").and_then(|v| v.as_str()).unwrap_or("?"),
+                                w.get("state").and_then(|v| v.as_str()).unwrap_or("?"),
+                                w.get("leases").and_then(|v| v.as_u64()).unwrap_or(0),
+                                w.get("idle_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                                w.get("ttl_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                                w.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
+                            );
+                        }
+                    }
+                    Err(e) => println!("coordinator pid {}: error: {e}", entry.pid),
+                }
+            }
+            0
+        }
+        "" | "--help" | "-h" | "help" => {
+            print_help();
+            0
+        }
+        other => {
+            eprintln!("sofuu runtime: unknown subcommand '{other}'");
+            print_help();
+            2
+        }
+    }
+}
+
+/// Test/operator helper: true when lifecycle tracing is enabled.
+pub fn tracing_enabled() -> bool {
+    std::env::var_os("SOFUU_TRACE_LIFECYCLE").is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rt::budget_governor::WorkerClass;
+    use crate::rt::continuity::ContinuityCache;
+
+    struct NoopProc(u32, String);
+
+    impl crate::rt::supervisor::WorkerProcess for NoopProc {
+        fn pid(&self) -> u32 {
+            self.0
+        }
+        fn instance_uuid(&self) -> &str {
+            &self.1
+        }
+        fn try_exit(&mut self) -> Option<crate::rt::supervisor::WorkerExit> {
+            None
+        }
+        fn prepare_shutdown(&mut self, _epoch: u64) -> crate::rt::supervisor::PrepareReply {
+            crate::rt::supervisor::PrepareReply::AckReady {
+                envelope: None,
+                stats: crate::rt::supervisor::DrainStats {
+                    active_leases: 0,
+                    in_flight_rpcs: 0,
+                    dirty_wal_queue: 0,
+                    critical_guards: 0,
+                },
+            }
+        }
+        fn terminate(&mut self) {}
+        fn kill(&mut self) {}
+    }
+
+    #[test]
+    fn a_control_server_answers_status_and_drain_over_its_socket() {
+        // Isolate the registry in a temp runtime dir.
+        let dir =
+            std::env::temp_dir().join(format!("sofuu-ctrl-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("SOFUU_RUNTIME_DIR", &dir);
+        let supervisor = Supervisor::with_options(
+            Some(10),
+            Some(10),
+            None,
+            Arc::new(ContinuityCache::with_caps(
+                dir.join("warm"),
+                4096,
+                1024 * 1024,
+            )),
+        );
+        let server = ControlServer::start(supervisor.clone()).expect("control server");
+        let entry = live_coordinators()
+            .into_iter()
+            .find(|e| e.pid == std::process::id())
+            .expect("registry entry");
+        let status = control_call(&entry, "status").expect("status");
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["workers"].as_array().unwrap().len(), 0);
+        assert!(
+            status["footprint_bytes"].is_u64(),
+            "the coordinator reports its live footprint: {status}"
+        );
+        supervisor
+            .register(
+                WorkerClass::Brain,
+                "brain",
+                Box::new(NoopProc(999, "uuid-1".to_string())),
+                None,
+                0,
+            )
+            .unwrap();
+        let reply = control_call(&entry, "drain").expect("drain");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["drained"].as_array().unwrap().len(), 1);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::remove_var("SOFUU_RUNTIME_DIR");
+    }
+}

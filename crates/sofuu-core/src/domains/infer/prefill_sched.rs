@@ -229,7 +229,7 @@ where
     mid.or(fresh).map(|(_, id)| id)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod lease_tests {
     use super::*;
 

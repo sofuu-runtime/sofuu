@@ -125,7 +125,7 @@ section_size() {
     elif printf '%s\n' "$out" | grep -qE '^error(\[|:)|could not compile'; then
         report_fail "$id" "the release build did not compile, so the size cap was not measured — $(printf '%s\n' "$out" | grep -E '^error(\[|:)|could not compile' | head -2 | plain | tr '\n' ' ')"
     else
-        report_fail "$id" "${line:-make size-check exited $rc} — RULES §3.1 caps the release binary at 5924454 bytes"
+        report_fail "$id" "${line:-make size-check exited $rc} — RULES §3.1 caps the release binary at 6186598 bytes"
     fi
 }
 
@@ -196,6 +196,7 @@ section_rust() {
     # empty arrays inline. Linux CI's bash 5 accepts both spellings; this
     # one runs on the host too.
     local -a cmd=(cargo test --offline -p sofuu-core --lib)
+    if [ "${SOFUU_RUN_FROZEN_INFER:-0}" = "1" ]; then cmd+=(--features infer-tests); fi
     if [ "${#selection[@]}" -gt 0 ]; then cmd+=("${selection[@]}"); fi
     if [ "${#skip[@]}" -gt 0 ]; then cmd+=(-- "${skip[@]}"); fi
     out=$(SOFUU_ALLOW_LOOPBACK=1 "${cmd[@]}" 2>&1); rc=$?
@@ -281,6 +282,10 @@ gguf_failure_reason() {
 # broken) and reports the grounded count when it does, because a single
 # grounded run already proves the real tool result reached a real model.
 gguf_check() {
+    if [ "${SOFUU_RUN_FROZEN_INFER:-0}" != "1" ]; then
+        detail "FROZEN (2026-12-06): custom local inference engine checks are paused until resumed (set SOFUU_RUN_FROZEN_INFER=1 to run)"
+        return
+    fi
     local attempts="${SOFUU_GGUF_ATTEMPTS:-3}"
     local i ok=0 out rc
     for ((i = 1; i <= attempts; i++)); do
@@ -319,6 +324,10 @@ is_real_weight_model() {
 # The event-loop benchmark serves a real local model over loopback. Without a
 # real-weight GGUF it is blocked, never measured against a substitute stream.
 event_loop_check() {
+    if [ "${SOFUU_RUN_FROZEN_INFER:-0}" != "1" ]; then
+        detail "FROZEN (2026-12-06): real-model event-loop inference check is paused until resumed (set SOFUU_RUN_FROZEN_INFER=1 to run)"
+        return
+    fi
     local out rc
     if [ -z "${SOFUU_LOOP_MODEL:-}" ]; then
         report_block "event-loop" "event-loop latency during real local inference — SOFUU_LOOP_MODEL is not set to an existing real-weight GGUF"

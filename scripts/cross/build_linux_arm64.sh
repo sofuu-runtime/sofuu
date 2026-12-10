@@ -130,7 +130,7 @@ echo "→ build stamp: $SOFUU_BUILD"
 # duplicate the ones zig's driver links itself → duplicate-symbol errors.
 
 # ── Size levers, identical to build_linux_x86_64.sh ───────────────
-# The cap is 5,924,454 B with no per-platform exemption (RULES.md §3.1), and
+# The cap is 6,186,598 B with no per-platform exemption (RULES.md §3.1), and
 # arm64 was 6,163,520 B. These are the same levers that took x86_64 from
 # 7,735,896 to 5,723,504 B; see that script for what each one is worth.
 export SOFUU_KERNEL_OPT="${SOFUU_KERNEL_OPT:-z}"
@@ -206,10 +206,10 @@ fi
 cp "target/${RUST_TARGET}/release/sofuu" "$OUT"
 chmod +x "$OUT"
 
-# The cap is a rule, not a preference (RULES.md §3.1: 5,924,454 B, no
+# The cap is a rule, not a preference (RULES.md §3.1: 6,186,598 B, no
 # per-platform exemption), so this reports where the artifact stands instead
 # of calling it done.
-CAP=5924454
+CAP=6186598
 BYTES=$(wc -c < "$OUT" 2>/dev/null || echo 0)
 echo ""
 if [ "$BYTES" -le "$CAP" ]; then

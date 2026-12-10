@@ -60,8 +60,11 @@ for app in sofuu-macos/SofuuMac sofuu-ios/SofuuApp; do
     if [ ! -f "$bridge" ]; then
         echo "  ✗ $app/UI/V2HostBridge.swift is missing" >&2; exit 1
     fi
-    for action in 'file.pick' 'mic.start' 'notify' 'models.listlocal'; do
-        grep -q "case \"$action\"" "$bridge" || {
+    for action in 'file.pick' 'file.save' 'clipboard.read' 'clipboard.write' \
+                  'clipboard.get' 'clipboard.set' 'settings.get' 'settings.set' \
+                  'device.info' 'http.request' 'lan.request' 'mic.start' \
+                  'notify' 'models.listlocal'; do
+        grep -q "\"$action\"" "$bridge" || {
             echo "  ✗ $app bridge lost the $action handler" >&2; exit 1; }
     done
     grep -q 'takeV2HostRequests' "$REPO_ROOT/$app/UI/V2UiHost.swift" || {
@@ -71,6 +74,29 @@ grep -q 'v.hostBridge = "queue"' "$REPO_ROOT/sofuu-macos/SofuuMac/Engine/SofuuEn
     echo "  ✗ macOS engine no longer opts into the queue bridge" >&2; exit 1; }
 grep -q 'v.hostBridge = "queue"' "$REPO_ROOT/sofuu-ios/SofuuApp/Engine/SofuuEngine.swift" || {
     echo "  ✗ iOS engine no longer opts into the queue bridge" >&2; exit 1; }
+
+echo "  ▸ checking the canonical host channel and desktop bridge"
+BRIDGE_JS="$REPO_ROOT/sofuu-android-v-2/app/src/main/assets/v2_ui/bridge.js"
+grep -q '__sofuu_host_invoke' "$BRIDGE_JS" || {
+    echo "  ✗ bridge.js lost the canonical __sofuu_host_invoke entry point" >&2; exit 1; }
+grep -q '__sofuu_android_invoke' "$BRIDGE_JS" || {
+    echo "  ✗ bridge.js dropped the Android compatibility alias" >&2; exit 1; }
+grep -q 'g.SofuuHost = api' "$BRIDGE_JS" || {
+    echo "  ✗ bridge.js no longer exports SofuuHost" >&2; exit 1; }
+EMU_ENV="$REPO_ROOT/sofuu-android-v-2/app/src/main/assets/v2_ui/emu_env.js"
+grep -q 'hostBridge' "$EMU_ENV" || {
+    echo "  ✗ emu_env.js no longer preserves the hostBridge opt-in" >&2; exit 1; }
+DESKTOP="$REPO_ROOT/sofuu-desktop/native-shell/src"
+grep -q 'hostBridge' "$DESKTOP/main.rs" || {
+    echo "  ✗ desktop prelude no longer opts into the queue bridge" >&2; exit 1; }
+grep -q 'host_bridge::poll' "$DESKTOP/main.rs" || {
+    echo "  ✗ desktop pump no longer drains the host queue" >&2; exit 1; }
+for action in 'file.save' 'clipboard.read' 'clipboard.write' 'clipboard.get' \
+              'clipboard.set' 'settings.get' 'settings.set' 'device.info' \
+              'http.request' 'lan.request'; do
+    grep -q "\"$action\"" "$DESKTOP/host_bridge.rs" || {
+        echo "  ✗ desktop bridge lost the $action handler" >&2; exit 1; }
+done
 
 echo "  ▸ bundling the shared v2 tree"
 "$NODE" "$REPO_ROOT/scripts/v2_ui_bundle.js" \

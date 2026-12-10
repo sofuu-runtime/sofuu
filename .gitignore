@@ -151,6 +151,9 @@ sofuu-desktop/src-tauri/icons/StoreLogo.png
 /tests/
 /examples/
 test_*.js
+# The `sofuu test` harness is shipped driver source, not a scratch test:
+# keep it tracked even though it matches the corpus rule above.
+!src/js/test_runner.js
 my_calc_server.ts
 plugins/weather.ts
 *.qtsq.lock

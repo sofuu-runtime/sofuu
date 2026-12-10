@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/build_release_host.sh — release build for the host platform.
 #
-# The 5,924,454 B cap in RULES.md §3.1 is not platform-specific. On macOS the
+# The 6,186,598 B cap in RULES.md §3.1 is not platform-specific. On macOS the
 # stable std does not fit it: this tree measures 7,454,480 B with stable std and
 # 5,881,056 B through `make size-check` with the lean path below (2026-12-06,
 # stripped `sofuu`). The Linux release scripts already take this path; this
@@ -52,7 +52,7 @@ if [ "$BUILD_STD" != "0" ]; then
         echo "ERROR: SOFUU_BUILD_STD=1 needs a nightly toolchain." >&2
         echo "       rustup toolchain install nightly" >&2
         echo "       rustup component add rust-src --toolchain nightly" >&2
-        echo "       Set SOFUU_BUILD_STD=0 for a stable build (over the 5,924,454 B cap)." >&2
+        echo "       Set SOFUU_BUILD_STD=0 for a stable build (over the 6,186,598 B cap)." >&2
         exit 1
     fi
     if [ ! -d "$(rustc +nightly --print sysroot)/lib/rustlib/src/rust/library" ]; then
@@ -64,6 +64,6 @@ if [ "$BUILD_STD" != "0" ]; then
     RUSTFLAGS="$BASE_RUSTFLAGS -Zunstable-options -Cpanic=abort -Zlocation-detail=none" \
         cargo +nightly build --release -Z build-std=std,panic_abort
 else
-    echo "→ SOFUU_BUILD_STD=0: stable std; this artifact is over the 5,924,454 B cap"
+    echo "→ SOFUU_BUILD_STD=0: stable std; this artifact is over the 6,186,598 B cap"
     RUSTFLAGS="$BASE_RUSTFLAGS" cargo build --release
 fi

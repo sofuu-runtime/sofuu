@@ -2,14 +2,25 @@
 
 The pure-GPU rewrite of the Sofuu Android app: **zero Jetpack Compose, zero
 Material widgets**. Every visible pixel is a `sofuu.ui` Scene IR node compiled
-by `sofuu-ui` and drawn by the four-pipeline GLES 3.0 renderer in
+by `sofuu-ui` and drawn by the four-pass GLES 3.0 renderer in
 `app/src/main/cpp/ui_gles.c`.
 
-This is the phase-A1 scaffold from
+This started as the phase-A1 scaffold from
 `docs/plans/PLAN-SOFUU-ANDROID-V2-GPU-REWRITE.md`: the v1 home screen,
 top bar and composer, rebuilt with current `sofuu.ui` primitives on the real
 engine. `sofuu-android/` is not modified by this project (the repo may carry
 unrelated in-flight changes from other sessions).
+
+> **Current status (2026-12-06):** A1–A5 are implemented; A6 debug packaging is
+> verified while on-device performance and release signing remain blocked. The
+> tree now has the routed shell, session store,
+> chat/composer/remote/models/settings screens,
+> real `AndroidBridge.kt` and `Speech.kt`, multi-pointer `MotionEvent` ids, and
+> the canonical `__sofuu_host_invoke` / `SofuuHost` channel (the
+> `__sofuu_android_invoke` / `SofuuAndroid` names remain aliases). Debug APK
+> packaging is verified; release signing still requires the production
+> keystore. The dated A1 notes below are kept as history where they do not
+> contradict the current tree.
 
 ## Current status (2026-12-01)
 
@@ -35,7 +46,7 @@ app/src/main/
   assets/v2_ui/
     theme.js                     # v1 Color.kt tokens, packed RGBA8 + 1.15 sp scale
     icons.js                     # canonical ui.icon names + app-bar sizing
-    bridge.js                    # typed JS -> Android channel (not wired yet)
+    bridge.js                    # typed JS -> native queue (canonical SofuuHost + Android alias)
     screens/home.js              # the v1 home/top-bar/composer scene
     app.js                       # mount/remount + back hook
 ```

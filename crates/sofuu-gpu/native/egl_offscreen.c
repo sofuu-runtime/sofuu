@@ -10,10 +10,21 @@
 
 #define _GNU_SOURCE 1
 #include <dlfcn.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static void egl_debug(const char* fmt, ...) {
+    if (!getenv("SOFUU_EGL_DEBUG")) return;
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("[egl] ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+}
 
 typedef void* EGLDisplay;
 typedef void* EGLContext;
@@ -140,7 +151,10 @@ static int try_api(SofuuEglOffscreen* off, PFN_eglChooseConfig choose_config,
                    EGLenum api, EGLint renderable, const EGLint* context_attribs,
                    int allow_surface) {
     PFN_eglBindAPI bind_api = (PFN_eglBindAPI)egl_sym(off->lib, "eglBindAPI");
-    if (bind_api && !bind_api(api)) return 0;
+    if (bind_api && !bind_api(api)) {
+        egl_debug("eglBindAPI(0x%x) failed", api);
+        return 0;
+    }
 
     const EGLint config_attribs[] = {
         EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
@@ -154,19 +168,25 @@ static int try_api(SofuuEglOffscreen* off, PFN_eglChooseConfig choose_config,
     EGLConfig config = NULL;
     EGLint count = 0;
     if (!choose_config(off->display, config_attribs, &config, 1, &count) || count < 1) {
+        egl_debug("eglChooseConfig failed (count=%d)", count);
         return 0;
     }
 
     EGLContext ctx = create_context(off->display, config, EGL_NO_CONTEXT, context_attribs);
-    if (!ctx) return 0;
+    if (!ctx) {
+        egl_debug("eglCreateContext failed for API 0x%x", api);
+        return 0;
+    }
 
     // Surfaceless is the zero-window path. Some drivers still require a
     // drawable even for FBO rendering, so fall back to a 1x1 pbuffer.
     if (off->make_current(off->display, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) {
+        egl_debug("current without a surface for API 0x%x", api);
         off->context = ctx;
         off->surface = EGL_NO_SURFACE;
         return 1;
     }
+    egl_debug("surfaceless eglMakeCurrent failed for API 0x%x", api);
     if (!allow_surface || !create_pbuffer) {
         off->destroy_context(off->display, ctx);
         return 0;
@@ -178,10 +198,12 @@ static int try_api(SofuuEglOffscreen* off, PFN_eglChooseConfig choose_config,
     };
     EGLSurface surface = create_pbuffer(off->display, config, pbuffer_attribs);
     if (surface && off->make_current(off->display, surface, surface, ctx)) {
+        egl_debug("current with a 1x1 pbuffer for API 0x%x", api);
         off->context = ctx;
         off->surface = surface;
         return 1;
     }
+    egl_debug("pbuffer path failed for API 0x%x", api);
     if (surface) off->destroy_surface(off->display, surface);
     off->destroy_context(off->display, ctx);
     return 0;
@@ -189,7 +211,10 @@ static int try_api(SofuuEglOffscreen* off, PFN_eglChooseConfig choose_config,
 
 void* sofuu_egl_offscreen_create(void) {
     void* lib = load_egl();
-    if (!lib) return NULL;
+    if (!lib) {
+        egl_debug("no libEGL found");
+        return NULL;
+    }
 
     PFN_eglGetDisplay get_display = (PFN_eglGetDisplay)egl_sym(lib, "eglGetDisplay");
     PFN_eglGetPlatformDisplay get_platform =
@@ -212,6 +237,10 @@ void* sofuu_egl_offscreen_create(void) {
 
     if (!initialize || !choose_config || !create_context || !create_pbuffer ||
         !make_current || !destroy_context || !destroy_surface || !terminate) {
+        egl_debug(
+            "missing EGL entry points: init=%p choose=%p ctx=%p pbuffer=%p current=%p",
+            (void*)initialize, (void*)choose_config, (void*)create_context,
+            (void*)create_pbuffer, (void*)make_current);
         dlclose(lib);
         return NULL;
     }
@@ -220,13 +249,17 @@ void* sofuu_egl_offscreen_create(void) {
     if (get_platform) {
         display = get_platform(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     }
+    egl_debug("surfaceless display=%p", display);
     if ((display == EGL_NO_DISPLAY || !initialize(display, NULL, NULL)) && get_platform_ext) {
         display = get_platform_ext(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+        egl_debug("EXT surfaceless display=%p", display);
     }
     if (display == EGL_NO_DISPLAY || !initialize(display, NULL, NULL)) {
         if (get_display) display = get_display(EGL_DEFAULT_DISPLAY);
+        egl_debug("default display=%p", display);
     }
     if (display == EGL_NO_DISPLAY || !initialize(display, NULL, NULL)) {
+        egl_debug("eglInitialize failed");
         if (display != EGL_NO_DISPLAY) terminate(display);
         dlclose(lib);
         return NULL;

@@ -361,7 +361,7 @@ fn reachability(h: &Hnsw) -> (f64, usize) {
     seen[0] = true;
     let mut reached = 1usize;
     while let Some(id) = stack.pop() {
-        for &nb in h.neighbors_l0(id) {
+        for &nb in h.neighbors_l0(id).as_slice() {
             let i = nb as usize;
             if i < n && !seen[i] {
                 seen[i] = true;
@@ -373,7 +373,7 @@ fn reachability(h: &Hnsw) -> (f64, usize) {
     let mut zero_in = 0usize;
     let mut indeg = vec![0usize; n];
     for id in 0..n as u32 {
-        for &nb in h.neighbors_l0(id) {
+        for &nb in h.neighbors_l0(id).as_slice() {
             indeg[nb as usize] += 1;
         }
     }
@@ -480,7 +480,7 @@ fn structure(h: &Hnsw) -> (f64, f64) {
     let mut closed = 0usize;
     for id in 0..h.len() as u32 {
         degree += h.degree_l0(id);
-        for &nb in h.neighbors_l0(id) {
+        for &nb in h.neighbors_l0(id).as_slice() {
             edges += 1;
             if h.neighbors_l0(nb).contains(&id) {
                 closed += 1;

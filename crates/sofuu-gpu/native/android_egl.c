@@ -26,6 +26,11 @@
 #include <sys/eventfd.h>
 #endif
 
+#ifdef __ANDROID__
+#include <android/input.h>
+#include <android/native_window.h>
+#endif
+
 #define EV_POINTER_MOVE 1
 #define EV_POINTER_DOWN 2
 #define EV_POINTER_UP 3
@@ -320,9 +325,15 @@ void sofuu_android_get_metrics(void* handle, float* out_w, float* out_h, float* 
     if (out_scale) *out_scale = w->scale;
 }
 
+int sofuu_android_pump_input_queue(void);
+int sofuu_android_attach_input_queue(void* queue);
+
 int sofuu_android_poll_or_wait(void* handle, int wait_forever, double timeout_sec) {
     SofuuAndroidWindow* w = (SofuuAndroidWindow*)handle;
     if (!w || w->closed) return 0;
+    // Standalone NDK hosts may attach an AInputQueue instead of forwarding
+    // MotionEvents by hand; drain it before blocking on the window queue.
+    sofuu_android_pump_input_queue();
     for (;;) {
         struct pollfd fd = {w->queue_fd, POLLIN, 0};
         int timeout_ms = wait_forever ? -1 : (int)ceil(timeout_sec * 1000.0);
@@ -390,14 +401,97 @@ void sofuu_android_push_event(uint32_t kind, float x, float y, float a, float b,
     (void)ignored;
 }
 
+/* Pointer ids ride in the high 24 bits of the event's `u` word; the low byte
+ * stays the mouse button so the legacy single-pointer contract is unchanged. */
+void sofuu_android_push_motion_id(int action, int pointer_id, float x, float y);
+
+static uint32_t pointer_payload(int pointer_id, uint32_t button) {
+    if (pointer_id < 0) pointer_id = 0;
+    return ((uint32_t)pointer_id << 8) | (button & 0xFFu);
+}
+
 void sofuu_android_push_motion(int action, float x, float y) {
+    sofuu_android_push_motion_id(action, 0, x, y);
+}
+
+void sofuu_android_push_motion_id(int action, int pointer_id, float x, float y) {
+    uint32_t payload = pointer_payload(pointer_id, 0);
     switch (action & 0xFF) {
-        case 0: sofuu_android_push_event(EV_POINTER_DOWN, x, y, 0, 0, 0); break;
-        case 1: sofuu_android_push_event(EV_POINTER_UP, x, y, 0, 0, 0); break;
-        case 2: sofuu_android_push_event(EV_POINTER_MOVE, x, y, 0, 0, 0); break;
+        case 0: sofuu_android_push_event(EV_POINTER_DOWN, x, y, 0, 0, payload); break;
+        case 1: sofuu_android_push_event(EV_POINTER_UP, x, y, 0, 0, payload); break;
+        case 2: sofuu_android_push_event(EV_POINTER_MOVE, x, y, 0, 0, payload); break;
         default: break;
     }
 }
+
+#ifdef __ANDROID__
+static AInputQueue* g_input_queue = NULL;
+
+int sofuu_android_attach_input_queue(void* queue) {
+    g_input_queue = (AInputQueue*)queue;
+    return g_input_queue ? 1 : 0;
+}
+
+/* Drain one batch of queued MotionEvents into the engine queue. Returns the
+ * number of pointer events translated. Call from the input thread or from
+ * `poll_or_wait` on a host that has no separate reader. */
+int sofuu_android_pump_input_queue(void) {
+    if (!g_input_queue) return 0;
+    int translated = 0;
+    AInputEvent* ev = NULL;
+    while (AInputQueue_getEvent(g_input_queue, &ev) >= 0) {
+        int handled = 0;
+        if (AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_MOTION) {
+            int32_t action = AMotionEvent_getAction(ev);
+            int32_t masked = action & AMOTION_EVENT_ACTION_MASK;
+            int32_t index =
+                (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
+                AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+            int32_t pointer_id = AMotionEvent_getPointerId(ev, (size_t)index);
+            float x = AMotionEvent_getX(ev, (size_t)index);
+            float y = AMotionEvent_getY(ev, (size_t)index);
+            uint32_t payload = pointer_payload(pointer_id, 0);
+            switch (masked) {
+                case AMOTION_EVENT_ACTION_DOWN:
+                case AMOTION_EVENT_ACTION_POINTER_DOWN:
+                    sofuu_android_push_event(EV_POINTER_DOWN, x, y, 0, 0, payload);
+                    handled = 1;
+                    translated++;
+                    break;
+                case AMOTION_EVENT_ACTION_UP:
+                case AMOTION_EVENT_ACTION_POINTER_UP:
+                    sofuu_android_push_event(EV_POINTER_UP, x, y, 0, 0, payload);
+                    handled = 1;
+                    translated++;
+                    break;
+                case AMOTION_EVENT_ACTION_MOVE: {
+                    size_t count = AMotionEvent_getPointerCount(ev);
+                    for (size_t i = 0; i < count; i++) {
+                        uint32_t id = (uint32_t)AMotionEvent_getPointerId(ev, i) << 8;
+                        sofuu_android_push_event(EV_POINTER_MOVE, AMotionEvent_getX(ev, i),
+                                                 AMotionEvent_getY(ev, i), 0, 0, id);
+                    }
+                    handled = 1;
+                    translated++;
+                    break;
+                }
+                default: break;
+            }
+        }
+        AInputQueue_finishEvent(g_input_queue, ev, handled);
+    }
+    return translated;
+}
+#else
+int sofuu_android_attach_input_queue(void* queue) {
+    (void)queue;
+    return 0;
+}
+
+int sofuu_android_pump_input_queue(void) {
+    return 0;
+}
+#endif
 
 void sofuu_android_push_scroll(float x, float y, float dx, float dy) {
     sofuu_android_push_event(EV_SCROLL, x, y, dx, dy, 0);

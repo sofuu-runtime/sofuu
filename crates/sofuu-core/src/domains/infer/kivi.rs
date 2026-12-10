@@ -881,7 +881,7 @@ impl KiviCache {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod tests {
     use super::*;
 
@@ -1054,7 +1054,7 @@ mod tests {
 /// ("Berlin Berlin Berlin…", receipt in docs/PLAN-LONG-CONTEXT-PERSISTENCE.md
 /// §8); it passes, which exonerates the kivi math and pinned F-LC4 on the
 /// lookahead replay over the quantized cache instead.
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod f_lc4_tests {
     use super::*;
 
@@ -1112,7 +1112,7 @@ mod f_lc4_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod sink_tests {
     use super::*;
 
@@ -1183,7 +1183,7 @@ mod sink_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infer-tests"))]
 mod causal_tests {
     use super::*;
 

@@ -9,6 +9,14 @@ description = "Sofuu Rust core — CLI, chat UI, HTTP, MCP, memory, AI client"
 name = "sofuu_core"
 path = "src/lib.rs"
 
+[features]
+default = []
+# FROZEN (2026-12-06): development, optimization, and testing of the custom
+# in-process inference engine (`domains/infer/`) are paused until explicitly
+# resumed. Enable via `--features infer-tests` (and `SOFUU_RUN_FROZEN_INFER=1`)
+# when resuming.
+infer-tests = []
+
 [[bin]]
 name = "sofuu"
 path = "src/main.rs"

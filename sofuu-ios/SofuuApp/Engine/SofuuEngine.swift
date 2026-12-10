@@ -395,6 +395,35 @@ final class SofuuEngine: @unchecked Sendable {
         }
     }
 
+    /// Evaluate R7 for a native host action on the engine thread. The policy
+    /// request is the same object `crates/sofuu-core/src/emu_host.rs` builds
+    /// (`net.fetch`, `fs.write`, `tool.run` …), so every shell makes the same
+    /// decision from the one live policy document.
+    func evaluateV2HostPolicy(
+        _ requestJson: String,
+        _ done: @escaping (_ denied: Bool, _ reason: String) -> Void
+    ) {
+        onEngine { rt in
+            let script = "(function(){try{var r=sofuu.policy.evaluate(\(requestJson));" +
+                "if(typeof r==='string')r=JSON.parse(r);" +
+                "if(r&&String(r.decision)==='deny'){return 'deny:'+String(r.reason||'denied by policy');}" +
+                "return 'allow';}catch(e){return 'deny:'+String((e&&e.message)||e);}})()"
+            let raw = rt.evalNb(script)
+            var denied = true
+            var reason = "policy evaluation failed"
+            if let raw, let envelope = parseJSONObject(raw), envelope.optBool("ok"),
+               let result = envelope.optString("result").nilIfEmpty {
+                if result == "allow" {
+                    denied = false
+                    reason = ""
+                } else if result.hasPrefix("deny:") {
+                    reason = String(result.dropFirst(5))
+                }
+            }
+            DispatchQueue.main.async { done(denied, reason) }
+        }
+    }
+
     /// Push a host event (`voice_amplitude`, …) into the shared tree.
     func emitV2HostEvent(_ name: String, payloadJson: String) {
         onEngine { rt in

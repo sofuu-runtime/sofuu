@@ -511,6 +511,13 @@ async function main() {
         let ctool = null;
         try { ctool = P(cabi.tool); } catch (e) {}
         const cmsg = ctool && ctool.error ? String(ctool.error.message || "") : "";
+        if (!(ctool && ctool.ok === false && cmsg.indexOf("E_POLICY_DENIED") >= 0 &&
+              cmsg.indexOf("R7.6/tools.deny") >= 0)) {
+            // Say what the library actually answered: a silent boolean hides
+            // whether the ABI failed, the policy did not load, or the tool
+            // error shape changed.
+            console.error("  ℹ C ABI tool payload: " + String(cabi.tool).slice(0, 400));
+        }
         assert("C ABI: the real tool call through the C ABI refuses with the SAME rule",
             ctool && ctool.ok === false && cmsg.indexOf("E_POLICY_DENIED") >= 0 &&
             cmsg.indexOf("R7.6/tools.deny") >= 0);

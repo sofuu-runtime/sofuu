@@ -60,6 +60,17 @@ for js in src/js/*.js; do
     fi
 done
 
+# The worker-backed memory shim lives beside its Rust binding (it is not a
+# lazy driver), so it is checked separately: the release embeds the gzip, and
+# a stale gzip would silently ship old JS.
+SHIM="$ROOT/crates/sofuu-core/src/rt/brain_worker_shim.js"
+if [ -f "$SHIM" ]; then
+    if ! gzip -9 -n -c "$SHIM" | cmp -s - "$SHIM.gz"; then
+        echo "STALE    brain_worker_shim.js.gz: the gzip does not match its source"
+        fail=1
+    fi
+fi
+
 if [ "$fail" -ne 0 ]; then
     echo "BC-CHECK: FAILED - run scripts/gen-driver-bc.sh and rebuild"
     exit 1

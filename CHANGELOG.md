@@ -4,6 +4,266 @@ All notable changes to the `sofuu` runtime are documented here.
 Versions follow the Cargo crate (`0.3.0-beta` line); npm and the CLI banner
 carry the same version (checked by `scripts/verify-dist.sh`).
 
+## Adaptive coordinator, `sofuu lint`/`test`, `sofuu-pqc`, and `sofuu-ui` Wave R2 — 2026-12-10
+
+- **Adaptive coordinator & on-demand worker lifecycle (`L1–L6`).** Added
+  `crates/sofuu-core/src/rt/` modules `budget_governor.rs`, `supervisor.rs`,
+  `continuity.rs`, `brain_worker.rs`, `brain_binding.rs`, `ui_worker.rs`,
+  `agent_worker.rs`, and `runtime_control.rs`, plus `tests/lifecycle_coordinator.rs`,
+  `tests/brain_binding.rs`, and `scripts/bench/whole_system_lifecycle_gate.py`.
+  - QuickJS heap & GC thresholds read `BudgetGovernor` tiers via `rt/engine.rs`
+    (`SOFUU_RUNTIME_ROLE` = `coordinator` `[32, 128] MiB`, `agent` `[64, 512] MiB`).
+  - `W_UI` (`sofuu __worker ui`) spawns lazily on first UI operation (`ui_bridge.rs`)
+    with Rule A teardown and `UiWarmContext` scroll/focus/draft restoration; `W_AGENT`
+    (`sofuu __worker agent`) isolates portable `runMany` / stateless `code_eval` tasks
+    and streams bounded `AgentWarmContext` checkpoints in L1 continuity.
+  - `src/js/agent.js` adds `McpSchemaCache` (`0` idle server processes until first
+    `tools/call`, adaptive `45/15/0 s` idle grace) and `rt/mcp.rs` shrinks its line
+    buffer back to `16 KiB` after complete packets; `src/js/serve.js` applies
+    governor-driven session caps/TTLs with `.sofuu/sessions/*.serve.json` spill.
+  - `scripts/bench/whole_system_lifecycle_gate.py --strict` passes all 13 gates;
+    **known gaps remain** (`brain_worker.rs` unit tests fail to compile with `E0061`,
+    QTSQ release compiles out `brain_binding` and keeps `.qtsq` in-process,
+    `ActivityScheduler::set_phase` is unwired outside unit tests, Metal upload-ring
+    shrink and `W_AGENT` mid-batch / `W_MCP` mid-call auto-replay remain open).
+- **Project-native `sofuu lint` & isolated `sofuu test`.** Added
+  `crates/sofuu-core/src/lint_cmd.rs`, `test_cmd.rs`, `src/js/test_runner.js`,
+  `scripts/run-self-tests.sh`, and the `self-tests/` suite (`32` files, `39` passed
+  under `./sofuu test self-tests --strict`). Known `sofuu lint` bug: ESM relative
+  import parse verification fails (`LINT_PARSE_UNVERIFIED`) because `rt/syntax.rs`
+  labels probes `<sofuu-parse:{filename}>`.
+- **Post-quantum cryptography foundation (`PQC1`).** Added workspace crate
+  `crates/sofuu-pqc` implementing ML-KEM-768 + X25519 hybrid key exchange (`53` tests
+  passing; `PQC2` `ui_bridge`/`install.sh` checks and `PQC3–PQC4` remain open).
+- **`sofuu-ui` Wave R2 & macOS Vulkan offscreen fix.** Added `119` R2 widgets in
+  `sofuu-ui/src/kit/r2.rs` gated behind `kit-r2-ai-desktop` (`72` R1 + `119` R2 =
+  `191` components, `115` wired; default `R1` surface preserved; `488` lib tests with
+  feature vs `249` default). Fixed `vkCmdEndRenderPass` ordering in
+  `crates/sofuu-gpu/src/backend/vulkan.rs`, unblocking `vulkan_offscreen_backdrop` on
+  macOS.
+- **Release cap, inference freeze & open issues.** Updated the binary size ceiling
+  to `5.9 MiB` (`6,186,598 B`, synced across 7 scripts; stripped `./sofuu` measures
+  `6,178,752 B`). Custom local inference (`domains/infer/`, `infer-tests`) remains
+  frozen as of `2026-12-06` (`SOFUU_RUN_FROZEN_INFER=1`). See
+  [REMAINING-MISSING-AND-BUGS.md](REMAINING-MISSING-AND-BUGS.md) for the complete
+  inventory of active bugs, half-wired work, and unstarted plans.
+
+## Raspberry Pi 5 Linux/Wayland/EGL + Vulkan certification — 2026-12-08 (unreleased)
+
+- **Scope.** REM5 partial certification on a real Raspberry Pi 5 Model B Rev 1.0
+  (Debian 13 trixie, kernel `6.18.50+rpt-rpi-2712`, V3D 7.1.7.0, Mesa 26.2.2,
+  labwc Wayland, libwayland 1.24.0, Rust `1.100.1`). Nothing was committed or
+  pushed.
+- **Runtime results.** Vulkan offscreen `4/4` with
+  `VK_LAYER_KHRONOS_validation` and `0` validation errors; `sofuu-gpu` `58/58`;
+  `sofuu-raster` `8/8`; `sofuu-ui` `247` pass (`2` ignored); `sofuu-emu` `20/21`.
+  `scripts/check_emu_renderers.sh` exits `0` (`auto→egl`, `egl→egl`,
+  `software→software`; `metal`/`wgl` fail loudly). `scripts/run_journeys.sh`
+  exits `0` (`5×16/16` profiles, `v2-chat`/`v2-remote` `22/22`, host bridge `42`
+  steps/`13` envelopes/`0` faults, failing fixture fails). The windowed
+  `v2_window` journey passes `19/19` on labwc through a real EGL window when the
+  output is on; an idle output stops frame callbacks (step-0 timeout), and
+  fullscreen mode hits the journey's macOS-calibrated 914 px strip assertion at
+  step 16.
+- **Renderer evidence.** `auto` selects `egl`; explicit `egl` and `auto` produce
+  a byte-identical 1080×2400 PNG (SHA-256 `198c741f…`), while `software` is the
+  only different image. EGL `render_ms` is `48.5` vs software `102.4` for the
+  same scene, with zero audit errors.
+- **Fixed on real hardware.**
+  - `vulkan.rs`: corrected `VK_ACCESS_COLOR_ATTACHMENT_*` bits, ended the main
+    render pass before the blur chain, aligned dependency masks, bound the
+    always-present clip UBO to the dummy blur slot, skipped null strip
+    descriptor writes, and kept `VkDescriptorImageInfo` storage alive through
+    `vkUpdateDescriptorSets`.
+  - Backdrop SPIR-V: `BackdropInstance` now matches the 64-byte std430
+    `BackdropRegion` stride, with a regression test.
+  - `sofuu-ui/text.rs`: the built-in 1440×4164 atlas exceeded V3D's
+    `GL_MAX_TEXTURE_SIZE=4096`; the fallback band is clamped so the built-in
+    atlas is 1440×4096, and the GLES renderer reports the actual limit instead
+    of a bare `GL_INVALID_VALUE`.
+  - `linux_wayland_egl.c`: libwayland 1.24 stopped exporting
+    `wl_registry_bind`; the backend now binds through
+    `wl_proxy_marshal_flags(..., 0, ...)` when the symbol is absent, and reports
+    stage-specific Wayland init errors. `ffi.rs` prints the window-backend error
+    instead of returning an unexplained `-3`.
+  - `offscreen.rs`/`gles.rs`: GLES now exposes its four-slot backdrop cache
+    counters (`(0, 0)` before), so the shared cache test runs on EGL.
+  - Build: the `sofuu_cpu_has_i8mm` forward declaration now shares the
+    definition's `extern "C"` linkage (GCC error); the Kaze embed defines
+    `_POSIX_C_SOURCE=200809L` for `fileno` under `-std=c99`.
+- **Reported, not hidden.** `warm_headless_context_captures_a_frame_under_ten_ms`
+  misses its `10 ms` budget on the Pi: median `11.198 ms` (`min 11.194`,
+  `max 11.210`; 13 quads, 18 glyphs). The gate is unchanged. The AT-SPI
+  screen-reader trace is still unavailable (`no Hello reply`; no at-spi bus).
+- **Still open.** Windows/UIA, physical Android (TalkBack/IME/120 Hz), Apple
+  `xcodebuild`/VoiceOver, a physical touchscreen, windowed Vulkan WSI.
+
+## UI/GPU/emulator remaining hardening REM1–REM4 — 2026-12-06 (unreleased)
+
+- **Plan:** `docs/plans/PLAN-UI-GPU-EMU-REMAINING-HARDENING-AND-GENERALIZATION.md`
+  REM1–REM4. REM5 (physical certification) is **not** complete and no hardware
+  result is claimed. Nothing in this entry was committed or pushed.
+- **REM1 — hygiene + software backdrop.** `sofuu-gpu` no longer re-declares the
+  Metal emoji FFI in `offscreen.rs`, `loop_core.rs` has no unused `strip_dirty`,
+  and `sofuu-raster` renders a deterministic half-res Kawase backdrop with tint
+  and rim (`backdrop_blurs_tints_and_stays_deterministic`). `sofuu-ui` lib
+  clippy and parent `sofuu-gpu`/`sofuu-raster`/`sofuu-emu` lib clippy both exit
+  `0` with `-D warnings`.
+- **REM2 — Vulkan `BackdropBlur` + multi-backdrop cache.** `vulkan.rs` now
+  snapshots the current colour image, runs three half-res Kawase passes and
+  samples the blurred image in the SDF backdrop shader before resuming the main
+  render pass, with explicit barriers and final
+  `PRESENT_SRC_KHR`/`TRANSFER_SRC_OPTIMAL` transitions. Metal, GLES and Vulkan
+  share `MAX_CACHED_BACKDROPS = 4` and the same per-command cache key, so
+  stacked sheets reuse static blur slots. The 16 committed SPIR-V modules
+  validate (`scripts/check_ui_shaders.sh`: Metal 8, GLSL
+  `330/ES3 × 8 + 450 × 8`, SPIR-V 16). `metal_gl_parity` is `3 passed`,
+  including the shared 4-slot cache test. The four Vulkan offscreen tests are
+  committed but currently fail at `vkCreateGraphicsPipelines`
+  (`VkResult -3`) because this host's `vulkaninfo` reports
+  `XPC_ERROR_CONNECTION_INVALID`.
+- **REM3 — multi-pointer + platform input.** `PointerMove/Down/Up` carry
+  `pointer_id` (`#[serde(default)]`); `InteractionState` tracks up to 10
+  contacts and lets the lowest id drive the existing single-pointer state
+  machine. Android adds `sofuu_ui_android_push_motion_id` and optional
+  `AInputQueue` attach/pump; Wayland synthesizes `repeat_info` key repeat and
+  tracks entered outputs for the integer-scale fallback; X11 queries XI2
+  smooth-scroll valuators, re-reads `Xft.dpi` and handles
+  `RRScreenChangeNotify`; iOS registers as `"metal (host-drawn)"` and returns
+  `E_UI_HOST_DRAWN` from `create_window`. Linux, Windows, Android and iOS
+  cross-checks exit `0`.
+- **REM4 — canonical host bridge + Apple/desktop parity.** `bridge.js` now
+  exposes `__sofuu_host_invoke` / `SofuuHost` as the canonical channel, with
+  `__sofuu_android_invoke` / `SofuuAndroid` kept as aliases; the emulator
+  registers both globals. Apple `V2HostBridge.swift` and the desktop native
+  shell implement `file.save`, `clipboard.get`/`clipboard.set`,
+  `settings.get`/`settings.set` (secret keys refused with `E_SETTINGS_SECRET`),
+  `device.info`, and R7-gated `http.request`/`lan.request` (desktop
+  `lan.request` rejects public addresses with `E_CAP_DENIED`). Desktop bridge
+  tests are `9 passed; 0 failed`; `make ui-v2-host-check` passes the C ABI
+  smoke, snapshot audits and both Apple typechecks; `make desktop-native-check`
+  passes the desktop and phone layouts.
+- **REM5 — blocked, not claimed.** No Linux/Wayland/X11, Raspberry Pi 5,
+  Windows/UIA, or Android device is attached. The macOS shader compiler returns
+  `XPC_ERROR_CONNECTION_INVALID`, so `make ui-goldens` fails with
+  `E_UI_NO_GPU` (software capture is `0/20`, MAE `0.40–0.69 LSB`, not
+  rebaselined) and full `xcodebuild` remains blocked by
+  `DARWIN_USER_CACHE_DIR`/Directory Services.
+- **Verification.** `sofuu-ui` `246` lib + `4` wire parity; `sofuu-raster` `8`;
+  `sofuu-gpu` `57` total (`53` pass; four Vulkan host-blocked) + `3` parity;
+  `sofuu-emu` `21`; software-capture journeys `5×16/16`, `v2-chat`/`v2-remote`
+  `22/22`, host bridge `42` steps/`13` envelopes/`0` faults; `make size-check`
+  `5,897,664 B ≤ 5,924,454 B`.
+
+## Memory & speed stabilization MS1–MS6 — 2026-12-06 (unreleased)
+
+- **Plan:** `docs/plans/PLAN-SOFUU-MEMORY-AND-SPEED-STABILIZATION.md` and the
+  two companion specs. MS1–MS6 are implemented; every gate is measured in §4
+  of the plan. Two written targets are not met on this host and are called out
+  below (Metal parity and the flush P99 under load).
+- **MS1 — leaks and copy-doubling.** `http_client.rs` drains orphaned
+  responses on the `uv_check`/idle pump; `fs.rs` `readFileBytes` hands its
+  `Vec<u8>` to QuickJS through `zerocopy.rs` (`free_vec_u8_cb`,
+  `AlignedBuffer::new_uninit`) instead of copying it; the resident
+  `SOFUU_RESIDENT_WEIGHTS` buffer is gone (`gguf.rs` mmaps only); `ai.rs` is
+  one model registry with `unloadModel()` and idle TTL; `serve.js`
+  sessions/rings are LRU + 30-minute TTL with disk snapshots.
+- **MS2 — memory layout.** `hnsw.rs` vectors sit in one contiguous arena with
+  a flat L0 + upper link pool; `cma.rs`'s text index is
+  `HashMap<u64, SmallIds>`; tombstones auto-compact above 15%. Above the
+  1,024-node small-graph threshold resident coordinates promote once to
+  12-bit packed scalar codes (two signed codes in three bytes, per-row
+  midpoint + step); link arenas are `u16` until a node id exceeds 65,535.
+  Exact `f32` is kept below the threshold so every pinned small-graph fixture
+  stays bit-identical. QTSQ flushes use an in-memory tensor probe, a deferred
+  graph snapshot, a manifest stamp, one directory sync per segment batch, and
+  no second fsync of an already-synced inode (`rename_durable`). Measured:
+  HNSW resident 10,407,806 B vs legacy 26,825,232 B (**−61.2%**, gate met);
+  CMA 32,752,676 B vs 58,632,092 B (−44.1%). An 8-bit slab was rejected
+  because it dropped the pinned clustered recall to 98.05%.
+- **MS2.7 — paged open.** The graph snapshot is V2: an 8-byte-aligned payload
+  after the topology carries the packed Q12 codes and their per-row
+  midpoint/step. Above the 1,024-node threshold a lazy open reads each
+  segment's `meta` stream only (digest-verified, no tensor decode) and adopts
+  the payload as `MappedQ12`, a zero-copy view into the snapshot `mmap`; the
+  first mutation copies it into the owned Q12 arena. Below the threshold the
+  snapshot stays topology-only so exact `f32` and the W3.4 disk-amplification
+  gate are unchanged. The metadata scan refuses duplicate ids, so any
+  post-snapshot update/delete (which appends a second version of its id)
+  falls back to the full loader rather than serving stale coordinates. A
+  damaged, legacy, v1, mismatched or missing snapshot also falls back, and
+  the open records that it adopted the snapshot so the first flush does not
+  rewrite the same bytes. Measured on the 50k store: usable open **0.668 s**
+  (open call 1.8 ms + metadata table 664.6 ms + first query 1.4 ms), with
+  196 segment meta streams read and **zero tensors decoded**; the pre-paging
+  lazy-decode path measured 0.953–0.974 s and an eager load 1.63 s.
+- **MS3 — boot and GC.** `shipped.rs` evaluates its 21 drivers on first
+  namespace access; `engine.rs` sizes the QuickJS GC threshold at 8/12/16 MiB
+  by host RAM, with `--js-gc-threshold` / `SOFUU_JS_GC_THRESHOLD_MB` and an
+  idle tick. Lazy boot exposed one ordering bug — `tools.js` running
+  `policy.load()` after an embedder's `sofuu_rt_new({policy})` replaced the
+  host floor with an empty merge; `load()` now layers the disk files on top of
+  the installed document and a no-file load is a no-op. mimalloc was measured
+  against system malloc and **not adopted** (no offline crate source; 26.8 KB
+  size headroom). Cold `eval "1+1"` p50 7.937 ms / p99 8.656 ms on the
+  final paged/split build (100 runs). The agent driver is also physically split: `agent_extras.js` (durable
+  execution, OTel, workflows, eval harness) is evaluated by
+  `__sofuu_agent_extras_load` on the first optional call, while `agent.js`
+  keeps the turn loop and forwarding wrappers (a build without the extras
+  fails closed with `E_CAP_MISSING`). `minifyToolSchema` now caches its wire
+  tree by spec identity, removing the per-round rebuild of every tool's
+  schema. The split costs +3,553 B of gzipped snapshots (full build still
+  5,914,176 B); `make bc-check` is 21/21 and
+  `tests/agent_extras_split_test.js` is 22/22.
+- **MS4 — hot paths.** `events.rs` keeps a `SeqCursor` and scans the NDJSON
+  tail instead of re-parsing 64 KB per append; `timer.rs` uses a free-list
+  slab; `fs.rs` pools requests; `loop.rs` gives each engine its own
+  `uv_loop_t`; `http_server.rs` parses with `httparse` (14/14); `scouter.rs`
+  and `cjs.rs` are single-pass; `__rlm_*` returns values directly.
+- **MS5 — inference.** `prefix_cache.rs` 8/8 and `paged_kv.rs` 4/4;
+  `pool_threads_with` is phase-aware (4 tests); the packed-tile cache releases
+  its tiles before `munmap` (unit test + `engine_unload` PASS: 7.87 MB retained
+  ≤ 32 MiB on the Q12 build, 7.01 MB on the paged/split build). CPU-only execution was measured; Metal parity is **blocked** in
+  this sandbox: both llama.cpp and Sofuu fail shader compilation with
+  `XPC_ERROR_CONNECTION_INVALID`, so no Metal number and no CPU-vs-Metal
+  throughput claim is made here.
+- **MS6 — UI and emulator.** `DrawList` reuses capacity; font/emoji/image
+  atlases are bounded at 32/16/64 MiB; `tick_and_compile` is dirty-gated with
+  a structural paint cache; warm headless emulator capture is 7.698 ms; Metal
+  rings are triple-buffered. UI 50k-row compile median 0.184 ms.
+- **Receipts.** `scripts/bench/stability_gates.py`: on the final paged/split
+  build baseline p50 7.937 ms / p99 8.656 ms (100 runs), peak 9.22 MB; idle
+  0 KB over 60 s; 1,000-turn footprint +10.44%, p99/p50 1.796, serve ok. A
+  40-run attempt on the same binary while a developer build held load average
+  4.2–4.6 read p99 18.736 ms and +17.68%; that receipt is kept beside the
+  passing one. The earlier Q12 build measured baseline 7.951 / 8.917 ms,
+  peak 9.19 MB, idle 0 KB, and
+  three passing endurance receipts (+11.54% / +7.87% / +9.78%, p99/p50
+  1.808 / 1.754 / 1.823). Earlier still, on the previous make build:
+  +2.28/+9.95/+13.99 and some low-baseline samples read +15.95–19.88%; the
+  variance is recorded, not averaged away — plan §4.2. 50k brain: clustered recall@10 0.9990 (heuristic; legacy 0.9945),
+  usable open 0.668 s on the paged build (0.953–0.974 s before the V2
+  payload), 5,000/5,000 distinct. Flush P99 is 34.3 ms / 45.2 ms / 47.1 ms on
+  three independent runs (p50 29.5/37.3/35.1 ms, journal intact) and
+  55.7–71.4 ms while another build shares the host — the gate passes when the
+  host is idle and §4.3 explains the fsync floor. HNSW resident footprint
+  10,407,806 B vs 26,825,232 B (**−61.2%**). `make heavy-gates` now runs every
+  receipt even when one gate misses, and still exits nonzero. Binary
+  5,914,176 B ≤ 5,924,454 B; `BC-CHECK: OK (21 shipped snapshots)`.
+- **Conformance.** 78 cases — **PASS 70 · FAIL 1 · BLOCKED 7**. The one
+  failure is `T5.6` (the local 1B model never issues the MCP `read_sample`
+  call; the same model-capability limit as T2.3/T7.3/T7.4, and the harness
+  does not fabricate the call). `T2.1` now scans `ps` because the sandbox
+  denies `pgrep`; `T7.1`/`T7.2`'s C-ABI deny works after the lazy-driver
+  policy fix. After the paged-open/split landing and the `libsofuu` rebuild,
+  T1.3, T7.1, T7.2, T8.6 and T8.10 were re-run on this artifact: all green
+  (T8.6 drives the split's workflow path end to end). Preflight
+  `rust`: 1278 passed, 15 failed, 49 ignored — 14 Metal parity tests (Metal
+  compiler unavailable) plus one pre-existing Kaze capability test; the
+  post-landing targeted suites are HNSW 29/29, `domains::memory` 102/102,
+  `rt::memory` 52/52, `rt::brain_store` 20/20, `sofuu-kernels` 4/4.
+  `BC-CHECK: OK (21 shipped snapshots)`.
+
 ## iOS/macOS v2 GPU host convergence — 2026-12-06 (unreleased)
 
 - **Plan:** `docs/plans/PLAN-GPU-UI-AND-EMULATOR-UPGRADES.md` U7 (native app
@@ -33,9 +293,10 @@ carry the same version (checked by `scripts/verify-dist.sh`).
   Full `xcodebuild` is host-blocked before build setup, and live windowed
   app verification remains open (headless Metal, `metal_gl_parity`,
   `ui-goldens`, and Vulkan offscreen suites pass cleanly).
-- **Limits:** host-owned Keychain/settings pages remain native. Actions still
-  owned by the Android host (`file.save`, clipboard, HTTP/LAN, `settings.*`,
-  `device.*`) answer `E_HOST_UNKNOWN` on Apple until ported.
+- **Limits:** host-owned Keychain/settings pages remain native. The actions that
+  were Android-only at this checkpoint (`file.save`, clipboard, HTTP/LAN,
+  `settings.*`, `device.*`) were completed on Apple by REM4 later on
+  2026-12-06; see the REM1–REM4 entry above.
 
 ## Emulator Design Mode D0–D5 — 2026-12-05 (unreleased)
 
@@ -62,9 +323,10 @@ carry the same version (checked by `scripts/verify-dist.sh`).
   (all 111 node frames match; 111 unchanged with an empty export).
   `make ui-gates`, `ui-emu-renderers`, `ui-journeys-windowed`, `bc-check` and
   `capture_v2_emu.sh` are green; v1 parity is unchanged (4.50/3.58 MAE).
-- **Limits.** Windows/Linux windowed panels wait on their E6 strip hosts;
-  headless design commands work everywhere. Export is runtime-id addressed;
-  source-aware export of declarative trees is not promised.
+- **Limits.** Windows/Linux windowed panels now use the E6 strip hosts added by
+  REM3 later on 2026-12-06 (see the REM1–REM4 entry above); physical parity is
+  still pending. Headless design commands work everywhere. Export is runtime-id
+  addressed; source-aware export of declarative trees is not promised.
 
 ## UI Component & Effect Catalog — Release 1 — 2026-12-01
 

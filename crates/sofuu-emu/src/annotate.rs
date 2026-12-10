@@ -58,6 +58,7 @@ impl<'a> Overlay<'a> {
         self.line(x, y + h, x, y, width, c);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn dashed_rect(
         &mut self,
         x: f32,
@@ -85,6 +86,7 @@ impl<'a> Overlay<'a> {
         ));
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn dashed_line(
         &mut self,
         x0: f32,

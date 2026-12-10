@@ -91,17 +91,23 @@ extern "C" fn on_native_event(ctx: *mut c_void, kind: u32, x: f32, y: f32, a: f3
     }
     let state = unsafe { &mut *(ctx as *mut EventCollector) };
     match kind {
-        EV_POINTER_MOVE => state.raw_events.push(InputEvent::PointerMove { x, y }),
+        EV_POINTER_MOVE => state.raw_events.push(InputEvent::PointerMove {
+            x,
+            y,
+            pointer_id: 0,
+        }),
         EV_POINTER_DOWN => state.raw_events.push(InputEvent::PointerDown {
             x,
             y,
             button: u as u8,
             modifiers: 0,
+            pointer_id: 0,
         }),
         EV_POINTER_UP => state.raw_events.push(InputEvent::PointerUp {
             x,
             y,
             button: u as u8,
+            pointer_id: 0,
         }),
         EV_SCROLL => state.raw_events.push(InputEvent::Scroll {
             x,

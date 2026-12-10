@@ -11,7 +11,7 @@
 
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
@@ -103,6 +103,46 @@ static ACTIVE_AUTO_SCENE_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut())
 static ACTIVE_KIT_BUILD_FN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static UI_MOUNTED: AtomicBool = AtomicBool::new(false);
 static WINDOW_CLOSED_SEEN: AtomicBool = AtomicBool::new(false);
+
+/* PLAN-ADAPTIVE-COORDINATOR L4: in child mode the renderer lives in
+ * `sofuu __worker ui`, so none of the ACTIVE_* function pointers above are
+ * set in this process. These hold the spawn contract and the transport. */
+#[cfg(unix)]
+#[derive(Clone)]
+struct PendingUi {
+    title: String,
+    config: Option<String>,
+    scene: String,
+    headless: bool,
+    warm: Option<serde_json::Value>,
+    key: String,
+}
+
+#[cfg(unix)]
+static PENDING_UI: std::sync::Mutex<Option<PendingUi>> = std::sync::Mutex::new(None);
+#[cfg(unix)]
+static UI_CHILD: std::sync::Mutex<Option<Arc<crate::rt::ui_worker::UiChild>>> =
+    std::sync::Mutex::new(None);
+#[cfg(unix)]
+static UI_HOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static UI_LAST_WARM: std::sync::Mutex<Option<(String, crate::rt::continuity::UiWarmContext)>> =
+    std::sync::Mutex::new(None);
+#[cfg(unix)]
+static UI_ROUTE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+#[cfg(unix)]
+static UI_TAB: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// The host sees every patch, so it is the cheapest place to retain the
+/// compact SceneIR. The renderer's `state` carries the interaction fields
+/// (scroll/focus/values); this carries the tree those fields address.
+#[cfg(unix)]
+static UI_SCENE: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
+#[cfg(unix)]
+static UI_SPAWN_WARNED: AtomicBool = AtomicBool::new(false);
+/// True while a windowless W_UI session is running. `sofuu.ui` uses it to
+/// skip the 16 ms event-pump interval, which would otherwise keep the host
+/// event loop alive forever after a scripted headless mount.
+pub(crate) static UI_HEADLESS_HOST: AtomicBool = AtomicBool::new(false);
 
 /// Events pulled off the GPU session by the interactive emulator's own pump
 /// loop. `sofuu ui emu` polls without running the uv loop (so it can also
@@ -547,7 +587,7 @@ extern "C" fn ui_worker_trampoline(session: *mut c_void, user_ctx: *mut c_void) 
 /// legacy 1080×720 DevTools window for plain `--ui` apps. When `strip` is set,
 /// backends embed the control surface in the same window while keeping the
 /// screen subview at exactly `width × height` points.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct UiWindowSpec {
     pub width: f32,
     pub height: f32,
@@ -605,6 +645,268 @@ fn run_with_ui_mode<F>(
 where
     F: FnOnce() -> i32 + Send + 'static,
 {
+    // CI/gate hook: a headless window still exercises the real renderer and
+    // Rule A, but never asks AppKit for a display. Production commands leave
+    // this unset.
+    let headless = headless || std::env::var_os("SOFUU_UI_HEADLESS").is_some();
+    #[cfg(unix)]
+    {
+        if crate::rt::ui_worker::wanted() {
+            return run_with_ui_child(title, spec, headless, worker);
+        }
+        if std::env::var("SOFUU_UI_WORKER").ok().as_deref() != Some("0") {
+            eprintln!(
+                "[sofuu/ui] W_UI worker unavailable in this binary; \
+                 rendering in-process (SOFUU_UI_WORKER=0 to silence)"
+            );
+        }
+    }
+    run_with_ui_inproc_raw(title, spec, headless, worker)
+}
+
+/// Spawn the renderer on first use, run the app in this process, then kill
+/// the renderer (Rule A) and publish its warm context.
+#[cfg(unix)]
+fn run_with_ui_child<F>(
+    title: &str,
+    spec: Option<&UiWindowSpec>,
+    headless: bool,
+    worker: F,
+) -> ExitCode
+where
+    F: FnOnce() -> i32 + Send + 'static,
+{
+    use crate::rt::ui_worker;
+
+    let key = format!("app:{title}");
+    let warm = load_warm_context(&key);
+    let warm_json = warm.as_ref().and_then(|c| c.to_value().ok());
+    let config = spec.and_then(|s| serde_json::to_string(s).ok());
+    *UI_ROUTE.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+    *UI_TAB.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+    *UI_SCENE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PENDING_UI.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingUi {
+        title: title.to_string(),
+        config,
+        scene: default_boot_scene_json(title),
+        headless,
+        warm: warm_json.clone(),
+        key: key.clone(),
+    });
+    UI_MOUNTED.store(false, Ordering::Release);
+    WINDOW_CLOSED_SEEN.store(false, Ordering::Release);
+    UI_HOST_ACTIVE.store(true, Ordering::Release);
+    UI_HEADLESS_HOST.store(headless, Ordering::Release);
+    ui_worker::log_event(
+        "host_start",
+        serde_json::json!({
+            "title": title,
+            "headless": headless,
+            "warm": warm_json.is_some(),
+        }),
+    );
+
+    let rc = worker();
+
+    let child = UI_CHILD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(child) = child {
+        let mounted = UI_MOUNTED.load(Ordering::Acquire);
+        if !child.closed() {
+            save_child_warm(&child, &key, "worker_done");
+        }
+        /* Legacy shell contract, preserved across the process boundary: a
+         * script that mounted and returned keeps its window interactive until
+         * the user closes it. A finished headless capture or a script that
+         * never mounted is Rule A and leaves immediately. */
+        if rc == 0 && mounted && !headless && !child.window_closed() && !child.closed() {
+            let mut last_capture = std::time::Instant::now();
+            while !child.window_closed() && !child.closed() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                // Keep the warm snapshot fresh while the user interacts; a
+                // kill during this wait can then resume the real scroll.
+                if last_capture.elapsed() >= std::time::Duration::from_secs(2) {
+                    if save_child_warm(&child, &key, "window_open") {
+                        last_capture = std::time::Instant::now();
+                    }
+                }
+            }
+        }
+        let report = child.shutdown();
+        ui_worker::log_event(
+            "host_exit",
+            serde_json::json!({
+                "mounted": mounted,
+                "closed": child.window_closed(),
+                "shutdown": report,
+            }),
+        );
+    }
+
+    UI_HOST_ACTIVE.store(false, Ordering::Release);
+    UI_HEADLESS_HOST.store(false, Ordering::Release);
+    *PENDING_UI.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if rc == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from((rc.clamp(1, 255)) as u8)
+    }
+}
+
+#[cfg(unix)]
+fn load_warm_context(key: &str) -> Option<crate::rt::continuity::UiWarmContext> {
+    use crate::rt::ui_worker;
+    if let Some(path) = ui_worker::load_path() {
+        match ui_worker::read_warm_file(&path) {
+            Ok(ctx) => {
+                ui_worker::log_event(
+                    "warm_load",
+                    serde_json::json!({ "source": "file", "bytes": ctx.to_value().map(|v| v.to_string().len()).unwrap_or(0) }),
+                );
+                return Some(ctx);
+            }
+            Err(e) => ui_worker::log_event("warm_load_reject", serde_json::json!({ "source": "file", "error": e })),
+        }
+    }
+    if let Some((cached_key, ctx)) = UI_LAST_WARM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        if cached_key == key {
+            return Some(ctx.clone());
+        }
+    }
+    let rt = crate::rt::runtime_control::installed()?;
+    let envelope = rt
+        .supervisor
+        .continuity()
+        .get(crate::rt::continuity::EnvelopeKind::Ui, key)?;
+    match crate::rt::continuity::UiWarmContext::from_envelope(&envelope) {
+        Ok(ctx) => Some(ctx),
+        Err(e) => {
+            ui_worker::log_event("warm_load_reject", serde_json::json!({ "source": "continuity", "error": e }));
+            None
+        }
+    }
+}
+
+/// Ask the live renderer for its compact context and publish it. Returns
+/// true when a valid, bounded context was stored.
+#[cfg(unix)]
+fn save_child_warm(child: &Arc<crate::rt::ui_worker::UiChild>, key: &str, why: &str) -> bool {
+    use crate::rt::continuity::EnvelopeKind;
+    use crate::rt::ui_worker;
+    let value = match child.capture_warm() {
+        Ok(v) => v,
+        Err(e) => {
+            ui_worker::log_event("warm_capture_fail", serde_json::json!({ "why": why, "error": e }));
+            return false;
+        }
+    };
+    let mut ctx = match ui_worker::parse_warm(&value) {
+        Ok(c) => c,
+        Err(e) => {
+            ui_worker::log_event("warm_capture_reject", serde_json::json!({ "why": why, "error": e }));
+            return false;
+        }
+    };
+    // The renderer reports interaction state; the host owns the tree those
+    // coordinates/ids address. Merging here keeps the child from shipping a
+    // second full scene over the wire.
+    if let Some(scene) = UI_SCENE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        if let Some(root) = scene.get("root") {
+            if root.is_object() {
+                ctx.scene_ir = root.clone();
+            }
+        }
+        if let Some(title) = scene.get("title").and_then(|t| t.as_str()) {
+            if !title.is_empty() {
+                ctx.title = title.to_string();
+            }
+        }
+        if let Some(theme) = scene.get("theme").and_then(|t| t.as_str()) {
+            if theme == "light" || theme == "dark" {
+                ctx.theme = theme.to_string();
+            }
+        }
+    }
+    let route = UI_ROUTE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let tab = UI_TAB.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let ctx = match ui_worker::merge_host_state(ctx, &route, &tab) {
+        Ok(c) => c,
+        Err(e) => {
+            ui_worker::log_event("warm_capture_reject", serde_json::json!({ "why": why, "error": e }));
+            return false;
+        }
+    };
+    let bytes = ctx.to_value().ok().map(|v| v.to_string().len()).unwrap_or(0);
+    *UI_LAST_WARM.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((key.to_string(), ctx.clone()));
+    if let Some(path) = ui_worker::dump_path() {
+        if let Err(e) = ui_worker::write_warm_file(&path, &ctx) {
+            ui_worker::log_event("warm_dump_fail", serde_json::json!({ "error": e }));
+        }
+    }
+    if let Some(rt) = crate::rt::runtime_control::installed() {
+        match ctx.to_envelope(key, 1) {
+            Ok(envelope) => {
+                if let Err(e) = rt.supervisor.continuity().put(envelope) {
+                    ui_worker::log_event("warm_cache_reject", serde_json::json!({ "error": e }));
+                }
+            }
+            Err(e) => ui_worker::log_event("warm_cache_reject", serde_json::json!({ "error": e })),
+        }
+    }
+    ui_worker::log_event(
+        "warm_saved",
+        serde_json::json!({
+            "why": why,
+            "bytes": bytes,
+            "scrolls": ctx.scroll.len(),
+            "drafts": ctx.form_drafts.len(),
+            "route": !ctx.route.is_empty(),
+            "tab": !ctx.tab.is_empty(),
+            "images": ctx.image_lru.len(),
+        }),
+    );
+    let _ = EnvelopeKind::Ui;
+    true
+}
+
+/// Direct in-process launcher. Used by hosts that opted out, by binaries that
+/// cannot answer `__worker ui`, and by the child itself.
+pub(crate) fn run_with_ui_inproc_raw<F>(
+    title: &str,
+    spec: Option<&UiWindowSpec>,
+    headless: bool,
+    worker: F,
+) -> ExitCode
+where
+    F: FnOnce() -> i32 + Send + 'static,
+{
+    run_with_ui_inproc_scene(title, spec, headless, None, worker)
+}
+
+/// In-process launcher with an explicit initial Scene. The isolated child
+/// uses this to make `UiWarmContext.scene_ir` (or the mounting patch) its
+/// first frame instead of the generic boot scene.
+pub(crate) fn run_with_ui_inproc_scene<F>(
+    title: &str,
+    spec: Option<&UiWindowSpec>,
+    headless: bool,
+    initial_scene: Option<&str>,
+    worker: F,
+) -> ExitCode
+where
+    F: FnOnce() -> i32 + Send + 'static,
+{
     let lib = match load_ui_lib() {
         Ok(l) => l,
         Err(e) => {
@@ -654,7 +956,26 @@ where
     ACTIVE_AUTO_SCENE_FN.store(opt_ptr(lib.auto_scene.map(|f| f as *mut c_void)), Ordering::Release);
     ACTIVE_KIT_BUILD_FN.store(opt_ptr(lib.kit_build.map(|f| f as *mut c_void)), Ordering::Release);
 
-    let boot_scene = default_boot_scene_json(title);
+    /* A windowless session is still a real engine: give the legacy
+     * `run_with_ui_spec_headless(title, None, ..)` a default device box
+     * instead of failing just because no screen contract was supplied. */
+    let headless_default;
+    let spec = if headless && spec.is_none() {
+        headless_default = UiWindowSpec {
+            width: 1080.0,
+            height: 720.0,
+            decorations: false,
+            resizable: true,
+            ..UiWindowSpec::default()
+        };
+        Some(&headless_default)
+    } else {
+        spec
+    };
+
+    let boot_scene = initial_scene
+        .map(str::to_string)
+        .unwrap_or_else(|| default_boot_scene_json(title));
     let title_c = CString::new(title).unwrap_or_else(|_| CString::new("Sofuu").unwrap());
     let exit_code = Arc::new(AtomicI32::new(0));
     let worker_box = Box::new(WorkerCtx {
@@ -674,6 +995,11 @@ where
         );
         return ExitCode::FAILURE;
     }
+    // A windowless in-process session (the `SOFUU_UI_WORKER=0` opt-out, a
+    // standalone agent binary, or the child itself) must tell `sofuu.ui` to
+    // stop installing its 16 ms event-pump interval; otherwise a scripted
+    // headless mount never lets the host event loop finish.
+    let prev_headless = UI_HEADLESS_HOST.swap(headless, Ordering::AcqRel);
     let ui_rc = if let (Some(spec), Some(run_ex)) = (spec, run_ex) {
         let cfg = serde_json::json!({
             "title": title,
@@ -737,6 +1063,7 @@ where
     ACTIVE_AUTO_MOUNT_FN.store(ptr::null_mut(), Ordering::Release);
     ACTIVE_AUTO_SCENE_FN.store(ptr::null_mut(), Ordering::Release);
     ACTIVE_KIT_BUILD_FN.store(ptr::null_mut(), Ordering::Release);
+    UI_HEADLESS_HOST.store(prev_headless, Ordering::Release);
 
     if ui_rc != 0 {
         eprintln!(
@@ -758,11 +1085,310 @@ where
     }
 }
 
+#[cfg(unix)]
+fn child_mode() -> bool {
+    UI_HOST_ACTIVE.load(Ordering::Acquire)
+}
+
+#[cfg(unix)]
+fn current_child() -> Option<Arc<crate::rt::ui_worker::UiChild>> {
+    UI_CHILD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|c| !c.closed())
+        .cloned()
+}
+
+/// Lazily create `W_UI`. Called from the first UI operation, so an app that
+/// never mounts a scene never pays for a renderer. A launch patch replaces
+/// the boot scene as the first frame when one is available.
+#[cfg(unix)]
+fn ensure_child(trigger: &str) -> Result<Arc<crate::rt::ui_worker::UiChild>, String> {
+    use crate::rt::ui_worker;
+    if let Some(child) = current_child() {
+        return Ok(child);
+    }
+    let pending = PENDING_UI
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| "E_UI_WORKER_STATE: no UI launch is pending".to_string())?;
+    let exe = ui_worker::worker_exe()
+        .ok_or_else(|| "E_UI_WORKER_UNAVAILABLE: cannot find a `sofuu` binary".to_string())?;
+    let child = ui_worker::UiChild::spawn(
+        &exe,
+        &pending.title,
+        pending.config.as_deref(),
+        &pending.scene,
+        pending.headless,
+        pending.warm.as_ref(),
+    )?;
+    ui_worker::log_event(
+        "spawn_trigger",
+        serde_json::json!({ "trigger": trigger, "lazy": true }),
+    );
+    let child = Arc::new(child);
+    *UI_CHILD.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&child));
+    Ok(child)
+}
+
+/// Build a `Scene` for the first frame from a `replace_scene` patch, so a
+/// mount does not flash the generic boot scene.
+#[cfg(unix)]
+fn initial_scene_from_patch(json: &str) -> Option<String> {
+    if !json.contains("\"replace_scene\"") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    if v.get("op").and_then(|o| o.as_str()) != Some("replace_scene") {
+        return None;
+    }
+    let root = v.get("root")?.clone();
+    if !root.is_object() {
+        return None;
+    }
+    Some(
+        serde_json::json!({
+            "title": v.get("title").cloned().unwrap_or(serde_json::Value::Null),
+            "theme": v.get("theme").cloned().unwrap_or_else(|| serde_json::json!("light")),
+            "root": root,
+        })
+        .to_string(),
+    )
+}
+
+/// Retain the compact SceneIR the interaction state points at. Only patches
+/// that can change the warm payload are parsed; the hot path is still a pair
+/// of substring tests for ordinary `set_*` traffic.
+#[cfg(unix)]
+fn track_patch(json: &str) {
+    track_nav(json);
+    let interesting = json.contains("\"replace_scene\"") || json.contains("\"set_");
+    if !interesting {
+        return;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
+    let op = v.get("op").and_then(|o| o.as_str()).unwrap_or("");
+    if op == "replace_scene" {
+        let root = v.get("root").cloned().unwrap_or(serde_json::Value::Null);
+        if root.is_object() {
+            *UI_SCENE.lock().unwrap_or_else(|e| e.into_inner()) = Some(serde_json::json!({
+                "title": v.get("title").cloned().unwrap_or(serde_json::Value::Null),
+                "theme": v.get("theme").cloned().unwrap_or_else(|| serde_json::json!("light")),
+                "root": root,
+            }));
+        }
+        return;
+    }
+    let mut guard = UI_SCENE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(scene) = guard.as_mut() else {
+        return;
+    };
+    if op == "set_theme" {
+        if let Some(mode) = v.get("mode").and_then(|m| m.as_str()) {
+            scene["theme"] = serde_json::json!(mode);
+        }
+        return;
+    }
+    if let Some(root) = scene.get_mut("root") {
+        apply_scene_patch(root, &v);
+    }
+}
+
+#[cfg(unix)]
+fn apply_scene_patch(node: &mut serde_json::Value, patch: &serde_json::Value) {
+    let Some(map) = node.as_object_mut() else {
+        return;
+    };
+    let id_matches = match (
+        map.get("id").and_then(|v| v.as_str()),
+        patch.get("id").and_then(|v| v.as_str()),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    if id_matches {
+        apply_scene_patch_at(map, patch);
+    }
+    for key in ["children", "routes", "items"] {
+        if let Some(serde_json::Value::Array(items)) = map.get_mut(key) {
+            for item in items {
+                apply_scene_patch(item, patch);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn apply_scene_patch_at(
+    node: &mut serde_json::Map<String, serde_json::Value>,
+    patch: &serde_json::Value,
+) {
+    let op = patch.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(kind) = node
+        .get_mut("kind")
+        .and_then(|k| k.as_object_mut())
+    else {
+        return;
+    };
+    match op {
+        "set_text" => {
+            if let Some(v) = patch.get("content") {
+                kind.insert("content".into(), v.clone());
+            }
+        }
+        "set_input" | "set_text_area" => {
+            if let Some(v) = patch.get("value") {
+                kind.insert("value".into(), v.clone());
+            }
+        }
+        "set_switch" | "set_checked" => {
+            if let Some(v) = patch.get("checked") {
+                kind.insert("checked".into(), v.clone());
+            }
+        }
+        "set_tab" | "set_segmented" => {
+            if let Some(v) = patch.get("active") {
+                kind.insert("active".into(), v.clone());
+            }
+        }
+        "set_select" => {
+            if let Some(v) = patch.get("selected") {
+                kind.insert("selected".into(), v.clone());
+            }
+            if let Some(v) = patch.get("open") {
+                kind.insert("open".into(), v.clone());
+            }
+        }
+        "set_disclosure_open" => {
+            if let Some(v) = patch.get("open") {
+                kind.insert("open".into(), v.clone());
+            }
+        }
+        "set_children" => {
+            if let Some(v) = patch.get("children") {
+                kind.insert("children".into(), v.clone());
+            }
+        }
+        "set_list_items" => {
+            if let Some(v) = patch.get("items") {
+                kind.insert("items".into(), v.clone());
+            }
+        }
+        "set_image" => {
+            if let Some(v) = patch.get("src") {
+                kind.insert("src".into(), v.clone());
+            }
+        }
+        "set_icon" => {
+            if let Some(v) = patch.get("name") {
+                kind.insert("name".into(), v.clone());
+            }
+            if let Some(v) = patch.get("color") {
+                kind.insert("color".into(), v.clone());
+            }
+        }
+        "set_slider" | "set_progress" => {
+            if let Some(v) = patch.get("value") {
+                kind.insert("value".into(), v.clone());
+            }
+        }
+        "set_visible" => {
+            if let Some(v) = patch.get("visible") {
+                node.insert("visible".into(), v.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Best-effort route/tab provenance for the warm context. This never affects
+/// rendering; a malformed navigation patch is simply not recorded.
+#[cfg(unix)]
+fn track_nav(json: &str) {
+    let interesting = json.contains("\"nav_") || json.contains("\"set_tab\"");
+    if !interesting {
+        return;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
+    match v.get("op").and_then(|o| o.as_str()).unwrap_or("") {
+        "nav_push" | "nav_replace" => {
+            let route = v.get("route").and_then(|r| {
+                r.get("id")
+                    .and_then(|i| i.as_str())
+                    .or_else(|| r.as_str())
+                    .or_else(|| r.get("title").and_then(|t| t.as_str()))
+            });
+            if let Some(route) = route {
+                *UI_ROUTE.lock().unwrap_or_else(|e| e.into_inner()) = route.to_string();
+            }
+        }
+        "nav_pop" | "nav_pop_to_root" => {
+            *UI_ROUTE.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+        }
+        "set_tab" | "set_segmented" => {
+            let id = v.get("id").and_then(|i| i.as_str()).unwrap_or("");
+            let active = v.get("active").and_then(|a| a.as_u64()).unwrap_or(0);
+            if !id.is_empty() {
+                *UI_TAB.lock().unwrap_or_else(|e| e.into_inner()) = format!("{id}:{active}");
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn is_ui_attached() -> bool {
+    #[cfg(unix)]
+    if child_mode() {
+        return true;
+    }
     !ACTIVE_SESSION.load(Ordering::Acquire).is_null()
 }
 
 pub fn push_patch_raw(json: &str) -> i32 {
+    #[cfg(unix)]
+    if child_mode() {
+        let spawned = current_child().is_some();
+        let mut consumed = false;
+        if !spawned {
+            if let Some(scene) = initial_scene_from_patch(json) {
+                if let Some(pending) = PENDING_UI
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
+                    pending.scene = scene;
+                    consumed = true;
+                }
+            }
+        }
+        let child = match ensure_child("patch") {
+            Ok(c) => c,
+            Err(e) => {
+                if !UI_SPAWN_WARNED.swap(true, Ordering::AcqRel) {
+                    eprintln!("\x1b[31mError:\x1b[0m {e}");
+                }
+                return -2;
+            }
+        };
+        if child.closed() {
+            return -2;
+        }
+        if !consumed {
+            if let Err(e) = child.send_raw("patch", json) {
+                let _ = e;
+                return -2;
+            }
+        }
+        track_patch(json);
+        UI_MOUNTED.store(true, Ordering::Release);
+        return 0;
+    }
     let sess = ACTIVE_SESSION.load(Ordering::Acquire);
     let fn_ptr = ACTIVE_PUSH_FN.load(Ordering::Acquire);
     if sess.is_null() || fn_ptr.is_null() {
@@ -777,6 +1403,13 @@ pub fn push_patch_raw(json: &str) -> i32 {
 }
 
 pub fn poll_event_raw() -> Result<Option<String>, i32> {
+    #[cfg(unix)]
+    if child_mode() {
+        match current_child() {
+            Some(child) => return Ok(child.poll_event()),
+            None => return Ok(None),
+        }
+    }
     let sess = ACTIVE_SESSION.load(Ordering::Acquire);
     let fn_ptr = ACTIVE_POLL_FN.load(Ordering::Acquire);
     if sess.is_null() || fn_ptr.is_null() {
@@ -816,6 +1449,13 @@ pub fn poll_event_raw() -> Result<Option<String>, i32> {
 /// When the loaded library predates the wait ABI, degrade to a bounded poll so
 /// older dylibs still work.
 pub fn wait_event_raw(timeout_ms: i64) -> Result<Option<String>, i32> {
+    #[cfg(unix)]
+    if child_mode() {
+        match current_child() {
+            Some(child) => return Ok(child.wait_event(timeout_ms)),
+            None => return Ok(None),
+        }
+    }
     let sess = ACTIVE_SESSION.load(Ordering::Acquire);
     let wait_ptr = ACTIVE_WAIT_FN.load(Ordering::Acquire);
     if sess.is_null() {
@@ -854,6 +1494,10 @@ pub fn wait_event_raw(timeout_ms: i64) -> Result<Option<String>, i32> {
 /// Poll a native control-strip action (E6). Returns `None` when the strip is
 /// absent or idle. The JSON is `{"type":"emu_action","action":"..."}`.
 pub fn poll_host_action_raw() -> Option<String> {
+    #[cfg(unix)]
+    if child_mode() {
+        return current_child().and_then(|c| c.poll_action());
+    }
     let fp = ACTIVE_HOST_ACTION_FN.load(Ordering::Acquire);
     if fp.is_null() {
         return None;
@@ -870,6 +1514,17 @@ pub fn poll_host_action_raw() -> Option<String> {
 /// Inject a synthetic input event into the live engine (E7). Returns `0` on
 /// success, `-2` when no live UI session is attached.
 pub fn send_input_raw(json: &str) -> i32 {
+    #[cfg(unix)]
+    if child_mode() {
+        let child = match ensure_child("input") {
+            Ok(c) => c,
+            Err(_) => return -2,
+        };
+        return match child.send_raw("input", json) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        };
+    }
     let sess = ACTIVE_SESSION.load(Ordering::Acquire);
     let fp = ACTIVE_SEND_INPUT_FN.load(Ordering::Acquire);
     if sess.is_null() || fp.is_null() {
@@ -882,6 +1537,23 @@ pub fn send_input_raw(json: &str) -> i32 {
 /// Execute one frame-serialised host command (E9) and return its JSON reply.
 /// Blocks until the GPU thread has serviced the command.
 pub fn command_raw(json: &str) -> Result<String, i32> {
+    #[cfg(unix)]
+    if child_mode() {
+        let child = ensure_child("command").map_err(|_| -2)?;
+        let reply = child
+            .request_raw("cmd", json, std::time::Duration::from_secs(30))
+            .map_err(|e| {
+                if e.contains("TIMEOUT") {
+                    -3
+                } else {
+                    -2
+                }
+            })?;
+        return Ok(match reply {
+            serde_json::Value::String(s) => s,
+            other => other.to_string(),
+        });
+    }
     let sess = ACTIVE_SESSION.load(Ordering::Acquire);
     let fp = ACTIVE_COMMAND_FN.load(Ordering::Acquire);
     if sess.is_null() || fp.is_null() {
@@ -908,6 +1580,17 @@ pub fn command_raw(json: &str) -> Result<String, i32> {
 
 /// Freeze/unfreeze the live engine clock (E7). Returns `0` on success.
 pub fn set_paused_raw(paused: bool) -> i32 {
+    #[cfg(unix)]
+    if child_mode() {
+        let child = match ensure_child("pause") {
+            Ok(c) => c,
+            Err(_) => return -2,
+        };
+        return match child.send_frame(&serde_json::json!({ "t": "paused", "v": paused })) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        };
+    }
     let fp = ACTIVE_PAUSE_FN.load(Ordering::Acquire);
     if fp.is_null() {
         return -2;
@@ -918,6 +1601,17 @@ pub fn set_paused_raw(paused: bool) -> i32 {
 
 /// Advance a paused live engine by one 60 Hz frame (E7).
 pub fn step_frame_raw() -> i32 {
+    #[cfg(unix)]
+    if child_mode() {
+        let child = match ensure_child("step") {
+            Ok(c) => c,
+            Err(_) => return -2,
+        };
+        return match child.send_frame(&serde_json::json!({ "t": "step" })) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        };
+    }
     let fp = ACTIVE_STEP_FN.load(Ordering::Acquire);
     if fp.is_null() {
         return -2;
@@ -928,12 +1622,100 @@ pub fn step_frame_raw() -> i32 {
 
 /// Toggle the live layout-bounds overlay (E6 strip "Bounds").
 pub fn set_bounds_raw(on: bool) -> i32 {
+    #[cfg(unix)]
+    if child_mode() {
+        let child = match ensure_child("bounds") {
+            Ok(c) => c,
+            Err(_) => return -2,
+        };
+        return match child.send_frame(&serde_json::json!({ "t": "bounds", "v": on })) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        };
+    }
     let fp = ACTIVE_BOUNDS_FN.load(Ordering::Acquire);
     if fp.is_null() {
         return -2;
     }
     let f: BoundsFn = unsafe { std::mem::transmute(fp) };
     f(if on { 1 } else { 0 })
+}
+
+/// The Auto-Composer frames (`__sofuu_ui_auto_*`) are session ops, so they
+/// cross the same transport as patches. `None` means "not in child mode".
+#[cfg(unix)]
+fn child_auto(which: &str, json: &str) -> Option<i32> {
+    if !child_mode() {
+        return None;
+    }
+    let payload: serde_json::Value = match serde_json::from_str(json) {
+        Ok(v) => v,
+        Err(_) => return Some(-1),
+    };
+    let child = match ensure_child("auto") {
+        Ok(c) => c,
+        Err(_) => return Some(-2),
+    };
+    let frame = serde_json::json!({
+        "t": "auto",
+        "v": { "which": which, "v": payload }
+    });
+    let rc = child
+        .request(frame, std::time::Duration::from_secs(5))
+        .ok()
+        .and_then(|v| v.as_i64())
+        .unwrap_or(-3) as i32;
+    if rc == 0 {
+        UI_MOUNTED.store(true, Ordering::Release);
+    }
+    Some(rc)
+}
+
+pub fn auto_event_raw(json: &str) -> i32 {
+    #[cfg(unix)]
+    if let Some(rc) = child_auto("event", json) {
+        return rc;
+    }
+    auto_raw(&ACTIVE_AUTO_EVENT_FN, json)
+}
+
+pub fn auto_triggers_raw(json: &str) -> i32 {
+    #[cfg(unix)]
+    if let Some(rc) = child_auto("triggers", json) {
+        return rc;
+    }
+    auto_raw(&ACTIVE_AUTO_TRIGGERS_FN, json)
+}
+
+pub fn auto_rows_raw(json: &str) -> i32 {
+    #[cfg(unix)]
+    if let Some(rc) = child_auto("rows", json) {
+        return rc;
+    }
+    auto_raw(&ACTIVE_AUTO_ROWS_FN, json)
+}
+
+pub fn auto_mount_raw(json: &str) -> i32 {
+    #[cfg(unix)]
+    if let Some(rc) = child_auto("mount", json) {
+        return rc;
+    }
+    auto_raw(&ACTIVE_AUTO_MOUNT_FN, json)
+}
+
+pub fn auto_scene_json() -> Option<String> {
+    #[cfg(unix)]
+    if child_mode() {
+        let child = ensure_child("auto_scene").ok()?;
+        let reply = child
+            .request(
+                serde_json::json!({ "t": "auto_scene" }),
+                std::time::Duration::from_secs(5),
+            )
+            .ok()?;
+        return reply.as_str().map(str::to_string);
+    }
+    auto_scene_raw()
 }
 
 fn auto_raw(fn_ptr: &AtomicPtr<c_void>, json: &str) -> i32 {
@@ -972,6 +1754,26 @@ fn auto_scene_raw() -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+/// Public kit builder: pure layout, but it still belongs to the UI process so
+/// a snapshot/headless host never `dlopen`s the renderer just to build a node.
+pub fn kit_build_json(widget: &str, props: &str, theme: &str) -> Option<String> {
+    #[cfg(unix)]
+    if child_mode() {
+        let child = ensure_child("kit").ok()?;
+        let props: serde_json::Value =
+            serde_json::from_str(props).unwrap_or_else(|_| serde_json::json!({}));
+        let frame = serde_json::json!({
+            "t": "kit",
+            "v": { "widget": widget, "props": props, "theme": theme }
+        });
+        let reply = child
+            .request(frame, std::time::Duration::from_secs(5))
+            .ok()?;
+        return reply.as_str().map(str::to_string);
+    }
+    kit_build_raw(widget, props, theme)
 }
 
 /// Call the loaded `sofuu_ui_kit_build_json` with a growable buffer.
@@ -1074,7 +1876,7 @@ unsafe extern "C" fn js_ui_kit_build(
     } else {
         "light".to_string()
     };
-    match kit_build_raw(&widget, &props, &theme) {
+    match kit_build_json(&widget, &props, &theme) {
         Some(json) => js_new_string(ctx, &json),
         None => js_new_string(
             ctx,
@@ -1172,7 +1974,7 @@ unsafe extern "C" fn js_ui_headless(
     _argc: c_int,
     _argv: *const JSValueConst,
 ) -> JSValue {
-    js_new_bool(ctx, headless_active())
+    js_new_bool(ctx, headless_active() || UI_HEADLESS_HOST.load(Ordering::Acquire))
 }
 
 /// `__sofuu_emu_request_capture('annotated'|'clean')` — the interactive
@@ -1288,9 +2090,10 @@ unsafe extern "C" fn js_ui_poll_event(
     }
 }
 
-/// JS entry point for the U4 emulator host bridge. Registered as
-/// `__sofuu_android_invoke` only when `--host-bridge` opted in, so
-/// `bridge.js` keeps reporting `E_HOST_UNAVAILABLE` by default.
+/// JS entry point for the U4 emulator host bridge. Registered under the
+/// canonical `__sofuu_host_invoke` and the legacy `__sofuu_android_invoke`
+/// only when `--host-bridge` opted in, so `bridge.js` keeps reporting
+/// `E_HOST_UNAVAILABLE` by default.
 unsafe extern "C" fn js_emu_host_invoke(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -1312,11 +2115,13 @@ unsafe extern "C" fn js_emu_host_invoke(
     js_new_string(ctx, &out.to_string())
 }
 
-/// Install `__sofuu_android_invoke` for an opted-in emulator session.
+/// Install the canonical and legacy host-invoke globals for an opted-in
+/// emulator session.
 ///
 /// # Safety
 /// `ctx` must be the live QuickJS context owned by the emulator runtime.
 pub unsafe fn register_emu_host_global(ctx: *mut JSContext) {
+    register_global_fn(ctx, "__sofuu_host_invoke", js_emu_host_invoke);
     register_global_fn(ctx, "__sofuu_android_invoke", js_emu_host_invoke);
 }
 
@@ -1332,7 +2137,11 @@ pub unsafe fn mod_ui_register(ctx: *mut JSContext) {
     register_global_fn(ctx, "__sofuu_ui_set_bounds", js_ui_set_bounds);
     // ABI v2: only expose the Rust Auto-Composer bridge when the loaded
     // libsofuu_gpu actually provides it, so JS can feature-detect cleanly.
-    if !ACTIVE_AUTO_EVENT_FN.load(Ordering::Acquire).is_null() {
+    #[cfg(unix)]
+    let child_host = crate::rt::ui_worker::wanted();
+    #[cfg(not(unix))]
+    let child_host = false;
+    if child_host || !ACTIVE_AUTO_EVENT_FN.load(Ordering::Acquire).is_null() {
         register_global_fn(ctx, "__sofuu_ui_auto_event", js_ui_auto_event);
         register_global_fn(ctx, "__sofuu_ui_auto_triggers", js_ui_auto_triggers);
         register_global_fn(ctx, "__sofuu_ui_auto_rows", js_ui_auto_rows);
@@ -1384,7 +2193,7 @@ mod tests {
         let prev = std::env::var_os("SOFUU_UI_LIB");
         std::env::set_var("SOFUU_UI_LIB", "/tmp/custom_libsofuu_gpu.dylib");
         let paths = candidate_ui_lib_paths();
-        assert_eq!(paths[0], Path::new("/tmp/custom_libsofuu_gpu.dylib"));
+        assert_eq!(paths[0], std::path::Path::new("/tmp/custom_libsofuu_gpu.dylib"));
         if let Some(p) = prev {
             std::env::set_var("SOFUU_UI_LIB", p);
         } else {

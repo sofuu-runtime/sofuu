@@ -165,6 +165,9 @@ fn main() {
         .warnings(false)
         .include(&kaze_dir)
         .define("KAZE_EMBEDDED", None)
+        // glibc hides POSIX declarations (fileno) under strict -std=c99;
+        // the generated runtime uses fileno(stdin) for piped stdin.
+        .define("_POSIX_C_SOURCE", "200809L")
         .flag_if_supported("-std=c99")
         .flag_if_supported("-Wno-unused-parameter")
         .flag_if_supported("-Wno-unused-function")

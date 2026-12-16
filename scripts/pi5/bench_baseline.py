@@ -38,7 +38,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
-CAP_BYTES = 6_186_598  # RULES.md §3.1 — 5.9 MiB
+CAP_BYTES = 6_291_456  # RULES.md §3.1 — 6.0 MiB
 DEFAULT_MODELS = [
     "~/models/qwen3-0.6b/Qwen3-0.6B-Q4_K_M.gguf",
     "~/Downloads/Llama-3.2-1B-Instruct-Q8_0.gguf",

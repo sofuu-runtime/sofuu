@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::os::raw::{c_char, c_int};
-use sofuu_ffi::qjs::{self, CtxPtr, JSContext, JSValue, JSValueConst};
+use sofuu_ffi::qjs::{self, JSContext, JSValue, JSValueConst};
 
 const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6d]; // \0asm
 const WASM_VERSION: [u8; 4] = [0x01, 0x00, 0x00, 0x00];

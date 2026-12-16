@@ -19,7 +19,8 @@
 // and advises; the supervisor (rt/supervisor.rs) owns lifecycle enforcement.
 
 use std::ffi::CStr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -47,7 +48,10 @@ impl MemoryTier {
 
 /// The process class asking for a budget. `Coordinator` and `Micro` stay on a
 /// small fixed ceiling; `Agent` scales with free memory; `Brain`/`Ui`/`Mcp`
-/// are worker classes whose estimates feed Stop-Before-Spawn.
+/// are worker classes whose estimates feed Stop-Before-Spawn. `Emu` is the
+/// `sofuu-emu` companion (one-shot or `serve`) and `Subprocess` is any other
+/// supervised child (`sofuu.spawn`); both are caller-owned, so the supervisor
+/// tracks and bounds them but never invents a TTL for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkerClass {
@@ -57,6 +61,8 @@ pub enum WorkerClass {
     Brain,
     Ui,
     Mcp,
+    Emu,
+    Subprocess,
 }
 
 impl WorkerClass {
@@ -68,7 +74,32 @@ impl WorkerClass {
             WorkerClass::Brain => "brain",
             WorkerClass::Ui => "ui",
             WorkerClass::Mcp => "mcp",
+            WorkerClass::Emu => "emu",
+            WorkerClass::Subprocess => "subprocess",
         }
+    }
+
+    /// Parse the `SOFUU_RUNTIME_ROLE` spelling of a class.
+    pub fn from_role(role: &str) -> Option<WorkerClass> {
+        match role.trim().to_ascii_lowercase().as_str() {
+            "coordinator" | "host" | "chat" | "serve" => Some(WorkerClass::Coordinator),
+            "micro" => Some(WorkerClass::Micro),
+            "agent" => Some(WorkerClass::Agent),
+            "brain" => Some(WorkerClass::Brain),
+            "ui" => Some(WorkerClass::Ui),
+            "mcp" => Some(WorkerClass::Mcp),
+            "emu" => Some(WorkerClass::Emu),
+            "subprocess" | "child" => Some(WorkerClass::Subprocess),
+            _ => None,
+        }
+    }
+
+    /// True for a class the supervisor may own a slot for.
+    pub fn is_supervised(self) -> bool {
+        !matches!(
+            self,
+            WorkerClass::Coordinator | WorkerClass::Micro
+        )
     }
 
     /// Map a CLI invocation (`argv`, program name first) to the class whose
@@ -88,6 +119,7 @@ impl WorkerClass {
                 Some("mcp") => WorkerClass::Mcp,
                 Some("agent") => WorkerClass::Agent,
                 Some("micro") => WorkerClass::Micro,
+                Some("emu") => WorkerClass::Emu,
                 _ => WorkerClass::Coordinator,
             },
             _ => WorkerClass::Coordinator,
@@ -99,14 +131,8 @@ impl WorkerClass {
     /// coordinator.
     pub fn current() -> WorkerClass {
         if let Ok(role) = std::env::var("SOFUU_RUNTIME_ROLE") {
-            match role.trim().to_ascii_lowercase().as_str() {
-                "coordinator" | "host" | "chat" | "serve" => return WorkerClass::Coordinator,
-                "micro" => return WorkerClass::Micro,
-                "agent" => return WorkerClass::Agent,
-                "brain" => return WorkerClass::Brain,
-                "ui" => return WorkerClass::Ui,
-                "mcp" => return WorkerClass::Mcp,
-                _ => {}
+            if let Some(class) = WorkerClass::from_role(&role) {
+                return class;
             }
         }
         let prog = std::env::args_os()
@@ -122,6 +148,8 @@ impl WorkerClass {
             WorkerClass::Micro
         } else if prog.ends_with("sofuu-agent") || prog == "sofuu-agent" {
             WorkerClass::Agent
+        } else if prog.ends_with("sofuu-emu") || prog == "sofuu-emu" {
+            WorkerClass::Emu
         } else {
             WorkerClass::Coordinator
         }
@@ -137,7 +165,12 @@ impl WorkerClass {
             WorkerClass::Brain | WorkerClass::Mcp => TeardownPolicy::AdaptiveTtl,
             // The coordinator itself and the micro profile are hosts, not
             // spawned workers; they never appear on the teardown path.
-            WorkerClass::Coordinator | WorkerClass::Micro => TeardownPolicy::Never,
+            // Companions and user subprocesses are caller-owned: only the
+            // caller's exit or the RSS watchdog ends them.
+            WorkerClass::Coordinator
+            | WorkerClass::Micro
+            | WorkerClass::Emu
+            | WorkerClass::Subprocess => TeardownPolicy::Never,
         }
     }
 }
@@ -293,7 +326,11 @@ impl BudgetGovernor {
             }
             // Worker-local engines are coordinator-sized: a worker never
             // inherits a 4 GiB ceiling from the host profile.
-            WorkerClass::Brain | WorkerClass::Ui | WorkerClass::Mcp => match snap.tier {
+            WorkerClass::Brain
+            | WorkerClass::Ui
+            | WorkerClass::Mcp
+            | WorkerClass::Emu
+            | WorkerClass::Subprocess => match snap.tier {
                 MemoryTier::Normal => 128,
                 MemoryTier::Warn => 64,
                 MemoryTier::Critical => 32,
@@ -315,7 +352,11 @@ impl BudgetGovernor {
                 MemoryTier::Warn => 6,
                 MemoryTier::Critical => 4,
             },
-            WorkerClass::Brain | WorkerClass::Ui | WorkerClass::Mcp => match tier {
+            WorkerClass::Brain
+            | WorkerClass::Ui
+            | WorkerClass::Mcp
+            | WorkerClass::Emu
+            | WorkerClass::Subprocess => match tier {
                 MemoryTier::Normal => 4,
                 MemoryTier::Warn => 3,
                 MemoryTier::Critical => 2,
@@ -348,6 +389,15 @@ impl BudgetGovernor {
             MemoryTier::Warn => 8,
             MemoryTier::Critical => 4,
         } * MIB) as usize
+    }
+
+    /// `SOFUU_EMOJI_ATLAS_MB` publication for the UI/emulator process. An
+    /// operator value always wins; otherwise the live tier decides. The
+    /// `sofuu-ui` security cap (16 MiB) still clamps whatever is set, so this
+    /// can only shrink the store.
+    pub fn emoji_atlas_mb(tier: MemoryTier) -> u64 {
+        env_mb("SOFUU_EMOJI_ATLAS_MB")
+            .unwrap_or_else(|| (Self::emoji_atlas_bytes(tier) / MIB as usize) as u64)
     }
 
     pub fn blur_slots(tier: MemoryTier) -> usize {
@@ -425,9 +475,144 @@ impl BudgetGovernor {
             WorkerClass::Ui => 180 * MIB, // atlases + font mmap + upload rings
             WorkerClass::Agent => 128 * MIB,
             WorkerClass::Mcp => 96 * MIB, // Python/uvx/Node child runtime
+            WorkerClass::Emu => 256 * MIB, // atlases + scene + raster scratch
+            WorkerClass::Subprocess => 32 * MIB,
             WorkerClass::Coordinator => 20 * MIB,
             WorkerClass::Micro => 8 * MIB,
         }
+    }
+
+    /// The sustained RSS/footprint ceiling the supervisor enforces for one
+    /// slot. `None` means "track the PID, but do not cap it" — a caller-owned
+    /// `sofuu.spawn` child is visible in `runtime status` without the runtime
+    /// pretending to own its lifetime.
+    ///
+    /// `SOFUU_EMU_MEM_BUDGET_MB` overrides the emulator tiers;
+    /// `SOFUU_WORKER_MEM_BUDGET_MB` overrides the W_BRAIN/W_UI caps.
+    pub fn rss_cap_bytes(class: WorkerClass, tier: MemoryTier) -> Option<u64> {
+        let mb = match class {
+            WorkerClass::Coordinator | WorkerClass::Micro => return None,
+            // An operator must opt a generic subprocess into a cap; the
+            // runtime still tracks the PID for visibility.
+            WorkerClass::Subprocess => return env_mb("SOFUU_SUBPROCESS_MEM_BUDGET_MB").map(|mb| mb * MIB),
+            // Post-fix legitimate emulator peak is ~103 MB (fontdue removal,
+            // 2026-12-11), so even the Critical tier keeps >1x headroom.
+            WorkerClass::Emu => {
+                return Some(
+                    env_mb("SOFUU_EMU_MEM_BUDGET_MB").unwrap_or(match tier {
+                        MemoryTier::Normal => 512,
+                        MemoryTier::Warn => 256,
+                        MemoryTier::Critical => 128,
+                    }) * MIB,
+                );
+            }
+            WorkerClass::Ui => match tier {
+                MemoryTier::Normal => 512,
+                MemoryTier::Warn => 256,
+                MemoryTier::Critical => 128,
+            },
+            WorkerClass::Brain => match tier {
+                MemoryTier::Normal => 512,
+                MemoryTier::Warn => 256,
+                MemoryTier::Critical => 128,
+            },
+            WorkerClass::Agent => match tier {
+                MemoryTier::Normal => 1024,
+                MemoryTier::Warn => 768,
+                MemoryTier::Critical => 512,
+            },
+            WorkerClass::Mcp => match tier {
+                MemoryTier::Normal => 512,
+                MemoryTier::Warn => 384,
+                MemoryTier::Critical => 256,
+            },
+        };
+        let mb = match class {
+            WorkerClass::Ui | WorkerClass::Brain => {
+                env_mb("SOFUU_WORKER_MEM_BUDGET_MB").unwrap_or(mb)
+            }
+            _ => mb,
+        };
+        Some(mb * MIB)
+    }
+
+    /// Kernel address-space ceiling handed to a spawned companion. The
+    /// emulator maps OS fonts lazily, so a strict RSS-sized `RLIMIT_AS` would
+    /// kill a healthy render; give it 6x the RSS budget with a 2 GiB floor.
+    pub fn rlimit_as_bytes(class: WorkerClass, rss_cap: Option<u64>) -> Option<u64> {
+        if std::env::var_os("SOFUU_NO_RLIMIT").is_some() {
+            return None;
+        }
+        match (class, rss_cap) {
+            // The root process is never capped: it IS the budget.
+            (WorkerClass::Coordinator | WorkerClass::Micro, _) => None,
+            (WorkerClass::Emu, Some(cap)) => Some(cap.saturating_mul(6).max(2 * 1024 * MIB)),
+            (_, Some(cap)) => Some(cap.saturating_mul(3).max(256 * MIB)),
+            _ => None,
+        }
+    }
+
+    /// Publish the live atlas tier to a child process (set-if-unset). An
+    /// operator's explicit value always wins, and the `sofuu-ui` security caps
+    /// still clamp whatever arrives.
+    pub fn publish_atlas_env(cmd: &mut std::process::Command, tier: MemoryTier) {
+        let mib = |bytes: usize| (bytes / (1024 * 1024)).max(1).to_string();
+        for (key, value) in [
+            (
+                "SOFUU_IMAGE_ATLAS_MB",
+                mib(BudgetGovernor::image_atlas_bytes(tier)),
+            ),
+            (
+                "SOFUU_FONT_ATLAS_MB",
+                mib(BudgetGovernor::font_atlas_bytes(tier)),
+            ),
+            (
+                "SOFUU_EMOJI_ATLAS_MB",
+                BudgetGovernor::emoji_atlas_mb(tier).to_string(),
+            ),
+        ] {
+            if std::env::var_os(key).is_none() {
+                cmd.env(key, value);
+            }
+        }
+    }
+
+    /// Apply the worker's own kernel ceiling at startup.
+    ///
+    /// `preexec` cannot reach a child that the JS layer starts through
+    /// `sofuu.spawn`, so a `__worker` entry point installs the same limit for
+    /// itself before it loads QuickJS or a GPU library. macOS does not
+    /// enforce `RLIMIT_AS`, so this is defence in depth on top of the 250 ms
+    /// RSS watchdog, never the only line.
+    pub fn apply_worker_self_limits() {
+        let class = WorkerClass::current();
+        if !class.is_supervised() {
+            return;
+        }
+        let tier = Self::global().tier();
+        let cap = Self::rss_cap_bytes(class, tier);
+        let Some(bytes) = Self::rlimit_as_bytes(class, cap) else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            let lim = libc::rlimit {
+                rlim_cur: bytes,
+                rlim_max: bytes,
+            };
+            // SAFETY: setrlimit is async-signal-safe and the struct is local.
+            let rc = unsafe { libc::setrlimit(libc::RLIMIT_AS, &lim) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "[sofuu/rt] RLIMIT_AS {} B not applied to {}: {err}",
+                    bytes,
+                    class.as_str()
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = bytes;
     }
 
     /// Stop-Before-Spawn: can a new `class` fit, and if not, which unleased
@@ -492,9 +677,17 @@ fn sample_uncached(worker_pids: &[u32]) -> BudgetSnapshot {
         telemetry.available_bytes,
         telemetry.pressure_level,
     );
+    /* Operator override for a constrained host (container memory limit,
+       shared CI box): admission must plan against the budget the process is
+       actually allowed to use, never the machine's physical RAM. Bytes, so
+       the number is unambiguous. */
+    let spendable_bytes = std::env::var("SOFUU_SPENDABLE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or_else(|| telemetry.spendable_bytes());
     BudgetSnapshot {
         tier,
-        spendable_bytes: telemetry.spendable_bytes(),
+        spendable_bytes,
         telemetry,
         sampled_ms: now_ms(),
     }
@@ -649,7 +842,11 @@ mod platform {
         static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
         let host = *HOST.get_or_init(|| {
             // SAFETY: returns the task's host port; valid for process life.
-            unsafe { libc::mach_host_self() }
+            // libc points at the out-of-tree `mach2` crate; adding a
+            // dependency for one port lookup is not worth the size.
+            #[allow(deprecated)]
+            let port = unsafe { libc::mach_host_self() };
+            port
         });
         let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
         let mut count = libc::HOST_VM_INFO64_COUNT;
@@ -691,6 +888,10 @@ mod platform {
             worker_footprint_bytes: None,
             worker_count: 0,
         }
+    }
+
+    pub fn pressure_level() -> Option<u32> {
+        sysctl_u32("kern.memorystatus_vm_pressure_level")
     }
 }
 
@@ -798,6 +999,145 @@ mod platform {
     }
 }
 
+// ── Live OS pressure source (U3) ─────────────────────────────────────────
+
+/// Attach the platform's live pressure notification. macOS uses
+/// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`; other platforms return false and
+/// keep the 250 ms sampling loop as the only detector (never a fabricated
+/// healthy reading).
+///
+/// Idempotent: a second call is a no-op. The handler runs on a background
+/// dispatch queue, invalidates the cached snapshot, re-samples, and notifies
+/// the pressure observer when the tier actually changed.
+pub fn install_pressure_source() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_pressure::install()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_pressure {
+    use std::os::raw::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+    use super::{BudgetGovernor, MemoryTier};
+
+    // libSystem's libdispatch exports these symbols; no crate dependency is
+    // needed for five entry points and one source-type constant.
+    extern "C" {
+        fn dispatch_source_create(
+            type_: *const c_void,
+            handle: usize,
+            mask: usize,
+            queue: *mut c_void,
+        ) -> *mut c_void;
+        fn dispatch_source_set_event_handler_f(
+            source: *mut c_void,
+            handler: Option<extern "C" fn(*mut c_void)>,
+        );
+        fn dispatch_set_context(obj: *mut c_void, ctx: *mut c_void);
+        fn dispatch_resume(obj: *mut c_void);
+        fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut c_void;
+    }
+
+    const DISPATCH_MEMORYPRESSURE_NORMAL: usize = 0x01;
+    const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x02;
+    const DISPATCH_MEMORYPRESSURE_CRITICAL: usize = 0x04;
+    const DISPATCH_QUEUE_PRIORITY_BACKGROUND: isize = -32768;
+
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    static SOURCE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    pub fn install() -> bool {
+        if INSTALLED.swap(true, Ordering::SeqCst) {
+            return true;
+        }
+        // The source-type constant is a libdispatch extern *variable*. Some
+        // SDK/toolchain combinations do not re-export it from libSystem at
+        // link time (observed on macOS 15 + nightly build-std: undefined
+        // `_dispatch_source_type_memorypressure`), so resolve the C name at
+        // runtime. libdispatch is already loaded by libSystem in every process;
+        // a null result just means no observer, never a broken build.
+        // SAFETY: `dlsym` reads the process symbol table; the name is static.
+        let kind = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"dispatch_source_type_memorypressure".as_ptr(),
+            )
+        };
+        if kind.is_null() {
+            return false;
+        }
+        // SAFETY: the queue is a process-global dispatch queue that outlives
+        // the process, and `kind` is the dispatch source-type constant.
+        unsafe {
+            let queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0);
+            if queue.is_null() {
+                return false;
+            }
+            let source = dispatch_source_create(
+                kind,
+                0,
+                DISPATCH_MEMORYPRESSURE_NORMAL
+                    | DISPATCH_MEMORYPRESSURE_WARN
+                    | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                queue,
+            );
+            if source.is_null() {
+                return false;
+            }
+            dispatch_set_context(source, source);
+            dispatch_source_set_event_handler_f(source, Some(handler));
+            SOURCE.store(source, Ordering::SeqCst);
+            dispatch_resume(source);
+        }
+        true
+    }
+
+    extern "C" fn handler(context: *mut c_void) {
+        let level = {
+            // SAFETY: a null context means the source was torn down; nothing
+            // left to read.
+            if context.is_null() {
+                return;
+            }
+            // The dispatch source itself carries the data we need; the
+            // pressure level is sampled from the same sysctl the poller uses
+            // so both paths agree on the number.
+            crate::rt::budget_governor::platform_pressure_level()
+        };
+        BudgetGovernor::global().invalidate();
+        crate::rt::budget_governor::reset_pressure_latch();
+        let tier = match level {
+            Some(2..=3) => MemoryTier::Warn,
+            Some(level) if level >= 4 => MemoryTier::Critical,
+            // DISPATCH_MEMORYPRESSURE_NORMAL (or a sysctl that is absent on
+            // this kernel) must fall through to the real sampler rather than
+            // assume all-clear.
+            _ => BudgetGovernor::global().sample().tier,
+        };
+        crate::rt::budget_governor::notify_pressure(tier);
+    }
+}
+
+/// The raw `kern.memorystatus_vm_pressure_level` reading, exposed so the
+/// dispatch handler and the sampler share one source of truth.
+pub fn platform_pressure_level() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        platform::pressure_level()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Process start time in platform clock units, paired with the PID to make a
 /// recycled PID unusable for identity pinning. `None` when unavailable.
 pub fn process_start_abstime(pid: u32) -> Option<u64> {
@@ -806,8 +1146,96 @@ pub fn process_start_abstime(pid: u32) -> Option<u64> {
 
 /// Resident/footprint bytes for one process (RSS on Linux,
 /// `ri_phys_footprint` on macOS). `None` when the platform cannot say.
-pub fn process_footprint_bytes(pid: u32) -> Option<u64> {
+///
+/// This is the watchdog path. It is deliberately a bare per-PID query: a
+/// 250 ms watchdog must never call `sample_aggregate`, because that would
+/// overwrite the cached host snapshot with a one-worker aggregate and make
+/// every later tier decision depend on which watchdog ran last.
+pub fn pid_footprint_bytes(pid: u32) -> Option<u64> {
     platform::process_footprint(pid)
+}
+
+/// Historical spelling kept for the control-socket status reply.
+pub fn process_footprint_bytes(pid: u32) -> Option<u64> {
+    pid_footprint_bytes(pid)
+}
+
+// ── Pressure observer hook ───────────────────────────────────────────────
+
+type PressureObserver = dyn Fn(MemoryTier) + Send + Sync;
+
+static PRESSURE_OBSERVER: OnceLock<Mutex<Option<Arc<PressureObserver>>>> = OnceLock::new();
+/// The tier the observer was last notified with, so a coalesced wakeup does
+/// not repeat the same eviction pass on every sample.
+static LAST_NOTIFIED_TIER: Mutex<Option<MemoryTier>> = Mutex::new(None);
+/// Set when a live pressure event asks the JS loop for an out-of-band GC.
+/// A background dispatch handler must never touch a QuickJS context, so it
+/// raises this latch and the loop consumes it at its next safe point.
+static PRESSURE_GC_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn observer_slot() -> &'static Mutex<Option<Arc<PressureObserver>>> {
+    PRESSURE_OBSERVER.get_or_init(|| Mutex::new(None))
+}
+
+/// Subscribe to live tier transitions (U3). Exactly one subscriber is
+/// supported: the coordinator runtime installs it once. The separate
+/// allocator track will subscribe `sofuu_alloc::purge(tier)` through this
+/// same seam, so no process contract changes then.
+pub fn set_pressure_observer<F>(f: F)
+where
+    F: Fn(MemoryTier) + Send + Sync + 'static,
+{
+    *observer_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+}
+
+/// Notify the subscriber when the tier actually changed. Returns true when
+/// the callback ran. Non-blocking by contract: callers are OS event handlers.
+pub fn notify_pressure(tier: MemoryTier) -> bool {
+    if tier != MemoryTier::Normal {
+        PRESSURE_GC_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let changed = {
+        let mut last = LAST_NOTIFIED_TIER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *last == Some(tier) {
+            false
+        } else {
+            *last = Some(tier);
+            true
+        }
+    };
+    if !changed {
+        return false;
+    }
+    let observer = observer_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(observer) = observer else {
+        return false;
+    };
+    observer(tier);
+    true
+}
+
+/// Reset the coalescing latch (tests, and after an explicit re-sample).
+pub fn reset_pressure_latch() {
+    *LAST_NOTIFIED_TIER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Consume an out-of-band GC request raised by a live pressure event.
+pub fn take_pressure_gc_request() -> bool {
+    PRESSURE_GC_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A5: ask the JS loop for a GC at its next safe point. The explicit
+/// `sofuu_rt_trim_memory` ABI uses this instead of synthesizing a tier
+/// notification (which would also drain workers and mutate the dedupe state).
+pub fn request_gc() {
+    PRESSURE_GC_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -1014,6 +1442,95 @@ mod tests {
         assert_eq!(
             BudgetGovernor::plan_spawn(&unknown, WorkerClass::Agent, &leased),
             SpawnPlan::Allow
+        );
+    }
+
+    #[test]
+    fn every_supervised_class_has_a_rss_cap_and_the_coordinator_does_not() {
+        assert_eq!(WorkerClass::from_role("emu"), Some(WorkerClass::Emu));
+        assert_eq!(
+            WorkerClass::from_role("subprocess"),
+            Some(WorkerClass::Subprocess)
+        );
+        assert!(WorkerClass::Emu.is_supervised());
+        assert!(WorkerClass::Subprocess.is_supervised());
+        assert!(!WorkerClass::Coordinator.is_supervised());
+        assert!(!WorkerClass::Micro.is_supervised());
+        for tier in [MemoryTier::Normal, MemoryTier::Warn, MemoryTier::Critical] {
+            let ui = BudgetGovernor::rss_cap_bytes(WorkerClass::Ui, tier).unwrap();
+            let brain = BudgetGovernor::rss_cap_bytes(WorkerClass::Brain, tier).unwrap();
+            let agent = BudgetGovernor::rss_cap_bytes(WorkerClass::Agent, tier).unwrap();
+            assert_eq!(ui, brain);
+            assert!(
+                agent >= ui,
+                "an agent task needs at least the renderer's headroom"
+            );
+            assert_eq!(
+                BudgetGovernor::rss_cap_bytes(WorkerClass::Coordinator, tier),
+                None
+            );
+            assert_eq!(
+                BudgetGovernor::rss_cap_bytes(WorkerClass::Micro, tier),
+                None
+            );
+            // A generic subprocess is tracked for visibility but capped only
+            // when an operator asks: killing a user's `git` would be wrong.
+            assert_eq!(
+                BudgetGovernor::rss_cap_bytes(WorkerClass::Subprocess, tier),
+                None
+            );
+        }
+        // The emulator tier is a recorded decision (plan §6.2: 512/256/128).
+        if std::env::var_os("SOFUU_EMU_MEM_BUDGET_MB").is_none() {
+            assert_eq!(
+                BudgetGovernor::rss_cap_bytes(WorkerClass::Emu, MemoryTier::Normal),
+                Some(512 * MIB)
+            );
+            assert!(
+                BudgetGovernor::rss_cap_bytes(WorkerClass::Emu, MemoryTier::Normal)
+                    > BudgetGovernor::rss_cap_bytes(WorkerClass::Emu, MemoryTier::Warn)
+            );
+            assert!(
+                BudgetGovernor::rss_cap_bytes(WorkerClass::Emu, MemoryTier::Warn)
+                    > BudgetGovernor::rss_cap_bytes(WorkerClass::Emu, MemoryTier::Critical)
+            );
+        }
+        assert_eq!(BudgetGovernor::emoji_atlas_mb(MemoryTier::Normal), 16);
+        assert_eq!(BudgetGovernor::emoji_atlas_mb(MemoryTier::Critical), 4);
+    }
+
+    #[test]
+    fn rlimit_keeps_headroom_for_the_renderers_font_maps() {
+        if std::env::var_os("SOFUU_NO_RLIMIT").is_some() {
+            return;
+        }
+        let cap = 512 * MIB;
+        // 6x for the emulator (font/image maps), floored at 2 GiB.
+        assert_eq!(
+            BudgetGovernor::rlimit_as_bytes(WorkerClass::Emu, Some(cap)),
+            Some(3 * 1024 * MIB)
+        );
+        // 3x for every other worker, floored at 256 MiB.
+        assert_eq!(
+            BudgetGovernor::rlimit_as_bytes(WorkerClass::Agent, Some(cap)),
+            Some(1536 * MIB)
+        );
+        assert_eq!(
+            BudgetGovernor::rlimit_as_bytes(WorkerClass::Ui, Some(1)),
+            Some(256 * MIB),
+            "a tiny cap must not install a ceiling a runtime cannot boot under"
+        );
+        // No cap means no kernel ceiling to size.
+        assert_eq!(BudgetGovernor::rlimit_as_bytes(WorkerClass::Ui, None), None);
+        assert_eq!(BudgetGovernor::rlimit_as_bytes(WorkerClass::Coordinator, Some(cap)), None);
+    }
+
+    #[test]
+    fn plan_spawn_reserves_more_for_the_companion_than_for_a_subprocess() {
+        assert_eq!(BudgetGovernor::estimate_worker_bytes(WorkerClass::Emu), 256 * MIB);
+        assert_eq!(
+            BudgetGovernor::estimate_worker_bytes(WorkerClass::Subprocess),
+            32 * MIB
         );
     }
 

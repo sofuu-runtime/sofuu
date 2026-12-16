@@ -22,13 +22,6 @@ fn unit(i: usize) -> Vec<f32> {
     v
 }
 
-fn now_secs() -> u32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
-        .unwrap_or(0)
-}
-
 /// Per-day survival for a week-use schedule: at day 7k the record is
 /// positively reinforced (strength ride included, like the real recall
 /// path's user continuation), then one day tick applies. Returns the

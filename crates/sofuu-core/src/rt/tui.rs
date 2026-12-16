@@ -1623,15 +1623,11 @@ mod tests {
         // Head ring: push + drain only when the dead prefix warrants it.
         let t1 = Instant::now();
         let mut v2: Vec<String> = (0..MAX_LINES).map(|i| format!("row{i}")).collect();
-        let mut head = 0usize;
         for i in 0..N {
             v2.push(format!("x{i}"));
             if v2.len() >= 2 * MAX_LINES {
                 let drop_n = v2.len() - MAX_LINES;
                 v2.drain(..drop_n);
-                head = 0;
-            } else if v2.len() > MAX_LINES {
-                head += 1;
             }
         }
         let headring = t1.elapsed();

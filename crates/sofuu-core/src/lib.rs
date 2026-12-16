@@ -18,6 +18,9 @@ pub mod brain_cmd; // W7: `sofuu brain verify|repair|stats|backup|restore|migrat
 pub mod capabilities; // R1: the capability manifest (sofuu.capabilities)
 pub mod channel_config; // Per-agent channels.json + --setup-channel / --edit-channel
 pub mod compiler; // `sofuu compile`: append-trailer standalone agent binaries
+pub mod compiler_strict; // C2–C4: static capability/bounds/policy gate for `sofuu compile`
+#[cfg(test)]
+mod compile_gate_e2e; // C1–C6 end-to-end against the workspace's own lean base
 pub mod daemon_cmd; // `sofuu daemon`: 24/7 autonomous background agent supervisor
 pub mod embedding; // compact learned semantic projector for memory recall
 pub mod embed_config; // H2: process-global embedded-mode config (is_embedded, config_root, signals)

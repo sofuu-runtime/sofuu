@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use super::mavlink_gate::{self as gate, HardwarePolicy, Verdict};
+use super::mavlink_gate::{HardwarePolicy, Verdict};
 use super::mavlink_link::{self as link, LinkCore};
 
 struct Slot {

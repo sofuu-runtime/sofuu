@@ -115,7 +115,27 @@ fn map_supervisor_error(err: crate::rt::supervisor::SupervisorError) -> (String,
             E_WORKER_HANDLE.to_string(),
             format!("brain worker {key} is no longer registered"),
         ),
+        E::MemBudget {
+            class,
+            needed_bytes,
+            spendable_bytes,
+        } => (
+            "E_MEM_BUDGET".to_string(),
+            format!(
+                "E_MEM_BUDGET: {class:?} needs {needed_bytes} B, {spendable_bytes} B spendable"
+            ),
+        ),
         other => (E_WORKER_SPAWN.to_string(), other.to_string()),
+    }
+}
+
+/// A plain spawn error keeps a budget refusal's own stable code so a JS
+/// caller can branch on `E_MEM_BUDGET` instead of parsing a wrapped message.
+fn spawn_error_code(message: &str) -> String {
+    if message.starts_with("E_MEM_BUDGET") {
+        "E_MEM_BUDGET".to_string()
+    } else {
+        E_WORKER_SPAWN.to_string()
     }
 }
 
@@ -173,7 +193,7 @@ fn ensure_live(slot: &Slot, supervisor: &Supervisor) -> Result<(), (String, Stri
             let mut shared = slot.shared.clone();
             shared
                 .respawn_in_place()
-                .map_err(|e| (E_WORKER_SPAWN.to_string(), e))?;
+                .map_err(|e| (spawn_error_code(&e), e))?;
             supervisor
                 .revive(&slot.key, Box::new(slot.shared.clone()), unix_ms())
                 .map_err(map_supervisor_error)
@@ -333,7 +353,7 @@ fn open(path: &str, dim: usize, space: &str) -> Result<u32, (String, String)> {
     }
     let program = worker_program().map_err(|e| (E_WORKER_SPAWN.to_string(), e))?;
     let shared = SharedBrainWorker::respawnable(&program, path, dim)
-        .map_err(|e| (E_WORKER_SPAWN.to_string(), format!("memory.open: {e}")))?;
+        .map_err(|e| (spawn_error_code(&e), format!("memory.open: {e}")))?;
     let key = register_with_coordinator(&shared);
     let id = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
     let mut slots = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -527,6 +547,7 @@ pub unsafe fn install(ctx: *mut JSContext) {
         _ if cfg!(has_qtsq) => return,
         _ => false,
     };
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut names: Vec<(&str, JSCFunction)> = vec![
         ("__sofuu_brain_open", js_open as JSCFunction),
         ("__sofuu_brain_call", js_call as JSCFunction),
@@ -629,5 +650,19 @@ pub fn close_all() {
     };
     for slot in slots {
         teardown(slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_budget_refusal_keeps_its_own_code() {
+        assert_eq!(
+            spawn_error_code("E_MEM_BUDGET: Brain needs 1 B, 0 B spendable"),
+            "E_MEM_BUDGET"
+        );
+        assert_eq!(spawn_error_code("spawn /x: no such file"), E_WORKER_SPAWN);
     }
 }

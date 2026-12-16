@@ -330,6 +330,20 @@ fn main() -> ExitCode {
     // 1. Embedded Payload (Standalone compiled agent binary mode)
     match sofuu_core::compiler::detect_embedded_payload() {
         Ok(Some(payload)) => {
+            /* C6: `sofuu compile` boots the artifact it just emitted with this
+             * set. Load the program, do not run it. */
+            if std::env::var_os("SOFUU_AOT_VERIFY").is_some() {
+                return match sofuu_core::compiler::aot_probe(&payload) {
+                    Ok(receipt) => {
+                        println!("[aot] ok {receipt}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("[aot] {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             /* CP-046/CP-047: answer for the artifact before the embedded
              * program ever runs. */
             let is_kaze = std::path::Path::new(&payload.entry).extension().is_some_and(|ext| ext == "kaze");

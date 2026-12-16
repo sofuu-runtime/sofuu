@@ -44,6 +44,16 @@
   if (!sofuu.agent) sofuu.agent = {};
   var A = sofuu.agent;
 
+  /* U3: publish the activity phase so the coordinator tears down a worker
+   * this step does not need (an unused MCP server, a spare brain) before the
+   * next model request instead of waiting out an idle TTL. The binding is
+   * absent on a one-shot CLI; telemetry must never break a run. */
+  function activity(phase) {
+    try {
+      if (typeof __sofuu_activity === 'function') __sofuu_activity(String(phase));
+    } catch (eAct) { /* no coordinator: nothing to schedule */ }
+  }
+
   function makeError(code, msg, details) {
     var err = new Error(msg);
     err.name = 'SofuuError';
@@ -6635,6 +6645,10 @@
          * op field mid-flight. obsLastTool stays the checkpoint's "last". */
         var tn = String(name || '');
         obsLastTool = tn;
+        /* U3: a tool batch is ToolCall; code_eval is Code. Both keep the MCP
+         * and brain workers out of the StopNow bucket, and the next model
+         * request flips back to Recall below. */
+        activity(tn === 'code_eval' ? 'code' : 'tool');
         obsEmit(runId, obsPath, 'tool_call', stepsTotal,
                 { id: String(callId || ''), name: tn, args_bytes: obsBytes(args) }, false);
         var attempt = 0;
@@ -6719,6 +6733,8 @@
                   ok: !obsToolFault(text),
                   bytes: String(text == null ? '' : text).length,
                   ms: toolMs }, false);
+        /* U3: the batch is done — the next step is another model request. */
+        activity('recall');
         return text;
       }
 
@@ -8397,15 +8413,31 @@
    * underlying provider call still lands in the void; usage from it is
    * simply not counted — the run is dead anyway). */
   function withCancelGuard(state, p) {
+    if (state.cancelled) return Promise.reject(new Error('cancelled'));
     return new Promise(function (resolve, reject) {
-      p.then(resolve, reject);
-      var iv = setInterval(function () {
-        if (state.cancelled) {
-          clearInterval(iv);
-          reject(new Error('cancelled'));
-        }
-      }, 25);
-      p.then(function () { clearInterval(iv); }, function () { clearInterval(iv); });
+      var settled = false;
+      function stop() {
+        var idx = state.aborts.indexOf(onCancel);
+        if (idx >= 0) state.aborts.splice(idx, 1);
+      }
+      function onCancel() {
+        if (settled) return;
+        settled = true;
+        stop();
+        reject(new Error('cancelled'));
+      }
+      state.aborts.push(onCancel);
+      p.then(function (v) {
+        if (settled) return;
+        settled = true;
+        stop();
+        resolve(v);
+      }, function (e) {
+        if (settled) return;
+        settled = true;
+        stop();
+        reject(e);
+      });
     });
   }
 

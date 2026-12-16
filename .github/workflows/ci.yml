@@ -139,6 +139,12 @@ jobs:
       - name: Size cap
         run: make size-check
 
+      # PQC4: the hybrid post-quantum crate (ML-KEM/ML-DSA/X25519/Ed25519 +
+      # dual envelopes) is zero-dependency and KAT-tested; keep it green in
+      # CI so the release-signing path cannot rot between releases.
+      - name: PQC crate tests (sofuu-pqc)
+        run: cargo test -p sofuu-pqc
+
       # R-33 (AUDIT-2026-10-29): bc-check was only a prerequisite of
       # headless-test, so a change that skipped that target, or an operator
       # running the smoke job alone, could ship drifted bytecode. It is now an

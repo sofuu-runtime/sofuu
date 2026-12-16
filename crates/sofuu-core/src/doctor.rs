@@ -1484,7 +1484,7 @@ mod tests {
     /// never ran.
     #[test]
     fn an_unavailable_capability_is_not_reported_as_a_success() {
-        use super::{unavailable, unverified, COUNTS, JSON_MODE, REPORT};
+        use super::{unavailable, COUNTS, JSON_MODE, REPORT};
         JSON_MODE.with(|j| j.set(true));
         REPORT.with(|r| r.borrow_mut().clear());
         unavailable("model inference: no model is configured");
@@ -1498,7 +1498,7 @@ mod tests {
 
     #[test]
     fn an_unexercised_capability_is_counted_separately() {
-        use super::{unavailable, unverified, COUNTS, JSON_MODE, REPORT};
+        use super::{unverified, COUNTS, JSON_MODE, REPORT};
         JSON_MODE.with(|j| j.set(true));
         REPORT.with(|r| r.borrow_mut().clear());
         unverified("model inference: not exercised");

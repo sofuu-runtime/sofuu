@@ -182,6 +182,33 @@ Java_com_sofuu_runtime_SofuuBridge_nativeRtNew(JNIEnv *env, jclass cls, jstring 
     return (jlong)(intptr_t)rt;
 }
 
+/* S1/S2: SofuuBridge.nativeRtNewEx(config, outEnvelope) → long (pointer as jlong),
+ * populating outEnvelope[0] with the JSON boot/refusal envelope when provided. */
+JNIEXPORT jlong JNICALL
+Java_com_sofuu_runtime_SofuuBridge_nativeRtNewEx(JNIEnv *env, jclass cls, jstring config, jobjectArray out_envelope) {
+    (void)cls;
+    const char *config_c = NULL;
+    if (config != NULL) {
+        config_c = (*env)->GetStringUTFChars(env, config, NULL);
+    }
+    char *err_json = NULL;
+    SofuuRuntime *rt = sofuu_rt_new_ex(config_c, &err_json);
+    if (config != NULL && config_c != NULL) {
+        (*env)->ReleaseStringUTFChars(env, config, config_c);
+    }
+    if (out_envelope != NULL && (*env)->GetArrayLength(env, out_envelope) > 0 && err_json != NULL) {
+        jstring jenv = sofuu_utf8_to_jstring(env, err_json);
+        if (jenv != NULL) {
+            (*env)->SetObjectArrayElement(env, out_envelope, 0, jenv);
+            (*env)->DeleteLocalRef(env, jenv);
+        }
+    }
+    if (err_json != NULL) {
+        sofuu_free(err_json);
+    }
+    return (jlong)(intptr_t)rt;
+}
+
 /* SofuuBridge.nativeRtFree(rt) */
 JNIEXPORT void JNICALL
 Java_com_sofuu_runtime_SofuuBridge_nativeRtFree(JNIEnv *env, jclass cls, jlong rt_ptr) {
@@ -207,8 +234,10 @@ Java_com_sofuu_runtime_SofuuBridge_nativeRtEval(JNIEnv *env, jclass cls, jlong r
     int rc = sofuu_rt_eval((SofuuRuntime *)(intptr_t)rt_ptr, source_c, &out);
     free(source_c);
 
-    if (rc != SOFUU_OK || out == NULL) {
-        if (out) sofuu_free(out);
+    /* Preserve structured failure envelopes (wrong_thread, E_COMPILE_STRICT,
+     * E_TIMEOUT) when out != NULL so Kotlin callers can inspect error.code. */
+    if (out == NULL) {
+        (void)rc;
         return NULL;
     }
 
@@ -439,8 +468,8 @@ Java_com_sofuu_runtime_SofuuBridge_nativeRtCall(JNIEnv *env, jclass cls, jlong r
     free(method_c);
     free(args_c);
 
-    if (rc != SOFUU_OK || out == NULL) {
-        if (out) sofuu_free(out);
+    if (out == NULL) {
+        (void)rc;
         return NULL;
     }
 

@@ -746,7 +746,7 @@ pub(crate) fn opts_from_json(j: Option<serde_json::Value>) -> Result<RunOptions,
         opts.heap_bytes = kb.saturating_mul(1024);
     }
 
-    let mut add_grant = |opts: &mut RunOptions, family: &str, backend: Option<&str>| -> Result<(), KazeError> {
+    let add_grant = |opts: &mut RunOptions, family: &str, backend: Option<&str>| -> Result<(), KazeError> {
         if family.trim().is_empty() {
             return Err(KazeError::new("E_CAP_INVALID", "grant family cannot be empty"));
         }

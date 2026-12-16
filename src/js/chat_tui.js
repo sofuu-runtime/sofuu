@@ -10,6 +10,16 @@
  */
 
 (function() {
+  /* U3: publish the activity phase to the coordinator so workers this turn
+   * does not need (an idle MCP server, a spare brain) are torn down during
+   * the turn instead of after it. The binding is absent on a one-shot CLI,
+   * and telemetry must never break a turn. */
+  function activity(phase) {
+    try {
+      if (typeof __sofuu_activity === 'function') __sofuu_activity(String(phase));
+    } catch (e) { /* no coordinator: nothing to schedule */ }
+  }
+
   function makeError(code, msg, details) {
     var err = new Error(msg);
     err.name = 'SofuuError';
@@ -3756,6 +3766,11 @@
             CURRENT_PHASE = ph;
             PHASE_FRAME = 0;
           }
+          /* U3: mirror the step to the coordinator's activity scheduler so a
+           * worker the phase does not need is torn down mid-turn. */
+          if (e.kind === 'tool_call' || e.kind === 'tool_result') activity('tool');
+          else if (e.kind === 'code' || e.kind === 'code_eval') activity('code');
+          else if (e.kind === 'llm' || e.kind === 'answer_delta') activity('recall');
           if (e.kind === 'think') {
             stopAnim();
             thinks.push(String(p.text || ''));
@@ -5245,6 +5260,7 @@
         });
         if (recovered) archivePendingRecovery = recovered;
       }
+      activity('recall');
       for (;;) {
         const cur = chain[chainIdx];
         const curModel = cur ? cur.model : cfg.model;
@@ -5319,6 +5335,8 @@
       failoverTo = null;
       archiveLastFailure = null;
       if (turnErr) out('\x1b[' + T('error') + 'm  ✗ ' + String((turnErr && turnErr.message) || turnErr) + '\x1b[0m\n');
+      /* The prompt is back: the turn's agent/brain need is over. */
+      activity('idle');
     }
     /* Brain flush happens per-store inside sofuu.agent.run (agent.js). */
     /* Disconnect every MCP server: their child processes hold ref'd libuv

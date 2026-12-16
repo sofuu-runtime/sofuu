@@ -379,14 +379,6 @@ impl<'a> JsxTranspiler<'a> {
 
         // ── 3. Children ──
         let mut children = Vec::new();
-        let close_tag = if is_fragment {
-            "</>".to_string()
-        } else {
-            // Raw tag name without quotes
-            let clean_name = tag_repr.trim_matches('"');
-            format!("</{}>", clean_name)
-        };
-        let close_bytes = close_tag.as_bytes();
 
         while self.pos < self.len {
             // Check for closing tag `</...>` (exact match or space-tolerant match)

@@ -35,6 +35,8 @@ use std::path::{Path, PathBuf};
 
 use sofuu_ffi::qjs;
 
+use crate::compiler_strict::{self, Audit, Budget, Capability, ManifestSpec};
+
 /// `SOFUU_BIN_V1` — exactly 12 bytes, so the trailer starts on a word
 /// boundary. (The spec writes the magic with a trailing `\0` and calls it 12
 /// bytes; `SOFUU_BIN_V1` is already 12, so the NUL is dropped rather than
@@ -48,9 +50,14 @@ pub const TRAILER_VERSION: u16 = 1;
 
 /// Marker at the start of the payload body (behind the trailer).
 const PAYLOAD_MAGIC: &[u8; 8] = b"SOFUUPK1";
-const PAYLOAD_VERSION: u16 = 1;
-/// magic(8) ver(2) flags(2) bc_len(4) brain_len(4) brain_dim(4) name_len(2) rsv(2)
-const PAYLOAD_HEADER_LEN: usize = 28;
+/// v2 adds the build manifest after the brain; v1 stays readable so artifacts
+/// produced by older binaries still boot on this runtime.
+const PAYLOAD_VERSION: u16 = 2;
+const PAYLOAD_VERSION_V1: u16 = 1;
+/// v1: magic(8) ver(2) flags(2) bc_len(4) brain_len(4) brain_dim(4) name_len(2) rsv(2)
+const PAYLOAD_HEADER_LEN_V1: usize = 28;
+/// v2 adds manifest_len(4) before the name.
+const PAYLOAD_HEADER_LEN: usize = 32;
 
 const FLAG_BC_GZIPPED: u16 = 1 << 0;
 
@@ -123,9 +130,14 @@ pub struct EmbeddedPayload {
     pub brain_dim: u32,
     /// CRC32 the trailer recorded, reused to name an extracted brain.
     pub crc32: u32,
+    /// C5 build manifest JSON (v2 payloads). `None` for v1 artifacts.
+    pub manifest: Option<Vec<u8>>,
+    /// Payload format version the artifact speaks (1 or 2).
+    pub version: u16,
 }
 
-/// The whole payload body: header, entry name, bytecode, brain.
+/// The whole payload body: header, entry name, bytecode, brain, manifest.
+#[cfg(test)]
 fn encode_payload(
     entry: &str,
     bytecode: &[u8],
@@ -133,9 +145,23 @@ fn encode_payload(
     brain: Option<&[u8]>,
     brain_dim: u32,
 ) -> Vec<u8> {
+    encode_payload_with_manifest(entry, bytecode, gzipped, brain, brain_dim, None)
+}
+
+fn encode_payload_with_manifest(
+    entry: &str,
+    bytecode: &[u8],
+    gzipped: bool,
+    brain: Option<&[u8]>,
+    brain_dim: u32,
+    manifest: Option<&[u8]>,
+) -> Vec<u8> {
     let name = entry.as_bytes();
     let brain = brain.unwrap_or(&[]);
-    let mut out = Vec::with_capacity(PAYLOAD_HEADER_LEN + name.len() + bytecode.len() + brain.len());
+    let manifest = manifest.unwrap_or(&[]);
+    let mut out = Vec::with_capacity(
+        PAYLOAD_HEADER_LEN + name.len() + bytecode.len() + brain.len() + manifest.len(),
+    );
     out.extend_from_slice(PAYLOAD_MAGIC);
     out.extend_from_slice(&PAYLOAD_VERSION.to_le_bytes());
     out.extend_from_slice(&(if gzipped { FLAG_BC_GZIPPED } else { 0u16 }).to_le_bytes());
@@ -144,25 +170,41 @@ fn encode_payload(
     out.extend_from_slice(&brain_dim.to_le_bytes());
     out.extend_from_slice(&(name.len() as u16).to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
     out.extend_from_slice(name);
     out.extend_from_slice(bytecode);
     out.extend_from_slice(brain);
+    out.extend_from_slice(manifest);
     out
 }
 
 /// Decode a payload body. Every length is bounds-checked against the body:
 /// this runs on bytes that came off disk, on every boot.
 fn decode_payload(p: &[u8], crc32: u32) -> Result<EmbeddedPayload, String> {
-    if p.len() < PAYLOAD_HEADER_LEN || &p[..8] != PAYLOAD_MAGIC {
+    if p.len() < PAYLOAD_HEADER_LEN_V1 || &p[..8] != PAYLOAD_MAGIC {
         return Err("ERR_BINARY_CORRUPTED: the embedded payload is not a Sofuu payload (bad magic)".to_string());
     }
     let ver = u16::from_le_bytes([p[8], p[9]]);
-    if ver != PAYLOAD_VERSION {
-        return Err(format!(
-            "ERR_BINARY_CORRUPTED: the embedded payload speaks format v{ver}; this runtime speaks v{PAYLOAD_VERSION} \
-             — recompile the agent with this binary"
-        ));
-    }
+    let (header_len, manifest_len) = match ver {
+        PAYLOAD_VERSION_V1 => (PAYLOAD_HEADER_LEN_V1, 0usize),
+        PAYLOAD_VERSION => {
+            if p.len() < PAYLOAD_HEADER_LEN {
+                return Err("ERR_BINARY_CORRUPTED: the embedded payload header is truncated".to_string());
+            }
+            (
+                PAYLOAD_HEADER_LEN,
+                u32::from_le_bytes(p[28..32].try_into().map_err(|_| {
+                    "ERR_BINARY_CORRUPTED: invalid manifest length".to_string()
+                })?) as usize,
+            )
+        }
+        other => {
+            return Err(format!(
+                "ERR_BINARY_CORRUPTED: the embedded payload speaks format v{other}; this runtime speaks v{PAYLOAD_VERSION} \
+                 — recompile the agent with this binary"
+            ));
+        }
+    };
     let flags = u16::from_le_bytes([p[10], p[11]]);
     let bc_len = u32::from_le_bytes(
         p[12..16]
@@ -181,15 +223,18 @@ fn decode_payload(p: &[u8], crc32: u32) -> Result<EmbeddedPayload, String> {
     );
     let name_len = u16::from_le_bytes([p[24], p[25]]) as usize;
 
-    let name_start = PAYLOAD_HEADER_LEN;
+    let name_start = header_len;
     let bc_start = name_start
         .checked_add(name_len)
         .ok_or_else(|| "ERR_BINARY_CORRUPTED: the embedded payload has a corrupt header".to_string())?;
     let brain_start = bc_start
         .checked_add(bc_len)
         .ok_or_else(|| "ERR_BINARY_CORRUPTED: the embedded payload has a corrupt header".to_string())?;
-    let end = brain_start
+    let manifest_start = brain_start
         .checked_add(brain_len)
+        .ok_or_else(|| "ERR_BINARY_CORRUPTED: the embedded payload has a corrupt header".to_string())?;
+    let end = manifest_start
+        .checked_add(manifest_len)
         .ok_or_else(|| "ERR_BINARY_CORRUPTED: the embedded payload has a corrupt header".to_string())?;
     if end > p.len() {
         return Err(format!(
@@ -203,7 +248,12 @@ fn decode_payload(p: &[u8], crc32: u32) -> Result<EmbeddedPayload, String> {
         return Err("ERR_BINARY_CORRUPTED: the embedded payload carries no bytecode".to_string());
     }
     let brain = if brain_len > 0 {
-        Some(p[brain_start..end].to_vec())
+        Some(p[brain_start..manifest_start].to_vec())
+    } else {
+        None
+    };
+    let manifest = if manifest_len > 0 {
+        Some(p[manifest_start..end].to_vec())
     } else {
         None
     };
@@ -214,6 +264,8 @@ fn decode_payload(p: &[u8], crc32: u32) -> Result<EmbeddedPayload, String> {
         brain,
         brain_dim,
         crc32,
+        manifest,
+        version: ver,
     })
 }
 
@@ -515,6 +567,59 @@ pub struct MountedBrain {
     pub dim: u32,
 }
 
+/// C6: boot-probe an emitted artifact without executing its program.
+///
+/// Every entry point (`sofuu`, `sofuu-agent`, `sofuu-micro`) answers
+/// `SOFUU_AOT_VERIFY=1` with this, so a probe means the same thing on every
+/// base profile. It loads what a real run loads and stops before the first
+/// instruction: gzip + `JS_ReadObject` for the bytecode, an archive unpack for
+/// the brain, and a readable manifest when the payload carries one.
+///
+/// A probe that ran the program would be measuring the agent, not the
+/// artifact; a probe that only checked the trailer would not notice bytecode
+/// the runtime cannot read.
+pub fn aot_probe(payload: &EmbeddedPayload) -> Result<String, String> {
+    let rt = sofuu_ffi::SofuuRuntime::init().ok_or_else(|| "runtime init failed".to_string())?;
+    // SAFETY: engine_ctx() is this runtime's live context; loading a bytecode
+    // object does not execute it.
+    let loaded = unsafe {
+        crate::rt::engine::compiled_bytecode_loads(
+            rt.engine_ctx() as *mut qjs::JSContext,
+            &payload.bytecode,
+            &payload.entry,
+        )
+    }?;
+    let brain = materialize_brain(payload)?;
+    let schema = match payload.manifest.as_deref() {
+        Some(bytes) => Some(
+            compiler_strict::parse_manifest(bytes)
+                .ok_or_else(|| {
+                    "the payload carries a build manifest this runtime cannot read".to_string()
+                })?
+                .get("schema")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-")
+                .to_string(),
+        ),
+        None => None,
+    };
+    Ok(format!(
+        "entry={} bytecode={loaded}B gzip={} brain={} manifest={} schema={}",
+        payload.entry,
+        payload.gzipped,
+        brain
+            .as_ref()
+            .map(|b| format!("dim {}", b.dim))
+            .unwrap_or_else(|| "none".to_string()),
+        payload
+            .manifest
+            .as_ref()
+            .map(|m| format!("{}B", m.len()))
+            .unwrap_or_else(|| "none".to_string()),
+        schema.as_deref().unwrap_or("-"),
+    ))
+}
+
 /// Where an embedded brain lives once it has been written out.
 ///
 /// An existing file is never overwritten: the payload is a *seed*, and a
@@ -731,6 +836,90 @@ fn err(code: &'static str, message: impl Into<String>) -> CompileError {
     }
 }
 
+/// The refusal a strict build prints: every blocking finding with its line,
+/// then the explicit escape hatch. Never a bare "strict check failed".
+fn strict_refusal(entry: &str, audit: &Audit) -> CompileError {
+    let fatal: Vec<_> = audit.fatal().collect();
+    let mut message = format!("{entry}: {} blocking finding(s) under --strict\n", fatal.len());
+    for issue in fatal.iter().take(12) {
+        message.push_str(&format!(
+            "  line {} [{}] {}\n",
+            issue.line, issue.code, issue.message
+        ));
+    }
+    if fatal.len() > 12 {
+        message.push_str(&format!("  … {} more\n", fatal.len() - 12));
+    }
+    message.push_str(
+        "  fix the findings, attach --policy <file>, or pass --dev to ship a prototype \
+         (its manifest records 'dev-unverified').",
+    );
+    err("E_COMPILE_STRICT", message)
+}
+
+/// C6: boot the staged artifact with `SOFUU_AOT_VERIFY=1` and a hard deadline.
+///
+/// The probe loads the payload's bytecode (gzip + `JS_ReadObject`) and mounts
+/// the embedded brain, then exits before executing the program. Isolation: the
+/// child gets a scratch `HOME`, never inherits `SOFUU_PLAIN`, and is killed at
+/// the deadline rather than trusted to return.
+fn aot_verify(path: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let scratch = std::env::temp_dir().join(format!("sofuu-aot-{}", std::process::id()));
+    let home = scratch.join("home");
+    let mut child = Command::new(path)
+        .env("SOFUU_AOT_VERIFY", "1")
+        .env("HOME", &home)
+        .env_remove("SOFUU_PLAIN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot execute {path}: {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = child
+                    .wait_with_output()
+                    .map_err(|e| format!("cannot read {path}'s output: {e}"))?;
+                let _ = std::fs::remove_dir_all(&scratch);
+                if status.success() {
+                    return Ok(());
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let lines: Vec<&str> = stderr.lines().collect();
+                let detail = lines[lines.len().saturating_sub(8)..].join("\n");
+                return Err(format!(
+                    "exit {}{}",
+                    status.code().unwrap_or(-1),
+                    if detail.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", detail.trim())
+                    }
+                ));
+            }
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&scratch);
+                return Err(
+                    "timed out after 5s (a boot probe that cannot finish is a failure, \
+                     not a slow pass)"
+                        .to_string(),
+                );
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = std::fs::remove_dir_all(&scratch);
+                return Err(format!("cannot wait on {path}: {e}"));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CompileProfile {
     /// Lean agent base: smallest possible binary, excludes local GGUF inference & full CLI commands.
@@ -764,6 +953,28 @@ pub struct CompileOptions {
     pub profile: CompileProfile,
     /// Custom base executable path to append the payload to.
     pub base: Option<String>,
+    /// C1: fail closed on C2–C4 violations. `sofuu compile` turns this on by
+    /// default; `--dev` turns it off and stamps a dev-unverified manifest.
+    pub strict: bool,
+    /// C1: prototype mode, explicitly marked in the build manifest.
+    pub dev: bool,
+    /// C2: closed-world policy file (`--policy`).
+    pub policy: Option<String>,
+    /// C2: explicit opt-out from attaching a policy (`--no-policy`).
+    pub no_policy: bool,
+    /// C6: run the emitted artifact's AOT boot probe before publishing.
+    pub verify: bool,
+}
+
+impl CompileOptions {
+    /// The CLI defaults: strict analysis and the AOT probe are on.
+    pub fn release() -> Self {
+        Self {
+            strict: true,
+            verify: true,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -780,6 +991,12 @@ pub struct CompileReport {
     pub stripped: bool,
     pub profile: &'static str,
     pub base_source: String,
+    /// C1: `strict`, `relaxed`, or `dev-unverified`.
+    pub mode: &'static str,
+    /// C5: manifest bytes embedded in the payload.
+    pub manifest: Option<u64>,
+    /// C6: the emitted artifact passed its boot probe before publication.
+    pub verified: bool,
 }
 
 fn resolve_base_binary(
@@ -881,7 +1098,149 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
     let entry_bytes = std::fs::read(entry_path)
         .map_err(|e| err("E_ENTRY", format!("cannot read {entry}: {e}")))?;
 
+    /* C2: the policy is the SAME document the runtime and `sofuu policy
+     * check` read (`.sofuu/policy.json` shape), parsed once before any source
+     * work so a malformed policy fails at the flag that caused it. */
+    let policy_doc: Option<(serde_json::Value, Vec<u8>)> = match opts.policy.as_deref() {
+        Some(path) => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| err("E_STRICT_POLICY", format!("--policy {path}: {e}")))?;
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+                err(
+                    "E_STRICT_POLICY",
+                    format!("--policy {path} is not valid JSON: {e}"),
+                )
+            })?;
+            if !doc.is_object() {
+                return Err(err(
+                    "E_STRICT_POLICY",
+                    format!("--policy {path} must contain a JSON object"),
+                ));
+            }
+            Some((doc, bytes))
+        }
+        None => None,
+    };
+    let budget = match policy_doc
+        .as_ref()
+        .map(|(doc, _)| Budget::from_policy(doc))
+        .transpose()
+    {
+        Ok(b) => b.unwrap_or_default(),
+        Err(e) => {
+            return Err(err(
+                "E_STRICT_POLICY",
+                format!(
+                    "--policy {}: {e}",
+                    opts.policy.as_deref().unwrap_or("<policy>")
+                ),
+            ))
+        }
+    };
+    let policy_sha = policy_doc
+        .as_ref()
+        .map(|(_, bytes)| compiler_strict::sha256_hex(bytes));
+    let policy_value = policy_doc.as_ref().map(|(doc, _)| doc);
+    let enforce = opts.strict && !opts.dev;
+    let require_policy = enforce && !opts.no_policy;
+    let mode = if opts.dev {
+        "dev-unverified"
+    } else if opts.strict {
+        "strict"
+    } else {
+        "relaxed"
+    };
+
+    /* C4: verify an embedded brain NOW, not at the artifact's first launch.
+     * `verify_report` is the same scrub `sofuu brain verify` runs: manifest,
+     * segment digests, missing files. */
+    let mut brain_space: Option<String> = None;
+    if let Some(path) = opts.embed_brain.as_deref() {
+        match crate::brain_cmd::verify_deep(path) {
+            Ok(r) => {
+                if r.embedding_dim > 0 {
+                    let declared = brain_dim(path)?;
+                    if r.embedding_dim != declared as u64 {
+                        return Err(err(
+                            "E_BRAIN_SPACE_MISMATCH",
+                            format!(
+                                "--embed-brain {path}: the store verifies as dim {} but its \
+                                 manifest header opens as dim {declared} — recall would be corrupt",
+                                r.embedding_dim
+                            ),
+                        ));
+                    }
+                }
+                brain_space = Some(r.embedding_id);
+            }
+            Err(e) => {
+                return Err(err(
+                    "E_BRAIN",
+                    format!(
+                        "--embed-brain {path} failed deep verification ({}): {}. \
+                         A brain that fails this scrub would fail its first mount too.",
+                        e.code, e.message
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut audit = Audit::default();
+    let mut source_sha: Option<String> = None;
+
     let (bytecode_stored, gzipped, bytecode_raw, brain, brain_dim) = if let Ok(Some(existing)) = embedded_payload(&entry_bytes) {
+        /* Recompiling an existing artifact. Its source is not on hand, so the
+         * recorded audit travels forward — and a strict recompile refuses to
+         * launder a relaxed/dev build into a "strict" label it never earned. */
+        let previous = existing
+            .manifest
+            .as_deref()
+            .and_then(compiler_strict::parse_manifest);
+        let previous_mode = previous
+            .as_ref()
+            .and_then(|m| m.get("mode"))
+            .and_then(|v| v.as_str());
+        if enforce && previous_mode != Some("strict") {
+            return Err(err(
+                "E_STRICT_NO_SOURCE",
+                format!(
+                    "{entry} is a compiled artifact whose build manifest is '{}' — a strict \
+                     recompile needs the source entry, not a bytecode payload",
+                    previous_mode.unwrap_or("absent")
+                ),
+            ));
+        }
+        if let Some(doc) = previous.as_ref() {
+            audit.caps = doc
+                .get("capabilities")
+                .and_then(|v| v.as_array())
+                .map(|caps| {
+                    caps.iter()
+                        .filter_map(|c| {
+                            Some(Capability {
+                                op: c.get("op")?.as_str()?.to_string(),
+                                target: c.get("target")?.as_str()?.to_string(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            audit.issues = doc
+                .get("issues")
+                .map(crate::compiler_strict::Audit::issues_from_json)
+                .unwrap_or_default();
+        }
+        if let Some(first) = audit.blocking() {
+            return Err(err(
+                "E_COMPILE_STRICT",
+                format!(
+                    "{entry}: the artifact's recorded build manifest failed a check this \
+                     recompile requires ({}) — recompile from source",
+                    first.code
+                ),
+            ));
+        }
         let (br, dim) = if opts.embed_brain.is_some() {
             let (bytes, dim) = read_brain(opts.embed_brain.as_deref().unwrap())?;
             (Some(bytes), dim)
@@ -894,24 +1253,40 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
         /* 1. Bundle: one self-contained script, TypeScript stripped per module.
          *    `awaiting` is the CP-007 second form (see the retry in step 2);
          *    a Kaze entry has only one form, so the flag is a no-op there. */
-        let bundle_entry = |awaiting: bool| -> Result<String, CompileError> {
-            if entry_path.extension().is_some_and(|ext| ext == "kaze") {
-                return generate_kaze_agent_bootstrap(entry_path, &entry_bytes);
-            }
-            let bundled = if awaiting {
-                crate::bundler::bundle_await(entry_path, &crate::npm::npm_resolve)
+        let mut bundle_entry = |awaiting: bool| -> Result<String, CompileError> {
+            let source = if entry_path.extension().is_some_and(|ext| ext == "kaze") {
+                generate_kaze_agent_bootstrap(entry_path, &entry_bytes)?
             } else {
-                crate::bundler::bundle(entry_path, &crate::npm::npm_resolve)
+                let bundled = if awaiting {
+                    crate::bundler::bundle_await(entry_path, &crate::npm::npm_resolve)
+                } else {
+                    crate::bundler::bundle(entry_path, &crate::npm::npm_resolve)
+                };
+                bundled.map_err(|e| {
+                    /* A missing import is a COMPILE error, not a bundler failure
+                     * (CP-075): the operator sees E_COMPILE and a specifier they
+                     * can act on, never an artifact built around a stub. */
+                    match e.strip_prefix("E_COMPILE: ") {
+                        Some(rest) => err("E_COMPILE", format!("{entry}: {rest}")),
+                        None => err("E_BUNDLE", format!("{entry}: {e}")),
+                    }
+                })?
             };
-            bundled.map_err(|e| {
-                /* A missing import is a COMPILE error, not a bundler failure
-                 * (CP-075): the operator sees E_COMPILE and a specifier they
-                 * can act on, never an artifact built around a stub. */
-                match e.strip_prefix("E_COMPILE: ") {
-                    Some(rest) => err("E_COMPILE", format!("{entry}: {rest}")),
-                    None => err("E_BUNDLE", format!("{entry}: {e}")),
-                }
-            })
+
+            /* C2–C4 run on the exact source that will be compiled, for both
+             * the ordinary and the top-level-await form. */
+            let scan = crate::lint_cmd::audit_source(
+                &source,
+                entry,
+                policy_value,
+                require_policy,
+            );
+            if enforce && scan.blocking().is_some() {
+                return Err(strict_refusal(entry, &scan));
+            }
+            audit = scan;
+            source_sha = Some(compiler_strict::sha256_hex(source.as_bytes()));
+            Ok(source)
         };
         let source = bundle_entry(false)?;
 
@@ -928,9 +1303,18 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
         let bytecode = match unsafe { compile_source(&source, entry) } {
             Ok(bc) => bc,
             Err(first) => {
-                let retry = bundle_entry(true)
-                    .ok()
-                    .and_then(|awaiting| unsafe { compile_source(&awaiting, entry) }.ok());
+                /* A strict refusal is not a parse fallback: the second form
+                 * gets re-audited, and its refusal is the one that ships.
+                 * Any other retry failure keeps the FIRST error (CP-008). */
+                let retry_source = match bundle_entry(true) {
+                    Ok(s) => Some(s),
+                    Err(e) if e.code.starts_with("E_STRICT") => return Err(e),
+                    Err(_) => None,
+                };
+                let retry = retry_source.and_then(|awaiting| unsafe {
+                    compile_source(&awaiting, entry)
+                }
+                .ok());
                 match retry {
                     Some(bc) => bc,
                     None => return Err(err("E_COMPILE", first)),
@@ -1005,7 +1389,46 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
         staged
     };
 
-    let payload = encode_payload(
+    /* C5: the build manifest travels INSIDE the payload, so `inspect-binary`
+     * can answer "what is this, what did it declare, was the gate satisfied?"
+     * offline and without executing a single byte of the program. */
+    let bytecode_sha = compiler_strict::sha256_hex(&bytecode_stored);
+    let brain_sha = brain.as_deref().map(compiler_strict::sha256_hex);
+    let brain_meta = brain_sha
+        .as_deref()
+        .map(|sha| (sha, brain_dim as u64, brain_space.as_deref().unwrap_or("")));
+    let manifest = compiler_strict::build_manifest(&ManifestSpec {
+        profile: profile_str,
+        mode,
+        entry: entry_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry.to_string())
+            .as_str(),
+        source_sha256: source_sha.as_deref(),
+        bytecode_sha256: &bytecode_sha,
+        bytecode_raw,
+        bytecode_stored: bytecode_stored.len() as u64,
+        gzipped,
+        policy_sha256: policy_sha.as_deref(),
+        brain: brain_meta,
+        budget: &budget,
+        audit: &audit,
+        boot_probe_required: opts.verify && !opts.dev,
+    });
+    for issue in audit.issues.iter().filter(|i| !i.fatal) {
+        eprintln!(
+            "\x1b[33mwarning:\x1b[0m {}:{} {}",
+            Path::new(entry)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.to_string()),
+            issue.line,
+            issue.message
+        );
+    }
+
+    let payload = encode_payload_with_manifest(
         entry_path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -1015,6 +1438,7 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
         gzipped,
         brain.as_deref(),
         brain_dim,
+        Some(&manifest),
     );
 
     /* On Mach-O the load commands have to grow with the file, or the kernel
@@ -1056,6 +1480,19 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
     #[cfg(not(target_os = "macos"))]
     let signed = false;
 
+    /* C6: never declare compilation done on static analysis alone. The real
+     * emitted binary is booted in verification mode BEFORE it is published;
+     * a failure deletes the temp artifact and reports what it said. */
+    if opts.verify && !opts.dev {
+        if let Err(e) = aot_verify(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err(
+                "E_COMPILE_VERIFY_FAILED",
+                format!("the emitted artifact failed its boot probe: {e}"),
+            ));
+        }
+    }
+
     if let Err(e) = std::fs::rename(&tmp, &output) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err("E_OUTPUT", format!("cannot publish {output_str}: {e}")));
@@ -1078,6 +1515,9 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
         stripped,
         profile: profile_str,
         base_source: base_source_desc,
+        mode,
+        manifest: Some(manifest.len() as u64),
+        verified: opts.verify && !opts.dev,
     })
 }
 
@@ -1508,12 +1948,12 @@ fn generate_kaze_agent_bootstrap(entry_path: &Path, kaze_bytes: &[u8]) -> Result
      * asynchronous coordinator. The synchronous host has no model and no MCP
      * connection, so it would refuse the call instead of performing it. */
     function asyncFamily(declared) {{
-        if (declared === 'ai' || declared === 'tool') return true;
+        if (declared === 'ai' || declared === 'tool' || declared === 'tools' || declared === 'agent' || declared === 'model' || declared === 'llm') return true;
         var open = declared.indexOf('(');
         var close = declared.lastIndexOf(')');
         if (open === -1 || close < open) return false;
         var inner = declared.slice(open + 1, close).replace(/^["']/, '').replace(/["']$/, '');
-        return inner === 'ai' || inner === 'tool';
+        return inner === 'ai' || inner === 'tool' || inner === 'tools' || inner === 'agent' || inner === 'model' || inner === 'llm';
     }}
     var needsAsync = false;
     for (var nf = 0; nf < kazeNeeds.length; nf++) {{
@@ -2924,12 +3364,12 @@ mod tests {
         assert_eq!(tool.mode.as_deref(), Some("runAsync"), "a tool agent uses the asynchronous bridge");
 
         let bound = bootstrap_run(
-            "needs: mcp(\"tool\")\naction main():\n    return tool.call(\"read\")\n",
+            "needs: tools\naction main():\n    return tool.call(\"read\")\n",
             &[],
             &[],
             true,
         );
-        assert_eq!(bound.mode.as_deref(), Some("runAsync"), "a bound tool agent uses the asynchronous bridge");
+        assert_eq!(bound.mode.as_deref(), Some("runAsync"), "a tool-alias agent uses the asynchronous bridge");
 
         let pure = bootstrap_run(
             "needs: log\naction main():\n    return 1\n",
@@ -3451,5 +3891,74 @@ mod tests {
     fn compile_source_reports_the_parse_error() {
         let e = unsafe { compile_source("function (", "bad.js") }.unwrap_err();
         assert!(!e.is_empty());
+    }
+
+    #[test]
+    fn a_v2_payload_carries_the_build_manifest() {
+        let manifest = compiler_strict::build_manifest(&ManifestSpec {
+            profile: "lean",
+            mode: "strict",
+            entry: "agent.js",
+            source_sha256: Some("aa"),
+            bytecode_sha256: "bb",
+            bytecode_raw: 4,
+            bytecode_stored: 4,
+            gzipped: false,
+            policy_sha256: None,
+            brain: None,
+            budget: &Budget::default(),
+            audit: &Audit::default(),
+            boot_probe_required: true,
+        });
+        let payload = encode_payload_with_manifest(
+            "agent.js",
+            b"BYTEC",
+            false,
+            None,
+            0,
+            Some(&manifest),
+        );
+        let img = assemble(&fake_base(32), &payload);
+        let got = embedded_payload(&img).unwrap().expect("a payload");
+        assert_eq!(got.version, PAYLOAD_VERSION);
+        assert_eq!(got.bytecode, b"BYTEC");
+        assert_eq!(got.manifest.as_deref(), Some(manifest.as_slice()));
+    }
+
+    /// An artifact produced before C5 must keep booting: the v1 header has no
+    /// manifest length, and reading the v2 one off it would shift every field.
+    #[test]
+    fn a_v1_payload_still_loads() {
+        let mut p = Vec::new();
+        p.extend_from_slice(PAYLOAD_MAGIC);
+        p.extend_from_slice(&PAYLOAD_VERSION_V1.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes()); // flags
+        p.extend_from_slice(&5u32.to_le_bytes()); // bytecode len
+        p.extend_from_slice(&0u32.to_le_bytes()); // brain len
+        p.extend_from_slice(&0u32.to_le_bytes()); // brain dim
+        p.extend_from_slice(&3u16.to_le_bytes()); // name len
+        p.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        p.extend_from_slice(b"a.j");
+        p.extend_from_slice(b"BYTEC");
+        assert_eq!(p.len(), PAYLOAD_HEADER_LEN_V1 + 3 + 5);
+
+        let img = assemble(&fake_base(16), &p);
+        let got = embedded_payload(&img).unwrap().expect("a v1 payload");
+        assert_eq!(got.version, PAYLOAD_VERSION_V1);
+        assert_eq!(got.entry, "a.j");
+        assert_eq!(got.bytecode, b"BYTEC");
+        assert!(got.manifest.is_none());
+    }
+
+    #[test]
+    fn a_future_payload_version_is_refused_by_name() {
+        let mut p = Vec::new();
+        p.extend_from_slice(PAYLOAD_MAGIC);
+        p.extend_from_slice(&99u16.to_le_bytes());
+        p.extend_from_slice(&[0u8; PAYLOAD_HEADER_LEN - 10]);
+        let img = assemble(&fake_base(8), &p);
+        let e = embedded_payload(&img).unwrap_err();
+        assert!(e.contains("v99"), "{e}");
+        assert!(e.contains("recompile"), "{e}");
     }
 }

@@ -48,7 +48,7 @@ Usage: sudo $0 [options]
   --brain <path>      the materialised brain (default: SOFUU_EMBEDDED_BRAIN
                       from $ENVFILE, else <artifact>.brain.qtsq)
   --revision <rev>    expected build revision (from \`sofuu version\`)
-  --strict-size       fail when the binary is over the 5.9 MiB cap (default: warn)
+  --strict-size       fail when the binary is over the 6.0 MiB cap (default: warn)
   --skip-restart      do not kill -9 the service
   --skip-sockets      do not inspect the service's socket table
   --write-test        append one record and prove the count grows and survives
@@ -184,7 +184,7 @@ info "binary:   $BINARY"
 
 # ── 1. binary and unit ────────────────────────────────────────────────
 SIZE="$(stat -c %s "$BINARY")"
-CAP=6186598
+CAP=6291456
 if [ "$SIZE" -le "$CAP" ]; then
     pass "binary size $SIZE B ≤ cap $CAP B"
 else

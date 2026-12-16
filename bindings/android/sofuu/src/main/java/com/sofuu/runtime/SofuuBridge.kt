@@ -29,15 +29,98 @@
 
 package com.sofuu.runtime
 
+/// S2: strongly typed execution ceilings for `"strict": true`.
+data class ExecutionBudget(
+    val heapLimitMb: Int,
+    val maxWallMs: Int,
+    val fetchTimeoutMs: Int,
+    val maxReqBodyMb: Int,
+) {
+    init {
+        require(heapLimitMb > 0) { "heapLimitMb must be > 0" }
+        require(maxWallMs > 0) { "maxWallMs must be > 0" }
+        require(fetchTimeoutMs > 0) { "fetchTimeoutMs must be > 0" }
+        require(maxReqBodyMb > 0) { "maxReqBodyMb must be > 0" }
+    }
+}
+
+/// S2: strongly typed strict runtime contract matching C ABI `"strict": true`.
+data class StrictConfig(
+    val configRoot: String,
+    val budget: ExecutionBudget,
+    val policyJson: String,
+    val brainPath: String? = null,
+    val brainDim: Int? = null,
+    val brainSpace: String? = null,
+    val apiKeys: Map<String, String> = emptyMap(),
+    val embedded: Boolean = true,
+) {
+    fun toJson(): String {
+        val obj = org.json.JSONObject()
+        obj.put("strict", true)
+        obj.put("embedded", embedded)
+        obj.put("config_root", configRoot)
+        obj.put("heapLimitMb", budget.heapLimitMb)
+        obj.put("maxWallMs", budget.maxWallMs)
+        obj.put("fetchTimeoutMs", budget.fetchTimeoutMs)
+        obj.put("maxReqBodyMb", budget.maxReqBodyMb)
+        obj.put("policy", org.json.JSONObject(policyJson))
+        if (brainPath != null) obj.put("brain_path", brainPath)
+        if (brainDim != null || brainSpace != null) {
+            val b = org.json.JSONObject()
+            if (brainDim != null) b.put("dim", brainDim)
+            if (brainSpace != null) b.put("space", brainSpace)
+            obj.put("brain", b)
+        }
+        if (apiKeys.isNotEmpty()) obj.put("api_keys", org.json.JSONObject(apiKeys))
+        return obj.toString()
+    }
+}
+
+/// Dedicated single-thread executor confining a `SofuuBridge` to one OS thread (`S2`).
+class SofuuSingleThreadExecutor private constructor(
+    factory: () -> SofuuBridge,
+) : AutoCloseable {
+    constructor(configJson: String? = null) : this({ SofuuBridge(configJson) })
+    constructor(strictConfig: StrictConfig) : this({ SofuuBridge.openStrict(strictConfig) })
+
+    private val executor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "sofuu-runtime").apply { isDaemon = true }
+    }
+    private val bridge: SofuuBridge = submitRaw(factory)
+
+    fun <T> submit(block: (SofuuBridge) -> T): T = submitRaw { block(bridge) }
+
+    fun eval(source: String): String? = submit { it.eval(source) }
+
+    fun call(method: String, argsJson: String? = null): String? = submit { it.call(method, argsJson) }
+
+    override fun close() {
+        try {
+            submitRaw { bridge.close() }
+        } finally {
+            executor.shutdown()
+        }
+    }
+
+    private fun <T> submitRaw(task: java.util.concurrent.Callable<T>): T {
+        return try {
+            executor.submit(task).get()
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw (e.cause ?: e)
+        }
+    }
+}
+
 /// A thin Kotlin wrapper around the Sofuu C ABI via JNI.
 /// One SofuuRuntime per thread; never share across threads.
-class SofuuBridge(configJson: String? = null) {
+class SofuuBridge : AutoCloseable {
 
     /// Flipped to 0 by close(); every native entry point treats 0 as "gone".
     @Volatile
     private var rtPtr: Long
 
-    init {
+    constructor(configJson: String? = null) {
         rtPtr = if (configJson != null) {
             nativeRtNew(configJson)
         } else {
@@ -46,6 +129,10 @@ class SofuuBridge(configJson: String? = null) {
         if (rtPtr == 0L) {
             throw RuntimeException("sofuu_rt_new failed")
         }
+    }
+
+    private constructor(rawPtr: Long, @Suppress("UNUSED_PARAMETER") preAllocated: Boolean) {
+        rtPtr = rawPtr
     }
 
     /// true once close() has run; every call then returns null/false.
@@ -60,7 +147,7 @@ class SofuuBridge(configJson: String? = null) {
     /// streaming call is in flight). Idempotent; finalize() calls it as a
     /// backstop, but a finalizer runs at the GC's convenience — close()
     /// explicitly when your screen/worker goes away.
-    fun close() {
+    override fun close() {
         val ptr = synchronized(this) {
             val p = rtPtr
             rtPtr = 0L
@@ -392,8 +479,19 @@ class SofuuBridge(configJson: String? = null) {
             System.loadLibrary("sofuu_jni")
         }
 
+        /** Create a strict-contract runtime surfacing any `invalid_config` refusal message. */
+        fun openStrict(config: StrictConfig): SofuuBridge {
+            val env = arrayOfNulls<String>(1)
+            val ptr = nativeRtNewEx(config.toJson(), env)
+            if (ptr == 0L) {
+                throw IllegalArgumentException("strict config refused: ${env[0] ?: "invalid_config"}")
+            }
+            return SofuuBridge(ptr, true)
+        }
+
         @JvmStatic private external fun nativeAbiVersion(): Int
         @JvmStatic private external fun nativeRtNew(config: String?): Long
+        @JvmStatic private external fun nativeRtNewEx(config: String?, outEnvelope: Array<String?>): Long
         @JvmStatic private external fun nativeRtFree(rt: Long)
         @JvmStatic private external fun nativeRtEval(rt: Long, source: String): String?
         @JvmStatic private external fun nativeRtCall(rt: Long, method: String, args: String?): String?

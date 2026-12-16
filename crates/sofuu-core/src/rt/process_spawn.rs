@@ -222,9 +222,42 @@ struct SpawnReq {
      * frees the request + handle storages. */
     done: c_int,
     closing: c_int,
+    /// Supervisor slot for this child while the coordinator is installed.
+    /// `None` for a one-shot CLI process with no coordinator.
+    tracked_key: Option<String>,
+    /// LC4: pid announced to the orphan guard (0 until spawn succeeds).
+    child_pid: libc::pid_t,
+}
+
+/// Classify a spawn by its command line so the supervisor can budget it.
+/// Only the two worker entry points and the emulator companion are special;
+/// everything else is a generic caller-owned subprocess.
+fn spawn_class(command: &CStr, args: &[CString]) -> crate::rt::budget_governor::WorkerClass {
+    use crate::rt::budget_governor::WorkerClass;
+    let file = command.to_string_lossy();
+    let base = file.rsplit('/').next().unwrap_or(&file);
+    if base.contains("sofuu-emu") {
+        return WorkerClass::Emu;
+    }
+    let a1 = args.get(1).map(|a| a.to_string_lossy().to_string());
+    let a2 = args.get(2).map(|a| a.to_string_lossy().to_string());
+    if a1.as_deref() == Some("__worker") {
+        return match a2.as_deref() {
+            Some("agent") => WorkerClass::Agent,
+            Some("ui") => WorkerClass::Ui,
+            Some("brain") => WorkerClass::Brain,
+            Some("mcp") => WorkerClass::Mcp,
+            _ => WorkerClass::Subprocess,
+        };
+    }
+    WorkerClass::Subprocess
 }
 
 unsafe fn spawn_free(req: *mut SpawnReq) {
+    if (*req).child_pid > 0 {
+        crate::rt::orphan_guard::untrack((*req).child_pid as u32);
+        (*req).child_pid = 0;
+    }
     // The JS object may still be referenced by user code — null its opaque
     // so a post-exit write()/kill() sees the NULL guard instead of this
     // freed request, then drop our keeping reference.
@@ -347,6 +380,11 @@ unsafe extern "C" fn on_process_exit(
     (*req).done = 1;
     let pid = uv::uv_process_get_pid(process as *const uv::UvProcess);
     untrack_child_pid(pid as libc::pid_t);
+    crate::rt::orphan_guard::untrack(pid as u32);
+    (*req).child_pid = 0;
+    if let Some(key) = (*req).tracked_key.take() {
+        crate::rt::runtime_control::untrack_ephemeral(&key);
+    }
 
     uv::uv_read_stop((*req).stdout_pipe as *mut UvStream);
     uv::uv_read_stop((*req).stderr_pipe as *mut UvStream);
@@ -669,6 +707,8 @@ unsafe extern "C" fn js_sofuu_spawn(
         ],
         done: 0,
         closing: 0,
+        tracked_key: None,
+        child_pid: 0,
     });
 
     let mut args_val = qjs::sofuu_js_get_property_str(ctx, opts, c"args".as_ptr());
@@ -711,6 +751,15 @@ unsafe extern "C" fn js_sofuu_spawn(
         drop(req);
         /* typed refusal with .code / .rule (R7.3) */
         return crate::rt::policy::throw_denied(ctx, &denied);
+    }
+
+    /* U0: pre-spawn admission. A companion or worker that does not fit the
+     * spendable budget is refused before any libuv resource is allocated. */
+    let class = spawn_class(&req.command, &req.args);
+    if let Err(e) = crate::rt::runtime_control::admit_spawn(class) {
+        drop(req);
+        let msg = CString::new(e).unwrap_or_default();
+        return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), msg.as_ptr());
     }
 
     /* Callbacks: read AFTER args (C peeks JS props in the same order) */
@@ -817,6 +866,25 @@ unsafe extern "C" fn js_sofuu_spawn(
     (*req_ptr).process = process;
     let pid = uv::uv_process_get_pid(process as *const uv::UvProcess);
     track_child_pid(pid as libc::pid_t);
+    (*req_ptr).child_pid = pid;
+    // LC4: DETACHED made the child a process-group leader; announce it so
+    // the guard kills -pid if this process dies without cleanup.
+    crate::rt::orphan_guard::track(pid as u32);
+    /* U4: Windows has no `preexec`; a per-child Job Object is the only
+     * kernel-enforced ceiling and the only way a dead coordinator takes its
+     * worker tree with it. No-op on Unix. */
+    let _ = crate::rt::win_job::contain(
+        pid as u32,
+        crate::rt::budget_governor::BudgetGovernor::rss_cap_bytes(
+            class,
+            crate::rt::budget_governor::BudgetGovernor::global().tier(),
+        ),
+    );
+    /* U0: make the child visible to `runtime status`, aggregate sampling and
+     * the RSS watchdog. A one-shot CLI has no coordinator, so this is a
+     * no-op there. */
+    (*req_ptr).tracked_key =
+        crate::rt::runtime_control::track_ephemeral(class, class.as_str(), pid as u32);
     /* The process handle's data field must point back at the req too —
      * on_process_exit reads it (same as C's req->process.data = req). */
     *(process as *mut *mut SpawnReq) = req_ptr;
@@ -883,6 +951,8 @@ struct ExecReq {
     timer: *mut UvTimer,
     done: c_int,
     closing: c_int,
+    /// LC4: pid announced to the orphan guard (0 until spawn succeeds).
+    child_pid: libc::pid_t,
 }
 
 const EXEC_CAP: usize = 64 * 1024 * 1024; /* 64MB hard cap, like C */
@@ -902,6 +972,10 @@ fn exec_capture(buf: &mut Vec<u8>, trunc: &mut c_int, data: &[u8]) {
 }
 
 unsafe fn exec_free(req: *mut ExecReq) {
+    if (*req).child_pid > 0 {
+        crate::rt::orphan_guard::untrack((*req).child_pid as u32);
+        (*req).child_pid = 0;
+    }
     // Both pipes (and the process) — the fence frees the storages with the Box.
     libc::free((*req).process as *mut c_void);
     libc::free((*req).stdout_pipe as *mut c_void);
@@ -990,6 +1064,8 @@ unsafe extern "C" fn exec_on_exit(
         return;
     }
     (*req).done = 1;
+    crate::rt::orphan_guard::untrack((*req).child_pid as u32);
+    (*req).child_pid = 0;
 
     uv::uv_read_stop((*req).stdout_pipe as *mut UvStream);
     uv::uv_read_stop((*req).stderr_pipe as *mut UvStream);
@@ -1138,6 +1214,7 @@ unsafe extern "C" fn js_sofuu_exec(
         timer: ptr::null_mut(),
         done: 0,
         closing: 0,
+        child_pid: 0,
     });
 
     req.argv.push(req.command.clone());
@@ -1215,6 +1292,11 @@ unsafe extern "C" fn js_sofuu_exec(
     req.env_ptr.push(ptr::null_mut());
     req.opts.env = req.env_ptr.as_mut_ptr();
     req.opts.cwd = req.cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    // LC4: own process group so the orphan guard can reap the whole tree.
+    #[cfg(unix)]
+    {
+        req.opts.flags = uv::UV_PROCESS_DETACHED;
+    }
     req.opts.stdio_count = 3;
     req.opts.stdio = req.stdio.as_mut_ptr();
     /* stdio[0] (child stdin) is ignored → /dev/null; we only capture
@@ -1273,6 +1355,9 @@ unsafe extern "C" fn js_sofuu_exec(
     }
 
     (*req_ptr).process = process;
+    let pid = uv::uv_process_get_pid(process as *const uv::UvProcess);
+    (*req_ptr).child_pid = pid;
+    crate::rt::orphan_guard::track(pid as u32);
     /* process handle data → req (exec_on_exit reads it). */
     *(process as *mut *mut ExecReq) = req_ptr;
     uv::uv_read_start(stdout_pipe as *mut UvStream, Some(exec_alloc_buffer), Some(exec_on_stdout));

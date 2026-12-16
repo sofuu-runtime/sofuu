@@ -925,6 +925,43 @@ fn verify_report(path: &str) -> Result<VerifyReport, BrainError> {
     }
 }
 
+/// C4: deep verification for `sofuu compile --embed-brain`.
+///
+/// `verify_report` itself never fails for a damaged store — it returns a
+/// report with `ok: false`, which is right for a CLI that has to print the
+/// damage. The compiler needs a hard error at the flag, so this wrapper turns
+/// "not ok" into a `BrainError` that names the segments and files it found.
+pub fn verify_deep(path: &str) -> Result<VerifyReport, BrainError> {
+    let report = verify_report(path)?;
+    if report.ok && report.damaged_segments == 0 && report.missing_files.is_empty() {
+        return Ok(report);
+    }
+    let mut detail: Vec<String> = Vec::new();
+    if report.damaged_segments > 0 {
+        detail.push(format!("{} damaged segment(s)", report.damaged_segments));
+    }
+    if !report.missing_files.is_empty() {
+        detail.push(format!(
+            "{} missing segment file(s): {}",
+            report.missing_files.len(),
+            report.missing_files.join(", ")
+        ));
+    }
+    detail.extend(report.errors.iter().take(3).cloned());
+    Err(BrainError::new(
+        "sofuu.brain.verify",
+        format!(
+            "{path} did not verify: {}",
+            if detail.is_empty() {
+                "the scrub reported not-ok".to_string()
+            } else {
+                detail.join("; ")
+            }
+        ),
+        EXIT_DAMAGE,
+    ))
+}
+
 fn repair_outcome(path: &str) -> Result<RepairOutcome, BrainError> {
     #[cfg(has_qtsq)]
     {

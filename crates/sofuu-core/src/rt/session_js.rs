@@ -291,9 +291,6 @@ pub unsafe fn mod_session_js_register(ctx: *mut JSContext) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::rt::TEST_LOOP_LOCK;
-
     #[test]
     fn session_file_roundtrip_and_qtsq_degrade() {
         // The loop-global lock serializes with every other engine-booting test.

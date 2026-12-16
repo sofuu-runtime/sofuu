@@ -2391,6 +2391,9 @@
   }
 
   fx.spec = fxSpec;
+  fx.apply = function (x, kind, opts) {
+    return fxAttach(x, fxSpec(String(kind), opts));
+  };
 
   fx.enter = function (x, opts) { return fxAttach(x, fxSpec('enter', opts)); };
   fx.fade = function (x, opts) { return fxAttach(x, fxSpec('fade', opts)); };

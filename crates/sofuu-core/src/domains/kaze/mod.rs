@@ -1186,6 +1186,23 @@ mod tests {
     }
 
     #[test]
+    fn runaway_arena_growth_fails_closed_with_e_kaze_memory() {
+        // CA4: a linear string-building loop asks the VM arena for many
+        // megabytes. The arena's hard ceiling must refuse it with the typed
+        // memory error instead of growing without bound.
+        let line = "x".repeat(128);
+        let src = format!(
+            "action main():\n    let s = \"{line}\"\n    let i = 0\n    while i < 5000 bounded 10000:\n        set s to s + \"{line}\"\n        set i to i + 1\n    return 1\n"
+        );
+        let opts = RunOptions {
+            fuel: 1_000_000,
+            ..RunOptions::default()
+        };
+        let err = run_source(&src, "<runaway>", &opts).expect_err("arena cap must fail closed");
+        assert_eq!(err.code, "E_KAZE_MEMORY", "{}", err.message);
+    }
+
+    #[test]
     fn js_opts_reject_conflicts_and_ambient_args_stay_disabled_by_default() {
         let quiet = js_bridge::opts_from_json(None).unwrap();
         assert!(!quiet.ambient_args);

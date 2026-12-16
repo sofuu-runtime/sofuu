@@ -1237,8 +1237,8 @@ fn cmd_run(args: &[String]) -> i32 {
 
     // Otherwise, it's a .kaze or .kazebc script: run the Rust supervisor loop!
     unsafe {
-        libc::signal(libc::SIGINT, sig_handler as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, sig_handler as libc::sighandler_t);
+        libc::signal(libc::SIGINT, sig_handler as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, sig_handler as *const () as libc::sighandler_t);
     }
 
     let stem = target_path

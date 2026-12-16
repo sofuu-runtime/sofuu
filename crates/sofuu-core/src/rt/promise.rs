@@ -52,6 +52,33 @@ pub struct PromiseHandle {
     pub async_context: JSValue,
 }
 
+/// A3: fixed-size `PromiseHandle` slots come from one process-wide
+/// `SlabPool` instead of per-promise libc malloc/free. The pool is charged
+/// to the shared-pool account and visible in `sofuu runtime status --json`.
+fn promise_pool() -> &'static sofuu_alloc::slab::SlabPool {
+    static POOL: std::sync::OnceLock<sofuu_alloc::slab::SlabPool> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        sofuu_alloc::slab::SlabPool::with_tag(
+            size_of::<PromiseHandle>(),
+            64,
+            sofuu_alloc::account::MemoryAccount::global(
+                sofuu_alloc::account::AccountId::SharedPool,
+            ),
+            "sofuu:promise",
+        )
+    })
+}
+
+unsafe fn free_promise(p: *mut PromiseHandle) {
+    if p.is_null() {
+        return;
+    }
+    if let Some(ptr) = std::ptr::NonNull::new(p as *mut u8) {
+        let _ = unsafe { promise_pool().free_raw(ptr) };
+    }
+}
+
 /// # Safety
 /// `ctx` must be a live context; `out` a valid pointer, written on success.
 #[no_mangle]
@@ -63,7 +90,10 @@ pub unsafe extern "C" fn sofuu_promise_new(ctx: *mut JSContext, out: *mut *mut P
         return promise; /* capability allocation failed */
     }
 
-    let p = libc::malloc(size_of::<PromiseHandle>()) as *mut PromiseHandle;
+    let p = promise_pool()
+        .alloc_raw()
+        .map(|slot| slot.as_ptr() as *mut PromiseHandle)
+        .unwrap_or(std::ptr::null_mut());
     if p.is_null() {
         // OOM — no NULL deref, no leaked resolver refs.
         // SAFETY: resolvers hold live refs from JS_NewPromiseCapability.
@@ -121,7 +151,7 @@ pub unsafe extern "C" fn sofuu_promise_resolve(p: *mut PromiseHandle, value: JSV
     qjs::sofuu_js_free_value(ctx, (*p).resolve);
     qjs::sofuu_js_free_value(ctx, (*p).reject);
     qjs::sofuu_js_free_value(ctx, (*p).async_context);
-    libc::free(p as *mut c_void);
+    free_promise(p);
 }
 
 /// # Safety
@@ -145,7 +175,7 @@ pub unsafe extern "C" fn sofuu_promise_reject(p: *mut PromiseHandle, error: JSVa
     qjs::sofuu_js_free_value(ctx, (*p).resolve);
     qjs::sofuu_js_free_value(ctx, (*p).reject);
     qjs::sofuu_js_free_value(ctx, (*p).async_context);
-    libc::free(p as *mut c_void);
+    free_promise(p);
 }
 
 /// Convenience: reject with a plain C string message.
@@ -617,7 +647,7 @@ pub unsafe extern "C" fn sofuu_rt_report_pending_rejections(ctx: *mut JSContext)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sofuu_ffi::qjs::{self, CtxPtr, JSCFunction, JSValueConst};
+    use sofuu_ffi::qjs::{self, CtxPtr, JSValueConst};
     use sofuu_ffi::uv::{self, UvTimer};
 
     #[test]

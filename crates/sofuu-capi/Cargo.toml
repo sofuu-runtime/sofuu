@@ -28,6 +28,7 @@ ui-surface = ["ui"]
 
 [dependencies]
 sofuu-core = { path = "../sofuu-core" }
+sofuu-alloc = { path = "../sofuu-alloc" }
 sofuu-ffi = { path = "../sofuu-ffi" }
 sofuu-ui = { workspace = true, optional = true }
 serde_json = { version = "1", default-features = false, features = ["std"] }

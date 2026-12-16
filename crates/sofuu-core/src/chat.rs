@@ -3728,8 +3728,12 @@ fn rss_bytes() -> u64 {
         unsafe {
             let mut info: libc::mach_task_basic_info = std::mem::zeroed();
             let mut count = libc::MACH_TASK_BASIC_INFO_COUNT as libc::mach_msg_type_number_t;
+            // libc points at the out-of-tree `mach2` crate; adding a
+            // dependency for one port lookup is not worth the size.
+            #[allow(deprecated)]
+            let task = libc::mach_task_self();
             let kr = libc::task_info(
-                libc::mach_task_self(),
+                task,
                 libc::MACH_TASK_BASIC_INFO,
                 &mut info as *mut libc::mach_task_basic_info as *mut libc::integer_t,
                 &mut count,

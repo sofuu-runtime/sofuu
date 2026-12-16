@@ -26,6 +26,8 @@
 #   SOFUU_PQC_SEED_FILE=/path/to/pqc-seed.hex scripts/sign_release.sh dist/SHA256SUMS
 #     → also writes dist/SHA256SUMS.sig.pqc.json (Ed25519 + ML-DSA-65).
 #   SOFUU_PQC_PUBKEY=<1984-byte hex> makes --verify check it too.
+#   SOFUU_PQC_PARAMS=87 selects the ML-DSA-87 root/release envelope
+#     (2624-byte hex pubkey) instead of the default ML-DSA-65.
 #   The helper binary is $SOFUU_PQC_BIN, else target/{release,debug}/pqc-artifact,
 #   else `pqc-artifact` on PATH. Without a seed file nothing changes.
 set -eu
@@ -59,7 +61,7 @@ if [ "${1:-}" = "--verify" ]; then
     echo "✓ signature verifies against the published key"
     if [ -n "${SOFUU_PQC_PUBKEY:-}" ] && [ -f "${MANIFEST}.sig.pqc.json" ]; then
         PQC_BIN="$(pqc_bin)"
-        "$PQC_BIN" verify --artifact "$MANIFEST" \
+        "$PQC_BIN" verify --artifact "$MANIFEST" --params "${SOFUU_PQC_PARAMS:-65}" \
             --manifest "${MANIFEST}.sig.pqc.json" --pubkey "$SOFUU_PQC_PUBKEY"
     fi
     exit 0
@@ -109,9 +111,9 @@ if [ -n "${SOFUU_PQC_SEED_FILE:-}" ]; then
         exit 1
     }
     SEED="$(tr -d '[:space:]' < "$SOFUU_PQC_SEED_FILE")"
-    "$PQC_BIN" sign --artifact "$MANIFEST" --seed "$SEED" \
+    "$PQC_BIN" sign --artifact "$MANIFEST" --seed "$SEED" --params "${SOFUU_PQC_PARAMS:-65}" \
         --out "${MANIFEST}.sig.pqc.json"
-    echo "✓ wrote ${MANIFEST}.sig.pqc.json (Ed25519 + ML-DSA-65)"
+    echo "✓ wrote ${MANIFEST}.sig.pqc.json (Ed25519 + ML-DSA-${SOFUU_PQC_PARAMS:-65})"
 else
     echo "  (set SOFUU_PQC_SEED_FILE to also emit the hybrid PQC envelope)"
 fi

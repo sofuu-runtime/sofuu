@@ -38,8 +38,8 @@ const HEADER_CAP: usize = 256 * 1024; /* accumulated header-block cap, per respo
 #[cfg(test)]
 static NET7_LEGACY_FILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Test-only A/B instrumentation: how many chunk fills ran, on which branch,
-/// and how much time the fill itself took (thread-local; printed per leg).
+// Test-only A/B instrumentation: how many chunk fills ran, on which branch,
+// and how much time the fill itself took (thread-local; printed per leg).
 #[cfg(test)]
 thread_local! {
     static N7_FILL_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -51,15 +51,114 @@ thread_local! {
 
 thread_local! {
     static CURL_HANDLE: Cell<*mut CurlM> = const { Cell::new(ptr::null_mut()) };
-    static TIMEOUT_TIMER: Cell<*mut UvTimer> = const { Cell::new(ptr::null_mut()) };
     static GLOBAL_INIT_DONE: Cell<c_int> = const { Cell::new(0) };
+
+    /// Per-loop curl libuv handles (LC5). Each dedicated engine loop gets its
+    /// own timer/check handles: binding one thread-local timer to the first
+    /// `sofuu_loop_get()` wedged a second CAPI runtime polled on the same
+    /// thread. Entries are removed and closed by `close_loop_state` before
+    /// `uv_loop_close`.
+    static TIMEOUT_TIMERS: RefCell<Vec<(usize, *mut UvTimer)>> = const { RefCell::new(Vec::new()) };
+    static STREAM_CHECKS: RefCell<Vec<(usize, *mut UvCheck)>> = const { RefCell::new(Vec::new()) };
 
     /// Live responses — so the uv_check_t can fulfil waiters. (C used an
     /// intrusive linked list; Vec iteration order is functionally equal.)
     static RESPONSES: RefCell<Vec<*mut ResponseData>> = const { RefCell::new(Vec::new()) };
+}
 
-    static STREAM_CHECK: Cell<*mut UvCheck> = const { Cell::new(ptr::null_mut()) };
-    static STREAM_CHECK_INIT: Cell<c_int> = const { Cell::new(0) };
+/// Allocate or return the curl timeout timer bound to `lp`.
+unsafe fn timeout_timer_for(lp: *mut uv::UvLoop) -> *mut UvTimer {
+    if lp.is_null() {
+        return ptr::null_mut();
+    }
+    let key = lp as usize;
+    TIMEOUT_TIMERS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(&(_, timer)) = map.iter().find(|(k, _)| *k == key) {
+            return timer;
+        }
+        let timer = libc::malloc(uv::sofuu_uv_timer_size()) as *mut UvTimer;
+        if timer.is_null() {
+            return ptr::null_mut();
+        }
+        uv::uv_timer_init(lp, timer);
+        map.push((key, timer));
+        timer
+    })
+}
+
+/// Allocate or return the streaming-pump check handle bound to `lp`.
+unsafe fn stream_check_for(lp: *mut uv::UvLoop) -> *mut UvCheck {
+    if lp.is_null() {
+        return ptr::null_mut();
+    }
+    let key = lp as usize;
+    STREAM_CHECKS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(&(_, check)) = map.iter().find(|(k, _)| *k == key) {
+            return check;
+        }
+        let check = libc::malloc(uv::sofuu_uv_check_size()) as *mut UvCheck;
+        if check.is_null() {
+            return ptr::null_mut();
+        }
+        uv::uv_check_init(lp, check);
+        map.push((key, check));
+        check
+    })
+}
+
+unsafe extern "C" fn free_curl_handle_cb(handle: *mut UvHandle) {
+    libc::free(handle as *mut c_void);
+}
+
+/// Close libuv handles owned by this thread's curl bridge that live on `lp`.
+/// Called by loop teardown before `uv_walk`/`uv_loop_close`, so a closed
+/// `CapiRuntime` loop never leaks a timer/check or leaves a dangling
+/// `uv_loop_t*` in thread-local state.
+pub(crate) unsafe fn close_loop_state(lp: *mut uv::UvLoop) {
+    if lp.is_null() {
+        return;
+    }
+    let key = lp as usize;
+    let timers: Vec<*mut UvTimer> = TIMEOUT_TIMERS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < map.len() {
+            if map[i].0 == key {
+                out.push(map.remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        out
+    });
+    for timer in timers {
+        if !timer.is_null() && uv::uv_is_closing(timer as *mut UvHandle) == 0 {
+            uv::uv_close(timer as *mut UvHandle, Some(free_curl_handle_cb));
+        }
+    }
+    let checks: Vec<*mut UvCheck> = STREAM_CHECKS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < map.len() {
+            if map[i].0 == key {
+                out.push(map.remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        out
+    });
+    for check in checks {
+        if !check.is_null() && uv::uv_is_closing(check as *mut UvHandle) == 0 {
+            uv::uv_close(check as *mut UvHandle, Some(free_curl_handle_cb));
+        }
+    }
+    // The abort poller also owns a per-loop timer (see below).
+    abort_timer_close_for_loop(lp);
 }
 
 fn curl_multi() -> *mut CurlM {
@@ -1372,19 +1471,14 @@ unsafe fn response_enqueue(r: *mut ResponseData, data: &[u8]) {
 /// Kick the check handle so pending waiters are fulfilled after the current
 /// uv_run iteration (safe JS context). Safe to call from curl callbacks.
 unsafe fn fetch_stream_pump() {
-    let init = STREAM_CHECK_INIT.with(|i| i.get());
-    if init == 0 {
-        let check = libc::malloc(uv::sofuu_uv_check_size()) as *mut UvCheck;
-        STREAM_CHECK.with(|s| s.set(check));
-        uv::uv_check_init(sofuu_loop_get(), check);
-        STREAM_CHECK_INIT.with(|i| i.set(1));
+    let check = stream_check_for(sofuu_loop_get());
+    if check.is_null() {
+        return;
     }
-    let check = STREAM_CHECK.with(|s| s.get());
     uv::uv_check_start(check, Some(stream_check_cb));
 }
 
-unsafe extern "C" fn stream_check_cb(_h: *mut UvCheck) {
-    let check = STREAM_CHECK.with(|s| s.get());
+unsafe extern "C" fn stream_check_cb(check: *mut UvCheck) {
     uv::uv_check_stop(check);
     /* One pass: fulfill any response with queued chunks or done.
      * P1-4: the worklist is snapshotted under the borrow and the borrow is
@@ -1557,7 +1651,7 @@ unsafe fn check_multi_info_global() {
                         CStr::from_ptr(final_url).to_string_lossy().into_owned()
                     };
                     match extract_location(&(*req).headers_raw) {
-                        Some(loc) if (*req).hops >= MAX_REDIRECTS => {
+                        Some(_loc) if (*req).hops >= MAX_REDIRECTS => {
                             sofuu_promise_reject(
                                 (*req).promise,
                                 new_fetch_error(ctx, "fetch: too many redirects"),
@@ -1753,7 +1847,10 @@ unsafe extern "C" fn handle_socket(
 }
 
 unsafe extern "C" fn start_timeout(_multi: *mut CurlM, timeout_ms: c_long, _userp: *mut c_void) -> c_int {
-    let timer = TIMEOUT_TIMER.with(|t| t.get());
+    let timer = timeout_timer_for(sofuu_loop_get());
+    if timer.is_null() {
+        return 0;
+    }
     if timeout_ms < 0 {
         uv::uv_timer_stop(timer);
     } else {
@@ -2614,9 +2711,9 @@ unsafe fn ensure_multi() {
         return;
     }
     sofuu_ffi::curl::ensure_global_init();
-    let timer = libc::malloc(uv::sofuu_uv_timer_size()) as *mut UvTimer;
-    TIMEOUT_TIMER.with(|t| t.set(timer));
-    uv::uv_timer_init(sofuu_loop_get(), timer);
+    // Bind the timeout timer lazily to whichever loop starts the first
+    // transfer; `start_timeout` resolves it per active loop on every call.
+    let _ = timeout_timer_for(sofuu_loop_get());
 
     let multi = curl::curl_multi_init();
     CURL_HANDLE.with(|c| c.set(multi));
@@ -2640,33 +2737,92 @@ thread_local! {
     /// Live transfers, so the poller can validate the pointer it holds before
     /// dereferencing it (same contract as RESPONSES for responses).
     static LIVE_REQS: RefCell<Vec<*mut FetchReq>> = const { RefCell::new(Vec::new()) };
-    static ABORT_TIMER: Cell<*mut UvTimer> = const { Cell::new(ptr::null_mut()) };
-    static ABORT_TIMER_ON: Cell<c_int> = const { Cell::new(0) };
+    /// Per-loop abort poller timers `(loop, timer, running)`.
+    static ABORT_TIMERS: RefCell<Vec<(usize, *mut UvTimer, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe fn abort_timer_entry(lp: *mut uv::UvLoop) -> Option<*mut UvTimer> {
+    if lp.is_null() {
+        return None;
+    }
+    let key = lp as usize;
+    ABORT_TIMERS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(entry) = map.iter_mut().find(|e| e.0 == key) {
+            return Some(entry.1);
+        }
+        let timer = libc::malloc(uv::sofuu_uv_timer_size()) as *mut UvTimer;
+        if timer.is_null() {
+            return None;
+        }
+        uv::uv_timer_init(lp, timer);
+        map.push((key, timer, false));
+        Some(timer)
+    })
 }
 
 unsafe fn abort_timer_start() {
-    if ABORT_TIMER_ON.with(|c| c.get()) != 0 {
+    let lp = sofuu_loop_get();
+    let Some(timer) = abort_timer_entry(lp) else {
+        return;
+    };
+    let key = lp as usize;
+    let already = ABORT_TIMERS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        match map.iter_mut().find(|e| e.0 == key) {
+            Some(entry) if entry.2 => true,
+            Some(entry) => {
+                entry.2 = true;
+                false
+            }
+            None => false,
+        }
+    });
+    if already {
         return;
     }
-    let mut timer = ABORT_TIMER.with(|c| c.get());
-    if timer.is_null() {
-        timer = libc::malloc(uv::sofuu_uv_timer_size()) as *mut UvTimer;
-        uv::uv_timer_init(sofuu_loop_get(), timer);
-        ABORT_TIMER.with(|c| c.set(timer));
-    }
     uv::uv_timer_start(timer, Some(abort_poll_cb), 10, 10);
-    ABORT_TIMER_ON.with(|c| c.set(1));
 }
 
 unsafe fn abort_timer_stop() {
-    if ABORT_TIMER_ON.with(|c| c.get()) == 0 {
-        return;
+    let key = sofuu_loop_get() as usize;
+    let timer = ABORT_TIMERS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        match map.iter_mut().find(|e| e.0 == key) {
+            Some(entry) if entry.2 => {
+                entry.2 = false;
+                Some(entry.1)
+            }
+            _ => None,
+        }
+    });
+    if let Some(timer) = timer {
+        if !timer.is_null() {
+            uv::uv_timer_stop(timer);
+        }
     }
-    let timer = ABORT_TIMER.with(|c| c.get());
-    if !timer.is_null() {
-        uv::uv_timer_stop(timer);
+}
+
+unsafe fn abort_timer_close_for_loop(lp: *mut uv::UvLoop) {
+    let key = lp as usize;
+    let timers: Vec<*mut UvTimer> = ABORT_TIMERS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < map.len() {
+            if map[i].0 == key {
+                out.push(map.remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        out
+    });
+    for timer in timers {
+        if !timer.is_null() && uv::uv_is_closing(timer as *mut UvHandle) == 0 {
+            uv::uv_close(timer as *mut UvHandle, Some(free_curl_handle_cb));
+        }
     }
-    ABORT_TIMER_ON.with(|c| c.set(0));
 }
 
 /// Track a started transfer. Arms the poller when the request carries a signal.
@@ -3114,7 +3270,7 @@ function go(f) {
                 snippet = GUARD_SNIPPET
             ),
             |ctx| {
-                let err = unsafe { read_global(ctx, c"err") };
+                let err = read_global(ctx, c"err");
                 assert!(err.contains("invalid HTTP method"), "got: {err}");
             },
         )
@@ -3140,9 +3296,9 @@ function go(f) {
                 url = b.url
             ),
             |ctx| {
-                let err = unsafe { read_global(ctx, c"err") };
+                let err = read_global(ctx, c"err");
                 assert!(err.is_empty(), "unexpected error: {err}");
-                let codes = unsafe { read_global(ctx, c"codes") };
+                let codes = read_global(ctx, c"codes");
                 assert_eq!(codes, "65,66,0,67,68", "NUL must survive the round-trip");
             },
         )
@@ -3162,7 +3318,7 @@ function go(f) {
                 url = b.url
             ),
             |ctx| {
-                let out = unsafe { read_global(ctx, c"out") };
+                let out = read_global(ctx, c"out");
                 assert!(
                     out.starts_with("REJECTED"),
                     "a NUL-corrupted wire body must reject, got: {out}"
@@ -3185,7 +3341,7 @@ function go(f) {
                 url = b.url
             ),
             |ctx| {
-                let out = unsafe { read_global(ctx, c"out") };
+                let out = read_global(ctx, c"out");
                 assert_eq!(out, "RESOLVED {\"a\":1}", "plain JSON must parse unchanged");
             },
         )
@@ -3205,7 +3361,7 @@ function go(f) {
                 snippet = GUARD_SNIPPET
             ),
             |ctx| {
-                let err = unsafe { read_global(ctx, c"err") };
+                let err = read_global(ctx, c"err");
                 assert!(err.contains("blocked"), "expected the wire-level refusal, got: {err}");
             },
         )
@@ -3225,7 +3381,7 @@ function go(f) {
                 snippet = GUARD_SNIPPET
             ),
             |ctx| {
-                let err = unsafe { read_global(ctx, c"err") };
+                let err = read_global(ctx, c"err");
                 assert!(err.contains("metadata"), "got: {err}");
             },
         )
@@ -3258,10 +3414,10 @@ function go(f) {
                 a = a.url
             ),
             |ctx| {
-                let err = unsafe { read_global(ctx, c"err") };
-                let st = unsafe { read_global(ctx, c"st") };
-                let body = unsafe { read_global(ctx, c"body") };
-                let furl = unsafe { read_global(ctx, c"furl") };
+                let err = read_global(ctx, c"err");
+                let st = read_global(ctx, c"st");
+                let body = read_global(ctx, c"body");
+                let furl = read_global(ctx, c"furl");
                 assert!(err.is_empty(), "unexpected error: {err}");
                 /* P1-3: the promise carries the FINAL response's status. */
                 assert_eq!(st, "200", "status must be the final response's");
@@ -3317,8 +3473,8 @@ function go(f) {
                 u = s.url
             ),
             |ctx| {
-                let err = unsafe { read_global(ctx, c"err") };
-                let st = unsafe { read_global(ctx, c"st") };
+                let err = read_global(ctx, c"err");
+                let st = read_global(ctx, c"st");
                 assert!(err.is_empty(), "unexpected error: {err}");
                 assert_eq!(st, "304");
             },
@@ -3341,8 +3497,8 @@ function go(f) {
                 u = s.url
             ),
             |ctx| {
-                let err = unsafe { read_global(ctx, c"err") };
-                let st = unsafe { read_global(ctx, c"st") };
+                let err = read_global(ctx, c"err");
+                let st = read_global(ctx, c"st");
                 assert!(st.is_empty(), "must not resolve, got status {st}");
                 assert!(err.contains("redirect"), "got: {err}");
             },
@@ -3368,8 +3524,6 @@ function go(f) {
 
     #[test]
     fn transfer_error_parks_gc_d_mid_transfer_response() {
-        use std::sync::atomic::{AtomicBool, Ordering as AOrd};
-
         // Three-connection choreography:
         //   conn 0 (/x):      headers with Content-Length 100, send 7 bytes,
         //                     then HOLD the connection open — the transfer
@@ -3411,7 +3565,7 @@ function go(f) {
                         let _ = stream.flush();
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                         /* EOF with 93 bytes unsent → curl error on /x. */
-                        if let Some(mut sx) = held_x.take() {
+                        if let Some(sx) = held_x.take() {
                             let _ = sx.shutdown(std::net::Shutdown::Both);
                         }
                     }
@@ -3796,13 +3950,13 @@ function go(f) {
                 url = format!("http://127.0.0.1:{}", port)
             ),
             |ctx| {
-                let err = unsafe { read_global(ctx, c"err") };
+                let err = read_global(ctx, c"err");
                 assert!(err.is_empty(), "unexpected error: {err}");
-                let count = unsafe { read_global(ctx, c"count") };
+                let count = read_global(ctx, c"count");
                 assert_eq!(count, "1024", "byte count through the view");
-                let saw_nul = unsafe { read_global(ctx, c"sawNul") };
+                let saw_nul = read_global(ctx, c"sawNul");
                 assert_eq!(saw_nul, "1", "NUL byte must survive the view");
-                let sum = unsafe { read_global(ctx, c"sum") };
+                let sum = read_global(ctx, c"sum");
                 assert_eq!(
                     sum,
                     want_sum.to_string(),
@@ -3920,11 +4074,11 @@ function go(f) {
                 unsafe { with_engine(
                     &script,
                     |ctx| {
-                        let err = unsafe { read_global(ctx, c"err") };
+                        let err = read_global(ctx, c"err");
                         assert!(err.is_empty(), "unexpected error in {label} leg: {err}");
-                        let count = unsafe { read_global(ctx, c"count") };
+                        let count = read_global(ctx, c"count");
                         assert_eq!(count, format!("{n}"), "{label} leg: all bytes delivered");
-                        let chunks = unsafe { read_global(ctx, c"chunks") };
+                        let chunks = read_global(ctx, c"chunks");
                         let fills = N7_FILL_CALLS.with(|c| c.get());
                         let legacy_fills = N7_LEGACY_CALLS.with(|c| c.get());
                         let fill_ns = N7_FILL_NS.with(|c| c.get());
@@ -4043,14 +4197,14 @@ function go(f) {
                 url = format!("http://127.0.0.1:{}", port)
             ),
             |ctx| {
-                let err = unsafe { read_global(ctx, c"err") };
+                let err = read_global(ctx, c"err");
                 assert!(err.is_empty(), "unexpected error: {err}");
-                let first = unsafe { read_global(ctx, c"first") };
+                let first = read_global(ctx, c"first");
                 let first: usize = first.parse().unwrap_or(0);
                 assert!(first > 0 && first < n, "probe must consume a partial chunk (got {first})");
-                let t1 = unsafe { read_global(ctx, c"t1") };
+                let t1 = read_global(ctx, c"t1");
                 assert_eq!(t1, format!("{n}"), "first mid-stream text() must see the full body");
-                let t2 = unsafe { read_global(ctx, c"t2") };
+                let t2 = read_global(ctx, c"t2");
                 assert_eq!(t2, format!("{n}"), "second mid-stream text() must see the full body");
             },
         )
@@ -4218,7 +4372,7 @@ function go(f) {
                         let _ = stream.flush();
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                         /* EOF with 93 bytes unsent → curl error on /x. */
-                        if let Some(mut sx) = held_x.take() {
+                        if let Some(sx) = held_x.take() {
                             let _ = sx.shutdown(std::net::Shutdown::Both);
                         }
                     }

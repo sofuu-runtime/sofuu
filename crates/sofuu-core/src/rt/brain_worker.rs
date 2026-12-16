@@ -471,6 +471,7 @@ impl BrainStore {
         Ok((id as u32, false))
     }
 
+    #[cfg(test)]
     fn committed_op(&self, op_id: &str) -> Option<&OpCommit> {
         self.ops.get(op_id)
     }
@@ -795,6 +796,56 @@ fn flusher_loop(shared: Arc<Shared>, rx: Receiver<FlushBatch>) {
     }
 }
 
+thread_local! {
+    /// A2: the flusher's gzip scratch. `RetainOneChunk` keeps one 2 MiB
+    /// mapping across flushes (only the written tail is resident), so a
+    /// 1,024-record segment no longer mallocs/frees a fresh body per file.
+    /// `new_shared` registers the arena with the global purge dispatch, so
+    /// `Warn`/`Critical` decommit the retained scratch and `runtime status`
+    /// sees its bytes. Accounted under `Brain(0)` — the flusher is a single
+    /// thread and the store id is not known at this layer.
+    static FLUSH_ARENA: std::cell::RefCell<std::sync::Arc<sofuu_alloc::arena::SofuuArena>> =
+        std::cell::RefCell::new(sofuu_alloc::arena::SofuuArena::new_shared(
+            2 * 1024 * 1024,
+            sofuu_alloc::arena::ArenaMode::RetainOneChunk,
+            sofuu_alloc::account::MemoryAccount::global(
+                sofuu_alloc::account::AccountId::Brain(0),
+            ),
+        ));
+}
+
+/// `std::io::Write` sink over one arena slice: gzip writes into the retained
+/// chunk instead of growing a `Vec`. A full buffer is an error, never a
+/// silent truncation; the caller sizes it from the deflate worst case.
+struct ArenaSink<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl std::io::Write for ArenaSink<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.len + data.len() > self.buf.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "flush scratch exhausted",
+            ));
+        }
+        self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+        self.len += data.len();
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Deflate worst case: stored blocks add 5 bytes per 16 KiB plus header and
+/// trailer. One KiB of slack absorbs the gzip framing.
+fn gzip_bound(len: usize) -> usize {
+    len.saturating_add(len / 16_384 * 5 + 1024)
+}
+
 fn write_batch(shared: &Shared, batch: &FlushBatch) -> Result<u64, String> {
     if batch.records.is_empty() {
         return Ok(0);
@@ -804,13 +855,37 @@ fn write_batch(shared: &Shared, batch: &FlushBatch) -> Result<u64, String> {
     for (seq, chunk) in batch.records.chunks(SEGMENT_BATCH).enumerate() {
         let name = format!("seg-{:06}-{seq:06}.json.gz", batch.epoch);
         let path = shared.dir.join(&name);
-        let body = gzip(&serde_json::to_vec(&chunk).map_err(|e| e.to_string())?)?;
+        let json = serde_json::to_vec(&chunk).map_err(|e| e.to_string())?;
+        let mut body_len = 0usize;
+        FLUSH_ARENA.with(|cell| -> Result<(), String> {
+            let arena = cell.borrow();
+            // SAFETY: the previous iteration's `ArenaBuf` was dropped when
+            // that closure returned; nothing borrows the arena here.
+            unsafe { arena.reset_shared() };
+            let cap = gzip_bound(json.len());
+            let mut buf = arena
+                .alloc(cap, 16)
+                .map_err(|e| format!("E_MEM_BUDGET: flush scratch: {e:?}"))?;
+            let sink = ArenaSink {
+                buf: buf.as_mut_slice(),
+                len: 0,
+            };
+            let mut enc = flate2::write::GzEncoder::new(
+                sink,
+                flate2::Compression::fast(),
+            );
+            enc.write_all(&json).map_err(|e| e.to_string())?;
+            let sink = enc.finish().map_err(|e| e.to_string())?;
+            body_len = sink.len;
+            std::fs::write(shared.dir.join(format!("{name}.tmp")), &sink.buf[..body_len])
+                .map_err(|e| format!("write {name}.tmp: {e}"))?;
+            Ok(())
+        })?;
         let tmp = shared.dir.join(format!("{name}.tmp"));
-        std::fs::write(&tmp, &body).map_err(|e| format!("write {tmp:?}: {e}"))?;
         if !wal::publish_paths(&tmp, &path) {
             return Err(format!("publish {path:?} failed"));
         }
-        written = written.saturating_add(body.len() as u64);
+        written = written.saturating_add(body_len as u64);
         names.push(name);
     }
     {
@@ -887,14 +962,6 @@ fn cleanup_orphans(dir: &Path, keep: &[String]) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-}
-
-fn gzip(body: &[u8]) -> Result<Vec<u8>, String> {
-    use flate2::write::GzEncoder;
-    use flate2::Compression;
-    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(body).map_err(|e| e.to_string())?;
-    enc.finish().map_err(|e| e.to_string())
 }
 
 fn gunzip(body: &[u8]) -> Result<Vec<u8>, String> {
@@ -1618,6 +1685,12 @@ impl BrainWorker {
     }
 
     pub fn spawn_with_program(program: &Path, store: &str, dim: usize) -> Result<Self, String> {
+        // U0: never start a fresh brain when the spendable budget cannot hold
+        // it. The check runs before the socket is unlinked so a refusal leaves
+        // an existing (live) worker untouched.
+        crate::rt::runtime_control::admit_spawn(
+            crate::rt::budget_governor::WorkerClass::Brain,
+        )?;
         let socket = socket_path_for(store);
         if let Some(parent) = socket.parent() {
             restrict_dir(parent);
@@ -1640,10 +1713,32 @@ impl BrainWorker {
         } else {
             cmd.stderr(Stdio::null());
         }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = std::process::id() as libc::pid_t;
+            // SAFETY: async-signal-safe syscalls only; no allocation.
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawn {}: {e}", program.display()))?;
         let pid = child.id();
+        // U4: on Windows the worker joins its own Job Object so a crashed
+        // coordinator cannot orphan it (no-op on other platforms).
+        let brain_cap = crate::rt::budget_governor::BudgetGovernor::rss_cap_bytes(
+            crate::rt::budget_governor::WorkerClass::Brain,
+            crate::rt::budget_governor::BudgetGovernor::global().tier(),
+        );
+        let _ = crate::rt::win_job::contain(pid, brain_cap);
         let deadline = Instant::now() + Duration::from_secs(10);
         let stream = loop {
             match UnixStream::connect(&socket) {
@@ -2589,7 +2684,7 @@ mod tests {
         store.shutdown_flusher();
         drop(store);
         let mut reopened = BrainStore::open(&store_path, 4).unwrap();
-        let hits = reopened.recall(&[1.0, 0.0, 0.0, 0.0], 2).unwrap();
+        let hits = reopened.recall(&[1.0, 0.0, 0.0, 0.0], 2, None).unwrap();
         assert_eq!(hits[0]["text"], "alpha");
         assert_eq!(reopened.stats()["count"], 2);
         reopened.shutdown_flusher();
@@ -2673,7 +2768,7 @@ mod tests {
             "a replay must not write a second record"
         );
         // A read after the respawn sees the durable record.
-        let hits = reopened.recall(&[1.0, 0.0], 1).unwrap();
+        let hits = reopened.recall(&[1.0, 0.0], 1, None).unwrap();
         assert_eq!(hits[0]["text"], "alpha");
         assert_eq!(reopened.check_committed("op-missing")["committed"], false);
         reopened.shutdown_flusher();

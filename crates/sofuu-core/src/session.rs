@@ -1695,7 +1695,7 @@ mod tests {
     fn peers_see_each_others_criticals() {
         require_qtsq!();
         let proj = tmp_project("peers");
-        let mut s1 = Session::join(&proj, "qwen:4b", "ollama");
+        let s1 = Session::join(&proj, "qwen:4b", "ollama");
         let mut s2 = Session::join(&proj, "qwen:4b", "ollama");
 
         s2.set_task(Some("fix auth flow".into()));

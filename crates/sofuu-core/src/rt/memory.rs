@@ -50,7 +50,7 @@ mod impl_qtsq {
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Mutex, OnceLock};
+
 
     use super::brain_lock;
     use sofuu_ffi::qjs::{self, JSContext, JSValue, JSValueConst};
@@ -7572,7 +7572,7 @@ mod impl_qtsq {
         assert_eq!(std::fs::read(p).unwrap(), before);
 
         /* The matching request still opens (nothing was damaged). */
-        let mut shell = unsafe {
+        let shell = unsafe {
             cma_open_loaded(p, crate::embedding::SEMANTIC_DIM, Some(crate::embedding::MODEL_ID))
         }
         .expect("matching space still opens after refusals");
@@ -7676,7 +7676,7 @@ mod impl_qtsq {
         );
         let before = std::fs::read(&path).unwrap();
 
-        let mut shell = unsafe { cma_open_loaded(p, crate::embedding::HASH_DIM, None) }
+        let shell = unsafe { cma_open_loaded(p, crate::embedding::HASH_DIM, None) }
             .expect("unreadable brain still starts fresh instead of failing the open");
         assert!(shell.cma.is_empty());
         assert_eq!(
@@ -7701,7 +7701,7 @@ mod impl_qtsq {
         assert!(first.is_some());
         let original = std::fs::read(dir.join("brain.qtsq.bak")).unwrap();
         /* Second failure on the same path must land beside the first. */
-        let second = unsafe { backup_brain(p) };
+        let second = backup_brain(p);
         assert_ne!(second, format!("{p}.bak"));
         assert!(std::path::Path::new(&second).exists());
         assert_eq!(std::fs::read(dir.join("brain.qtsq.bak")).unwrap(), original);
@@ -9115,7 +9115,7 @@ mod impl_qtsq {
         assert_eq!(unsafe { cma_flush(&mut reloaded) }, 0, "flush after repair");
         /* W2.1: the recovered writer holds the lock until it is dropped. */
         drop(reloaded);
-        let mut third = unsafe { cma_open_loaded(&p, dim, None) }.expect("reopen after repair+flush");
+        let third = unsafe { cma_open_loaded(&p, dim, None) }.expect("reopen after repair+flush");
         assert_eq!(third.cma.len(), report.records + 1);
     }
 

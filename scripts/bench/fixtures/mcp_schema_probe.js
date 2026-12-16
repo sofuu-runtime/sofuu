@@ -39,12 +39,17 @@ async function main() {
   };
   H.clear(set);
   H.setIdleTtl(null);
-  check('default TTL is 45 s', H.idleTtlMs() === 45000);
+  /* Pin the tier for the TTL checks: production reads the Rust governor,
+   * which legitimately reports Warn/Critical on a busy host. The governor's
+   * 45/15/0 table is asserted by the rt::budget_governor tests; this probe
+   * is about the scheduler honoring the tier. */
+  H.setPressure('normal');
+  check('Normal tier TTL is 45 s', H.idleTtlMs() === 45000);
   H.setPressure('warn');
   check('Warn drops the TTL to 15 s', H.idleTtlMs() === 15000);
   H.setPressure('critical');
   check('Critical collapses the TTL to 0', H.idleTtlMs() === 0);
-  H.setPressure(null);
+  H.setPressure('normal');
   check('Normal restores 45 s', H.idleTtlMs() === 45000);
 
   const def = {

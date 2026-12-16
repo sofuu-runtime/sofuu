@@ -18,6 +18,8 @@ pub mod promise;
 pub mod budget_governor; // PLAN-ADAPTIVE-COORDINATOR L1: adaptive memory sizing
 pub mod continuity; // PLAN-ADAPTIVE-COORDINATOR L3: two-tier warm context
 pub mod supervisor; // PLAN-ADAPTIVE-COORDINATOR L2: leases, teardown, recovery
+pub mod win_job; // U4: Windows Job Object containment (no-op elsewhere)
+pub mod orphan_guard; // LC4: Unix parent-death pipe guard for uv_spawn children
 #[cfg(unix)]
 pub mod brain_worker; // PLAN-ADAPTIVE-COORDINATOR L3: Rust-only W_BRAIN process
 #[cfg(unix)]
@@ -26,11 +28,14 @@ pub mod ui_worker; // PLAN-ADAPTIVE-COORDINATOR L4: isolated W_UI renderer proce
 pub mod agent_worker; // PLAN-ADAPTIVE-COORDINATOR L5: task-scoped W_AGENT child
 #[cfg(unix)]
 pub mod runtime_control; // PLAN-ADAPTIVE-COORDINATOR: coordinator socket + `runtime` CLI
-// A QTSQ release keeps the in-process brain: the worker's portable store is
-// not `.qtsq`, so the binding must never be the default owner there. Debug
-// QTSQ builds include it as the `SOFUU_BRAIN_WORKER=1` verification seam;
-// codec-less builds include it as the only available backend.
-#[cfg(all(unix, any(not(has_qtsq), debug_assertions)))]
+// A QTSQ release used to compile this out. The module now builds in both
+// shapes: `SOFUU_BRAIN_WORKER=1` selects the worker-backed `sofuu.memory` in a
+// QTSQ build too, which is the only way to exercise the seam without a
+// separate build. The DEFAULT ownership is still decided in `install()`:
+// a QTSQ release keeps the native in-process brain until the worker's store
+// codec is the same `.qtsq` container (see the plan's U2 residual), because
+// two writers over one brain path is a corruption bug, not a fallback.
+#[cfg(unix)]
 pub mod brain_binding; // PLAN-ADAPTIVE-COORDINATOR L3: worker-backed `sofuu.memory`
 pub mod timer; // M2: setTimeout/setInterval/clearX/sofuu.sleep
 pub mod fs; // M2: sofuu.fs.* (async libuv file I/O)
@@ -69,6 +74,8 @@ pub mod state; // PLAN-AUTONOMOUS-REACTIVE-RUNTIME P1: `sofuu.state` operational
 pub mod observability; // OBSERVABILITY: run logs, checkpoints, crash cards (reads `events`)
 pub mod async_contract; // P2 (R2): one error taxonomy, nested deadlines, queue bounds
 pub mod crypto; // sofuu.crypto: SHA-256/base64url + RS256 JWT verification
+#[cfg(feature = "pqc-lan")]
+pub mod pqc_lan; // PQC3: hybrid PQC LAN tunnel native side (opt-in feature)
 pub mod digest; // MD5/SHA-1/SHA-256/SHA-512 + RFC 2104 HMAC (JR-053)
 pub mod session_doc; // P3 (R4): the §5.2 session document — one export/import format
 pub mod syntax; // Phase 5 (agent plan): sofuu.parse - parse-only gate for file edits

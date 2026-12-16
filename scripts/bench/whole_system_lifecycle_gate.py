@@ -25,6 +25,9 @@ Implemented gates (all must pass):
                      the 45 s idle TTL (15 s under Warn, 0 s under Critical),
                      never persists env values, and fails closed on a torn
                      cache.
+  mcp_midcall_kill   SIGKILL of a live tools/call after its body ran returns
+                     E_MCP_OUTCOME_UNKNOWN and is never replayed: the effect
+                     count stays at one and the server tree is reaped.
   serve_pressure     serve.js spills idle sessions at the governor's Critical
                      row (snapshot first, 0 inactive in RAM) and never tears
                      down a replay ring with a live subscriber.
@@ -37,6 +40,28 @@ Implemented gates (all must pass):
                      under a second, every child pid is dead afterwards, and
                      an AgentWarmContext captured in one child becomes the
                      bounded history of a fresh child (L1 only, never disk).
+  process_tree_visibility  a `sofuu.spawn` child is listed by `sofuu runtime
+                     status --json` with its real PID (the same PID the app
+                     printed) while the managed host is still alive; the row
+                     is gone when the coordinator exits.
+  pre_spawn_refusal  a 16 MiB spendable budget refuses the 32 MiB subprocess
+                     reservation before `uv_spawn`: the app catches
+                     E_MEM_BUDGET and the target never runs.
+  composer_fallback_glyph_peak  a CJK/RTL/emoji fallback scene renders through
+                     one real companion whose sampled peak RSS stays under
+                     the 256 MiB cap, with a published 4-16 MiB atlas budget.
+  watchdog_and_timeout  three fail-closed lines: the supervisor RSS watchdog
+                     kills an over-cap subprocess while the host lives; a
+                     silent companion hits E_UI_EMU_TIMEOUT inside the
+                     deadline; `sofuu-emu serve` self-stops with
+                     E_UI_MEM_BUDGET after exceeding its own cap.
+  single_spawn_filmstrip  a five-platform filmstrip starts exactly one
+                     `serve` renderer, repeats byte-identically, differs for
+                     a different scene, and replays the captured job to the
+                     same PNG through a fresh `sofuu-emu serve`.
+  parent_sigkill_orphan  killing the only writer of the companion's stdin
+                     gives EOF and `sofuu-emu serve` exits within 10 s.
+  lifecycle_invariants  `make bc-check` and `make size-check` still pass.
   unit_suite         the lifecycle Rust unit tests (brain worker, supervisor,
                      continuity, governor, engine, MCP) all pass.
   supervisor_suite   the compiled lifecycle_coordinator and brain_binding
@@ -60,10 +85,12 @@ Usage:
 """
 import argparse
 import glob
+import hashlib
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -517,6 +544,131 @@ def gate_coordinator_footprint(binary, tmp):
 FIXTURES = os.path.join(ROOT, "scripts", "bench", "fixtures")
 
 
+def find_emu(binary=None):
+    """The companion renderer the gates exercise, beside the CLI or in target/."""
+    candidates = []
+    if binary:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(binary)), "sofuu-emu"))
+    for sub in ("", "target/release", "target/debug"):
+        candidates.append(os.path.join(ROOT, sub, "sofuu-emu") if sub
+                          else os.path.join(ROOT, "sofuu-emu"))
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return shutil.which("sofuu-emu")
+
+
+def _script(tmp, name, body):
+    """Write an executable helper script and return its absolute path."""
+    path = os.path.join(tmp, name)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(body)
+    os.chmod(path, 0o755)
+    return path
+
+
+def _emu_wrapper(tmp, name, log, real, capture=None):
+    """An emu stand-in that records its own pid before `exec`.
+
+    `exec` matters: the logged pid is the renderer the supervisor samples, so
+    the RSS and watchdog gates measure the real child, not a shell. With
+    `capture` set the wrapper tees the job stream to a file before the
+    companion reads it, which is how the filmstrip gate replays the exact job
+    through a fresh `sofuu-emu serve`.
+    """
+    if capture:
+        body = (
+            "#!/bin/sh\n"
+            "printf 'pid %s args %s\\n' \"$$\" \"$*\" >> " + shlex.quote(log) + "\n"
+            "tee -a " + shlex.quote(capture) + " | " + shlex.quote(real) + " \"$@\" &\n"
+            "echo \"child $! $*\" >> " + shlex.quote(log) + "\n"
+            "wait $!\n"
+        )
+    else:
+        body = (
+            "#!/bin/sh\n"
+            "printf 'pid %s args %s atlas %s\\n' \"$$\" \"$*\" "
+            "\"${SOFUU_EMOJI_ATLAS_MB:-unset}\" >> " + shlex.quote(log) + "\n"
+            "exec " + shlex.quote(real) + " \"$@\"\n"
+        )
+    return _script(tmp, name, body)
+
+
+def _wrapper_calls(log):
+    """(pid, argv, atlas) for every wrapper invocation, in order."""
+    calls = []
+    if not os.path.exists(log):
+        return calls
+    with open(log, "r", encoding="utf-8") as f:
+        for line in f:
+            m = re.match(r"pid (\d+) args (.*?)(?: atlas (\S+))?$", line.strip())
+            if m:
+                calls.append({
+                    "pid": int(m.group(1)),
+                    "args": m.group(2).strip(),
+                    "atlas": m.group(3),
+                })
+    return calls
+
+
+def _wrapper_pids(log):
+    return [c["pid"] for c in _wrapper_calls(log)]
+
+
+def _wrapper_children(log):
+    """PIDs of the real companion behind the tee wrapper (one per invocation)."""
+    pids = []
+    if not os.path.exists(log):
+        return pids
+    with open(log, "r", encoding="utf-8") as f:
+        for line in f:
+            m = re.match(r"child (\d+) ", line)
+            if m:
+                pids.append(int(m.group(1)))
+    return pids
+
+
+def _json_stdout(output):
+    """The last JSON object a `--json` command printed."""
+    for line in reversed(output.strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+    raise AssertionError("no JSON object in output:\n%s" % output)
+
+
+def _runtime_workers(binary, runtime_dir, env_extra=None):
+    """Live workers reported by every coordinator under `runtime_dir`."""
+    env = clean_env(SOFUU_RUNTIME_DIR=runtime_dir)
+    if env_extra:
+        env.update({k: str(v) for k, v in env_extra.items()})
+    run = subprocess.run([binary, "runtime", "status", "--json"],
+                         capture_output=True, text=True, env=env, timeout=30)
+    if run.returncode != 0:
+        return []
+    try:
+        coordinators = json.loads(run.stdout or "[]")
+    except ValueError:
+        return []
+    rows = []
+    for coord in coordinators:
+        reply = coord.get("reply") or {}
+        for worker in reply.get("workers") or []:
+            row = dict(worker)
+            row["coordinator_pid"] = coord.get("pid")
+            rows.append(row)
+    return rows
+
+
+def _sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+
 def _process_alive(pid):
     """True only for a live (non-zombie) process; a reaped child is dead."""
     try:
@@ -563,7 +715,7 @@ def gate_mcp_worker(binary, tmp):
     assert doc["schema"] == "sofuu.mcp.schemas/1", doc
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", doc["protocol_version"]), doc
     names = [t["name"] for t in doc["tools"]]
-    assert names == ["echo", "add"], names
+    assert names == ["echo", "add", "slow_effect"], names
     resources = [r.get("uri") for r in doc["resources"]]
     assert "file:///tmp/lifecycle-probe.txt" in resources, resources
     assert isinstance(doc.get("saved_ms"), int) and doc["saved_ms"] > 0, doc
@@ -592,6 +744,84 @@ def gate_mcp_worker(binary, tmp):
         "warn_ttl_ms": 15000,
         "critical_ttl_ms": 0,
         "cache_bytes": len(raw),
+    }
+
+
+def gate_mcp_midcall_kill(binary, tmp):
+    """§5.2 L5: SIGKILL a live `tools/call` after its body ran.
+
+    An effectful MCP request whose reply is lost is an UNKNOWN completion,
+    never a replay. The probe records one effect line, then hangs; the gate
+    kills the child; the client must reject with E_MCP_OUTCOME_UNKNOWN, the
+    reconnect must not re-run the body, and every server pid must be gone."""
+    proj = os.path.join(tmp, "mcp-kill-proj")
+    os.makedirs(proj, exist_ok=True)
+    server = os.path.join(proj, "mcp_probe_server.py")
+    probe = os.path.join(proj, "mcp_kill_probe.js")
+    shutil.copyfile(os.path.join(FIXTURES, "mcp_probe_server.py"), server)
+    shutil.copyfile(os.path.join(FIXTURES, "mcp_kill_probe.js"), probe)
+    spawn_log = os.path.join(proj, "spawn.log")
+    effect_log = os.path.join(proj, "effect.log")
+    pid_file = os.path.join(proj, "server.pid")
+    env = clean_env(
+        MCP_KILL_SERVER=server,
+        MCP_PID_FILE=pid_file,
+        MCP_EFFECT_LOG=effect_log,
+        MCP_SPAWN_LOG=spawn_log,
+        PYTHONUNBUFFERED="1",
+    )
+    proc = subprocess.Popen(
+        [binary, "run", probe], cwd=proj, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, env=env,
+    )
+    killed = 0
+    try:
+        # The ready file is written only after the body has recorded its
+        # effect, so the kill can never race ahead of the side effect.
+        deadline = time.time() + 60
+        ready = pid_file + ".ready"
+        while time.time() < deadline:
+            if os.path.exists(ready):
+                break
+            if proc.poll() is not None:
+                out = proc.communicate()[0]
+                raise AssertionError("probe exited before the kill: %s" % out)
+            time.sleep(0.02)
+        else:
+            raise AssertionError("probe never reported the running tool call")
+        with open(pid_file, "r", encoding="utf-8") as f:
+            killed = int(f.read().strip())
+        os.kill(killed, signal.SIGKILL)
+        out, _ = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+
+    assert proc.returncode == 0, out
+    assert "MCP KILL PROBE: PASS" in out, out
+    with open(effect_log, "r", encoding="utf-8") as f:
+        effects = [l for l in f.read().splitlines() if l.strip()]
+    assert len(effects) == 1, "tool body ran %d times: %r" % (len(effects), effects)
+    pids = []
+    if os.path.exists(spawn_log):
+        with open(spawn_log, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("start "):
+                    pids.append(int(line.split()[1]))
+    deadline = time.time() + 3
+    while time.time() < deadline and any(_process_alive(p) for p in pids):
+        time.sleep(0.05)
+    survivors = [p for p in pids if _process_alive(p)]
+    assert not survivors, "MCP server(s) survived the run: %r" % survivors
+
+    return {
+        "gate": "mcp_midcall_kill",
+        "pass": True,
+        "killed_pid": killed,
+        "effects": 1,
+        "spawns": len(pids),
+        "client_error": "E_MCP_OUTCOME_UNKNOWN",
     }
 
 
@@ -910,8 +1140,600 @@ def gate_agent_worker(binary, tmp):
             mock.wait(timeout=5)
 
 
+# ── U0/U1/U2/U5 gates: process tree, budgets, one companion ───────────────
+
+
+def _copy_fixture(tmp, name, subdir):
+    proj = os.path.join(tmp, subdir)
+    os.makedirs(proj, exist_ok=True)
+    dst = os.path.join(proj, name)
+    shutil.copyfile(os.path.join(FIXTURES, name), dst)
+    return proj, dst
+
+
+def _wait_for(probe, timeout=15.0, interval=0.05):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        value = probe()
+        if value:
+            return value
+        time.sleep(interval)
+    return None
+
+
+def gate_process_tree_visibility(binary, tmp):
+    """U0: a `sofuu.spawn` child is a real, registered worker, not a name.
+
+    The managed `sofuu ui snapshot` installs the coordinator; the fixture
+    spawns a long-lived `sleep`. `runtime status --json` must list exactly that
+    PID while it is alive, the app must still be running when the query lands,
+    and the row must be gone once the coordinator exits.
+    """
+    proj, probe = _copy_fixture(tmp, "lifecycle_spawn_probe.js", "tree-proj")
+    runtime_dir = os.path.join(tmp, "run-tree")
+    env = clean_env(SOFUU_RUNTIME_DIR=runtime_dir, SOFUU_GATE_BUSY_MS="6000")
+    snap = subprocess.Popen(
+        [binary, "ui", "snapshot", probe], cwd=proj,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    pid = None
+    try:
+        row = _wait_for(
+            lambda: next(
+                (r for r in _runtime_workers(binary, runtime_dir)
+                 if r.get("kind") == "subprocess"),
+                None,
+            )
+        )
+        assert row, "no subprocess worker row appeared in runtime status"
+        pid = row.get("pid")
+        assert isinstance(pid, int) and pid > 1, row
+        assert row.get("ephemeral") is True, row
+        # A registry entry alone proves nothing: the PID must be a live,
+        # different process owned by this managed host.
+        assert pid != snap.pid, row
+        assert _process_alive(pid), "registered child was already dead: %r" % row
+        assert snap.poll() is None, "the coordinator exited before the query"
+        out, err = snap.communicate(timeout=90)
+    finally:
+        if snap.poll() is None:
+            snap.kill()
+            snap.wait(timeout=10)
+    out = (out or "") + (err or "")
+    # The app's own report names the same PID the supervisor listed.
+    m = re.search(r"SPAWN PROBE: PID (\d+)", out)
+    assert m, out
+    assert int(m.group(1)) == pid, (m.group(1), pid, out)
+    assert "SPAWN PROBE: DONE" in out, out
+    assert _wait_for(lambda: not _runtime_workers(binary, runtime_dir), timeout=10), \
+        "the coordinator still advertises workers after exit"
+    return {
+        "gate": "process_tree_visibility",
+        "pass": True,
+        "child_pid": pid,
+        "visible_while_alive": True,
+        "row_removed_with_coordinator": True,
+    }
+
+
+def gate_pre_spawn_refusal(binary, tmp):
+    """U0: admission refuses before `uv_spawn`, with a stable code.
+
+    A 16 MiB spendable budget cannot cover the 32 MiB subprocess reservation,
+    so `sofuu.spawn` must throw `E_MEM_BUDGET` synchronously, the app must
+    catch it, and the spawn target must never run (its log stays absent).
+    """
+    proj, probe = _copy_fixture(tmp, "lifecycle_spawn_probe.js", "refuse-proj")
+    runtime_dir = os.path.join(tmp, "run-refuse")
+    spawn_log = os.path.join(proj, "spawned.log")
+    target = _script(
+        proj, "spawn-target.sh",
+        "#!/bin/sh\nprintf 'spawned %%s\\n' \"$$\" >> %s\nexec /bin/sleep 8\n"
+        % (shlex.quote(spawn_log),),
+    )
+    env = clean_env(
+        SOFUU_RUNTIME_DIR=runtime_dir,
+        SOFUU_SPENDABLE_BYTES=str(16 * 1024 * 1024),
+        SOFUU_GATE_REFUSE_SPAWN="1",
+        SOFUU_GATE_SLEEP=target,
+        SOFUU_GATE_BUSY_MS="300",
+    )
+    run = subprocess.run([binary, "ui", "snapshot", probe], cwd=proj,
+                         capture_output=True, text=True, env=env, timeout=90)
+    out = run.stdout + run.stderr
+    assert "SPAWN PROBE: REFUSED" in out, out
+    assert "E_MEM_BUDGET" in out, out
+    assert "SPAWN PROBE: UNEXPECTED" not in out, out
+    assert not os.path.exists(spawn_log), "a refused spawn still started a process"
+    assert not _wait_for(lambda: bool(_runtime_workers(binary, runtime_dir)),
+                         timeout=2.0), "a refused spawn was registered anyway"
+    return {
+        "gate": "pre_spawn_refusal",
+        "pass": True,
+        "code": "E_MEM_BUDGET",
+        "spawns_observed": 0,
+        "spendable_bytes": 16 * 1024 * 1024,
+    }
+
+
+def gate_mcp_process_lifecycle(binary, tmp):
+    """LC1: W_MCP is admitted, tracked and untracked as a real worker.
+
+    A managed `sofuu ui snapshot` connects to a real stdio MCP server. The
+    live PID must appear in `runtime status --json` with kind=mcp and
+    ephemeral=true, disappear once the client disconnects, and a 16 MiB
+    spendable budget must refuse the connect with E_MEM_BUDGET before
+    uv_spawn (the server's spawn log stays absent)."""
+    proj = os.path.join(tmp, "mcp-life-proj")
+    os.makedirs(proj, exist_ok=True)
+    server = os.path.join(proj, "mcp_probe_server.py")
+    probe = os.path.join(proj, "lifecycle_mcp_probe.js")
+    shutil.copyfile(os.path.join(FIXTURES, "mcp_probe_server.py"), server)
+    shutil.copyfile(os.path.join(FIXTURES, "lifecycle_mcp_probe.js"), probe)
+    spawn_log = os.path.join(proj, "spawn.log")
+    runtime_dir = os.path.join(tmp, "run-mcp-life")
+    env = clean_env(
+        SOFUU_RUNTIME_DIR=runtime_dir,
+        MCP_PROBE_SERVER=server,
+        MCP_SPAWN_LOG=spawn_log,
+        SOFUU_GATE_BUSY_MS="5000",
+    )
+    snap = subprocess.Popen(
+        [binary, "ui", "snapshot", probe], cwd=proj,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    pid = None
+    try:
+        row = _wait_for(
+            lambda: next(
+                (r for r in _runtime_workers(binary, runtime_dir)
+                 if r.get("kind") == "mcp"),
+                None,
+            ),
+            timeout=30.0,
+        )
+        assert row, "no mcp worker row appeared in runtime status"
+        pid = row.get("pid")
+        assert isinstance(pid, int) and pid > 1, row
+        assert row.get("ephemeral") is True, row
+        assert pid != snap.pid, row
+        assert _process_alive(pid), "registered MCP child was already dead: %r" % row
+        assert snap.poll() is None, "the coordinator exited before the query"
+        out, err = snap.communicate(timeout=90)
+    finally:
+        if snap.poll() is None:
+            snap.kill()
+            snap.wait(timeout=10)
+    out = (out or "") + (err or "")
+    m = re.search(r"MCP PROBE: PID (\d+)", out)
+    assert m, out
+    assert int(m.group(1)) == pid, (m.group(1), pid, out)
+    assert "MCP PROBE: DONE" in out, out
+    assert _wait_for(lambda: not _runtime_workers(binary, runtime_dir), timeout=10), \
+        "the coordinator still advertises MCP worker after disconnect"
+
+    refuse_log = os.path.join(proj, "spawn-refuse.log")
+    refuse_dir = os.path.join(tmp, "run-mcp-refuse")
+    refuse_env = clean_env(
+        SOFUU_RUNTIME_DIR=refuse_dir,
+        MCP_PROBE_SERVER=server,
+        MCP_SPAWN_LOG=refuse_log,
+        SOFUU_GATE_REFUSE_MCP="1",
+        SOFUU_SPENDABLE_BYTES=str(16 * 1024 * 1024),
+    )
+    run = subprocess.run(
+        [binary, "ui", "snapshot", probe], cwd=proj, capture_output=True,
+        text=True, env=refuse_env, timeout=90,
+    )
+    rout = run.stdout + run.stderr
+    assert "MCP PROBE: REFUSED" in rout, rout
+    assert "E_MEM_BUDGET" in rout, rout
+    assert "MCP PROBE: UNEXPECTED" not in rout, rout
+    assert not os.path.exists(refuse_log), "a refused MCP connect still spawned a child"
+    assert not _wait_for(lambda: bool(_runtime_workers(binary, refuse_dir)), timeout=2.0), \
+        "a refused MCP connect was registered anyway"
+    return {
+        "gate": "mcp_process_lifecycle",
+        "pass": True,
+        "mcp_child_pid": pid,
+        "visible_while_alive": True,
+        "refused_code": "E_MEM_BUDGET",
+        "refused_spawns": 0,
+    }
+
+
+def gate_composer_fallback_glyph_peak(binary, tmp):
+    """U1/U5: fallback glyphs cannot make the companion balloon.
+
+    The 2026-12-11 fallback-font incident mmap'd gigabytes. The fixture mixes
+    CJK, RTL, Devanagari and colour emoji; the emu wrapper records its own PID
+    so `ps` samples the real renderer. Peak RSS must stay under the published
+    256 MiB tier cap, and the governor must publish a real atlas budget.
+    """
+    lib = find_ui_lib()
+    emu = find_emu(binary)
+    if not lib or not emu:
+        return {
+            "gate": "composer_fallback_glyph_peak",
+            "pass": True,
+            "skipped": True,
+            "reason": "sofuu-ui dylib or sofuu-emu companion is not built",
+        }
+    proj, probe = _copy_fixture(tmp, "emu_glyph_probe.js", "glyph-proj")
+    log = os.path.join(proj, "emu-wrapper.log")
+    wrapper = _emu_wrapper(tmp, "emu-rss.sh", log, emu)
+    png = os.path.join(proj, "glyph.png")
+    env = clean_env(
+        SOFUU_RUNTIME_DIR=os.path.join(tmp, "run-glyph"),
+        SOFUU_EMU_BIN=wrapper,
+        SOFUU_UI_LIB=lib,
+        SOFUU_UI_HEADLESS="1",
+        SOFUU_EMU_MEM_BUDGET_MB="256",
+    )
+    run = subprocess.Popen(
+        [binary, "ui", "snapshot", probe, "--out", png, "--audit-json",
+         os.path.join(proj, "glyph.audit.json")],
+        cwd=proj, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env,
+    )
+    peak_kb = 0
+    samples = 0
+    atlas = None
+    deadline = time.time() + 180
+    while run.poll() is None and time.time() < deadline:
+        calls = _wrapper_calls(log)
+        if calls:
+            sample = next((c for c in calls if c["args"].split()[:1] == ["serve"]),
+                          calls[-1])
+            atlas = sample.get("atlas") or atlas
+            current = rss_kb(sample["pid"])
+            if current:
+                peak_kb = max(peak_kb, current)
+                samples += 1
+        time.sleep(0.015)
+    if run.poll() is None:
+        run.kill()
+    out, err = run.communicate(timeout=60)
+    output = out + err
+    assert run.returncode == 0, output
+    assert os.path.isfile(png) and os.path.getsize(png) > 0, output
+    assert samples > 0, "never sampled the renderer's RSS:\n%s" % output
+    assert peak_kb <= 256 * 1024, "renderer peak %d KiB exceeded 256 MiB" % peak_kb
+    assert atlas is not None and atlas.isdigit(), "governor published no atlas budget"
+    atlas_mb = int(atlas)
+    assert 4 <= atlas_mb <= 16, "published atlas budget %d MiB is outside [4, 16]" % atlas_mb
+    return {
+        "gate": "composer_fallback_glyph_peak",
+        "pass": True,
+        "peak_rss_kb": peak_kb,
+        "peak_limit_kb": 256 * 1024,
+        "samples": samples,
+        "emoji_atlas_mb": atlas_mb,
+    }
+
+
+def gate_watchdog_and_timeout(binary, tmp):
+    """U1/U2: all three memory lines fail closed, none hangs.
+
+    * supervisor watchdog: a tracked subprocess that outlives its 32 MiB cap
+      dies on the second sustained sweep, while the host is still running;
+    * host timeout: a companion that never answers exits with
+      `E_UI_EMU_TIMEOUT` inside the configured deadline;
+    * self-guard: a `sofuu-emu serve` over its own cap stops itself after the
+      reply with `E_UI_MEM_BUDGET`.
+    """
+    emu = find_emu(binary)
+    assert emu, "no sofuu-emu companion beside %s" % binary
+
+    # ── supervisor RSS watchdog ──────────────────────────────────────────
+    proj, probe = _copy_fixture(tmp, "lifecycle_spawn_probe.js", "watch-proj")
+    sleeper = _script(
+        proj, "rss-hog.sh",
+        "#!/bin/sh\nexec %s -c 'import time; x = bytearray(96*1024*1024); "
+        "time.sleep(20)'\n" % shlex.quote(sys.executable),
+    )
+    runtime_dir = os.path.join(tmp, "run-watch")
+    env = clean_env(
+        SOFUU_RUNTIME_DIR=runtime_dir,
+        SOFUU_SUBPROCESS_MEM_BUDGET_MB="32",
+        SOFUU_GATE_SLEEP=sleeper,
+        SOFUU_GATE_BUSY_MS="9000",
+    )
+    snap = subprocess.Popen(
+        [binary, "ui", "snapshot", probe], cwd=proj,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    watchdog = {}
+    try:
+        row = _wait_for(
+            lambda: next(
+                (r for r in _runtime_workers(binary, runtime_dir)
+                 if r.get("kind") == "subprocess"),
+                None,
+            )
+        )
+        assert row, "the watchdog never saw the tracked child"
+        pid = row["pid"]
+        assert _process_alive(pid), row
+        started = time.time()
+        gone = _wait_for(
+            lambda: not any(r.get("pid") == pid
+                            for r in _runtime_workers(binary, runtime_dir)),
+            timeout=6.0, interval=0.03,
+        )
+        watchdog = {
+            "pid": pid,
+            "registered": True,
+            "killed_ms": int((time.time() - started) * 1000),
+            "host_alive_at_kill": snap.poll() is None,
+        }
+        assert gone, "RSS watchdog never removed the over-cap child"
+        assert watchdog["host_alive_at_kill"], \
+            "the child disappeared only after the host exited"
+        assert not _process_alive(pid), "over-cap child still alive after the sweep"
+        out, err = snap.communicate(timeout=90)
+    finally:
+        if snap.poll() is None:
+            snap.kill()
+            snap.wait(timeout=10)
+    assert "SPAWN PROBE: DONE" in (out or "") + (err or ""), (out, err)
+
+    # ── host render deadline ─────────────────────────────────────────────
+    lib = find_ui_lib()
+    timeout_row = {"checked": False}
+    glyph_proj, glyph_probe = _copy_fixture(tmp, "emu_glyph_probe.js", "timeout-proj")
+    hang_log = os.path.join(glyph_proj, "hang.log")
+    hang = _script(
+        tmp, "emu-hang.sh",
+        "#!/bin/sh\n"
+        "if [ \"$1\" = profiles ]; then exec " + shlex.quote(emu) + " \"$@\"; fi\n"
+        "printf 'pid %s args %s\\n' \"$$\" \"$*\" >> " + shlex.quote(hang_log) + "\n"
+        "exec /bin/sleep 30\n",
+    )
+    if lib:
+        env = clean_env(
+            SOFUU_RUNTIME_DIR=os.path.join(tmp, "run-timeout"),
+            SOFUU_EMU_BIN=hang,
+            SOFUU_EMU_TIMEOUT_SECS="1",
+            SOFUU_UI_LIB=lib,
+            SOFUU_UI_HEADLESS="1",
+        )
+        started = time.time()
+        run = subprocess.run([binary, "ui", "snapshot", glyph_probe],
+                             cwd=glyph_proj, capture_output=True, text=True,
+                             env=env, timeout=120)
+        elapsed = time.time() - started
+        output = run.stdout + run.stderr
+        assert run.returncode != 0, output
+        assert "E_UI_EMU_TIMEOUT" in output, output
+        assert elapsed < 25, "render deadline took %.1fs" % elapsed
+        pids = _wrapper_pids(hang_log)
+        assert pids, "the hanging companion was never started; log=%r output=%r" % (hang_log, output)
+        assert _wait_for(lambda: not any(_process_alive(p) for p in pids),
+                         timeout=10), "a timed-out renderer survived"
+        timeout_row = {"checked": True, "elapsed_s": round(elapsed, 2),
+                       "spawns": len(pids), "code": "E_UI_EMU_TIMEOUT"}
+
+    # ── companion self-guard ─────────────────────────────────────────────
+    self_png = os.path.join(tmp, "self-guard.png")
+    scene = {
+        "title": "Self Guard",
+        "theme": "dark",
+        "root": {
+            "id": "emu_app_root",
+            "width": {"fill": 1.0},
+            "height": {"fill": 1.0},
+            "kind": {
+                "type": "container", "axis": "column", "align": "stretch",
+                "gap": 0.0, "fold_width": None, "scrollable": False,
+                "style": None, "children": [],
+            },
+        },
+    }
+    job = {"app": scene, "mode": "clean", "out": self_png}
+    proc = subprocess.Popen([emu, "serve"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True,
+                            env=clean_env(SOFUU_EMU_MEM_BUDGET_MB="1"))
+    try:
+        proc.stdin.write(json.dumps(job) + "\n")
+        proc.stdin.flush()
+        reply = json.loads(proc.stdout.readline())
+        rc = proc.wait(timeout=15)
+        stderr = proc.stderr.read()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+    assert reply.get("ok") is True, reply
+    assert rc == 1, (rc, stderr)
+    assert "E_UI_MEM_BUDGET" in stderr, stderr
+
+    return {
+        "gate": "watchdog_and_timeout",
+        "pass": True,
+        "supervisor_kill": watchdog,
+        "render_timeout": timeout_row,
+        "self_guard": {"exit_code": rc, "code": "E_UI_MEM_BUDGET"},
+    }
+
+
+def gate_single_spawn_filmstrip(binary, tmp):
+    """U2: a whole filmstrip matrix is one companion, replayed byte-identically.
+
+    The tee wrapper captures the exact render job the host wrote. A five-tile
+    matrix must start exactly one `serve` (the `profiles` probe is not a
+    renderer), repeat byte-identically, differ from a different scene, and
+    replay to the same PNG when fed to a fresh `sofuu-emu serve`.
+    """
+    lib = find_ui_lib()
+    emu = find_emu(binary)
+    if not lib or not emu:
+        return {
+            "gate": "single_spawn_filmstrip",
+            "pass": True,
+            "skipped": True,
+            "reason": "sofuu-ui dylib or sofuu-emu companion is not built",
+        }
+    proj, probe = _copy_fixture(tmp, "emu_glyph_probe.js", "film-proj")
+    runtime_dir = os.path.join(tmp, "run-film")
+
+    def shot(name, extra):
+        log = os.path.join(proj, name + ".log")
+        jobs = os.path.join(proj, name + ".job")
+        wrapper = _emu_wrapper(tmp, name + ".sh", log, emu, capture=jobs)
+        out = os.path.join(proj, name + ".png")
+        env = clean_env(
+            SOFUU_RUNTIME_DIR=runtime_dir,
+            SOFUU_EMU_BIN=wrapper,
+            SOFUU_UI_LIB=lib,
+            SOFUU_UI_HEADLESS="1",
+        )
+        run = subprocess.run(
+            [binary, "ui", "snapshot", probe, "--out", out, "--json"] + extra,
+            cwd=proj, capture_output=True, text=True, env=env, timeout=180,
+        )
+        assert run.returncode == 0, run.stdout + run.stderr
+        capture = _json_stdout(run.stdout)
+        png = capture.get("capture_png") or out
+        assert os.path.isfile(png), capture
+        # The host must not leave a renderer behind: atexit kills the serve
+        # child and stdin EOF takes the tee pipeline down with it.
+        owned = _wrapper_pids(log) + _wrapper_children(log)
+        assert _wait_for(
+            lambda: owned and not any(_process_alive(p) for p in owned),
+            timeout=10,
+        ), "a filmstrip renderer survived the host: %r" % owned
+        return png, log, jobs
+
+    five = "ios,android,macos,windows,linux"
+    first_png, first_log, first_jobs = shot(
+        "film-a", ["--mode", "filmstrip", "--platforms", five])
+    calls = _wrapper_calls(first_log)
+    serves = [c for c in calls if c["args"].split()[:1] == ["serve"]]
+    assert len(serves) == 1, calls
+    with open(first_jobs, "r", encoding="utf-8") as f:
+        job_lines = [line for line in f if line.strip()]
+    assert len(job_lines) == 1, job_lines
+    job = json.loads(job_lines[0])
+    assert job.get("mode") == "filmstrip", job.get("mode")
+    assert len(job.get("tiles") or []) == 5, job.get("tiles")
+
+    second_png, second_log, _ = shot(
+        "film-b", ["--mode", "filmstrip", "--platforms", five])
+    serves2 = [c for c in _wrapper_calls(second_log)
+               if c["args"].split()[:1] == ["serve"]]
+    assert len(serves2) == 1, _wrapper_calls(second_log)
+    digest = _sha256(first_png)
+    assert digest == _sha256(second_png), "a repeated filmstrip was not byte-identical"
+
+    replay_png = os.path.join(proj, "film-replay.png")
+    job["out"] = replay_png
+    job["audit_json"] = None
+    replay = subprocess.Popen([emu, "serve"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, env=clean_env(SOFUU_EMU_NO_WATCHDOG="1"))
+    try:
+        replay.stdin.write(json.dumps(job) + "\n")
+        replay.stdin.flush()
+        reply = json.loads(replay.stdout.readline())
+        replay.stdin.close()
+        rc = replay.wait(timeout=60)
+        stderr = replay.stderr.read()
+    finally:
+        if replay.poll() is None:
+            replay.kill()
+            replay.wait(timeout=10)
+    assert reply.get("ok") is True, reply
+    assert rc == 0, (rc, stderr)
+    assert os.path.isfile(replay_png), reply
+    assert _sha256(replay_png) == digest, "serve replay differed from the host render"
+
+    clean_png, clean_log, _ = shot("film-clean", ["--mode", "clean"])
+    clean_serves = [c for c in _wrapper_calls(clean_log)
+                    if c["args"].split()[:1] == ["serve"]]
+    assert len(clean_serves) == 1, _wrapper_calls(clean_log)
+    assert _sha256(clean_png) != digest, "a different scene produced identical pixels"
+
+    return {
+        "gate": "single_spawn_filmstrip",
+        "pass": True,
+        "renderer_spawns_per_snapshot": 1,
+        "survivors": 0,
+        "tiles": 5,
+        "repeat_sha256": digest,
+        "replay_matches": True,
+        "different_scene_differs": True,
+    }
+
+
+def gate_parent_sigkill_orphan(binary, tmp):
+    """U2: the companion is not a daemon. When its only writer is SIGKILLed,
+    stdin reaches EOF and `sofuu-emu serve` exits on its own, well inside the
+    30 s idle window."""
+    emu = find_emu(binary)
+    assert emu, "no sofuu-emu companion beside %s" % binary
+    fifo = os.path.join(tmp, "emu-serve.fifo")
+    os.mkfifo(fifo)
+    # Open a write handle first, then the read end for the child. Killing the
+    # writer closes the last writer and the pipe reports EOF.
+    writer = subprocess.Popen(
+        ["sh", "-c", "exec 3>%s; exec sleep 60" % shlex.quote(fifo)])
+    read_fd = os.open(fifo, os.O_RDONLY)
+    proc = subprocess.Popen([emu, "serve"], stdin=read_fd,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=clean_env(SOFUU_EMU_NO_WATCHDOG="1"))
+    os.close(read_fd)
+    try:
+        assert _wait_for(lambda: proc.poll() is not None, timeout=1.0) is None, \
+            "serve exited before its writer was killed"
+        writer.kill()
+        writer.wait(timeout=10)
+        started = time.time()
+        rc = proc.wait(timeout=10)
+        elapsed = time.time() - started
+        stderr = proc.stderr.read()
+    finally:
+        if writer.poll() is None:
+            writer.kill()
+            writer.wait(timeout=10)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+    assert rc == 0, (rc, stderr)
+    assert elapsed <= 10, "serve took %.1fs to notice EOF" % elapsed
+    return {
+        "gate": "parent_sigkill_orphan",
+        "pass": True,
+        "eof_exit_s": round(elapsed, 2),
+        "exit_code": rc,
+    }
+
+
+def gate_lifecycle_invariants(tmp):
+    """The tree-wide contracts this work must not weaken: the driver bytecode
+    gate and the release size cap. Both are cheap `make` targets with their
+    own failure output, so the row carries the last line."""
+    rows = []
+    for target in ("bc-check", "size-check"):
+        run = subprocess.run(["make", target], cwd=ROOT, capture_output=True,
+                             text=True, timeout=1800)
+        lines = [line.strip() for line in (run.stdout + run.stderr).splitlines()
+                 if line.strip()]
+        tail = next((line for line in reversed(lines)
+                     if "BC-CHECK" in line or "Size " in line),
+                    lines[-1] if lines else "")
+        rows.append({"target": target, "rc": run.returncode, "tail": tail})
+    return {
+        "gate": "lifecycle_invariants",
+        "pass": all(r["rc"] == 0 for r in rows),
+        "checks": rows,
+    }
+
+
 RT_UNIT_FILTERS = [
     "rt::brain_worker",
+    "rt::brain_binding",
     "rt::supervisor",
     "rt::continuity",
     "rt::budget_governor",
@@ -923,79 +1745,55 @@ RT_UNIT_FILTERS = [
 ]
 
 
-def find_lib_test():
-    pattern = os.path.join(ROOT, "target", "debug", "deps", "sofuu_core-*")
-    candidates = [
-        p for p in glob.glob(pattern)
-        if os.access(p, os.X_OK) and not p.endswith(".d")
-    ]
-    return max(candidates, key=os.path.getmtime) if candidates else None
+def cargo_test(args, timeout=900):
+    """Run cargo test fresh. Never execute a stale target/debug artifact: a
+    gate that reuses yesterday's binary can report PASS while the tree does
+    not even compile."""
+    return subprocess.run(["cargo", "test"] + args, cwd=ROOT,
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def test_tail(output):
+    tail = ""
+    for line in output.strip().splitlines():
+        if "test result:" in line:
+            tail = line.strip()
+    return tail
 
 
 def gate_unit_suite():
     """The lifecycle modules' unit tests: identity-pinned signals, warm
     handoff, wire idempotency, continuity fail-closed, governor bands."""
-    test_bin = find_lib_test()
-    if not test_bin:
-        return {
-            "gate": "unit_suite",
-            "pass": True,
-            "skipped": "no compiled sofuu_core test binary "
-                       "(cargo test -p sofuu-core --lib --no-run)",
-        }
     rows = []
     for name in RT_UNIT_FILTERS:
-        run = subprocess.run([test_bin, "--test-threads=1", name],
-                             capture_output=True, text=True, timeout=300)
+        run = cargo_test(["-p", "sofuu-core", "--lib", "--",
+                          "--test-threads=1", name])
         output = run.stdout + run.stderr
-        tail = ""
-        for line in output.strip().splitlines():
-            if "test result:" in line:
-                tail = line.strip()
         rows.append({
             "filter": name,
             "rc": run.returncode,
-            "tail": tail,
+            "tail": test_tail(output),
             "pass": run.returncode == 0 and "0 failed" in output,
         })
     return {
         "gate": "unit_suite",
         "pass": all(r["pass"] for r in rows),
-        "binary": os.path.basename(test_bin),
         "suites": rows,
     }
-
-
-def find_test_bin(stem):
-    pattern = os.path.join(ROOT, "target", "debug", "deps", stem + "-*")
-    candidates = [
-        p for p in glob.glob(pattern)
-        if os.access(p, os.X_OK) and not p.endswith(".d")
-    ]
-    return max(candidates, key=os.path.getmtime) if candidates else None
 
 
 def gate_supervisor_suite():
     suites = []
     for stem in ("lifecycle_coordinator", "brain_binding"):
-        test_bin = find_test_bin(stem)
-        if not test_bin:
-            suites.append({
-                "binary": stem,
-                "pass": True,
-                "skipped": "no compiled %s test binary "
-                           "(cargo test --test %s --no-run)" % (stem, stem),
-            })
-            continue
-        run = subprocess.run([test_bin, "--test-threads=1"],
-                             capture_output=True, text=True, timeout=300)
+        run = cargo_test(["-p", "sofuu-core", "--test", stem, "--",
+                          "--test-threads=1"])
         output = run.stdout + run.stderr
-        tail = output.strip().splitlines()[-1] if output.strip() else ""
         suites.append({
-            "binary": os.path.basename(test_bin),
+            "binary": stem,
             "pass": run.returncode == 0 and "test result: ok." in output,
             "rc": run.returncode,
-            "tail": tail,
+            "tail": test_tail(output) or (output.strip().splitlines()[-1]
+                                          if output.strip() else ""),
         })
     ok = all(s.get("pass") for s in suites)
     return {
@@ -1037,9 +1835,18 @@ def main():
             lambda: gate_keyed_crash_recovery(binary, tmp),
             lambda: gate_coordinator_footprint(binary, tmp),
             lambda: gate_mcp_worker(binary, tmp),
+            lambda: gate_mcp_midcall_kill(binary, tmp),
             lambda: gate_serve_pressure(binary, tmp),
             lambda: gate_ui_worker(binary, tmp),
             lambda: gate_agent_worker(binary, tmp),
+            lambda: gate_process_tree_visibility(binary, tmp),
+            lambda: gate_pre_spawn_refusal(binary, tmp),
+            lambda: gate_mcp_process_lifecycle(binary, tmp),
+            lambda: gate_composer_fallback_glyph_peak(binary, tmp),
+            lambda: gate_watchdog_and_timeout(binary, tmp),
+            lambda: gate_single_spawn_filmstrip(binary, tmp),
+            lambda: gate_parent_sigkill_orphan(binary, tmp),
+            lambda: gate_lifecycle_invariants(tmp),
             gate_unit_suite,
             gate_supervisor_suite,
         ]

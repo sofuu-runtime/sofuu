@@ -9,7 +9,7 @@
 #                    size cap; SOFUU_BUILD_STD=0 opts into stable std for
 #                    local debugging (over cap, never publish it).
 # `make test`      → real-resource gates + the blocked-suite report
-# `make size-check`→ fail if binary exceeds SIZE_LIMIT (default 5.9 MiB = 6,186,598 B)
+# `make size-check`→ fail if binary exceeds SIZE_LIMIT (default 6.0 MiB = 6,291,456 B)
 # `make c-only`    → REMOVED in M10 (the pure-C binary died; see
 #                    PLAN-RUST-MIGRATION.md) — prints an error
 # `make linux`     → cross-compile via scripts/cross (cargo + zig)
@@ -39,7 +39,7 @@ QTSQ_LIB_GUARD = $(firstword $(wildcard $(SOFUU_QTSQ_DIR)/libqtsq.a $(SOFUU_QTSQ
 # Targets
 # ──────────────────────────────────────────────────────────────────
 
-.PHONY: real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
+.PHONY: real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check sdk-verify real-world-gates docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
 	kaze-drift-check kaze-drift-strict kaze-embed embedded-kaze-gates clippy-ratchet panic-ratchet agent-size-report agent-overhead-check \
 	observability-stress asan fuzz-simd policy-dx modern-npm sbom sign-dist \
         deps scoreboard scoreboard-check cuda-check \
@@ -50,7 +50,7 @@ QTSQ_LIB_GUARD = $(firstword $(wildcard $(SOFUU_QTSQ_DIR)/libqtsq.a $(SOFUU_QTSQ
         desktop desktop-dev desktop-clean desktop-native desktop-native-bundle desktop-native-check desktop-tauri \
         ios-engine ios-engine-deps ios-project ios-typecheck ios-app ios-sim
 
-SIZE_LIMIT ?= 6186598   # 5.9 MiB hard cap (bytes) — raised from 5.65 MiB 2026-12-08
+SIZE_LIMIT ?= 6291456   # 6.0 MiB hard cap (bytes) — raised from 5.9 MiB 2026-12-14 (U0-U5 lifecycle/budget work)
 
 # U1 (2026-12-06): the stable std does not fit the cap on macOS. The host
 # release script rebuilds std with panic=abort (see
@@ -104,7 +104,10 @@ cargo-build:
 $(TARGET): cargo-build
 	@echo "  \033[36mCARGO\033[0m  $@  [arch=$(ARCH)]"
 	@rm -f $(TARGET) && cp target/release/$(TARGET) $(TARGET)
-	@if [ "$$(uname -s)" = "Darwin" ]; then strip $(TARGET) 2>/dev/null || true; codesign --force --sign - $(TARGET) 2>/dev/null || true; fi
+	@# Ad-hoc SHA-1 digest saves ~18 KB of Mach-O signature padding vs SHA-256
+	@# (the signature is local-only; binaries run identically) and keeps ./sofuu
+	@# under the 6.0 MiB cap.
+	@if [ "$$(uname -s)" = "Darwin" ]; then strip $(TARGET) 2>/dev/null || true; codesign --force --sign - --digest-algorithm=sha1 $(TARGET) 2>/dev/null || true; fi
 	@echo "  \033[32mBuilt:\033[0m ./$(TARGET) ($(shell du -sh $(TARGET) | cut -f1))"
 	@if [ -f target/release/sofuu-agent ]; then \
 		rm -f sofuu-agent && cp target/release/sofuu-agent sofuu-agent; \
@@ -283,7 +286,7 @@ sbom:
 sign-dist:
 	@sh scripts/sign_release.sh "$${MANIFEST:-dist/SHA256SUMS}"
 
-# ── Size cap check (CI: fails if binary exceeds 5.9 MiB) ──────
+# ── Size cap check (CI: fails if binary exceeds 6.0 MiB) ──────
 size-cap-sync:
 	@./scripts/check-size-cap-sync.sh
 
@@ -295,6 +298,24 @@ size-check: size-cap-sync $(TARGET)
 	else \
 		echo "  \033[32m✓ Size $$SIZE bytes ≤ $(SIZE_LIMIT) bytes\033[0m"; \
 	fi
+
+# ── S5: third-party integration gate (PLAN-SDK-AND-BINARY-CONTRACT) ──
+# Runs the checks a host depends on against the shipped binary: the header's
+# error catalogue, the exported symbol baseline, the strict compile refusal,
+# and the refusal envelope shapes. `make sdk-verify SDK_VERIFY_ARGS=--json`
+# for machine output; `SDK_VERIFY_ARGS=--capi` adds the C-ABI suite.
+sdk-verify: size-cap-sync $(TARGET)
+	@bash scripts/sdk_verify.sh --binary $(TARGET) $(SDK_VERIFY_ARGS)
+
+# ── R1/R5: real-world reliability gates (PLAN-REAL-WORLD-RELIABILITY) ──
+# Drives the shipped binary over its real HTTP surface with a real QTSQ
+# brain, then measures aggregate ri_phys_footprint + FDs across the whole
+# process tree. `make real-world-gates REAL_WORLD_ARGS=--json` for machine
+# output. It is NOT part of `all`: `orphan_sweep` is red by design until the
+# parent-death guard ships (S3/R3.3), and a red gate must stay red until the
+# defect is fixed, not be papered over.
+real-world-gates: $(TARGET)
+	@python3 scripts/bench/real_world_gates.py --binary $(TARGET) $(REAL_WORLD_ARGS)
 
 # ── Three-regime stability gates (PLAN-SOFUU-MEMORY-AND-SPEED §3) ──
 # Baseline/cold-start, 60 s idle and the 1,000-turn sawtooth endurance run
@@ -935,7 +956,7 @@ ui-gates: $(TARGET) size-cap-sync ui-js-sync-check ui-shaders-check ui-lib-test 
 # Headless emulator journeys (R10): all five profiles, report/audit assertions
 # and a deliberately failing fixture. No OS window is opened.
 ui-journeys: $(TARGET)
-	@bash scripts/run_journeys.sh
+	@SOFUU_BIN=./$(TARGET) bash scripts/run_journeys.sh
 
 # Opt-in macOS windowed smoke: the same journey plus the engine-owned
 # window/strip geometry probe (R3). Opens one window, so it is not the default.

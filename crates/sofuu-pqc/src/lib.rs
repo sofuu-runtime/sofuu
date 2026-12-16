@@ -13,17 +13,22 @@
 //! * [`ed25519`] — Ed25519 (RFC 8032), verified against an OpenSSL vector.
 //! * [`envelope`] — dual `Ed25519 + ML-DSA-65` signatures with strict
 //!   logical-AND verification for release artifacts.
+//! * [`envelope87`] / [`manifest87`] — the ML-DSA-87 (root/release key)
+//!   counterparts, with distinct domain separation.
 //! * [`keccak`], [`sha256`], [`sha512`], [`curve25519`] — the in-tree
 //!   primitives the constructions are built from, each KAT-checked.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod aead;
 pub mod curve25519;
 pub mod ed25519;
 pub mod envelope;
+pub mod envelope87;
 pub mod hybrid;
 pub mod keccak;
 pub mod manifest;
+pub mod manifest87;
 pub mod ml_dsa;
 pub mod ml_dsa87;
 pub mod ml_kem;

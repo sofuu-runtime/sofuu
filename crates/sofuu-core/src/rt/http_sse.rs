@@ -204,7 +204,7 @@ pub unsafe extern "C" fn mod_http_sse_register(ctx: *mut JSContext) {
         js_sse_constructor,
         c"SSEParser".as_ptr(),
         0,
-        qjs::JS_CFUNC_constructor,
+        qjs::JS_CFUNC_CONSTRUCTOR,
         0,
     );
 

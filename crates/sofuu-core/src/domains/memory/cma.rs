@@ -4355,7 +4355,6 @@ mod tests {
         assert!(!is_pinned(rep), "a representative is not a pin");
         assert!(rep_text.contains("project alpha"), "real extracted content");
         assert_ne!(rep.role, "summary", "not a synthetic summary label");
-        drop(rep);
         assert!(
             !cma
                 .records

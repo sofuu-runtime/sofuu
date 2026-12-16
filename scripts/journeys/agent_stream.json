@@ -1,0 +1,20 @@
+{
+  "name": "agent-stream-golden",
+  "description": "Live-agent streaming golden: mocked token stream appends into stream_text; final text and a clean audit are pinned.",
+  "steps": [
+    {
+      "do": "wait",
+      "wait": "settled",
+      "assert": { "node": "stream_text", "exists": true },
+      "screenshot": { "path": "out/agent_stream_0_start.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    },
+    {
+      "do": "wait",
+      "wait": { "ms": 2000 },
+      "assert": { "node": "stream_text", "text": "The agent streams tokens deterministically." },
+      "screenshot": { "path": "out/agent_stream_1_streamed.png", "mode": "clean", "audit": true },
+      "assert_audit": { "errors": 0 }
+    }
+  ]
+}

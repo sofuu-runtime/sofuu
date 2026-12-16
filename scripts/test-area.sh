@@ -5,7 +5,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 usage() {
-    echo "usage: bash scripts/test-area.sh {kaze|robotics|memory|inference|compiler|mcp|policy|sandbox|runtime|diagnostics|rlm|agent}" >&2
+    echo "usage: bash scripts/test-area.sh {kaze|robotics|memory|inference|compiler|mcp|policy|sandbox|runtime|diagnostics|rlm|agent|real-world|sdk}" >&2
 }
 [ "$#" -eq 1 ] || { usage; exit 2; }
 case "$1" in
@@ -20,7 +20,7 @@ case "$1" in
         fi
         filter='domains::infer::'
         ;;
-    compiler)    filter='compiler::' ;;
+    compiler)    filter='compiler::|compiler_strict::|compile_gate_e2e::' ;;
     mcp)         filter='mcp::' ;;
     policy)      filter='rt::policy::' ;;
     sandbox)     filter='rt::sandbox::' ;;
@@ -52,6 +52,14 @@ case "$1" in
             printf 'BLOCKED: tests/ is local-only and absent from this checkout\n'
         fi
         exit "$rc"
+        ;;
+    real-world)
+        printf 'Focused area: real-world (scripts/bench/real_world_gates.py)\n'
+        exec python3 "$ROOT/scripts/bench/real_world_gates.py"
+        ;;
+    sdk)
+        printf 'Focused area: sdk (scripts/sdk_verify.sh --capi)\n'
+        exec bash "$ROOT/scripts/sdk_verify.sh" --capi
         ;;
     *) usage; exit 2 ;;
 esac

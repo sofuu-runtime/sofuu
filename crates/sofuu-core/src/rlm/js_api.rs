@@ -92,10 +92,6 @@ fn with_episode<R>(id: &str, f: impl FnOnce(&mut Episode) -> R) -> Result<R, Str
     Ok(f(unsafe { &mut *(ptr as *mut Episode) }))
 }
 
-fn err_json(msg: &str) -> String {
-    serde_json::json!({ "error": msg }).to_string()
-}
-
 /* ── Request deserialization ───────────────────────────────────── */
 
 #[derive(Debug, Deserialize)]
@@ -680,10 +676,10 @@ pub unsafe extern "C" fn sofuu_rust_register_engine_js(ctx: *mut c_void) {
          * `sofuu.memory`, so the portable W_BRAIN worker is the memory
          * backend. The shim installs the same open/remember/recall shape the
          * drivers already probe; the first access spawns the child. A QTSQ
-         * release keeps the native store and compiles this out; a debug
-         * QTSQ build can force the worker with `SOFUU_BRAIN_WORKER=1`. */
-        #[cfg(all(unix, any(not(has_qtsq), debug_assertions)))]
-        unsafe {
+         * build installs the same shim but `install()` still defaults to the
+         * native brain; `SOFUU_BRAIN_WORKER=1` forces the worker. */
+        #[cfg(unix)]
+        {
             crate::rt::brain_binding::install(ctx)
         };
     }

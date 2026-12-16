@@ -48,10 +48,94 @@ const MCP_READ_BUF: usize = 65536;
 /// hanging the call until its deadline.
 const MCP_MAX_LINE: usize = 32 * 1024 * 1024;
 
+/// CA4: line-buffer storage for MCP stdio. Once a buffer is >= 16 KiB it is
+/// backed by the shared `MmapBufferPool` instead of the system heap, so a
+/// multi-megabyte tool response returns its pages to the pool/OS as soon as
+/// the idle shrink runs. Small buffers keep a Vec to avoid mmap churn.
+pub enum LineBuf {
+    Heap(Vec<u8>),
+    Pooled(sofuu_alloc::PageBuf),
+}
+
+impl LineBuf {
+    pub fn zeroed(len: usize) -> Self {
+        if len >= sofuu_alloc::LARGE_THRESHOLD {
+            if let Ok(mut buf) = sofuu_alloc::pool::MmapBufferPool::global().get(len) {
+                buf.as_mut_slice().fill(0);
+                return Self::Pooled(buf);
+            }
+        }
+        Self::Heap(vec![0u8; len])
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Heap(v) => v.len(),
+            Self::Pooled(b) => b.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        match self {
+            Self::Heap(v) => v.capacity(),
+            Self::Pooled(b) => b.capacity(),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(v) => v,
+            Self::Pooled(b) => b,
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(v) => v,
+            Self::Pooled(b) => b,
+        }
+    }
+
+    pub fn grow_zeroed(&mut self, new_len: usize) {
+        let cur = self.len();
+        if new_len <= self.capacity() {
+            match self {
+                Self::Heap(v) => v.resize(new_len, 0),
+                Self::Pooled(b) => {
+                    b.set_len(new_len);
+                    b.as_mut_slice()[cur..new_len].fill(0);
+                }
+            }
+            return;
+        }
+        let mut next = Self::zeroed(new_len);
+        next.as_mut_slice()[..cur].copy_from_slice(self.as_slice());
+        *self = next;
+    }
+
+}
+
+impl std::ops::Deref for LineBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for LineBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
 /// Ensure the line buffer can hold existing + extra bytes, growing it (never
 /// shrinking) up to MCP_MAX_LINE. Returns false when the line would cross the
 /// ceiling; the caller then refuses the payload.
-fn reserve_line_buf(buf: &mut Vec<u8>, read_len: usize, extra: usize) -> bool {
+fn reserve_line_buf(buf: &mut LineBuf, read_len: usize, extra: usize) -> bool {
     let need = read_len.saturating_add(extra).saturating_add(1);
     if need > MCP_MAX_LINE {
         return false;
@@ -63,7 +147,7 @@ fn reserve_line_buf(buf: &mut Vec<u8>, read_len: usize, extra: usize) -> bool {
     while cap < need {
         cap = cap.saturating_mul(2);
     }
-    buf.resize(cap.min(MCP_MAX_LINE), 0);
+    buf.grow_zeroed(cap.min(MCP_MAX_LINE));
     true
 }
 
@@ -74,10 +158,11 @@ fn reserve_line_buf(buf: &mut Vec<u8>, read_len: usize, extra: usize) -> bool {
 /// never shrunk.
 const MCP_IDLE_BUF: usize = 16 * 1024;
 
-fn maybe_shrink_line_buf(buf: &mut Vec<u8>, read_len: usize) {
+fn maybe_shrink_line_buf(buf: &mut LineBuf, read_len: usize) {
     if read_len == 0 && buf.len() > MCP_IDLE_BUF {
-        buf.resize(MCP_IDLE_BUF, 0);
-        buf.shrink_to_fit();
+        // The buffer is empty here, so swap the oversized pool page for a
+        // fresh 16 KiB one instead of copying/reusing the large mapping.
+        *buf = LineBuf::zeroed(MCP_IDLE_BUF);
     }
 }
 const MAX_TOOLS: usize = 64;
@@ -147,8 +232,6 @@ const MCP_ERR_CONNECT_FAILED: i32 = -32002;
 /// The requested transport does not exist in the native client (a URL
 /// argument, where only the JS layer owns Streamable HTTP).
 const MCP_ERR_TRANSPORT_UNAVAILABLE: i32 = -32003;
-/// The peer violated the framing (e.g. an over-long line with no newline).
-const MCP_ERR_PROTOCOL: i32 = -32004;
 /// A single JSON-RPC line crossed MCP_MAX_LINE (MC-019).
 const MCP_ERR_PAYLOAD_TOO_LARGE: i32 = -32005;
 /// The host policy refused the server command (R7.6/shell.*, or the
@@ -191,7 +274,7 @@ struct McpClient {
 
     /* MC-019: grows with the line (see reserve_line_buf) instead of a fixed
      * 64 KiB array that truncated any larger response. */
-    read_buf: Vec<u8>,
+    read_buf: LineBuf,
     read_len: usize,
 
     /* P2-7 (AUDIT-2026-10-31): the child's stderr, captured (first
@@ -237,6 +320,8 @@ struct McpClient {
      * close callback frees the client + the handle storages. */
     done: c_int,
     closing: c_int,
+    /// LC1: supervisor ephemeral slot for this child while registered.
+    tracked_key: Option<String>,
 }
 
 /// P0-2 regression witness: counts completed client frees (test builds only).
@@ -258,6 +343,15 @@ static TEST_MCP_SERVER_FREES: std::sync::atomic::AtomicUsize =
 unsafe fn mcp_client_free(client: *mut McpClient) {
     #[cfg(test)]
     TEST_MCP_CLIENT_FREES.fetch_add(1, Ordering::Relaxed);
+    if let Some(key) = (*client).tracked_key.take() {
+        crate::rt::runtime_control::untrack_ephemeral(&key);
+    }
+    if !(*client).process.is_null() {
+        let pid = uv::uv_process_get_pid((*client).process);
+        if pid > 0 {
+            crate::rt::orphan_guard::untrack(pid as u32);
+        }
+    }
     libc::free((*client).process as *mut c_void);
     libc::free((*client).stdin_pipe as *mut c_void);
     libc::free((*client).stdout_pipe as *mut c_void);
@@ -708,6 +802,19 @@ unsafe fn mcp_error_value(
     err
 }
 
+/// Build an `Error` whose `.code` is a STRING (e.g. `E_MEM_BUDGET`) for the
+/// non-JSON-RPC admission refusals (LC1). Ownership passes to the caller.
+unsafe fn mcp_named_error_value(ctx: *mut JSContext, code: &str, message: &str) -> JSValue {
+    let err = mcp_error_value(ctx, 0, message, None);
+    if qjs::is_exception(err) {
+        return err;
+    }
+    let cc = cstr_text(code);
+    let code_v = qjs::sofuu_js_new_string(ctx, cc.as_ptr());
+    qjs::sofuu_js_set_property_str(ctx, err, c"code".as_ptr(), code_v);
+    err
+}
+
 /// A `TypeError` (the shape JS callers expect for a misuse) that still
 /// carries `.code`, built from `JS_ThrowTypeError` so `instanceof
 /// TypeError` holds. Ownership passes to the caller.
@@ -965,12 +1072,18 @@ unsafe extern "C" fn mcp_on_alloc(_h: *mut UvHandle, suggested: usize, buf: *mut
 unsafe extern "C" fn mcp_on_exit(_proc: *mut UvProcess, exit_status: i64, term_signal: c_int) {
     let pid = uv::uv_process_get_pid(_proc);
     if pid > 0 {
+        crate::rt::orphan_guard::untrack(pid as u32);
         if let Ok(mut lock) = ACTIVE_MCP_CHILDREN.lock() {
             lock.retain(|&p| p != pid);
         }
     }
     // SAFETY: process handle's data set after spawn.
     let client = *(_proc as *mut *mut McpClient);
+    if !client.is_null() {
+        if let Some(key) = (*client).tracked_key.take() {
+            crate::rt::runtime_control::untrack_ephemeral(&key);
+        }
+    }
     if client.is_null() || (*client).done != 0 {
         return;
     }
@@ -1596,6 +1709,18 @@ unsafe extern "C" fn js_mcp_connect(
         return mcp_rejected_promise(ctx, err);
     }
 
+    /* LC1: W_MCP is a real child process and must be admitted before any
+     * pipe/client allocation or uv_spawn. With a live coordinator this is
+     * the full Stop-Before-Spawn path; a one-shot CLI falls back to the
+     * process-local BudgetGovernor check. Exhausted headroom fails closed
+     * with a typed `E_MEM_BUDGET` rejection before a child exists. */
+    if let Err(err) = crate::rt::runtime_control::admit_spawn(
+        crate::rt::budget_governor::WorkerClass::Mcp,
+    ) {
+        let ev = mcp_named_error_value(ctx, "E_MEM_BUDGET", &err);
+        return mcp_rejected_promise(ctx, ev);
+    }
+
     let mut args_arr = tokenize_command(&cmd);
     /* S6: explicit args (v2 config) append to the tokenized command. */
     if !qjs::is_undefined(opts_val) {
@@ -1674,7 +1799,7 @@ unsafe extern "C" fn js_mcp_connect(
         stderr_pipe: ptr::null_mut(),
         ctx,
         self_val: qjs::sofuu_js_undefined(),
-        read_buf: vec![0u8; MCP_READ_BUF],
+        read_buf: LineBuf::zeroed(MCP_READ_BUF),
         read_len: 0,
         stderr_buf: [0u8; MCP_STDERR_CAP],
         stderr_len: 0,
@@ -1699,6 +1824,7 @@ unsafe extern "C" fn js_mcp_connect(
         connect_promise: ptr::null_mut(),
         done: 0,
         closing: 0,
+        tracked_key: None,
     });
 
     client.caps_sampling = if cap_sampling { 1 } else { 0 };
@@ -1855,6 +1981,24 @@ unsafe extern "C" fn js_mcp_connect(
         if let Ok(mut lock) = ACTIVE_MCP_CHILDREN.lock() {
             lock.push(pid);
         }
+        // LC4: MCP children are DETACHED (own session/group); announce to
+        // the orphan guard so a SIGKILLed host does not orphan the server.
+        crate::rt::orphan_guard::track(pid as u32);
+        // LC1: register the live MCP child with the coordinator so status,
+        // aggregate sampling, the RSS watchdog and phase eviction see it.
+        (*client_ptr).tracked_key = crate::rt::runtime_control::track_ephemeral(
+            crate::rt::budget_governor::WorkerClass::Mcp,
+            "mcp",
+            pid as u32,
+        );
+        // LC1: Windows Job Object containment (no-op on Unix).
+        let _ = crate::rt::win_job::contain(
+            pid as u32,
+            crate::rt::budget_governor::BudgetGovernor::rss_cap_bytes(
+                crate::rt::budget_governor::WorkerClass::Mcp,
+                crate::rt::budget_governor::BudgetGovernor::global().tier(),
+            ),
+        );
     }
 
     /* CRITICAL: proc->data must point back at the client so mcp_on_exit
@@ -2271,7 +2415,7 @@ struct McpServer {
     stdin_pipe: *mut UvPipe,
     stdout_pipe: *mut UvPipe,
 
-    read_buf: Vec<u8>,
+    read_buf: LineBuf,
     read_len: usize,
 }
 
@@ -3494,7 +3638,7 @@ unsafe extern "C" fn js_mcp_serve(
         started: 0,
         stdin_pipe: ptr::null_mut(),
         stdout_pipe: ptr::null_mut(),
-        read_buf: vec![0u8; MCP_READ_BUF],
+        read_buf: LineBuf::zeroed(MCP_READ_BUF),
         read_len: 0,
     });
 
@@ -3594,12 +3738,12 @@ mod tests {
     /// to 16 KiB immediately; a partial line is preserved.
     #[test]
     fn idle_mcp_line_buffer_shrinks_to_16k_without_touching_partial_lines() {
-        let mut idle = vec![0u8; 8 * 1024 * 1024];
+        let mut idle = LineBuf::zeroed(8 * 1024 * 1024);
         maybe_shrink_line_buf(&mut idle, 0);
         assert_eq!(idle.len(), MCP_IDLE_BUF);
         assert!(idle.capacity() <= MCP_IDLE_BUF * 2, "capacity is released");
 
-        let mut partial = vec![0u8; 1024 * 1024];
+        let mut partial = LineBuf::zeroed(1024 * 1024);
         maybe_shrink_line_buf(&mut partial, 512);
         assert_eq!(
             partial.len(),
@@ -4203,7 +4347,7 @@ mod tests {
         // JS_GetOpaque exactly as it would a connect()ed client.
         let stdin_pipe = unsafe { libc::malloc(uv::sofuu_uv_pipe_size()) } as *mut UvPipe;
         unsafe { uv::uv_pipe_init(crate::rt::event_loop::sofuu_loop_get(), stdin_pipe, 0) };
-        let mut client = unsafe {
+        let client = unsafe {
             Box::new(McpClient {
                 process: ptr::null_mut(),
                 stdin_pipe,
@@ -4211,7 +4355,7 @@ mod tests {
                 stderr_pipe: ptr::null_mut(),
                 ctx,
                 self_val: qjs::sofuu_js_undefined(),
-                read_buf: vec![0u8; MCP_READ_BUF],
+                read_buf: LineBuf::zeroed(MCP_READ_BUF),
                 read_len: 0,
                 stderr_buf: [0u8; MCP_STDERR_CAP],
                 stderr_len: 0,
@@ -4230,6 +4374,7 @@ mod tests {
                 connect_promise: ptr::null_mut(),
                 done: 0,
                 closing: 0,
+        tracked_key: None,
             })
         };
         let client_ptr = Box::into_raw(client);
@@ -4332,7 +4477,7 @@ mod tests {
                 stderr_pipe: ptr::null_mut(),
                 ctx,
                 self_val: qjs::sofuu_js_undefined(),
-                read_buf: vec![0u8; MCP_READ_BUF],
+                read_buf: LineBuf::zeroed(MCP_READ_BUF),
                 read_len: 0,
                 stderr_buf: [0u8; MCP_STDERR_CAP],
                 stderr_len: 0,
@@ -4351,6 +4496,7 @@ mod tests {
                 connect_promise: ptr::null_mut(),
                 done: 0,
                 closing: 0,
+        tracked_key: None,
             })
         };
         let client_ptr = Box::into_raw(client);

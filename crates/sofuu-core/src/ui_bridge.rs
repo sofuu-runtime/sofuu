@@ -11,7 +11,7 @@
 
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
@@ -115,7 +115,6 @@ struct PendingUi {
     scene: String,
     headless: bool,
     warm: Option<serde_json::Value>,
-    key: String,
 }
 
 #[cfg(unix)]
@@ -123,9 +122,30 @@ static PENDING_UI: std::sync::Mutex<Option<PendingUi>> = std::sync::Mutex::new(N
 #[cfg(unix)]
 static UI_CHILD: std::sync::Mutex<Option<Arc<crate::rt::ui_worker::UiChild>>> =
     std::sync::Mutex::new(None);
+/// Supervisor slot for the live W_UI child (U0 PID registration).
+#[cfg(unix)]
+static UI_WORKER_SLOT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 #[cfg(unix)]
 static UI_HOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// U3: a window that is on screen pins the scheduler's `Ui` phase and
+/// `ui_visible`; hiding it starts the grace clock that makes the renderer a
+/// teardown candidate. No-op without a coordinator (one-shot CLI).
 #[cfg(unix)]
+fn note_ui_visible(visible: bool) {
+    let Some(rt) = crate::rt::runtime_control::installed() else {
+        return;
+    };
+    let now = crate::rt::runtime_control::now_ms();
+    rt.supervisor.set_ui_visible(visible, now);
+    rt.supervisor.set_phase(
+        if visible {
+            crate::rt::supervisor::ActivePhase::Ui
+        } else {
+            crate::rt::supervisor::ActivePhase::Idle
+        },
+        now,
+    );
+}#[cfg(unix)]
 static UI_LAST_WARM: std::sync::Mutex<Option<(String, crate::rt::continuity::UiWarmContext)>> =
     std::sync::Mutex::new(None);
 #[cfg(unix)]
@@ -365,6 +385,131 @@ impl Drop for LoadedUiLib {
     }
 }
 
+/// Pinned-key verification policy for `libsofuu_gpu` (PQC2 supply-chain
+/// dual signing). Verification runs only when a root public key is pinned
+/// via `SOFUU_PQC_PUBKEY` (1984-byte ML-DSA-65 or 2624-byte ML-DSA-87 dual
+/// key, hex); until release keys are published the loader keeps its local
+/// behaviour. `SOFUU_UI_DEV_UNSIGNED=1` is the explicit local override.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum PqcPolicy {
+    Off,
+    Verify {
+        pubkey_hex: String,
+        params: &'static str,
+    },
+    InvalidKey,
+}
+
+#[cfg(unix)]
+fn pqc_policy(pubkey_env: Option<&str>, dev_unsigned: bool) -> PqcPolicy {
+    if dev_unsigned {
+        return PqcPolicy::Off;
+    }
+    match pubkey_env.map(str::trim).filter(|s| !s.is_empty()) {
+        None => PqcPolicy::Off,
+        Some(hex) => match hex.len() {
+            3968 => PqcPolicy::Verify {
+                pubkey_hex: hex.to_string(),
+                params: "65",
+            },
+            5248 => PqcPolicy::Verify {
+                pubkey_hex: hex.to_string(),
+                params: "87",
+            },
+            _ => PqcPolicy::InvalidKey,
+        },
+    }
+}
+
+#[cfg(unix)]
+fn current_pqc_policy() -> PqcPolicy {
+    let dev_unsigned = std::env::var("SOFUU_UI_DEV_UNSIGNED").is_ok_and(|v| v.trim() == "1");
+    pqc_policy(
+        std::env::var("SOFUU_PQC_PUBKEY").ok().as_deref(),
+        dev_unsigned,
+    )
+}
+
+/// Verify one candidate library against its `<lib>.sig.pqc.json` manifest
+/// before `dlopen`, via the `pqc-artifact` helper (so the CLI binary pays
+/// no size for the crypto). Any failure is fail-closed `E_UI_SIG_INVALID`.
+#[cfg(unix)]
+fn verify_ui_lib_pqc(path: &Path) -> Result<(), String> {
+    let helper_env = std::env::var("SOFUU_PQC_BIN").ok().filter(|s| !s.is_empty());
+    verify_ui_lib_pqc_with(path, &current_pqc_policy(), helper_env)
+}
+
+#[cfg(unix)]
+fn verify_ui_lib_pqc_with(
+    path: &Path,
+    policy: &PqcPolicy,
+    helper_env: Option<String>,
+) -> Result<(), String> {
+    let (pubkey_hex, params) = match policy {
+        PqcPolicy::Off => return Ok(()),
+        PqcPolicy::InvalidKey => {
+            return Err(
+                "E_UI_SIG_INVALID: SOFUU_PQC_PUBKEY is not a 1984-byte (ML-DSA-65) or \
+                 2624-byte (ML-DSA-87) hex dual public key"
+                    .to_string(),
+            )
+        }
+        PqcPolicy::Verify { pubkey_hex, params } => (pubkey_hex, params),
+    };
+    let manifest = PathBuf::from(format!("{}.sig.pqc.json", path.display()));
+    if !manifest.exists() {
+        return Err(format!(
+            "E_UI_SIG_INVALID: signed manifest missing next to {} (expected {})",
+            path.display(),
+            manifest.display()
+        ));
+    }
+    let helper: PathBuf = match helper_env {
+        Some(h) => PathBuf::from(h),
+        None => {
+            let sibling = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|d| d.join("pqc-artifact")));
+            match sibling {
+                Some(s) if s.exists() => s,
+                _ => PathBuf::from("pqc-artifact"),
+            }
+        }
+    };
+    let output = std::process::Command::new(&helper)
+        .arg("verify")
+        .arg("--artifact")
+        .arg(path)
+        .arg("--manifest")
+        .arg(&manifest)
+        .arg("--pubkey")
+        .arg(pubkey_hex)
+        .arg("--params")
+        .arg(params)
+        .output();
+    match output {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "E_UI_SIG_INVALID: pqc-artifact helper not found (looked for {}; build with \
+             `cargo build -p sofuu-pqc --bin pqc-artifact` or set SOFUU_PQC_BIN)",
+            helper.display()
+        )),
+        Err(e) => Err(format!(
+            "E_UI_SIG_INVALID: could not run {}: {e}",
+            helper.display()
+        )),
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(format!(
+                "E_UI_SIG_INVALID: {} rejected {}: {detail}",
+                helper.display(),
+                path.display()
+            ))
+        }
+    }
+}
+
 #[cfg(unix)]
 fn load_ui_lib() -> Result<LoadedUiLib, String> {
     let explicit_env = std::env::var("SOFUU_UI_LIB")
@@ -384,6 +529,10 @@ fn load_ui_lib() -> Result<LoadedUiLib, String> {
         if !p.exists() {
             continue;
         }
+        // PQC2: when a root key is pinned, a candidate that fails dual
+        // verification aborts the load instead of falling through to the
+        // next (possibly attacker-planted) candidate.
+        verify_ui_lib_pqc(p)?;
         let Ok(cpath) = CString::new(p.to_string_lossy().as_bytes()) else {
             continue;
         };
@@ -398,8 +547,13 @@ fn load_ui_lib() -> Result<LoadedUiLib, String> {
         }
     }
 
-    if handle.is_null() && explicit_env.is_none() {
+    if handle.is_null()
+        && explicit_env.is_none()
+        && current_pqc_policy() == PqcPolicy::Off
+    {
         // Final fallback: let dynamic linker search OS library paths by filename.
+        // Skipped under a pinned PQC key: a system-path hit could not be
+        // verified against a sidecar manifest, so it must not load.
         if let Ok(cpath) = CString::new(UI_LIB_FILENAME) {
             let h = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
             if !h.is_null() {
@@ -691,12 +845,12 @@ where
         scene: default_boot_scene_json(title),
         headless,
         warm: warm_json.clone(),
-        key: key.clone(),
     });
     UI_MOUNTED.store(false, Ordering::Release);
     WINDOW_CLOSED_SEEN.store(false, Ordering::Release);
     UI_HOST_ACTIVE.store(true, Ordering::Release);
     UI_HEADLESS_HOST.store(headless, Ordering::Release);
+    note_ui_visible(true);
     ui_worker::log_event(
         "host_start",
         serde_json::json!({
@@ -735,6 +889,13 @@ where
             }
         }
         let report = child.shutdown();
+        if let Some(key) = UI_WORKER_SLOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            crate::rt::runtime_control::untrack_ephemeral(&key);
+        }
         ui_worker::log_event(
             "host_exit",
             serde_json::json!({
@@ -748,6 +909,7 @@ where
     UI_HOST_ACTIVE.store(false, Ordering::Release);
     UI_HEADLESS_HOST.store(false, Ordering::Release);
     *PENDING_UI.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    note_ui_visible(false);
     if rc == 0 {
         ExitCode::SUCCESS
     } else {
@@ -1116,6 +1278,13 @@ fn ensure_child(trigger: &str) -> Result<Arc<crate::rt::ui_worker::UiChild>, Str
         .ok_or_else(|| "E_UI_WORKER_STATE: no UI launch is pending".to_string())?;
     let exe = ui_worker::worker_exe()
         .ok_or_else(|| "E_UI_WORKER_UNAVAILABLE: cannot find a `sofuu` binary".to_string())?;
+    /* U0: admission before the renderer boots. Over budget means a typed
+     * refusal, never a best-effort spawn that pushes the host into swap. */
+    crate::rt::runtime_control::admit_spawn(crate::rt::budget_governor::WorkerClass::Ui)
+        .map_err(|e| {
+            let detail = e.strip_prefix("E_MEM_BUDGET: ").unwrap_or(&e);
+            format!("E_UI_MEM_BUDGET: {detail}")
+        })?;
     let child = ui_worker::UiChild::spawn(
         &exe,
         &pending.title,
@@ -1124,6 +1293,14 @@ fn ensure_child(trigger: &str) -> Result<Arc<crate::rt::ui_worker::UiChild>, Str
         pending.headless,
         pending.warm.as_ref(),
     )?;
+    *UI_WORKER_SLOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) =
+        crate::rt::runtime_control::track_ephemeral(
+            crate::rt::budget_governor::WorkerClass::Ui,
+            "ui",
+            child.pid(),
+        );
     ui_worker::log_event(
         "spawn_trigger",
         serde_json::json!({ "trigger": trigger, "lazy": true }),
@@ -2151,6 +2328,9 @@ pub unsafe fn mod_ui_register(ctx: *mut JSContext) {
     // Registered unconditionally: the headless snapshot path lazy-loads
     // `libsofuu_gpu` on first use instead of requiring a live window.
     register_global_fn(ctx, "__sofuu_ui_kit_build", js_ui_kit_build);
+    // PQC3 LAN tunnel globals: only in opt-in `pqc-lan` builds (size cap).
+    #[cfg(feature = "pqc-lan")]
+    crate::rt::pqc_lan::register(ctx);
 }
 
 #[cfg(test)]
@@ -2216,5 +2396,136 @@ mod tests {
             std::env::remove_var("SOFUU_UI_LIB");
         }
         assert!(err.starts_with("E_UI_LIB_MISSING:"), "unexpected error: {err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pqc_policy_maps_pinned_keys() {
+        assert_eq!(pqc_policy(None, false), PqcPolicy::Off);
+        assert_eq!(pqc_policy(Some("  "), false), PqcPolicy::Off);
+        // The explicit local override wins over any pinned key.
+        assert_eq!(
+            pqc_policy(Some(&"a".repeat(3968)), true),
+            PqcPolicy::Off
+        );
+        assert_eq!(
+            pqc_policy(Some(&"a".repeat(3968)), false),
+            PqcPolicy::Verify {
+                pubkey_hex: "a".repeat(3968),
+                params: "65",
+            }
+        );
+        assert_eq!(
+            pqc_policy(Some(&"b".repeat(5248)), false),
+            PqcPolicy::Verify {
+                pubkey_hex: "b".repeat(5248),
+                params: "87",
+            }
+        );
+        assert_eq!(pqc_policy(Some("abcd"), false), PqcPolicy::InvalidKey);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pqc_verify_fails_closed_without_manifest_or_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "sofuu_pqc_policy_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let lib = dir.join("libsofuu_gpu.dylib");
+        std::fs::write(&lib, b"fake library").expect("write fake lib");
+
+        // No pinned key: verification is off.
+        assert_eq!(
+            verify_ui_lib_pqc_with(&lib, &PqcPolicy::Off, None),
+            Ok(())
+        );
+        // Malformed pinned key: fail closed before touching the loader.
+        let err = verify_ui_lib_pqc_with(&lib, &PqcPolicy::InvalidKey, None).unwrap_err();
+        assert!(err.starts_with("E_UI_SIG_INVALID:"), "{err}");
+        // Pinned key but no sidecar manifest: fail closed.
+        let policy = PqcPolicy::Verify {
+            pubkey_hex: "ab".repeat(1984),
+            params: "65",
+        };
+        let err = verify_ui_lib_pqc_with(&lib, &policy, None).unwrap_err();
+        assert!(err.contains("signed manifest missing"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pqc_verify_rejects_a_tampered_library() {
+        // Needs the helper binary (cargo build -p sofuu-pqc --bin
+        // pqc-artifact); skip cleanly when it has not been built.
+        let helper = std::env::var_os("SOFUU_PQC_BIN")
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().and_then(|d| d.parent()).map(|d| d.join("pqc-artifact")))
+                    .filter(|p| p.exists())
+            });
+        let Some(helper) = helper else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "sofuu_pqc_tamper_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new(&helper)
+                .args(args)
+                .output()
+                .expect("run pqc-artifact");
+            assert!(
+                out.status.success(),
+                "pqc-artifact {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["keygen", "--out", dir.to_str().expect("utf8 dir")]);
+        let seed = std::fs::read_to_string(dir.join("pqc-seed.hex")).expect("seed");
+        let pubkey = std::fs::read_to_string(dir.join("pqc-pub.hex")).expect("pubkey");
+        let lib = dir.join("libsofuu_gpu.dylib");
+        std::fs::write(&lib, b"genuine library bytes").expect("write lib");
+        let manifest = PathBuf::from(format!("{}.sig.pqc.json", lib.display()));
+        run(&[
+            "sign",
+            "--artifact",
+            lib.to_str().expect("utf8 lib"),
+            "--seed",
+            seed.trim(),
+            "--out",
+            manifest.to_str().expect("utf8 manifest"),
+            "--deterministic",
+        ]);
+        let policy = PqcPolicy::Verify {
+            pubkey_hex: pubkey.trim().to_string(),
+            params: "65",
+        };
+        let helper_arg = Some(helper.to_string_lossy().into_owned());
+        verify_ui_lib_pqc_with(&lib, &policy, helper_arg.clone()).expect("genuine lib verifies");
+
+        // One appended byte must be rejected before dlopen.
+        let mut bytes = std::fs::read(&lib).expect("read lib");
+        bytes.push(0xFF);
+        std::fs::write(&lib, &bytes).expect("tamper lib");
+        let err = verify_ui_lib_pqc_with(&lib, &policy, helper_arg).unwrap_err();
+        assert!(err.starts_with("E_UI_SIG_INVALID:"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

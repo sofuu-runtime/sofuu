@@ -60,8 +60,6 @@ static DEPTH: AtomicI32 = AtomicI32::new(0);
 static FIRED_US: AtomicU64 = AtomicU64::new(0);
 /// The budget that fired (ms).
 static FIRED_MS: AtomicU64 = AtomicU64::new(0);
-/// Whether the handler is on this runtime (install is idempotent).
-static INSTALLED: AtomicI32 = AtomicI32::new(0);
 
 /// The bootstrap that wraps the regexp entry points. Native funnel:
 /// __sofuu_regex_enter() / __sofuu_regex_leave() (below).
@@ -93,6 +91,7 @@ const REGEX_GUARD_JS: &[u8] = b"(function () {\n\
   for (var i = 0; i < strings.length; i++) wrap(String.prototype, strings[i], true);\n\
   var symbols = ['match', 'matchAll', 'replace', 'search', 'split'];\n\
   for (var j = 0; j < symbols.length; j++) wrap(RegExp.prototype, Symbol[symbols[j]]);\n\
+  globalThis.__sofuu_regex_guard = true;\n\
 })();\n\0";
 
 /// The QuickJS poll hook for the engine runtime: 1 aborts the running script
@@ -224,9 +223,12 @@ pub unsafe fn ensure_installed(ctx: *mut JSContext) {
     if rt.is_null() {
         return;
     }
-    if INSTALLED.swap(1, Ordering::SeqCst) != 0 {
-        return;
-    }
+    /* The handler slot and the poll batch are per-JSRuntime and idempotent,
+     * so they are re-asserted on EVERY call. A process-global "installed"
+     * flag used to skip every runtime created after the first one — harmless
+     * for the single-runtime CLI, fatal for a C-ABI embedder that creates a
+     * runtime per thread: those runtimes had no interrupt hook at all, so a
+     * strict wall budget or the regexp guard could never fire. */
     unsafe { qjs::JS_SetInterruptHandler(rt, Some(engine_interrupt_cb), std::ptr::null_mut()) };
     unsafe { qjs::JS_SetInterruptCounter(ctx, POLL_BATCH) };
 
@@ -239,7 +241,21 @@ pub unsafe fn ensure_installed(ctx: *mut JSContext) {
     }
     BUDGET_US.store(ms.saturating_mul(1000), Ordering::SeqCst);
 
+    /* The RegExp wrappers are per-CONTEXT. `wrap()` already refuses to wrap
+     * an entry point twice, but the bootstrap also allocates two C functions
+     * and evaluates a script per call, so the context itself remembers that
+     * it is done (a property cannot be inherited by a fresh context the way
+     * a process-global flag was). */
     let global = unsafe { qjs::sofuu_js_get_global_object(ctx) };
+    let flag =
+        unsafe { qjs::sofuu_js_get_property_str(ctx, global, c"__sofuu_regex_guard".as_ptr()) };
+    let already = unsafe { qjs::JS_ToBool(ctx, flag) } > 0;
+    unsafe { qjs::sofuu_js_free_value(ctx, flag) };
+    if already {
+        unsafe { qjs::sofuu_js_free_value(ctx, global) };
+        return;
+    }
+
     unsafe {
         qjs::sofuu_js_set_property_str(
             ctx,

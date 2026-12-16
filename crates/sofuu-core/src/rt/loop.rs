@@ -260,6 +260,10 @@ pub unsafe extern "C" fn sofuu_loop_init() {
         G_LOOP_REFS.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    // A5: the metered libuv heap must be installed before the first
+    // uv_loop_init. A late install latches `replace_failed`, and the status
+    // surface reports libuv as unmetered instead of pretending.
+    unsafe { uv::install_metered_allocator() };
     let lp = libc::malloc(sofuu_uv_loop_size()) as *mut UvLoop;
     if lp.is_null() {
         eprintln!("[sofuu] sofuu_loop_init: out of memory allocating uv loop");
@@ -283,6 +287,7 @@ pub unsafe extern "C" fn sofuu_loop_init() {
 /// # Safety
 /// `ctx` must be the engine's live QuickJS context; loop thread.
 pub unsafe fn sofuu_loop_init_for(ctx: *mut JSContext) {
+    unsafe { uv::install_metered_allocator() };
     let lp = libc::malloc(sofuu_uv_loop_size()) as *mut UvLoop;
     if lp.is_null() {
         eprintln!("[sofuu] sofuu_loop_init_for: out of memory allocating uv loop");
@@ -540,7 +545,7 @@ pub(crate) unsafe fn sofuu_loop_run_bounded(
          * dropped once its TTL expires. Both are cheap no-ops when empty. */
         crate::rt::http_client::reclaim_orphans_idle();
         crate::rt::ai::evict_idle_models_if_due();
-        crate::rt::engine::idle_gc_tick(ctx);
+        crate::rt::engine::idle_gc_tick_pressure(ctx);
 
         if has_pending == 0 && uv::uv_loop_alive(lp) == 0 {
             /* Only exit if the microtask queue is genuinely empty too */
@@ -602,7 +607,7 @@ pub unsafe extern "C" fn sofuu_loop_tick_nb(ctx: *mut JSContext) {
     sofuu_flush_jobs_bounded(ctx, batch);
     crate::rt::http_client::reclaim_orphans_idle();
     crate::rt::ai::evict_idle_models_if_due();
-    crate::rt::engine::idle_gc_tick(ctx);
+    crate::rt::engine::idle_gc_tick_pressure(ctx);
 }
 
 /// One blocking engine-loop round for a host waiting on a specific JS
@@ -628,7 +633,18 @@ pub unsafe fn sofuu_loop_round_blocking(ctx: *mut JSContext) {
     sofuu_flush_jobs_bounded(ctx, batch);
     crate::rt::http_client::reclaim_orphans_idle();
     crate::rt::ai::evict_idle_models_if_due();
-    crate::rt::engine::idle_gc_tick(ctx);
+    crate::rt::engine::idle_gc_tick_pressure(ctx);
+}
+
+/// Pin `ctx`'s engine loop as the active TLS loop before evaluating JS that
+/// may arm handles (fetch/poll/timer) outside the event-loop drain. LC5:
+/// multi-runtime C-ABI hosts on one thread must target the runtime they are
+/// about to call, not whichever engine was created last.
+///
+/// # Safety
+/// `ctx` must be the live runtime context (loop thread).
+pub unsafe fn sofuu_loop_pin(ctx: *mut JSContext) {
+    set_current_for(ctx);
 }
 
 /// True while the process event loop still has active handles. A caller
@@ -670,6 +686,8 @@ pub unsafe fn sofuu_loop_close_engine(ctx: *mut JSContext) {
         sofuu_loop_close();
         return;
     };
+    // LC5: close curl timers/checks bound to this loop before the walk.
+    crate::rt::http_client::close_loop_state(lp);
     uv::uv_walk(lp, Some(walk_close_cb), ptr::null_mut());
     uv::uv_run(lp, UV_RUN_NOWAIT);
     let rc = uv::uv_loop_close(lp);
@@ -711,6 +729,8 @@ pub unsafe extern "C" fn sofuu_loop_close() {
     if prev > 1 {
         return;
     }
+    /* LC5: close curl timers/checks bound to this loop first */
+    crate::rt::http_client::close_loop_state(lp);
     /* Walk all active handles and close them */
     uv::uv_walk(lp, Some(walk_close_cb), ptr::null_mut());
 

@@ -155,10 +155,38 @@ impl UiChild {
             .env("SOFUU_UI_WORKER", "0")
             .env("SOFUU_UI_WORKER_CHILD", "1")
             .env("SOFUU_RUNTIME_ROLE", "ui");
+        // U1: the renderer gets the live tier's atlas ceilings unless the
+        // operator already pinned them.
+        crate::rt::budget_governor::BudgetGovernor::publish_atlas_env(
+            &mut cmd,
+            crate::rt::budget_governor::BudgetGovernor::global().tier(),
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = std::process::id() as libc::pid_t;
+            // SAFETY: async-signal-safe syscalls only; no allocation.
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("E_UI_WORKER_SPAWN: cannot start {}: {e}", exe.display()))?;
         let pid = child.id();
+        // U4: on Windows the renderer joins its own Job Object so a crashed
+        // coordinator cannot orphan a window (no-op on other platforms).
+        let ui_cap = crate::rt::budget_governor::BudgetGovernor::rss_cap_bytes(
+            crate::rt::budget_governor::WorkerClass::Ui,
+            crate::rt::budget_governor::BudgetGovernor::global().tier(),
+        );
+        let _ = crate::rt::win_job::contain(pid, ui_cap);
         let stdin = child
             .stdin
             .take()

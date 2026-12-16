@@ -160,7 +160,9 @@ fn print_help() {
     println!("  sofuu eval \"<code>\"      Evaluate JS inline (prints value; -q to silence)");
     println!("  sofuu repl               Interactive QuickJS evaluation REPL");
     println!("  sofuu bundle <entry.js>  Bundle nested ESM/TypeScript imports to a single file (-o <out.js>)");
-    println!("  sofuu compile <entry>    Compile to standalone native binary (-o, --profile micro|lean|full, --embed-brain)");
+    println!("  sofuu compile <entry>    Compile to standalone native binary (-o, --profile micro|lean|full, --embed-brain, --policy|--dev)");
+    println!("  sofuu inspect-binary <b> Inspect a compiled artifact offline: manifest, capabilities, hashes (--json)");
+    println!("  sofuu sdk-verify         Third-party integration gate: header codes, ABI symbols, compile gate, refusal shapes (--json)");
     println!("  sofuu compile-bc <entry> Compile JavaScript/TypeScript directly to AOT QuickJS bytecode (-o <out.bc>)");
     println!("  sofuu install            Install dependencies from ./package.json");
     println!("  sofuu add <pkg>          Install an npm package directly");
@@ -377,8 +379,24 @@ fn print_subcommand_help(cmd: &str) -> bool {
              Install npm packages into ./node_modules (specs are validated before\n\
              any network or disk work).\n"
         ),
+        "sdk-verify" => println!(
+            "Usage: sofuu sdk-verify [--json] [--only <a,b>] [--binary <path>]\n\
+             \x20                        [--capi] [--lifecycle] [--binary-client <cmd>]\n\n\
+             The third-party integration gate. Every check starts a real process and\n\
+             reads its real exit status: the header's error catalogue, the exported\n\
+             symbol baseline, a strict-compile refusal that writes nothing, and the\n\
+             refusal envelope a missing brain must produce. PASS/FAIL/SKIP are\n\
+             reported per check and a SKIP is never counted as a pass.\n\
+             Runs scripts/sdk_verify.sh from this checkout.\n"
+        ),
+        "inspect-binary" => println!(
+            "Usage: sofuu inspect-binary <bin> [--json]\n\n\
+             Read a compiled artifact's payload manifest, capability set, hashes and\n\
+             budget OFFLINE. Nothing in the file is executed, so inspecting a binary\n\
+             someone else built never runs their code.\n"
+        ),
         "compile" => println!(
-            "Usage: sofuu compile <entry.ts|js|kaze> [-o <out>] [--profile <lean|full|micro>] [--lean] [--full] [--with-inference] [--micro] [--base <path>] [--embed-brain <file.qtsq>] [--no-strip]\n\n\
+            "Usage: sofuu compile <entry.ts|js|kaze> [-o <out>] [--profile <lean|full|micro>] [--lean] [--full] [--with-inference] [--micro] [--base <path>] [--embed-brain <file.qtsq>] [--policy <file>] [--dev] [--no-verify] [--no-strip]\n\n\
              Compile an agent into a standalone executable: an ultra-lean runtime base\n\
              plus the entry's bundled bytecode and, optionally, a `.qtsq` brain appended\n\
              behind a 32-byte trailer. The result runs on any host with zero dependencies.\n\
@@ -390,7 +408,19 @@ fn print_subcommand_help(cmd: &str) -> bool {
                --with-inference         bundle full local inference engine inside binary\n\
                --base <path>            use a custom base executable binary\n\
                --embed-brain <file>     carry a brain; `sofuu.memory.embedded` opens it\n\
+               --policy <file>          attach a policy document; strict builds require one\n\
+                                        when the entry touches fs/net/exec/mcp/memory/ui/wasm\n\
+               --no-policy              opt out of the closed-world policy requirement explicitly\n\
+               --dev                    prototype build: findings are recorded, not enforced,\n\
+                                        and the build manifest says `dev-unverified`\n\
+               --strict                 force the strict gate (default; `--relaxed` turns it off)\n\
+               --no-verify              skip the post-compile boot probe (recorded as unverified)\n\
                --no-strip               keep the base binary's symbols\n\n\
+             Strict mode statically audits the bundle (`sofuu lint`'s rules, one scanner),\n\
+             requires a closed-world policy for sensitive surfaces, verifies an embedded\n\
+             brain to segment level, embeds a SHA-256 build manifest, and boots the emitted\n\
+             artifact once (`SOFUU_AOT_VERIFY=1`) before publishing it. `sofuu inspect-binary\n\
+             <bin>` reads that manifest back without executing anything.\n\n\
              The artifact is tied to the QuickJS build that produced it, so recompile\n\
              when upgrading `sofuu`. SOFUU_PLAIN=1 runs a compiled binary as a normal CLI.\n"
         ),
@@ -2474,6 +2504,205 @@ fn run_compiled_payload(payload: &sofuu_core::compiler::EmbeddedPayload) -> Exit
     js_exit_code(&rt, rc)
 }
 
+/// `sofuu sdk-verify [args…]` — S5: the third-party integration gate.
+///
+/// The checks themselves are `scripts/sdk_verify.sh`: every one of them
+/// starts a real process and reads its real exit status, so there is nothing
+/// for the binary to assert and nothing to keep in sync. Keeping the logic
+/// out here is also what keeps this verb from costing release-binary bytes
+/// (the artifact is held to a hard cap).
+fn cmd_sdk_verify(args: &[String]) -> ExitCode {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("SOFUU_SDK_VERIFY") {
+        candidates.push(p.into());
+    }
+    if let Ok(root) = std::env::var("SOFUU_ROOT") {
+        candidates.push(std::path::Path::new(&root).join("scripts/sdk_verify.sh"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for up in [1, 2, 3] {
+            let mut base = exe.clone();
+            for _ in 0..up {
+                let _ = base.pop();
+            }
+            candidates.push(base.join("scripts/sdk_verify.sh"));
+        }
+    }
+    candidates.push("scripts/sdk_verify.sh".into());
+
+    let Some(script) = candidates.iter().find(|p| p.is_file()) else {
+        eprintln!(
+            "sofuu sdk-verify: scripts/sdk_verify.sh not found (this verb runs from a\n\
+             source checkout; set SOFUU_ROOT=<repo> or SOFUU_SDK_VERIFY=<path>)."
+        );
+        return ExitCode::FAILURE;
+    };
+    match std::process::Command::new("bash")
+        .arg(script)
+        .args(args.iter().skip(2))
+        .status()
+    {
+        Ok(status) => {
+            if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("sofuu sdk-verify: could not run bash: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `sofuu inspect-binary <bin> [--json]` — read a compiled artifact offline.
+///
+/// Static by construction: the file is parsed, never executed. That is what
+/// makes it safe to inspect a binary someone else built.
+fn cmd_inspect_binary(args: &[String]) -> ExitCode {
+    let Some(path) = args.get(2).filter(|p| !p.starts_with('-')) else {
+        eprintln!("Usage: sofuu inspect-binary <bin> [--json]");
+        return ExitCode::FAILURE;
+    };
+    let want_json = args.iter().any(|a| a == "--json");
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("\x1b[31mError:\x1b[0m cannot read {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let payload = match sofuu_core::compiler::embedded_payload(&bytes) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            eprintln!(
+                "\x1b[31mError:\x1b[0m {path} carries no Sofuu payload (not a compiled agent, \
+                 or the trailer is missing)"
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("\x1b[31mError:\x1b[0m {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let manifest = payload
+        .manifest
+        .as_deref()
+        .and_then(sofuu_core::compiler_strict::parse_manifest);
+    let report = serde_json::json!({
+        "path": path,
+        "bytes": bytes.len(),
+        "payloadVersion": payload.version,
+        "entry": payload.entry,
+        "bytecodeBytes": payload.bytecode.len(),
+        "gzipped": payload.gzipped,
+        "brainBytes": payload.brain.as_ref().map(|b| b.len()),
+        "brainDim": payload.brain_dim,
+        "trailerCrc32": payload.crc32,
+        "manifestBytes": payload.manifest.as_ref().map(|m| m.len()),
+        "manifest": manifest,
+        "executed": false,
+    });
+    if want_json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("\x1b[31mError:\x1b[0m cannot render the report: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    println!("\x1b[1msofuu inspect-binary\x1b[0m");
+    println!("  File:    {path} ({} B)", bytes.len());
+    println!(
+        "  Payload: v{} · entry {} · bytecode {}{} · brain {}",
+        payload.version,
+        payload.entry,
+        payload.bytecode.len(),
+        if payload.gzipped { " B (gzip)" } else { " B" },
+        match payload.brain.as_ref() {
+            Some(b) => format!("{} B, dim {}", b.len(), payload.brain_dim),
+            None => "none".to_string(),
+        }
+    );
+    match manifest.as_ref() {
+        Some(m) => {
+            let s = |k: &str| m.get(k).and_then(|v| v.as_str()).unwrap_or("-").to_string();
+            println!(
+                "  Build:   {} · profile {} · compiler {} ({})",
+                s("mode"),
+                s("profile"),
+                m.get("compiler").and_then(|c| c.get("version")).and_then(|v| v.as_str()).unwrap_or("-"),
+                m.get("compiler").and_then(|c| c.get("target")).and_then(|v| v.as_str()).unwrap_or("-"),
+            );
+            let caps = m
+                .get("capabilities")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| {
+                            Some(format!(
+                                "{}:{}",
+                                c.get("op")?.as_str()?,
+                                c.get("target")?.as_str()?
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            println!(
+                "  Caps:    {}",
+                if caps.is_empty() {
+                    "none".to_string()
+                } else {
+                    caps.join(", ")
+                }
+            );
+            let issues = m
+                .get("issues")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            println!(
+                "  Gate:    {} issue(s) recorded · boot probe required: {}",
+                issues.len(),
+                m.get("bootProbeRequired")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            );
+            for issue in issues.iter().take(6) {
+                println!(
+                    "           line {} [{}] {}",
+                    issue.get("line").and_then(|v| v.as_u64()).unwrap_or(0),
+                    issue.get("code").and_then(|v| v.as_str()).unwrap_or("?"),
+                    issue.get("message").and_then(|v| v.as_str()).unwrap_or("")
+                );
+            }
+            let bc = m.get("bytecode");
+            println!(
+                "  Hashes:  source {} · bytecode {}",
+                m.get("sourceSha256")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().take(16).collect::<String>())
+                    .unwrap_or_else(|| "(not recorded)".to_string()),
+                bc.and_then(|b| b.get("sha256"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().take(16).collect::<String>())
+                    .unwrap_or_else(|| "(none)".to_string()),
+            );
+        }
+        None => println!(
+            "  Build:   no manifest (a pre-C5 payload, or built by an older compiler)"
+        ),
+    }
+    println!("\x1b[90mNothing was executed: this report is parsed from the file.\x1b[0m");
+    ExitCode::SUCCESS
+}
+
 /// Install the globals a compiled artifact's program expects.
 ///
 /// `sofuu.args` is the argv after the binary itself — the natural reading for
@@ -2516,7 +2745,10 @@ struct CompileArgs {
 /// word: `-o` with nothing after it used to mean "write bundle.js" in
 /// `sofuu bundle`, and that class of typo must not ship a mislabelled binary.
 fn parse_compile_args(rest: &[String]) -> Result<CompileArgs, String> {
-    let mut options = sofuu_core::compiler::CompileOptions::default();
+    /* C1: the CLI default is the strict release gate. The library default
+     * stays relaxed so programmatic embedders (`mcp build`, tests) are not
+     * silently re-gated by upgrading. */
+    let mut options = sofuu_core::compiler::CompileOptions::release();
     let mut entry: Option<String> = None;
     let mut i = 0;
     while i < rest.len() {
@@ -2585,6 +2817,38 @@ fn parse_compile_args(rest: &[String]) -> Result<CompileArgs, String> {
                 options.no_strip = true;
                 i += 1;
             }
+            "--strict" => {
+                options.strict = true;
+                options.dev = false;
+                i += 1;
+            }
+            "--relaxed" => {
+                options.strict = false;
+                i += 1;
+            }
+            "--dev" => {
+                options.dev = true;
+                i += 1;
+            }
+            "--policy" => {
+                let v = rest
+                    .get(i + 1)
+                    .ok_or_else(|| "--policy requires a JSON policy file".to_string())?;
+                options.policy = Some(v.clone());
+                i += 2;
+            }
+            "--no-policy" => {
+                options.no_policy = true;
+                i += 1;
+            }
+            "--no-verify" => {
+                options.verify = false;
+                i += 1;
+            }
+            _ if a.starts_with("--policy=") => {
+                options.policy = Some(a["--policy=".len()..].to_string());
+                i += 1;
+            }
             _ if a.starts_with("--output=") => {
                 options.output = Some(a["--output=".len()..].to_string());
                 i += 1;
@@ -2608,7 +2872,12 @@ fn parse_compile_args(rest: &[String]) -> Result<CompileArgs, String> {
         }
     }
     let Some(entry) = entry else {
-        return Err("'sofuu compile' requires an entry file\nUsage: sofuu compile <entry.ts|js> [-o <out>] [--lean] [--full]".to_string());
+        return Err(
+            "'sofuu compile' requires an entry file\nUsage: sofuu compile <entry.ts|js|kaze> \
+             [-o <out>] [--lean|--full|--micro] [--embed-brain <file.qtsq>] \
+             [--policy <file> | --no-policy] [--dev] [--no-verify]"
+                .to_string(),
+        );
     };
     Ok(CompileArgs { entry, options })
 }
@@ -2639,9 +2908,26 @@ fn print_compile_report(r: &sofuu_core::compiler::CompileReport) {
         ),
     }
     println!(
-        "  Flags:   {}{}",
+        "  Flags:   {}{}{}",
         if r.stripped { "stripped " } else { "unstripped " },
-        if r.signed { "ad-hoc signed" } else { "unsigned" }
+        if r.signed { "ad-hoc signed " } else { "unsigned " },
+        match r.mode {
+            "strict" => "\x1b[32mstrict gate\x1b[0m",
+            "dev-unverified" => "\x1b[33mdev-unverified\x1b[0m",
+            _ => "\x1b[33mrelaxed\x1b[0m",
+        }
+    );
+    println!(
+        "  Gate:    {}{}",
+        if r.verified {
+            "boot probe passed (C6) "
+        } else {
+            "boot probe skipped "
+        },
+        match r.manifest {
+            Some(n) => format!("· manifest {n} B embedded (C5)"),
+            None => "· no manifest".to_string(),
+        }
     );
     println!("\x1b[90mRun with: {}\x1b[0m", artifact_run_hint(&r.output));
 }
@@ -2694,7 +2980,7 @@ fn repl_shim(rt: &SofuuRuntime) -> i32 {
         // install path; the handler only stores an atomic.
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = repl_sigint as usize;
+            sa.sa_sigaction = repl_sigint as *const () as usize;
             libc::sigemptyset(&mut sa.sa_mask);
             sa.sa_flags = libc::SA_RESTART;
             libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
@@ -4259,6 +4545,14 @@ fn main() -> ExitCode {
     sofuu_core::modules::process::cli_install_sigint_stop();
     let mut args: Vec<String> = env::args().collect();
 
+    /* LC4: internal parent-death guard process. Must be dispatched before
+     * any runtime/budget/policy init: it only reads PIDs from stdin and
+     * SIGKILLs their process groups on EOF. */
+    if args.get(1).map(String::as_str) == Some("__orphan-guard") {
+        let code = sofuu_core::rt::orphan_guard::run_guard();
+        return ExitCode::from(code.clamp(0, 255) as u8);
+    }
+
     /* MS3.2: `--js-gc-threshold <MiB>` is a runtime-wide flag, consumed
      * before subcommand dispatch so every arm (eval/run/serve/chat/agent)
      * sees it and no subcommand parser has to know about it. It sets the
@@ -4333,6 +4627,21 @@ fn main() -> ExitCode {
      * mode when a compiled artifact has to be inspected or recompiled. */
     match sofuu_core::compiler::detect_embedded_payload() {
         Ok(Some(payload)) => {
+            /* C6: the compiler boots the artifact it just emitted with this
+             * set. Load the program, do not run it: a boot probe that executed
+             * the agent would be measuring the agent, not the artifact. */
+            if std::env::var_os("SOFUU_AOT_VERIFY").is_some() {
+                return match sofuu_core::compiler::aot_probe(&payload) {
+                    Ok(receipt) => {
+                        println!("[aot] ok {receipt}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("[aot] {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             /* AUDIT-2026-10-31 P1-10: a compiled agent was handed
              * [exec, a, b] while the same script under `run` gets
              * [exec, script, a, b], so `argv.slice(2)` meant different things
@@ -4410,6 +4719,10 @@ fn main() -> ExitCode {
          * QuickJS context, no GPU library, no policy load. */
         #[cfg(unix)]
         "__worker" => {
+            /* The child owns its own kernel ceiling: a worker started from JS
+             * never passes through a Rust `Command`, so `preexec` cannot
+             * apply one for it. */
+            sofuu_core::rt::budget_governor::BudgetGovernor::apply_worker_self_limits();
             /* `ui` is the isolated GPU renderer (PLAN-ADAPTIVE-COORDINATOR
              * L4); everything else stays the Rust-only brain worker. A UI
              * worker must not initialise QuickJS, policy or the coordinator,
@@ -4581,6 +4894,8 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+        "inspect-binary" => cmd_inspect_binary(&args),
+        "sdk-verify" => cmd_sdk_verify(&args),
         "compile" => {
             let opts = match parse_compile_args(&args[2..]) {
                 Ok(o) => o,

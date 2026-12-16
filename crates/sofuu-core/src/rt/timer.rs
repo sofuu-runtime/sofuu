@@ -16,7 +16,7 @@ use std::os::raw::{c_int, c_uint};
 use std::ptr;
 
 use sofuu_ffi::qjs::{self, JSContext, JSValue, JSValueConst};
-use sofuu_ffi::uv::{self, UvCheck, UvHandle, UvTimer};
+use sofuu_ffi::uv::{self, UvHandle, UvTimer};
 
 use crate::rt::event_loop::sofuu_loop_get;
 use crate::rt::promise::{sofuu_flush_jobs_bounded, sofuu_promise_new, sofuu_promise_resolve, PromiseHandle};
@@ -502,7 +502,7 @@ pub unsafe extern "C" fn mod_timer_register(ctx: *mut JSContext) {
 mod tests {
     use super::*;
     use crate::rt::promise::sofuu_rt_install_rejection_tracker;
-    use sofuu_ffi::qjs::{self, CtxPtr, JSContext, JSValueConst};
+    use sofuu_ffi::qjs::{self, CtxPtr};
 
     /// M2 proof: the FULL timer surface (setTimeout / setInterval /
     /// clearInterval / sofuu.sleep) driven from JS through the M1 loop —
@@ -555,10 +555,8 @@ sofuu.sleep(3).then(function () { slept = true; });";
         assert_eq!(fired_i, 11, "setTimeout (1) + one interval tick (10), then cleared");
 
         let slept = unsafe { qjs::sofuu_js_get_property_str(ctx, global, c"slept".as_ptr()) };
-        let mut slept_b: c_int = 0;
         // JS_ToBool via the bindings:
         assert!(unsafe { qjs::JS_ToBool(ctx, slept) } == 1, "sleep chain must resolve");
-        let _ = slept_b;
         unsafe { qjs::sofuu_js_free_value(ctx, slept) };
         unsafe { qjs::sofuu_js_free_value(ctx, global) };
 

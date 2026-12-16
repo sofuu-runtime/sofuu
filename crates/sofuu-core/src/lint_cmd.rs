@@ -863,6 +863,137 @@ fn check_swallows(path: &str, code: &str, findings: &mut Vec<Finding>) {
     }
 }
 
+// ── The compiler gate (`sofuu compile --strict`) ───────────────
+
+/// Rules that block a strict build instead of only warning. Everything else
+/// the linter emits is heuristic hot-path advice and stays a recorded warning.
+fn blocks_a_strict_build(code: &str) -> bool {
+    matches!(
+        code,
+        "LINT_BUDGET"
+            | "LINT_FETCH_TIMEOUT"
+            | "LINT_ENV_FORWARD"
+            | "LINT_UNBOUNDED_GROWTH"
+            | "LINT_UNBOUNDED_LOOP"
+    )
+}
+
+/// C2–C4 over ONE already-bundled source: the exact bytes that will be
+/// compiled, so the compiler cannot be gated on a file the bundler later
+/// rewrote. Reuses this module's scanner and `rt::policy::evaluate`; never a
+/// second copy of either.
+///
+/// `require_policy` is false for `--no-policy` and `--dev`. Note that it only
+/// relaxes the *closed-world* rule: unbounded loops, missing fetch timeouts,
+/// unbounded growth and hardcoded credentials block either way.
+pub fn audit_source(
+    code: &str,
+    entry_display: &str,
+    policy: Option<&serde_json::Value>,
+    require_policy: bool,
+) -> crate::compiler_strict::Audit {
+    use crate::compiler_strict::{Audit, Capability, Issue};
+
+    let mut audit = Audit::default();
+    let caps = scan_caps(code);
+    audit.caps = caps
+        .iter()
+        .map(|c| Capability {
+            op: c.op.to_string(),
+            target: c.target.clone(),
+        })
+        .collect();
+
+    match policy {
+        Some(p) => {
+            for cap in &caps {
+                let d = crate::rt::policy::evaluate(&cap.req, p);
+                let decision = d.get("decision").and_then(|v| v.as_str()).unwrap_or("allow");
+                let rule = d.get("rule").and_then(|v| v.as_str()).unwrap_or("");
+                let reason = d.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                let suffix = if reason.is_empty() {
+                    format!("({rule})")
+                } else {
+                    format!("({rule}): {reason}")
+                };
+                match decision {
+                    "deny" => audit.issues.push(Issue {
+                        code: "E_STRICT_CAPABILITY".to_string(),
+                        line: 1,
+                        message: format!(
+                            "{} {} is denied by the attached policy {suffix}",
+                            cap.op, cap.target
+                        ),
+                        fatal: true,
+                    }),
+                    "ask" => audit.issues.push(Issue {
+                        code: "E_STRICT_APPROVAL".to_string(),
+                        line: 1,
+                        message: format!(
+                            "{} {} needs interactive approval {suffix} — a compiled agent runs headless and would fail closed at runtime",
+                            cap.op, cap.target
+                        ),
+                        fatal: true,
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        None if require_policy && !caps.is_empty() => {
+            /* Name the requirement, not just the family: "net.fetch" alone
+             * sends the operator looking for which host they forgot. */
+            let mut unique: Vec<String> = Vec::new();
+            for c in &caps {
+                let label = if c.target.is_empty() {
+                    c.op.to_string()
+                } else {
+                    format!("{}({})", c.op, c.target)
+                };
+                if !unique.contains(&label) {
+                    unique.push(label);
+                }
+            }
+            audit.issues.push(Issue {
+                code: "E_STRICT_POLICY".to_string(),
+                line: 1,
+                message: format!(
+                    "{entry_display} uses {} but no policy is attached — pass --policy <file>, \
+                     --no-policy to opt out explicitly, or --dev for a prototype build",
+                    unique.join(", ")
+                ),
+                fatal: true,
+            });
+        }
+        None => {}
+    }
+
+    let mut traps: Vec<Finding> = Vec::new();
+    check_budget_traps(entry_display, code, &mut traps);
+    for f in traps {
+        audit.issues.push(Issue {
+            code: f.code.to_string(),
+            line: f.line,
+            message: f.message,
+            fatal: blocks_a_strict_build(f.code),
+        });
+    }
+
+    for (idx, line) in code.lines().enumerate() {
+        if let Some(label) = credential_in_source_line(line) {
+            audit.issues.push(Issue {
+                code: "E_STRICT_SECRET".to_string(),
+                line: idx + 1,
+                message: format!(
+                    "a hardcoded {label} appears in the bundle — read it from config/env at runtime"
+                ),
+                fatal: true,
+            });
+        }
+    }
+
+    audit
+}
+
 // ── Capability requirements ────────────────────────────────────
 
 struct CapReq {
@@ -1141,6 +1272,21 @@ fn check_budget_traps(path: &str, code: &str, findings: &mut Vec<Finding>) {
                     "cap the loop or the collection (a runaway loop is an OOM, not a hang)",
                 );
             }
+            if !body.contains("break") && !body.contains("return") && !body.contains("throw") {
+                let (line, col) = line_col(&r, pos);
+                push(
+                    findings,
+                    Severity::Warn,
+                    false,
+                    "LINT_UNBOUNDED_LOOP",
+                    "budgets/loop",
+                    path,
+                    line,
+                    col,
+                    format!("{kw} loop is unbounded and has no break/return/throw"),
+                    "give the loop a finite condition (or a break) so the turn can end",
+                );
+            }
         }
     }
 
@@ -1282,6 +1428,43 @@ fn check_kaze(path: &str, code: &str, findings: &mut Vec<Finding>) {
             }
         }
     }
+}
+
+/// A credential that is actually a credential.
+///
+/// `secret_in_line` matches a bare marker because it only ever sees a Kaze
+/// signature or one config line. Over a whole bundle that would flag
+/// `task-list` as an OpenAI key, so a marker here must also be followed by a
+/// plausible secret body (and `sk-` must not be the tail of an identifier).
+fn credential_in_source_line(line: &str) -> Option<&'static str> {
+    const MARKERS: &[(&str, usize, &str)] = &[
+        ("sk-", 16, "API key"),
+        ("ghp_", 20, "GitHub token"),
+        ("AKIA", 16, "AWS access key"),
+        ("xoxb-", 10, "Slack token"),
+        ("AIza", 20, "Google API key"),
+    ];
+    if line.contains("BEGIN PRIVATE KEY") || line.contains("BEGIN RSA PRIVATE KEY") {
+        return Some("private key");
+    }
+    let bytes = line.as_bytes();
+    for (needle, min_body, kind) in MARKERS {
+        let mut from = 0usize;
+        while let Some(rel) = line[from..].find(needle) {
+            let at = from + rel;
+            from = at + needle.len();
+            let glued = at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+            let body = &line[at + needle.len()..];
+            let run = body
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                .count();
+            if !glued && run >= *min_body {
+                return Some(kind);
+            }
+        }
+    }
+    None
 }
 
 fn secret_in_line(line: &str) -> Option<&'static str> {
@@ -1992,5 +2175,121 @@ mod tests {
         assert!(codes.contains(&"LINT_POLICY_WILDCARD"));
         assert!(codes.contains(&"LINT_POLICY_UNREACHABLE"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── the compiler gate ────────────────────────────────────────
+
+    fn fatal_codes(a: &crate::compiler_strict::Audit) -> Vec<&str> {
+        a.fatal().map(|i| i.code.as_str()).collect()
+    }
+
+    #[test]
+    fn a_plain_script_passes_the_strict_gate() {
+        let a = audit_source("export const answer = 40 + 2;\n", "agent.js", None, true);
+        assert!(a.blocking().is_none(), "{:?}", fatal_codes(&a));
+        assert!(a.caps.is_empty());
+    }
+
+    #[test]
+    fn sensitive_surfaces_need_a_policy() {
+        let a = audit_source(
+            "await fetch('https://api.example.com/v1/x', { timeout: 1000 });\n",
+            "agent.js",
+            None,
+            true,
+        );
+        assert_eq!(fatal_codes(&a), vec!["E_STRICT_POLICY"]);
+        assert_eq!(a.caps[0].op, "net.fetch");
+        assert_eq!(a.caps[0].target, "api.example.com");
+
+        /* --no-policy relaxes exactly this rule and nothing else. */
+        let relaxed = audit_source(
+            "await fetch('https://api.example.com/v1/x', { timeout: 1000 });\n",
+            "agent.js",
+            None,
+            false,
+        );
+        assert!(relaxed.blocking().is_none(), "{:?}", fatal_codes(&relaxed));
+    }
+
+    #[test]
+    fn the_policy_engine_decides_capabilities_not_the_compiler() {
+        let deny: serde_json::Value = serde_json::json!({
+            "net": {"allow": ["other.example.com"]}
+        });
+        let a = audit_source(
+            "await fetch('https://api.example.com/v1/x', { timeout: 1000 });\n",
+            "agent.js",
+            Some(&deny),
+            true,
+        );
+        assert!(fatal_codes(&a).contains(&"E_STRICT_CAPABILITY"), "{:?}", fatal_codes(&a));
+
+        let allow: serde_json::Value = serde_json::json!({
+            "net": {"allow": ["api.example.com"]}
+        });
+        let ok = audit_source(
+            "await fetch('https://api.example.com/v1/x', { timeout: 1000 });\n",
+            "agent.js",
+            Some(&allow),
+            true,
+        );
+        assert!(ok.blocking().is_none(), "{:?}", fatal_codes(&ok));
+    }
+
+    #[test]
+    fn an_unbounded_loop_or_timeoutless_fetch_blocks_even_without_a_policy() {
+        let a = audit_source("while (true) { tick(); }\n", "agent.js", None, false);
+        assert!(fatal_codes(&a).contains(&"LINT_UNBOUNDED_LOOP"), "{:?}", fatal_codes(&a));
+
+        let b = audit_source("await fetch('https://x.test/a');\n", "agent.js", None, false);
+        assert!(fatal_codes(&b).contains(&"LINT_FETCH_TIMEOUT"), "{:?}", fatal_codes(&b));
+    }
+
+    #[test]
+    fn a_declared_ceiling_and_timeout_pass() {
+        let src = "const maxSteps = 10, maxWallMs = 5000;\n\
+                   while (true) { if (steps++ > maxSteps) break; await fetch('https://x.test/a', { timeout: 900 }); }\n";
+        let a = audit_source(src, "agent.js", None, false);
+        assert!(a.blocking().is_none(), "{:?}", fatal_codes(&a));
+    }
+
+    #[test]
+    fn a_hardcoded_credential_is_fatal() {
+        let a = audit_source(
+            "const k = 'sk-abcdefghijklmnopqrstuvwx';\n",
+            "agent.js",
+            None,
+            false,
+        );
+        assert!(fatal_codes(&a).contains(&"E_STRICT_SECRET"), "{:?}", fatal_codes(&a));
+    }
+
+    #[test]
+    fn ordinary_hyphenated_identifiers_are_not_credentials() {
+        for src in [
+            "const f = 'task-list';\n",
+            "const f = 'disk-space';\n",
+            "const f = 'risk-free';\n",
+        ] {
+            let a = audit_source(src, "agent.js", None, false);
+            assert!(
+                a.blocking().is_none(),
+                "{src}: {:?}",
+                fatal_codes(&a)
+            );
+        }
+    }
+
+    #[test]
+    fn heuristic_hot_path_advice_does_not_block_a_build() {
+        let src = "createServer(function () {\n  writeFileSync('x', 'y');\n});\n";
+        let a = audit_source(src, "serve.js", None, false);
+        assert!(
+            a.issues.iter().any(|i| i.code == "LINT_SYNC_IO_HOT_PATH"),
+            "{:?}",
+            a.issues.iter().map(|i| i.code.as_str()).collect::<Vec<_>>()
+        );
+        assert!(a.blocking().is_none());
     }
 }

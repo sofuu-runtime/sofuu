@@ -1581,63 +1581,107 @@ impl Hnsw {
          * expansion already evaluates up to M0 neighbours") all describe
          * expansions, so this is the accounting the budget was meant to
          * have; the per-query cost stays O(ef · M0). */
-        let mut visited = std::collections::HashSet::with_capacity(
-            self.nodes
-                .len()
-                .min(budget.saturating_mul(HNSW_MAX_M0).max(64)),
-        );
-        let mut expanded = 0usize;
-        let mut candidates: BinaryHeap<Cand> = BinaryHeap::new(); // min-heap: closest pops
-        let mut results: BinaryHeap<FarCand> = BinaryHeap::new(); // max-heap: worst on top
-
-        let d0 = self.dist_query(q, ep);
-        candidates.push(Cand { dist: d0, id: ep });
-        if !self.is_tombstoned(ep) {
-            results.push(FarCand { dist: d0, id: ep });
+        /* CA4: a byte bitset over node ids replaces the HashSet. Its live
+         * allocation comes from a retained thread-local scratch arena
+         * (reset next query; decommitted by purge on Warn/Critical), so
+         * repeated searches do not churn the system heap. Ids outside the
+         * bitset are treated as visited rather than growing it unbounded. */
+        fn with_hnsw_arena<R>(f: impl FnOnce(&sofuu_alloc::SofuuArena) -> R) -> R {
+            thread_local! {
+                static ARENA: std::cell::RefCell<Option<std::sync::Arc<sofuu_alloc::SofuuArena>>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            ARENA.with(|cell| {
+                let arena = {
+                    let mut slot = cell.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(sofuu_alloc::SofuuArena::new_shared(
+                            64 * 1024,
+                            sofuu_alloc::ArenaMode::RetainOneChunk,
+                            sofuu_alloc::account::MemoryAccount::global(
+                                sofuu_alloc::AccountId::Brain(0),
+                            ),
+                        ));
+                    }
+                    slot.as_ref().expect("arena initialized").clone()
+                };
+                // SAFETY: prior non-nested query on this thread returned.
+                unsafe { arena.reset_shared() };
+                f(&arena)
+            })
         }
-        visited.insert(ep);
-
-        while let Some(c) = candidates.pop() {
-            /* H-07: the O(n) guard. Breaking here returns the best frontier
-             * found so far — an approximate answer in bounded time, which
-             * is what HNSW promises; the alternative (walking until the
-             * result heap is provably full) made recall latency linear in
-             * the corpus size. */
-            if expanded >= budget {
-                break;
-            }
-            expanded += 1;
-            let worst = results.peek().map(|r| r.dist).unwrap_or(f32::MAX);
-            if c.dist > worst && results.len() >= ef {
-                break;
-            }
-            /* H-07: borrow the link list instead of cloning it. MS2.1: the
-             * OS page containing the row is the unit of fetch now, so the
-             * old per-node Vec indirection (and its cache miss) is gone. */
-            for &nb in self.links(c.id, level as usize).as_slice() {
-                if visited.contains(&nb) {
-                    continue;
+        let node_count = self.nodes.len();
+        let nbytes = node_count.div_ceil(8).max(1);
+        with_hnsw_arena(|arena| {
+            // CA4: prefer the retained Brain scratch arena; on a refused
+            // allocation fall back to a local heap bitset so a query keeps
+            // its full recall instead of silently returning no results.
+            let mut arena_visited = arena.alloc_zeroed(nbytes, 1).ok();
+            let mut heap_visited = Vec::new();
+            let vbits: &mut [u8] = match arena_visited.as_mut() {
+                Some(b) => b.as_mut_slice(),
+                None => {
+                    heap_visited.resize(nbytes, 0);
+                    heap_visited.as_mut_slice()
                 }
-                visited.insert(nb);
-                let d = self.dist_query(q, nb);
+            };
+            let mut expanded = 0usize;
+            let mut candidates: BinaryHeap<Cand> = BinaryHeap::new(); // min-heap: closest pops
+            let mut results: BinaryHeap<FarCand> = BinaryHeap::new(); // max-heap: worst on top
+
+            let d0 = self.dist_query(q, ep);
+            candidates.push(Cand { dist: d0, id: ep });
+            if !self.is_tombstoned(ep) {
+                results.push(FarCand { dist: d0, id: ep });
+            }
+            let ep_i = ep as usize;
+            if ep_i / 8 < vbits.len() {
+                vbits[ep_i / 8] |= 1 << (ep_i & 7);
+            }
+
+            while let Some(c) = candidates.pop() {
+                /* H-07: the O(n) guard. Breaking here returns the best frontier
+                 * found so far — an approximate answer in bounded time, which
+                 * is what HNSW promises; the alternative (walking until the
+                 * result heap is provably full) made recall latency linear in
+                 * the corpus size. */
+                if expanded >= budget {
+                    break;
+                }
+                expanded += 1;
                 let worst = results.peek().map(|r| r.dist).unwrap_or(f32::MAX);
-                if results.len() < ef || d < worst {
-                    candidates.push(Cand { dist: d, id: nb });
-                    /* W4.4: a tombstone is a stepping-stone only. */
-                    if !self.is_tombstoned(nb) {
-                        results.push(FarCand { dist: d, id: nb });
-                        if results.len() > ef {
-                            results.pop(); // evicts the FARTHEST — the heap's top
+                if c.dist > worst && results.len() >= ef {
+                    break;
+                }
+                /* H-07: borrow the link list instead of cloning it. MS2.1: the
+                 * OS page containing the row is the unit of fetch now, so the
+                 * old per-node Vec indirection (and its cache miss) is gone. */
+                for &nb in self.links(c.id, level as usize).as_slice() {
+                    let ni = nb as usize;
+                    if ni / 8 >= vbits.len() || vbits[ni / 8] & (1 << (ni & 7)) != 0 {
+                        continue;
+                    }
+                    vbits[ni / 8] |= 1 << (ni & 7);
+                    let d = self.dist_query(q, nb);
+                    let worst = results.peek().map(|r| r.dist).unwrap_or(f32::MAX);
+                    if results.len() < ef || d < worst {
+                        candidates.push(Cand { dist: d, id: nb });
+                        /* W4.4: a tombstone is a stepping-stone only. */
+                        if !self.is_tombstoned(nb) {
+                            results.push(FarCand { dist: d, id: nb });
+                            if results.len() > ef {
+                                results.pop(); // evicts the FARTHEST — the heap's top
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // results is a max-heap (worst on top); drain into sorted-by-dist vec.
-        let mut out: Vec<FarCand> = results.into_sorted_vec();
-        out.sort_by(|a, b| a.dist.total_cmp(&b.dist));
-        out.into_iter().map(|c| c.id).collect()
+            // results is a max-heap (worst on top); drain into sorted-by-dist vec.
+            let mut out: Vec<FarCand> = results.into_sorted_vec();
+            out.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+            out.into_iter().map(|c| c.id).collect()
+        })
     }
 
     /// Search the whole graph for the `k` nearest neighbors of `q`.
@@ -2601,7 +2645,7 @@ mod tests {
     ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
         let mut rng = Rng::new(seed);
         let centers: Vec<Vec<f32>> = (0..clusters.max(1)).map(|_| rng.vec(dim)).collect();
-        let mut sample = |rng: &mut Rng| -> Vec<f32> {
+        let sample = |rng: &mut Rng| -> Vec<f32> {
             let c = &centers[(rng.next_u64() as usize) % centers.len()];
             c.iter()
                 .map(|x| x + sigma * (2.0 * rng.unit_f32() - 1.0))

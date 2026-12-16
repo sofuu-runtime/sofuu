@@ -303,7 +303,7 @@ fn recall_eval_ef_knob_trades_recall() {
         all.into_iter().take(k).map(|t| t.0).collect()
     };
 
-    let mut recall_at = |ef: usize| -> f32 {
+    let recall_at = |ef: usize| -> f32 {
         let mut hit = 0usize;
         for q in &queries {
             let truth = brute(q);
@@ -480,7 +480,7 @@ mod token_rerank {
 
     #[test]
     fn token_rerank_never_jumps_an_exact_match() {
-        let (mut cma, q) = build_fixture();
+        let (mut cma, _q) = build_fixture();
         /* One of the chatty records sits at a REFLEX_EXACT distance (the
          * query basically IS its vector). The rare-token record, however
          * token-rich, must not displace the exact match from top-1. */

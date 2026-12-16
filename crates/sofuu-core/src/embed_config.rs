@@ -106,6 +106,22 @@ pub fn install_runtime_settings(
     });
 }
 
+/// Thread-local runtime configuration snapshot for transactional rollback on failed runtime init.
+#[derive(Clone)]
+pub struct RuntimeSettingsSnapshot(Option<RtSettings>);
+
+/// Snapshot the calling thread's current runtime settings before attempting a new runtime init.
+pub fn snapshot_runtime_settings() -> RuntimeSettingsSnapshot {
+    RuntimeSettingsSnapshot(current_settings())
+}
+
+/// Restore a previously snapshotted thread-local runtime settings state (used when init fails).
+pub fn restore_runtime_settings(snapshot: RuntimeSettingsSnapshot) {
+    CURRENT.with(|c| {
+        *c.borrow_mut() = snapshot.0;
+    });
+}
+
 /// This thread's installed runtime settings, if any.
 fn current_settings() -> Option<RtSettings> {
     CURRENT.with(|c| c.borrow().clone())

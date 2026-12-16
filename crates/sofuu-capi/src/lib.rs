@@ -21,7 +21,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
@@ -41,6 +41,57 @@ pub mod ui;
 pub struct CapiRuntime {
     /// The underlying FFI runtime (QuickJS engine + builtins).
     ffi_rt: sofuu_ffi::SofuuRuntime,
+    /// S1/S4: the thread that created this runtime. `sofuu_embed.h` has always
+    /// documented one-runtime-one-thread; from v2.1 a funnel call from any
+    /// other thread is refused with SOFUU_ERR_THREAD instead of silently
+    /// corrupting QuickJS state.
+    owner: std::thread::ThreadId,
+    /// S1: strict contract. When set, every blocking funnel call arms this
+    /// wall budget (rt/deadline.rs) and an interrupt converts a runaway call
+    /// into an `E_TIMEOUT` envelope instead of a wedged host thread.
+    max_wall_ms: Option<u64>,
+    /// S1: heap ceiling the engine was created with (MB); reported by
+    /// `diag.leakReport` so a host can prove the cap it asked for is live.
+    heap_limit_mb: Option<u64>,
+    /// S1.2: validated strict policy attached when `"strict": true`. When `Some`,
+    /// `sofuu_rt_eval` and `sofuu_rt_eval_nb` run `lint_cmd::audit_source`
+    /// in strict mode before evaluating dynamic script source.
+    strict_policy: Option<JsonValue>,
+    /// S4: deterministic chaos injection (see `ChaosPlan`).
+    chaos: Option<ChaosPlan>,
+}
+
+/// S4: make the host's own error paths testable. A matching funnel call
+/// answers the registered code instead of running, `times` times (default 1).
+/// `methods` entries are exact names; `"*"` matches everything.
+struct ChaosPlan {
+    code: String,
+    methods: Vec<String>,
+    remaining: std::cell::Cell<u32>,
+}
+
+impl ChaosPlan {
+    fn matches(&self, method: &str) -> bool {
+        if self.remaining.get() == 0 {
+            return false;
+        }
+        self.methods.iter().any(|m| m == "*" || m == method)
+    }
+    fn take(&self) {
+        self.remaining.set(self.remaining.get().saturating_sub(1));
+    }
+}
+
+// ── Leak accounting (S4: diag.leakReport) ─────────────────────────
+//
+// A runtime is thread-bound, so the host's outstanding buffers are the ones
+// allocated (and freed) on this thread. Tracking the exact pointers rather
+// than a counter means `sofuu_free` on a buffer we did not allocate (an
+// embedding vector, say) can never under-report a leaked string.
+thread_local! {
+    static LIVE_RUNTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LIVE_BUFFERS: std::cell::RefCell<HashSet<usize>> =
+        std::cell::RefCell::new(HashSet::new());
 }
 
 // ── Helpers (mirrors ffi_exports.rs conventions) ──────────────────
@@ -63,6 +114,9 @@ unsafe fn malloc_cstr(s: &str) -> *mut c_char {
     }
     ptr::copy_nonoverlapping(b.as_ptr(), buf as *mut u8, b.len());
     *buf.add(b.len()) = 0;
+    LIVE_BUFFERS.with(|m| {
+        m.borrow_mut().insert(buf as usize);
+    });
     buf
 }
 
@@ -335,6 +389,56 @@ const CAPI_FACADE_JS: &str = r#"
 })();
 "#;
 
+/// S1: `fetchTimeoutMs` / `maxReqBodyMb` enforcement, installed only in
+/// strict mode. The budgets come from `globalThis.__sofuu_strict_budget`
+/// (written just before this runs), so the JS needs no format placeholders.
+/// A caller's larger timeout is clamped; a smaller one is respected. An
+/// oversized `body` is refused with code `E_REQ_BODY` before any I/O.
+const STRICT_FETCH_JS: &str = r#"
+(function () {
+  var budget = globalThis.__sofuu_strict_budget || {};
+  var cap = (budget.fetchTimeoutMs | 0) || 0;
+  var maxBytes = (budget.maxReqBodyMb | 0) * 1048576;
+  var f = globalThis.fetch;
+  if (typeof f !== 'function' || f.__sofuuStrict) return;
+
+  function utf8len(s) {
+    var n = 0;
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c < 0x80) n += 1;
+      else if (c < 0x800) n += 2;
+      else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) { n += 4; i++; }
+      else n += 3;
+    }
+    return n;
+  }
+  function bodyBytes(b) {
+    if (b === null || b === undefined) return 0;
+    if (typeof b === 'string') return utf8len(b);
+    if (typeof b.byteLength === 'number') return b.byteLength;
+    return 0;
+  }
+
+  var wrapped = function (url, opts) {
+    var o = opts ? Object.assign({}, opts) : {};
+    if (cap > 0 && (o.timeoutMs === undefined || o.timeoutMs === null || o.timeoutMs > cap)) {
+      o.timeoutMs = cap;
+    }
+    var n = bodyBytes(o.body);
+    if (maxBytes > 0 && n > maxBytes) {
+      var e = new Error('request body ' + n + ' bytes exceeds maxReqBodyMb (' +
+                        budget.maxReqBodyMb + ' MiB)');
+      e.code = 'E_REQ_BODY';
+      return Promise.reject(e);
+    }
+    return f(url, o);
+  };
+  wrapped.__sofuuStrict = true;
+  globalThis.fetch = wrapped;
+})();
+"#;
+
 /// Evaluate the C-ABI funnel facades (mcp + http) on a fresh context.
 /// Memory is not here: the engine installs the flat memory/brain surface
 /// itself (src/js/memory_api.js) on QTSQ builds, and a QTSQ-free build
@@ -344,7 +448,299 @@ unsafe fn install_capi_facade(ctx: *mut qjs::JSContext) -> bool {
     eval_init_snippet(ctx, &src, c"<capi-facade>")
 }
 
-// ── ABI version ───────────────────────────────────────────────────
+// ── S1/S4: strict contract, chaos, affinity helpers ───────────────
+
+/// SOFUU_ERR_THREAD (sofuu_embed.h): the call came from a thread that does
+/// not own the runtime. Additive in v2.1; older hosts never see it because
+/// they already obey the one-runtime-per-thread rule.
+const SOFUU_ERR_THREAD: c_int = -11;
+
+/// The budgets a strict host had to declare. Extracted only after
+/// `strict_problems` accepted the config.
+struct StrictLimits {
+    heap_limit_mb: u64,
+    max_wall_ms: u64,
+    fetch_timeout_ms: u64,
+    max_req_body_mb: u64,
+}
+
+/// Every unmet requirement of `"strict": true`.
+///
+/// `None` means the host did not ask for strict mode (the relaxed default
+/// every existing embedder keeps). `Some(vec)` means strict mode IS on;
+/// `vec` is empty when the contract is complete, and otherwise names every
+/// missing/invalid key in one refusal so the host fixes them in one pass.
+fn strict_problems(cfg: &JsonValue) -> Option<Vec<String>> {
+    if cfg.get("strict").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+
+    match cfg.get("config_root").and_then(|v| v.as_str()) {
+        Some(p) if std::path::Path::new(p).is_absolute() => {}
+        Some(p) => out.push(format!(
+            "config_root {p:?} must be absolute (a cwd-relative root drifts between launches)"
+        )),
+        None => out.push(
+            "config_root is required (an isolated app directory; strict mode never falls back to the host's home)"
+                .to_string(),
+        ),
+    }
+
+    for key in ["heapLimitMb", "maxWallMs", "fetchTimeoutMs", "maxReqBodyMb"] {
+        match cfg.get(key).and_then(|v| v.as_u64()) {
+            Some(n) if n > 0 => {}
+            _ => out.push(format!(
+                "{key} is required (a positive integer; strict mode has no implicit resource defaults)"
+            )),
+        }
+    }
+
+    match cfg.get("policy") {
+        Some(p) if p.as_object().map(|o| !o.is_empty()).unwrap_or(false) => {}
+        _ => out.push(
+            "policy is required (a capability profile; strict mode never leaves network/shell ambient)"
+                .to_string(),
+        ),
+    }
+
+    if let Some(keys) = cfg.get("api_keys") {
+        match keys.as_object() {
+            Some(map) => {
+                for (name, v) in map {
+                    if v.as_str().map(|s| s.is_empty()).unwrap_or(true) {
+                        out.push(format!("api_keys.{name} must be a non-empty string"));
+                    }
+                }
+            }
+            None => out.push("api_keys must be an object of provider: key strings".to_string()),
+        }
+    }
+
+    if let Some(bp) = cfg.get("brain_path").and_then(|v| v.as_str()) {
+        if !std::path::Path::new(bp).exists() {
+            out.push(format!(
+                "brain_path {bp} does not exist (strict mode verifies the store at boot instead of failing mid-session)"
+            ));
+        } else {
+            match sofuu_core::brain_cmd::verify_deep(bp) {
+                Ok(report) => {
+                    // A store carries its embedding space; a host that pins a
+                    // different one gets recall errors on every query later.
+                    if let Some(spec) = cfg.get("brain") {
+                        if let Some(dim) = spec.get("dim").and_then(|v| v.as_u64()) {
+                            if dim != report.embedding_dim {
+                                out.push(format!(
+                                    "brain.dim {dim} does not match the store's {} (space {})",
+                                    report.embedding_dim, report.embedding_id
+                                ));
+                            }
+                        }
+                        if let Some(space) = spec.get("space").and_then(|v| v.as_str()) {
+                            if space != report.embedding_id {
+                                out.push(format!(
+                                    "brain.space {space:?} does not match the store's {:?} (dim {})",
+                                    report.embedding_id, report.embedding_dim
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(e) => out.push(format!("brain_path {bp} failed verification: {}", e.message)),
+            }
+        }
+    }
+
+    Some(out)
+}
+
+/// The validated budgets. Only called when `strict_problems` returned
+/// `Some(vec)` with an empty vec, so every key is present and positive.
+fn strict_limits(cfg: &JsonValue) -> StrictLimits {
+    let num = |k: &str| cfg.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+    StrictLimits {
+        heap_limit_mb: num("heapLimitMb"),
+        max_wall_ms: num("maxWallMs"),
+        fetch_timeout_ms: num("fetchTimeoutMs"),
+        max_req_body_mb: num("maxReqBodyMb"),
+    }
+}
+
+/// S4: `"chaos"` config key, or `SOFUU_SDK_CHAOS` (`CODE` or
+/// `CODE@method[,method]`) when the config has none. Config wins.
+fn chaos_plan(cfg: &JsonValue) -> Option<ChaosPlan> {
+    if let Some(spec) = cfg.get("chaos") {
+        return parse_chaos(spec);
+    }
+    let env = std::env::var("SOFUU_SDK_CHAOS").ok()?;
+    let env = env.trim();
+    if env.is_empty() {
+        return None;
+    }
+    let (code, methods) = match env.split_once('@') {
+        Some((c, m)) => (
+            c.to_string(),
+            m.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        ),
+        None => (env.to_string(), vec!["*".to_string()]),
+    };
+    if code.is_empty() {
+        return None;
+    }
+    Some(ChaosPlan {
+        code,
+        methods,
+        remaining: std::cell::Cell::new(1),
+    })
+}
+
+fn parse_chaos(spec: &JsonValue) -> Option<ChaosPlan> {
+    let (code, methods, times) = match spec {
+        JsonValue::String(s) => (s.clone(), vec!["*".to_string()], 1u32),
+        JsonValue::Object(o) => {
+            let code = o.get("code")?.as_str()?.to_string();
+            let methods = o
+                .get("methods")
+                .and_then(|m| m.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect::<Vec<String>>()
+                })
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| vec!["*".to_string()]);
+            let times = o.get("times").and_then(|t| t.as_u64()).unwrap_or(1);
+            (code, methods, times.min(u32::MAX as u64) as u32)
+        }
+        _ => return None,
+    };
+    if code.is_empty() {
+        return None;
+    }
+    Some(ChaosPlan {
+        code,
+        methods,
+        remaining: std::cell::Cell::new(times),
+    })
+}
+
+/// S4: the `diag.leakReport` payload. Thread-scoped because a runtime is:
+/// `buffers` are the string envelopes this thread still owns, `streams` the
+/// in-flight cancellable calls, `hostTools` the registered callbacks.
+fn leak_report_json(rt: &CapiRuntime) -> String {
+    let buffers = LIVE_BUFFERS.with(|m| m.borrow().len());
+    let streams = ACTIVE_STREAMS.with(|c| c.borrow().len());
+    let tools = HOST_TOOLS.with(|m| m.borrow().len());
+    let live = LIVE_RUNTIME.with(|c| c.get());
+    format!(
+        concat!(
+            r#"{{"ok":true,"result":{{"runtimeOnThisThread":{},"buffers":{},"streams":{},"hostTools":{},"#,
+            r#""strict":{},"heapLimitMb":{},"maxWallMs":{},"clean":{}}}}}"#
+        ),
+        live as u8,
+        buffers,
+        streams,
+        tools,
+        if rt.max_wall_ms.is_some() { "true" } else { "false" },
+        rt.heap_limit_mb
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "null".to_string()),
+        rt.max_wall_ms
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "null".to_string()),
+        buffers == 0 && streams == 0
+    )
+}
+
+/// Run `f` under the runtime's strict wall budget. When the budget fires,
+/// QuickJS aborts the script with an uncatchable interrupt; whatever envelope
+/// the call produced is replaced with a stable `E_TIMEOUT` so the host can
+/// tell "your code ran forever" from "your code threw".
+unsafe fn with_wall_budget<F: FnOnce() -> c_int>(
+    rt: &CapiRuntime,
+    out_json: *mut *mut c_char,
+    f: F,
+) -> c_int {
+    let armed = rt.max_wall_ms.map(sofuu_core::rt::deadline::arm_ms);
+    let rc = f();
+    if let Some(ms) = armed {
+        let fired = sofuu_core::rt::deadline::fired_ms();
+        sofuu_core::rt::deadline::disarm();
+        if fired == Some(ms) {
+            if !out_json.is_null() {
+                let old = *out_json;
+                if !old.is_null() {
+                    sofuu_free(old as *mut c_void);
+                }
+                *out_json = error_envelope(
+                    "E_TIMEOUT",
+                    &format!(
+                        "maxWallMs: the call was interrupted after {ms} ms \
+                         (a synchronous call cannot be cancelled; it was aborted)"
+                    ),
+                );
+            }
+            return -4; // SOFUU_ERR_JS_EXCEPTION: the method did not complete
+        }
+    }
+    rc
+}
+
+
+/// Reject a funnel call from a thread that does not own `rt`. Fills the
+/// standard error envelope (when the call has one) and returns
+/// `SOFUU_ERR_THREAD`; returns 0 when the caller is the owner.
+unsafe fn thread_guard(rt: &CapiRuntime, out_json: *mut *mut c_char) -> c_int {
+    if rt.owner == std::thread::current().id() {
+        return 0;
+    }
+    if !out_json.is_null() {
+        *out_json = error_envelope(
+            "wrong_thread",
+            "this runtime is owned by another thread — sofuu_embed.h requires one \
+             SofuuRuntime per thread; create a runtime on the calling thread instead",
+        );
+    }
+    SOFUU_ERR_THREAD
+}
+
+
+
+/// A5: `sofuu_rt_trim_memory` — release allocator caches down to a pressure
+/// level (0 normal, 1 warn, 2 critical) and, from level 1, request a QuickJS
+/// GC at the loop's next safe point. Process-global by design: the allocator
+/// knows every account, so one call trims QuickJS, libuv, brain, UI and emu
+/// slack together.
+///
+/// # Safety
+/// `rt` may be NULL (the allocator is process-wide, so a host without a live
+/// runtime can still trim). A non-NULL handle called from a foreign thread is
+/// refused with `SOFUU_ERR_THREAD` (the one-runtime-one-thread contract in
+/// `sofuu_embed.h`).
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_rt_trim_memory(rt: *mut CapiRuntime, level: u32) -> c_int {
+    // NULL is legal by contract: the allocator is process-wide, so a host
+    // that has not created a runtime (or is tearing one down) can still trim.
+    if !rt.is_null() {
+        // SAFETY: the null check above; the pointer is a live CapiRuntime.
+        let rt_ref = unsafe { &*rt };
+        let guard = unsafe { thread_guard(rt_ref, std::ptr::null_mut()) };
+        if guard != 0 {
+            return guard;
+        }
+    }
+    let Some(tier) = sofuu_alloc::account::MemoryTier::from_level(level) else {
+        return -1;
+    };
+    let _ = sofuu_alloc::account::purge(tier);
+    if matches!(
+        tier,
+        sofuu_alloc::account::MemoryTier::Warn | sofuu_alloc::account::MemoryTier::Critical
+    ) {
+        sofuu_core::rt::budget_governor::request_gc();
+    }
+    0 // SOFUU_OK
+}
 
 /// Returns the ABI version this library implements (v2 = 2).
 #[no_mangle]
@@ -419,11 +815,6 @@ fn install_android_panic_hook() {
 #[cfg(target_os = "android")]
 static ANDROID_PANIC_HOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(not(target_os = "android"))]
-fn install_android_panic_hook() {
-    // Desktop hosts keep default panic reporting on stderr.
-}
-
 // ── Panic containment at the C boundary (embed-safety, 2026-10-16) ──
 // The `sofuu` CLI binary keeps panic=abort (deliberate, size+hardening).
 // The EMBEDDED dylib is built with unwind (make libsofuu overrides the
@@ -451,15 +842,54 @@ thread_local! {
 }
 
 #[no_mangle]
-#[no_mangle]
 pub unsafe extern "C" fn sofuu_rt_new(config_json: *const c_char) -> *mut CapiRuntime {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sofuu_rt_new_impl(config_json))) {
+    sofuu_rt_new_ex(config_json, ptr::null_mut())
+}
+
+/// v2.1 additive variant: same as `sofuu_rt_new`, plus a structured reason
+/// when creation fails. `*out_json` receives a malloc'd envelope the host
+/// frees with `sofuu_free()` — `{"ok":true,...}` on success (so the host can
+/// read the resolved strict mode) or
+/// `{"ok":false,"error":{"code":"invalid_config"|"bad_config"|"panic",...}}`.
+/// The runtime is still returned/NULL exactly like `sofuu_rt_new`.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_rt_new_ex(
+    config_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> *mut CapiRuntime {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sofuu_rt_new_ex_impl(config_json, out_json)
+    })) {
         Ok(p) => p,
-        Err(_) => ptr::null_mut(), /* contained panic reads as a create failure */
+        Err(p) => {
+            if !out_json.is_null() {
+                *out_json = error_envelope("panic", &panic_msg(&p));
+            }
+            ptr::null_mut()
+        }
     }
 }
 
-unsafe fn sofuu_rt_new_impl(config_json: *const c_char) -> *mut CapiRuntime {
+unsafe fn sofuu_rt_new_ex_impl(
+    config_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> *mut CapiRuntime {
+    let handle = sofuu_rt_new_impl(config_json, out_json);
+    if !handle.is_null() && !out_json.is_null() {
+        let strict = (*handle).max_wall_ms.is_some();
+        *out_json = malloc_cstr(if strict {
+            r#"{"ok":true,"result":{"strict":true}}"#
+        } else {
+            r#"{"ok":true,"result":{"strict":false}}"#
+        });
+    }
+    handle
+}
+
+unsafe fn sofuu_rt_new_impl(
+    config_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> *mut CapiRuntime {
     #[cfg(target_os = "android")]
     if !ANDROID_PANIC_HOOK.swap(true, std::sync::atomic::Ordering::SeqCst) {
         install_android_panic_hook();
@@ -469,8 +899,33 @@ unsafe fn sofuu_rt_new_impl(config_json: *const c_char) -> *mut CapiRuntime {
     let config_str = cstr_or_null(config_json).unwrap_or("{}");
     let config_val: JsonValue = match serde_json::from_str(config_str) {
         Ok(v) => v,
-        Err(_) => return ptr::null_mut(), // bad JSON → NULL (caller sees SOFUU_ERR_BAD_CONFIG)
+        Err(e) => {
+            if !out_json.is_null() {
+                *out_json = error_envelope("bad_config", &format!("config_json is not valid JSON: {e}"));
+            }
+            return ptr::null_mut(); // bad JSON → NULL (caller sees SOFUU_ERR_BAD_CONFIG)
+        }
     };
+
+    // S1: strict contract validation runs BEFORE any process-global config is
+    // mutated, so a refused boot leaves the previous runtime's settings alone.
+    let strict = match strict_problems(&config_val) {
+        Some(problems) if !problems.is_empty() => {
+            if !out_json.is_null() {
+                *out_json = error_envelope(
+                    "invalid_config",
+                    &format!(
+                        "strict mode refused: {}. Fix every item, or drop \"strict\" for a relaxed host.",
+                        problems.join("; ")
+                    ),
+                );
+            }
+            return ptr::null_mut();
+        }
+        Some(_) => true,
+        None => false,
+    };
+    let limits = if strict { Some(strict_limits(&config_val)) } else { None };
 
     let embedded = config_val
         .get("embedded")
@@ -485,14 +940,14 @@ unsafe fn sofuu_rt_new_impl(config_json: *const c_char) -> *mut CapiRuntime {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    // Set the process-global embedded config so core modules (process,
-    // console, ai) can read it.
-    sofuu_core::embed_config::configure(embedded, config_root.clone(), enable_signals);
+    // Save thread-local runtime settings before mutating them so any boot
+    // failure (SofuuRuntime::init, strict policy check, tiny heapLimitMb)
+    // leaves both thread-local and process-global state untouched.
+    let prev_settings = sofuu_core::embed_config::snapshot_runtime_settings();
     let mut api_keys: Vec<(String, String)> = Vec::new();
     if let Some(keys) = config_val.get("api_keys").and_then(|v| v.as_object()) {
         for (name, key) in keys {
             if let Some(k) = key.as_str() {
-                sofuu_core::embed_config::set_api_key(name, k.to_string());
                 api_keys.push((name.clone(), k.to_string()));
             }
         }
@@ -501,17 +956,7 @@ unsafe fn sofuu_rt_new_impl(config_json: *const c_char) -> *mut CapiRuntime {
         .get("brain_path")
         .and_then(|v| v.as_str())
         .map(String::from);
-    sofuu_core::embed_config::set_brain_path(brain_path.clone());
 
-    // F-3 (AUDIT-2026-09-01): the globals above are clobbered by every
-    // sofuu_rt_new, which silently retargeted earlier runtimes in the same
-    // process. This thread's runtime also installs its COMPLETE config as
-    // per-thread settings; embed_config readers resolve those first and
-    // exclusively, so runtime B can no longer retarget runtime A. Threads
-    // without an installed runtime keep reading the globals.
-    // E2: headless request defaults, so an embedder sets provider/model/
-    // endpoint once here instead of on every call. Optional and never
-    // overriding a per-call value.
     let default_provider = config_val
         .get("provider")
         .and_then(|v| v.as_str())
@@ -529,7 +974,7 @@ unsafe fn sofuu_rt_new_impl(config_json: *const c_char) -> *mut CapiRuntime {
         embedded,
         config_root.clone(),
         enable_signals,
-        api_keys,
+        api_keys.clone(),
         brain_path.clone(),
         default_provider,
         default_model,
@@ -538,8 +983,29 @@ unsafe fn sofuu_rt_new_impl(config_json: *const c_char) -> *mut CapiRuntime {
 
     // Create the underlying runtime (QuickJS + builtins).
     let Some(ffi_rt) = sofuu_ffi::SofuuRuntime::init() else {
+        sofuu_core::embed_config::restore_runtime_settings(prev_settings);
+        if !out_json.is_null() {
+            *out_json = error_envelope("internal", "engine initialization failed");
+        }
         return ptr::null_mut();
     };
+
+    // S1: `heapLimitMb` is a property of the JSRuntime, so it is applied
+    // before any host JS runs. QuickJS then raises out-of-memory inside user
+    // code instead of letting the host app swell past its budget.
+    if let Some(l) = &limits {
+        let ctx = ffi_rt.engine_ctx() as *mut qjs::JSContext;
+        let rt_ptr = if ctx.is_null() { ptr::null_mut() } else { qjs::JS_GetRuntime(ctx) };
+        if rt_ptr.is_null() {
+            sofuu_core::embed_config::restore_runtime_settings(prev_settings);
+            if !out_json.is_null() {
+                *out_json = error_envelope("internal", "engine has no JSRuntime");
+            }
+            return ptr::null_mut();
+        }
+        let bytes = (l.heap_limit_mb as usize).saturating_mul(1024 * 1024);
+        qjs::JS_SetMemoryLimit(rt_ptr, bytes);
+    }
 
     // Expose the embed config to user JS (agent.js reads it for brain/log
     // paths; hosts can also inspect it). Values are JSON-serialized, so no
@@ -600,14 +1066,25 @@ unsafe fn sofuu_rt_new_impl(config_json: *const c_char) -> *mut CapiRuntime {
     }
 
     // S5 (2026-10-23): an embedded host sets its R7 policy once, at create
-    // time. An invalid policy leaves the previous/default policy in place.
+    // time. In relaxed mode an invalid policy leaves the previous/default
+    // policy in place (the historical behaviour). In strict mode the outcome
+    // is captured so the boot can refuse a policy the validator rejected —
+    // otherwise "policy is required" would be a promise the runtime never
+    // keeps.
     if let Some(policy) = config_val.get("policy") {
         if policy.is_object() {
             let policy_json = serde_json::to_string(policy).unwrap_or_else(|_| "{}".into());
-            let src = format!(
-                "try {{ if (sofuu.policy && sofuu.policy.set) sofuu.policy.set({}); }} catch(e) {{ /* invalid policy - keep defaults */ }}",
-                policy_json
-            );
+            let src = if strict {
+                format!(
+                    "globalThis.__sofuu_policy_result=(function(){{try{{if(!sofuu.policy||!sofuu.policy.set)return '{{\"ok\":false,\"error\":\"sofuu.policy is not available in this build\"}}';return String(sofuu.policy.set({}));}}catch(e){{return JSON.stringify({{ok:false,error:String(e)}});}}}})();",
+                    policy_json
+                )
+            } else {
+                format!(
+                    "try {{ if (sofuu.policy && sofuu.policy.set) sofuu.policy.set({}); }} catch(e) {{ /* invalid policy - keep defaults */ }}",
+                    policy_json
+                )
+            };
             if let Ok(csrc) = CString::new(src) {
                 unsafe {
                     let ctx = ffi_rt.engine_ctx() as *mut qjs::JSContext;
@@ -619,20 +1096,129 @@ unsafe fn sofuu_rt_new_impl(config_json: *const c_char) -> *mut CapiRuntime {
         }
     }
 
+    // S1: bound egress. A strict host declared a fetch timeout and a request
+    // body ceiling; enforcing both at the fetch surface means a provider SDK
+    // that forgets its own timeout still cannot hang the app, and an
+    // accidental multi-hundred-MB upload is refused before it leaves.
+    if let Some(l) = &limits {
+        let ctx = ffi_rt.engine_ctx() as *mut qjs::JSContext;
+        if !ctx.is_null() {
+            // S1: the policy must have been ACCEPTED by the validator, not
+            // merely attempted. `policy.set` answers {"ok":false,"error":…}
+            // for an invalid schema and leaves the ambient defaults — the
+            // exact fail-open a strict boot must not tolerate.
+            let probe = CString::new(
+                "typeof globalThis.__sofuu_policy_result==='string'?globalThis.__sofuu_policy_result:'{\"ok\":false,\"error\":\"policy was not installed\"}'",
+            )
+            .unwrap_or_default();
+            let pres = qjs::JS_Eval(
+                ctx,
+                probe.as_ptr(),
+                probe.as_bytes().len(),
+                c"<strict-policy>".as_ptr(),
+                qjs::JS_EVAL_TYPE_GLOBAL,
+            );
+            let mut policy_ok = false;
+            let mut detail = String::from("policy was not installed");
+            if !qjs::is_exception(pres) {
+                let s = qjs::sofuu_js_to_cstring(ctx, pres);
+                if !s.is_null() {
+                    let text = CStr::from_ptr(s).to_string_lossy().into_owned();
+                    qjs::sofuu_js_free_cstring(ctx, s);
+                    policy_ok = text.contains("\"ok\":true");
+                    if !policy_ok {
+                        detail = text;
+                    }
+                }
+            } else {
+                let exc = qjs::JS_GetException(ctx);
+                qjs::sofuu_js_free_value(ctx, exc);
+            }
+            qjs::sofuu_js_free_value(ctx, pres);
+            if !policy_ok {
+                sofuu_core::embed_config::restore_runtime_settings(prev_settings);
+                if !out_json.is_null() {
+                    *out_json = error_envelope(
+                        "invalid_config",
+                        &format!("strict: the policy was refused: {detail}"),
+                    );
+                }
+                return ptr::null_mut();
+            }
+
+            let budget_js = format!(
+                "globalThis.__sofuu_strict_budget = {{ heapLimitMb: {}, maxWallMs: {}, fetchTimeoutMs: {}, maxReqBodyMb: {} }};",
+                l.heap_limit_mb, l.max_wall_ms, l.fetch_timeout_ms, l.max_req_body_mb
+            );
+            if let Ok(csrc) = CString::new(budget_js) {
+                eval_init_snippet(ctx, &csrc, c"<strict-budget>");
+            }
+            let fetch_js = CString::new(STRICT_FETCH_JS).unwrap_or_default();
+            eval_init_snippet(ctx, &fetch_js, c"<strict-fetch>");
+
+            // A heap cap so small that a trivial program cannot run is a
+            // configuration bug: refuse the boot instead of handing the host
+            // a runtime that OOMs on its first eval.
+            let smoke = qjs::JS_Eval(
+                ctx,
+                c"1+1".as_ptr(),
+                3,
+                c"<strict-boot>".as_ptr(),
+                qjs::JS_EVAL_TYPE_GLOBAL,
+            );
+            if qjs::is_exception(smoke) {
+                let exc = qjs::JS_GetException(ctx);
+                qjs::sofuu_js_free_value(ctx, exc);
+                qjs::sofuu_js_free_value(ctx, smoke);
+                sofuu_core::embed_config::restore_runtime_settings(prev_settings);
+                if !out_json.is_null() {
+                    *out_json = error_envelope(
+                        "invalid_config",
+                        "strict: heapLimitMb is too small to boot the runtime",
+                    );
+                }
+                return ptr::null_mut();
+            }
+            qjs::sofuu_js_free_value(ctx, smoke);
+        }
+    }
+
+    // Boot succeeded: now publish process-global fallbacks alongside the
+    // thread-local settings so no failed strict boot ever mutates them.
+    sofuu_core::embed_config::configure(embedded, config_root.clone(), enable_signals);
+    for (name, k) in &api_keys {
+        sofuu_core::embed_config::set_api_key(name, k.clone());
+    }
+    sofuu_core::embed_config::set_brain_path(brain_path.clone());
+
+    let strict_policy = if strict {
+        config_val.get("policy").cloned()
+    } else {
+        None
+    };
+    let max_wall_ms = limits.as_ref().map(|l| l.max_wall_ms);
+    let heap_limit_mb = limits.as_ref().map(|l| l.heap_limit_mb);
+    let chaos = chaos_plan(&config_val);
+
     let handle = Box::new(CapiRuntime {
         ffi_rt,
+        owner: std::thread::current().id(),
+        max_wall_ms,
+        heap_limit_mb,
+        strict_policy,
+        chaos,
     });
 
     // E2: the host-tool registry is thread-scoped, so a runtime created on
     // this thread starts empty (the previous runtime's callbacks and opaque
     // pointers are gone with it).
     HOST_TOOLS.with(|m| m.borrow_mut().clear());
+    LIVE_RUNTIME.with(|c| c.set(true));
 
     Box::into_raw(handle)
 }
 
 /// Destroy a runtime and release its engine. NULL-tolerant.
-#[no_mangle]
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_rt_free(rt: *mut CapiRuntime) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sofuu_rt_free_impl(rt)));
@@ -652,6 +1238,7 @@ unsafe fn sofuu_rt_free_impl(rt: *mut CapiRuntime) {
             crate::ui::detach_ctx_for_runtime_free(ctx);
         }
         drop(Box::from_raw(rt));
+        LIVE_RUNTIME.with(|c| c.set(false));
     }
 }
 
@@ -659,6 +1246,11 @@ unsafe fn sofuu_rt_free_impl(rt: *mut CapiRuntime) {
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_free(ptr: *mut c_void) {
     if !ptr.is_null() {
+        // S4: drop the buffer from this thread's outstanding set. A pointer we
+        // never handed out (host-owned memory) simply is not in the set.
+        LIVE_BUFFERS.with(|m| {
+            m.borrow_mut().remove(&(ptr as usize));
+        });
         libc::free(ptr);
     }
 }
@@ -677,7 +1269,6 @@ pub unsafe extern "C" fn sofuu_free(ptr: *mut c_void) {
 /// returns as soon as its envelope lands.
 /// On return, *out_json (when non-NULL) is a malloc'd JSON envelope the
 /// host frees with sofuu_free(). Returns SOFUU_OK or a SOFUU_ERR_*.
-#[no_mangle]
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_rt_call(
     rt: *mut CapiRuntime,
@@ -721,6 +1312,24 @@ unsafe fn sofuu_rt_call_impl(
         }
     };
 
+    // S4: a funnel call from a foreign thread would corrupt QuickJS; refuse
+    // it with a stable code instead (one runtime per thread, always).
+    let guard = thread_guard(rt, out_json);
+    if guard != 0 {
+        return guard;
+    }
+
+    // S4: `diag.leakReport` is a pure-Rust introspection method — no JS, no
+    // loop drain — so an integration test can call it from a teardown path
+    // without starting work. Counts are thread-scoped (a runtime is too).
+    if method_str == "diag.leakReport" {
+        let result = leak_report_json(rt);
+        if !out_json.is_null() {
+            *out_json = malloc_cstr(&result);
+        }
+        return 0;
+    }
+
     /* cfg(test) only: a deterministic Rust-panic trigger so the containment
      * test drives the REAL funnel entry. Never compiled into the shipped
      * dylib — the panic contract is testable without shipping a crash-me
@@ -750,6 +1359,24 @@ unsafe fn sofuu_rt_call_impl(
             }
         }
     };
+
+    // S4: deterministic chaos. The host asked to see its own error path; the
+    // method never runs and the envelope carries the requested code. `times`
+    // (default 1) keeps a suite able to use the real implementation after the
+    // injected failure.
+    if let Some(chaos) = &rt.chaos {
+        if chaos.matches(method_str) {
+            chaos.take();
+            if !out_json.is_null() {
+                *out_json = error_envelope(
+                    &chaos.code,
+                    "chaos injection: this failure was requested by the host \
+                     (\"chaos\" config key / SOFUU_SDK_CHAOS)",
+                );
+            }
+            return -4; // SOFUU_ERR_JS_EXCEPTION: the method failed by design
+        }
+    }
 
     // Generate the JS expression: an async IIFE that resolves the method
     // path on `sofuu`, calls it, and stores the envelope in __capi_r.
@@ -821,7 +1448,6 @@ unsafe fn sofuu_rt_call_impl(
 /// case performs ONE non-blocking tick (the sofuu_rt_eval_nb contract).
 /// Returns SOFUU_OK or a SOFUU_ERR_*.
 #[no_mangle]
-#[no_mangle]
 pub unsafe extern "C" fn sofuu_rt_eval(
     rt: *mut CapiRuntime,
     source: *const c_char,
@@ -839,7 +1465,39 @@ pub unsafe extern "C" fn sofuu_rt_eval(
     }
 }
 
+unsafe fn strict_eval_preflight(
+    rt: &CapiRuntime,
+    src: &str,
+    out_json: *mut *mut c_char,
+) -> Result<(), c_int> {
+    let Some(ref policy) = rt.strict_policy else {
+        return Ok(());
+    };
+    let scan = sofuu_core::lint_cmd::audit_source(src, "<eval>", Some(policy), true);
+    if let Some(issue) = scan.blocking() {
+        if !out_json.is_null() {
+            *out_json = error_envelope(
+                "E_COMPILE_STRICT",
+                &format!("line {} [{}] {}", issue.line, issue.code, issue.message),
+            );
+        }
+        return Err(-1);
+    }
+    Ok(())
+}
+
 unsafe fn sofuu_rt_eval_impl(
+    rt: *mut CapiRuntime,
+    source: *const c_char,
+    out_json: *mut *mut c_char,
+) -> c_int {
+    if rt.is_null() {
+        return sofuu_rt_eval_inner(rt, source, out_json);
+    }
+    with_wall_budget(&*rt, out_json, || sofuu_rt_eval_inner(rt, source, out_json))
+}
+
+unsafe fn sofuu_rt_eval_inner(
     rt: *mut CapiRuntime,
     source: *const c_char,
     out_json: *mut *mut c_char,
@@ -852,6 +1510,12 @@ unsafe fn sofuu_rt_eval_impl(
     }
 
     let rt = &*rt;
+    // S4: eval is an engine-touching call; a foreign thread would corrupt
+    // QuickJS. The owning thread is recorded at create.
+    let guard = thread_guard(rt, out_json);
+    if guard != 0 {
+        return guard;
+    }
     let src = match cstr_or_null(source) {
         Some(s) => s,
         None => {
@@ -861,6 +1525,9 @@ unsafe fn sofuu_rt_eval_impl(
             return -1;
         }
     };
+    if let Err(rc) = strict_eval_preflight(rt, src, out_json) {
+        return rc;
+    }
 
     let ctx = rt.ffi_rt.engine_ctx() as *mut qjs::JSContext;
     if ctx.is_null() {
@@ -880,7 +1547,9 @@ unsafe fn sofuu_rt_eval_impl(
         src_json = serde_json::to_string(src).unwrap_or_default(),
     );
 
-    // Eval the wrapper.
+    // Eval the wrapper. Pin this runtime's loop first (LC5): on a shared
+    // thread CURRENT_LOOP may still point at another live runtime's loop.
+    unsafe { sofuu_core::rt::event_loop::sofuu_loop_pin(ctx) };
     let c_wrapper = CString::new(wrapper).unwrap_or_default();
     let result = qjs::JS_Eval(
         ctx,
@@ -943,7 +1612,6 @@ unsafe fn sofuu_rt_eval_impl(
 /// `{}`) progresses across repeated tick evals while the thread stays
 /// free for the host's pump, cancel pokes, and bounded queries.
 #[no_mangle]
-#[no_mangle]
 pub unsafe extern "C" fn sofuu_rt_eval_nb(
     rt: *mut CapiRuntime,
     source: *const c_char,
@@ -966,6 +1634,17 @@ unsafe fn sofuu_rt_eval_nb_impl(
     source: *const c_char,
     out_json: *mut *mut c_char,
 ) -> c_int {
+    if rt.is_null() {
+        return sofuu_rt_eval_nb_inner(rt, source, out_json);
+    }
+    with_wall_budget(&*rt, out_json, || sofuu_rt_eval_nb_inner(rt, source, out_json))
+}
+
+unsafe fn sofuu_rt_eval_nb_inner(
+    rt: *mut CapiRuntime,
+    source: *const c_char,
+    out_json: *mut *mut c_char,
+) -> c_int {
     if rt.is_null() || source.is_null() {
         if !out_json.is_null() {
             *out_json = error_envelope("invalid_arg", "NULL runtime or source");
@@ -974,6 +1653,11 @@ unsafe fn sofuu_rt_eval_nb_impl(
     }
 
     let rt = &*rt;
+    // S4: same affinity contract as the blocking eval.
+    let guard = thread_guard(rt, out_json);
+    if guard != 0 {
+        return guard;
+    }
     let src = match cstr_or_null(source) {
         Some(s) => s,
         None => {
@@ -983,6 +1667,9 @@ unsafe fn sofuu_rt_eval_nb_impl(
             return -1;
         }
     };
+    if let Err(rc) = strict_eval_preflight(rt, src, out_json) {
+        return rc;
+    }
 
     let ctx = rt.ffi_rt.engine_ctx() as *mut qjs::JSContext;
     if ctx.is_null() {
@@ -998,6 +1685,7 @@ unsafe fn sofuu_rt_eval_nb_impl(
         r#"(function(){{try{{return{{ok:true,result:eval({src_json})}}}}catch(e){{return{{ok:false,error:{{code:"js_exception",message:e.message||String(e)}}}}}}}})()"#,
         src_json = serde_json::to_string(src).unwrap_or_default(),
     );
+    unsafe { sofuu_core::rt::event_loop::sofuu_loop_pin(ctx) };
     let c_wrapper = CString::new(wrapper).unwrap_or_default();
     let result = qjs::JS_Eval(
         ctx,
@@ -1140,7 +1828,6 @@ unsafe extern "C" fn js_stream_callback(
 /// *out_cancel_id receives a token usable with sofuu_rt_cancel.
 /// Returns SOFUU_OK or a SOFUU_ERR_*.
 #[no_mangle]
-#[no_mangle]
 pub unsafe extern "C" fn sofuu_rt_call_stream(
     rt: *mut CapiRuntime,
     method: *const c_char,
@@ -1191,6 +1878,10 @@ unsafe fn sofuu_rt_call_stream_impl(
     }
 
     let rt_ref = &*rt;
+    // S4: streaming touches the engine from the owning thread only.
+    if rt_ref.owner != std::thread::current().id() {
+        return SOFUU_ERR_THREAD;
+    }
     let ctx = rt_ref.ffi_rt.engine_ctx() as *mut qjs::JSContext;
     if ctx.is_null() {
         return -6; // SOFUU_ERR_INTERNAL
@@ -1234,6 +1925,22 @@ unsafe fn sofuu_rt_call_stream_impl(
             }
         }
     };
+
+    // S4: chaos for the streaming shape too — the host's error path must be
+    // exercisable where its long-lived work actually happens. One terminal
+    // event, exactly like a real failure.
+    if let Some(chaos) = &rt_ref.chaos {
+        if chaos.matches(&method_str) {
+            chaos.take();
+            let payload = format!(
+                r#"{{"kind":"done","error":{{"code":{},"message":"chaos injection: this failure was requested by the host"}}}}"#,
+                serde_json::to_string(&chaos.code).unwrap_or_else(|_| "\"error\"".to_string())
+            );
+            let c_payload = CString::new(payload).unwrap_or_default();
+            on_event.unwrap()(c_payload.as_ptr(), opaque);
+            return -4; // SOFUU_ERR_JS_EXCEPTION: the stream failed by design
+        }
+    }
 
     // Store the host callback in thread-local so js_stream_callback can read it.
     STREAM_CB.with(|cell| {
@@ -1370,7 +2077,6 @@ unsafe fn sofuu_rt_call_stream_impl(
 /// checks once per chunk; otherwise we fall back to `sofuu.agent.cancel(id)`
 /// (agent.run). Returns SOFUU_OK if the cancel ID was recognized, -1 if not.
 #[no_mangle]
-#[no_mangle]
 pub unsafe extern "C" fn sofuu_rt_cancel(
     rt: *mut CapiRuntime,
     cancel_id: u64,
@@ -1390,6 +2096,11 @@ unsafe fn sofuu_rt_cancel_impl(
     }
 
     let rt_ref = &*rt;
+    // S4: the cancel path evaluates JS (agent.cancel), so it belongs to the
+    // owning thread like every other engine-touching entry.
+    if rt_ref.owner != std::thread::current().id() {
+        return SOFUU_ERR_THREAD;
+    }
     let ctx = rt_ref.ffi_rt.engine_ctx() as *mut qjs::JSContext;
     if ctx.is_null() {
         return -6;
@@ -1646,7 +2357,6 @@ unsafe extern "C" fn js_host_tool_call(
 /// Registering the same name twice replaces the earlier registration.
 /// Returns SOFUU_OK or a SOFUU_ERR_*.
 #[no_mangle]
-#[no_mangle]
 pub unsafe extern "C" fn sofuu_rt_register_host_tool(
     rt: *mut CapiRuntime,
     name: *const c_char,
@@ -1673,6 +2383,10 @@ unsafe fn sofuu_rt_register_host_tool_impl(
         return -1; // SOFUU_ERR_INVALID_ARG
     }
     let rt_ref = &*rt;
+    // S4: registration evaluates a bridge on the runtime's context.
+    if rt_ref.owner != std::thread::current().id() {
+        return SOFUU_ERR_THREAD;
+    }
     let ctx = rt_ref.ffi_rt.engine_ctx() as *mut qjs::JSContext;
     if ctx.is_null() {
         return -6; // SOFUU_ERR_INTERNAL
@@ -1727,7 +2441,6 @@ unsafe fn sofuu_rt_register_host_tool_impl(
 /// the call instead, pass a message in `error` (result_json may then be
 /// NULL). Returns SOFUU_OK, or -1 when the id is unknown (already settled,
 /// never pending, or a zero id).
-#[no_mangle]
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_rt_host_tool_resolve(
     rt: *mut CapiRuntime,
@@ -1802,6 +2515,14 @@ unsafe fn rt_call_and_capture(
     js: &str,
     out_json: *mut *mut c_char,
 ) -> c_int {
+    with_wall_budget(rt, out_json, || rt_call_and_capture_inner(rt, js, out_json))
+}
+
+unsafe fn rt_call_and_capture_inner(
+    rt: &CapiRuntime,
+    js: &str,
+    out_json: *mut *mut c_char,
+) -> c_int {
     let ctx = rt.ffi_rt.engine_ctx() as *mut qjs::JSContext;
     if ctx.is_null() {
         if !out_json.is_null() {
@@ -1810,7 +2531,9 @@ unsafe fn rt_call_and_capture(
         return -6;
     }
 
-    // Eval the JS (sets __capi_r via an async IIFE + .then chain).
+    // Eval the JS (sets __capi_r via an async IIFE + .then chain). Pin the
+    // runtime's loop before JS can arm fetch/timer handles (LC5).
+    unsafe { sofuu_core::rt::event_loop::sofuu_loop_pin(ctx) };
     let c_js = CString::new(js).unwrap_or_default();
     let result = qjs::JS_Eval(
         ctx,
@@ -2043,7 +2766,6 @@ fn embed_text(space: EmbedSpace, text: &str) -> Option<Vec<f32>> {
 /// `space` NULL/"" selects the default (`hash-768` — the brain's own space).
 /// `rt` is reserved and may be NULL.
 #[no_mangle]
-#[no_mangle]
 pub unsafe extern "C" fn sofuu_embed_local(
     _rt: *mut CapiRuntime,
     text: *const c_char,
@@ -2094,7 +2816,6 @@ unsafe fn sofuu_embed_local_impl(
 /// `texts` is an array of `n` NUL-terminated C strings; any NULL entry is
 /// SOFUU_ERR_INVALID_ARG. `space` is resolved once for the whole batch.
 /// `rt` is reserved and may be NULL.
-#[no_mangle]
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_embed_batch(
     _rt: *mut CapiRuntime,
@@ -2164,7 +2885,6 @@ unsafe fn sofuu_embed_batch_impl(
 /// undecodable bytes: no vector exists for them; SOFUU_ERR_MODEL_UNAVAIL
 /// per sofuu_embed.h), -9 nomem.
 #[no_mangle]
-#[no_mangle]
 pub unsafe extern "C" fn sofuu_embed_image(
     _rt: *mut CapiRuntime,
     bytes: *const u8,
@@ -2207,7 +2927,6 @@ unsafe fn sofuu_embed_image_impl(
 /// Space manifest: malloc'd JSON `{"ok":true,"result":{...}}` the host frees
 /// with sofuu_free(). Combines the baked SEM1/SEM2 manifests with the
 /// hash-v1 descriptor. `rt` is reserved and may be NULL.
-#[no_mangle]
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_embed_info(
     _rt: *mut CapiRuntime,
@@ -2267,7 +2986,6 @@ fn b64_alphabet_ok(s: &str) -> bool {
 /// Transcribe base64 audio. Returns the funnel rc (0 + `{ok,result:{text}}`
 /// envelope, or provider error envelope).
 #[no_mangle]
-#[no_mangle]
 pub unsafe extern "C" fn sofuu_voice_transcribe(
     rt: *mut CapiRuntime,
     audio_b64: *const c_char,
@@ -2304,7 +3022,6 @@ unsafe fn sofuu_voice_transcribe_impl(
 
 /// Speak text. Returns the funnel rc (0 + `{ok,result:{audio,format}}`
 /// envelope; `audio` is an indexed-byte object over JSON transport).
-#[no_mangle]
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_voice_speak(
     rt: *mut CapiRuntime,
@@ -2541,6 +3258,405 @@ mod tests {
     fn sofuu_free_null_is_noop() {
         // Just verify it doesn't crash.
         unsafe { sofuu_free(ptr::null_mut()) };
+    }
+
+    // ── S1/S4: strict contract, leak report, affinity, chaos ─────
+
+    /// A complete strict host config. `extra` is appended as raw JSON
+    /// members (must start with a comma) so each test adds only what it
+    /// exercises.
+    fn strict_cfg(extra: &str) -> String {
+        let _ = std::fs::create_dir_all("/tmp/sofuu-strict-test");
+        format!(
+            r#"{{"strict":true,"config_root":"/tmp/sofuu-strict-test","heapLimitMb":64,"maxWallMs":400,"fetchTimeoutMs":1000,"maxReqBodyMb":1,"policy":{{"net":{{"allow":["api.example.com"]}}}}{}}}"#,
+            extra
+        )
+    }
+
+    fn new_ex(cfg: &str) -> (*mut CapiRuntime, JsonValue) {
+        let c = CString::new(cfg).unwrap();
+        let mut out: *mut c_char = ptr::null_mut();
+        let rt = unsafe { sofuu_rt_new_ex(c.as_ptr(), &mut out) };
+        assert!(!out.is_null(), "sofuu_rt_new_ex must always fill out_json");
+        let json = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        unsafe { sofuu_free(out as *mut c_void) };
+        let v: JsonValue = serde_json::from_str(&json)
+            .unwrap_or_else(|e| panic!("rt_new_ex envelope is not JSON ({e}): {json}"));
+        (rt, v)
+    }
+
+    /// A strict host that forgot its guardrails is refused at boot, in one
+    /// pass that names every missing key (not one failure per app restart).
+    #[test]
+    fn strict_config_refuses_missing_guardrails() {
+        let _g = lock();
+        let (rt, env) = new_ex(r#"{"strict":true}"#);
+        assert!(rt.is_null(), "strict boot without guardrails must refuse");
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error"]["code"], "invalid_config");
+        let msg = env["error"]["message"].as_str().unwrap_or("");
+        for key in [
+            "config_root",
+            "heapLimitMb",
+            "maxWallMs",
+            "fetchTimeoutMs",
+            "maxReqBodyMb",
+            "policy",
+        ] {
+            assert!(msg.contains(key), "the refusal must name {key}: {msg}");
+        }
+    }
+
+    /// A required policy that `policy.set` *rejects* is not a policy. Before
+    /// this check the boot mutated process-global config, swallowed the
+    /// validator's refusal and handed the host a runtime running the ambient
+    /// (usually permissive) defaults — fail-closed only on paper.
+    #[test]
+    fn strict_config_refuses_a_policy_the_validator_rejects() {
+        let _g = lock();
+        let cfg = strict_cfg("").replace(
+            r#""policy":{"net":{"allow":["api.example.com"]}}"#,
+            r#""policy":{"net":{"allow":["api.example.com"]},"bogus_section":{"x":1}}"#,
+        );
+        assert!(
+            cfg.contains("bogus_section"),
+            "the fixture rewrite must actually land"
+        );
+        let (rt, env) = new_ex(&cfg);
+        assert!(rt.is_null(), "an invalid policy must refuse a strict boot");
+        assert_eq!(env["error"]["code"], "invalid_config");
+        let msg = env["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("bogus_section"),
+            "the refusal must name the rejected section: {msg}"
+        );
+    }
+
+    #[test]
+    fn strict_config_boots_with_complete_guardrails() {
+        let _g = lock();
+        let (rt, env) = new_ex(&strict_cfg(""));
+        assert!(!rt.is_null(), "a complete strict config must boot: {env}");
+        assert_eq!(env["result"]["strict"], true);
+        let rep = call(rt, "diag.leakReport", "");
+        assert_eq!(rep["strict"], true);
+        assert_eq!(rep["heapLimitMb"], 64);
+        assert_eq!(rep["maxWallMs"], 400);
+        assert_eq!(rep["runtimeOnThisThread"], 1);
+        unsafe { sofuu_rt_free(rt) };
+    }
+
+    /// `heapLimitMb` is a real JSRuntime cap: an oversized allocation fails
+    /// inside JS instead of swelling the host process.
+    #[test]
+    fn strict_heap_cap_refuses_an_oversized_allocation() {
+        let _g = lock();
+        let (rt, _) = new_ex(&strict_cfg(", \"heapLimitMb\": 32"));
+        assert!(!rt.is_null());
+        let c = CString::new("var s='x';for(var i=0;i<26;i++)s+=s;s.length").unwrap();
+        let mut out: *mut c_char = ptr::null_mut();
+        let rc = unsafe { sofuu_rt_eval(rt, c.as_ptr(), &mut out) };
+        let json = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        unsafe { sofuu_free(out as *mut c_void) };
+        assert_eq!(rc, 0, "the eval itself is contained, not a crash: {json}");
+        let v: JsonValue = serde_json::from_str(&json).unwrap_or(JsonValue::Null);
+        assert_ne!(
+            v["result"], 67_108_864u64,
+            "64 MB of string data must not fit a 32 MB heap: {json}"
+        );
+        // The OOM is contained: the same runtime still answers a real call.
+        let ok = call(rt, "crypto.sha256", "[\"abc\"]");
+        assert_eq!(ok.as_str().map(str::len), Some(64), "runtime must survive the OOM");
+        unsafe { sofuu_rt_free(rt) };
+    }
+
+    /// `maxWallMs` interrupts a runaway synchronous call with a stable code
+    /// instead of wedging the host thread forever.
+    #[test]
+    fn strict_wall_budget_interrupts_a_runaway_loop() {
+        let _g = lock();
+        let (rt, _) = new_ex(&strict_cfg(", \"maxWallMs\": 250"));
+        assert!(!rt.is_null());
+        let started = std::time::Instant::now();
+        let c = CString::new("for(var i=0;i<1000000000;i++){}").unwrap();
+        let mut out: *mut c_char = ptr::null_mut();
+        let rc = unsafe { sofuu_rt_eval(rt, c.as_ptr(), &mut out) };
+        let elapsed = started.elapsed();
+        assert!(!out.is_null());
+        let json = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        unsafe { sofuu_free(out as *mut c_void) };
+        assert_eq!(rc, -4, "a fired budget is a method failure: {json}");
+        let v: JsonValue = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["error"]["code"], "E_TIMEOUT", "got {json}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the call must be interrupted, took {elapsed:?}"
+        );
+        // The runtime is still usable: recovery is the whole point.
+        let v = call(rt, "crypto.sha256", "[\"abc\"]");
+        assert_eq!(v.as_str().map(str::len), Some(64));
+        unsafe { sofuu_rt_free(rt) };
+    }
+
+    /// `fetchTimeoutMs` becomes a default/ceiling and `maxReqBodyMb` refuses
+    /// an oversized body before any I/O happens (no network in this test).
+    #[test]
+    fn strict_fetch_bounds_timeout_and_body() {
+        let _g = lock();
+        let (rt, _) = new_ex(&strict_cfg(""));
+        assert!(!rt.is_null());
+
+        let c = CString::new(
+            "globalThis.__t=null;fetch('https://api.example.com/upload',{method:'POST',timeout:500,body:'x'.repeat(2*1024*1024)})\
+             .then(function(){globalThis.__t='resolved'},function(e){globalThis.__t=e.code});",
+        )
+        .unwrap();
+        let mut out: *mut c_char = ptr::null_mut();
+        let rc = unsafe { sofuu_rt_eval(rt, c.as_ptr(), &mut out) };
+        let eval_json = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+        unsafe { sofuu_free(out as *mut c_void) };
+        assert_eq!(rc, 0, "eval must pass preflight so runtime body guard fires: {eval_json}");
+
+        let probe = CString::new("globalThis.__t").unwrap();
+        let mut out2: *mut c_char = ptr::null_mut();
+        unsafe { sofuu_rt_eval(rt, probe.as_ptr(), &mut out2) };
+        let json = unsafe { CStr::from_ptr(out2) }.to_string_lossy().into_owned();
+        unsafe { sofuu_free(out2 as *mut c_void) };
+        let v: JsonValue = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["result"].as_str(), Some("E_REQ_BODY"), "got {json}");
+
+        let budget = CString::new("globalThis.__sofuu_strict_budget.fetchTimeoutMs").unwrap();
+        let mut out3: *mut c_char = ptr::null_mut();
+        unsafe { sofuu_rt_eval(rt, budget.as_ptr(), &mut out3) };
+        let json3 = unsafe { CStr::from_ptr(out3) }.to_string_lossy().into_owned();
+        unsafe { sofuu_free(out3 as *mut c_void) };
+        let v3: JsonValue = serde_json::from_str(&json3).unwrap();
+        assert_eq!(v3["result"], 1000);
+        unsafe { sofuu_rt_free(rt) };
+    }
+
+    /// Refused strict boot (bad policy or tiny heap) must not clobber the
+    /// prior runtime's thread-local/global config.
+    #[test]
+    fn strict_refused_policy_or_heap_preserves_prior_runtime_settings() {
+        let _g = lock();
+        let dir = std::env::temp_dir().join(format!("sofuu-strict-rollback-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::create_dir_all("/tmp/sofuu-strict-rollback-b");
+        let cfg_a = serde_json::json!({
+            "strict": true,
+            "config_root": dir.to_string_lossy(),
+            "heapLimitMb": 64,
+            "maxWallMs": 400,
+            "fetchTimeoutMs": 1000,
+            "maxReqBodyMb": 1,
+            "policy": { "net": { "allow": ["api.example.com"] } }
+        })
+        .to_string();
+        let (rt_a, env_a) = new_ex(&cfg_a);
+        assert!(!rt_a.is_null(), "baseline strict boot failed: {env_a}");
+
+        // Bad policy section: refused AFTER thread-local provisional install.
+        let bad_policy_cfg = strict_cfg("")
+            .replace("/tmp/sofuu-strict-test", "/tmp/sofuu-strict-rollback-b")
+            .replace(
+                r#""policy":{"net":{"allow":["api.example.com"]}}"#,
+                r#""policy":{"net":{"allow":["api.example.com"]},"bogus_section":{"x":1}}"#,
+            );
+        let (bad_rt, bad_env) = new_ex(&bad_policy_cfg);
+        assert!(bad_rt.is_null());
+        assert_eq!(bad_env["error"]["code"], "invalid_config");
+        assert_eq!(
+            sofuu_core::embed_config::get_config_root().as_deref(),
+            Some(dir.to_string_lossy().as_ref()),
+            "failed strict boot must not clobber prior config_root"
+        );
+
+        unsafe { sofuu_rt_free(rt_a) };
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all("/tmp/sofuu-strict-rollback-b");
+    }
+
+    /// S1.2: strict runtimes pre-flight `sofuu_rt_eval` and `sofuu_rt_eval_nb`
+    /// with the shared static/policy validator before entering QuickJS.
+    #[test]
+    fn strict_eval_refuses_unsafe_scripts_before_execution() {
+        let _g = lock();
+        let (rt, env) = new_ex(&strict_cfg(""));
+        assert!(!rt.is_null(), "strict boot failed: {env}");
+
+        for (label, js) in [
+            ("unbounded loop", "globalThis.__ran_strict=1; while(true){}"),
+            ("unpermitted host", "globalThis.__ran_strict=1; fetch('https://evil.example.com/', {timeout:500})"),
+            ("missing timeout", "globalThis.__ran_strict=1; fetch('https://api.example.com/')"),
+        ] {
+            let c = CString::new(js).unwrap();
+            let mut out: *mut c_char = ptr::null_mut();
+            let rc = unsafe { sofuu_rt_eval(rt, c.as_ptr(), &mut out) };
+            let json = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+            unsafe { sofuu_free(out as *mut c_void) };
+            assert_eq!(rc, -1, "{label} must fail pre-flight in sofuu_rt_eval: {json}");
+            let v: JsonValue = serde_json::from_str(&json).unwrap();
+            assert_eq!(v["error"]["code"], "E_COMPILE_STRICT", "{label}: {json}");
+
+            let mut out_nb: *mut c_char = ptr::null_mut();
+            let rc_nb = unsafe { sofuu_rt_eval_nb(rt, c.as_ptr(), &mut out_nb) };
+            let json_nb = unsafe { CStr::from_ptr(out_nb) }.to_string_lossy().into_owned();
+            unsafe { sofuu_free(out_nb as *mut c_void) };
+            assert_eq!(rc_nb, -1, "{label} must fail pre-flight in sofuu_rt_eval_nb: {json_nb}");
+        }
+
+        // Verify QuickJS never executed the blocked side effect.
+        let probe = CString::new("typeof globalThis.__ran_strict").unwrap();
+        let mut pout: *mut c_char = ptr::null_mut();
+        let prc = unsafe { sofuu_rt_eval(rt, probe.as_ptr(), &mut pout) };
+        let pjson = unsafe { CStr::from_ptr(pout) }.to_string_lossy().into_owned();
+        unsafe { sofuu_free(pout as *mut c_void) };
+        assert_eq!(prc, 0);
+        let pv: JsonValue = serde_json::from_str(&pjson).unwrap();
+        assert_eq!(pv["result"], "undefined");
+
+        unsafe { sofuu_rt_free(rt) };
+    }
+
+    /// A strict brain path is verified at boot: junk on disk is refused
+    /// instead of failing mid-session on the first recall.
+    #[test]
+    fn strict_brain_path_must_verify() {
+        require_qtsq!();
+        let _g = lock();
+        let dir = std::env::temp_dir().join(format!("sofuu-strict-brain-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let brain = dir.join("junk.qtsq");
+        std::fs::write(&brain, b"not a store").unwrap();
+        let cfg = strict_cfg(&format!(
+            ", \"brain_path\": {:?}",
+            brain.to_string_lossy()
+        ));
+        let (rt, env) = new_ex(&cfg);
+        assert!(rt.is_null(), "a corrupt store must refuse the boot");
+        assert_eq!(env["error"]["code"], "invalid_config");
+        let msg = env["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("brain_path"), "got {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The leak report is exact: a held envelope counts until `sofuu_free`,
+    /// and every helper's buffers are gone by the time it reads zero.
+    #[test]
+    fn diag_leak_report_tracks_outstanding_buffers() {
+        let _g = lock();
+        let rt = unsafe { sofuu_rt_new(ptr::null()) };
+        assert!(!rt.is_null());
+
+        let rep = call(rt, "diag.leakReport", "");
+        assert_eq!(rep["buffers"], 0, "no buffers outstanding after helpers free: {rep}");
+        assert_eq!(rep["runtimeOnThisThread"], 1);
+        assert_eq!(rep["strict"], false);
+
+        let mut held: *mut c_char = ptr::null_mut();
+        let src = CString::new("1+1").unwrap();
+        unsafe { sofuu_rt_eval(rt, src.as_ptr(), &mut held) };
+        assert!(!held.is_null());
+        let rep2 = call(rt, "diag.leakReport", "");
+        assert_eq!(rep2["buffers"], 1, "the held envelope must be visible: {rep2}");
+        assert_eq!(rep2["clean"], false);
+
+        unsafe { sofuu_free(held as *mut c_void) };
+        let rep3 = call(rt, "diag.leakReport", "");
+        assert_eq!(rep3["buffers"], 0);
+        assert_eq!(rep3["clean"], true);
+        unsafe { sofuu_rt_free(rt) };
+    }
+
+    /// A funnel call from a foreign thread is refused with a stable code and
+    /// the owning thread's runtime keeps working afterwards.
+    #[test]
+    fn wrong_thread_funnel_call_is_rejected() {
+        let _g = lock();
+        let rt = unsafe { sofuu_rt_new(ptr::null()) };
+        assert!(!rt.is_null());
+
+        let addr = rt as usize;
+        let (rc, json) = std::thread::spawn(move || {
+            let rt = addr as *mut CapiRuntime;
+            let m = CString::new("crypto.sha256").unwrap();
+            let a = CString::new("[\"abc\"]").unwrap();
+            let mut out: *mut c_char = ptr::null_mut();
+            let rc = unsafe { sofuu_rt_call(rt, m.as_ptr(), a.as_ptr(), &mut out) };
+            let json = if out.is_null() {
+                String::new()
+            } else {
+                let s = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+                unsafe { sofuu_free(out as *mut c_void) };
+                s
+            };
+            (rc, json)
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(rc, -11, "SOFUU_ERR_THREAD: {json}");
+        let v: JsonValue = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["error"]["code"], "wrong_thread");
+
+        let v = call(rt, "crypto.sha256", "[\"abc\"]");
+        assert_eq!(v.as_str().map(str::len), Some(64));
+        unsafe { sofuu_rt_free(rt) };
+    }
+
+    /// Four threads, four runtimes, concurrent funnel traffic (S5.2's
+    /// "multi-thread contention"). Each thread proves its own leak report is
+    /// clean; a shared-state bug would surface as a wrong_thread code, a
+    /// panic, or a non-zero buffer count.
+    #[test]
+    fn four_threads_each_own_a_runtime_and_contend_cleanly() {
+        let _g = lock();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let rt = unsafe { sofuu_rt_new(ptr::null()) };
+                    assert!(!rt.is_null(), "each thread must be able to own a runtime");
+                    for _ in 0..25 {
+                        let m = CString::new("crypto.sha256").unwrap();
+                        let a = CString::new("[\"contention\"]").unwrap();
+                        let mut out: *mut c_char = ptr::null_mut();
+                        let rc = unsafe { sofuu_rt_call(rt, m.as_ptr(), a.as_ptr(), &mut out) };
+                        assert_eq!(rc, 0, "a per-thread runtime must not be refused");
+                        unsafe { sofuu_free(out as *mut c_void) };
+                    }
+                    let m = CString::new("diag.leakReport").unwrap();
+                    let mut out: *mut c_char = ptr::null_mut();
+                    let rc = unsafe { sofuu_rt_call(rt, m.as_ptr(), ptr::null(), &mut out) };
+                    assert_eq!(rc, 0);
+                    let json = unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned();
+                    unsafe { sofuu_free(out as *mut c_void) };
+                    let v: JsonValue = serde_json::from_str(&json).unwrap();
+                    assert_eq!(v["result"]["clean"], true, "{json}");
+                    assert_eq!(v["result"]["runtimeOnThisThread"], 1, "{json}");
+                    unsafe { sofuu_rt_free(rt) };
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("a contention worker panicked");
+        }
+    }
+
+
+    /// Chaos answers the requested code once, then the real implementation
+    /// runs — the documented way for a host to test its error paths.
+    #[test]
+    fn chaos_injects_the_requested_code_once() {
+        let _g = lock();
+        let cfg = CString::new(r#"{"chaos":{"code":"E_LOCKED","methods":["crypto.sha256"]}}"#).unwrap();
+        let rt = unsafe { sofuu_rt_new(cfg.as_ptr()) };
+        assert!(!rt.is_null());
+
+        assert_eq!(call_err(rt, "crypto.sha256", "[\"abc\"]"), "E_LOCKED");
+        let real = call(rt, "crypto.sha256", "[\"abc\"]");
+        assert_eq!(real.as_str().map(str::len), Some(64), "chaos is one-shot: {real}");
+        unsafe { sofuu_rt_free(rt) };
     }
 
     #[test]
@@ -6061,6 +7177,7 @@ mod tests {
             ("ERR_MODEL_UNAVAIL", -8),
             ("ERR_NOMEM", -9),
             ("ERR_PANIC", -10),
+            ("ERR_THREAD", -11),
         ];
         let mut expected: Vec<(String, i32)> = expected
             .iter()
@@ -6251,6 +7368,7 @@ mod tests {
 
 /// Call a method and return the whole envelope as a string (for tests that
 /// assert on *which gate* an error came from, not on a value).
+#[cfg(test)]
 fn envelope_message(rt: *mut CapiRuntime, args: &str) -> String {
     let m = CString::new("ai.complete").unwrap();
     let a = CString::new(args).unwrap();

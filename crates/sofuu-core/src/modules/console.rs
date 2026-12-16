@@ -24,13 +24,29 @@ use crate::embed_config;
 ///
 /// # Safety
 /// `ctx` valid; `val` a live value of `ctx`.
-unsafe fn js_val_to_str(ctx: *mut JSContext, val: JSValueConst) -> Option<String> {
+unsafe fn cstring_to_opt(ctx: *mut JSContext, val: JSValueConst) -> Result<Option<String>, ()> {
+    let s = unsafe { qjs::sofuu_js_to_cstring(ctx, val) };
+    if s.is_null() {
+        let exc = unsafe { qjs::JS_GetException(ctx) };
+        if unsafe { crate::rt::promise::is_oom_reason(ctx, exc) } {
+            let _ = unsafe { qjs::JS_Throw(ctx, exc) };
+            return Err(());
+        }
+        unsafe { qjs::sofuu_js_free_value(ctx, exc) };
+        return Ok(None); /* e.g. Symbol — caller substitutes "<unprintable>" */
+    }
+    let out = unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned();
+    unsafe { qjs::sofuu_js_free_cstring(ctx, s) };
+    Ok(Some(out))
+}
+
+unsafe fn js_val_to_str(ctx: *mut JSContext, val: JSValueConst) -> Result<Option<String>, ()> {
     // SAFETY: tag checks via shims.
     if qjs::is_undefined(val) {
-        return Some("undefined".to_string());
+        return Ok(Some("undefined".to_string()));
     }
     if qjs::is_null(val) {
-        return Some("null".to_string());
+        return Ok(Some("null".to_string()));
     }
     // Booleans and numbers fall through to JS_ToCString below ("true" /
     // "false" / decimal), exactly like the C port's JS_ToCString tail.
@@ -51,27 +67,19 @@ unsafe fn js_val_to_str(ctx: *mut JSContext, val: JSValueConst) -> Option<String
         qjs::sofuu_js_free_value(ctx, global);
         if qjs::is_exception(result) {
             qjs::sofuu_js_free_value(ctx, result);
-            return Some("[object Object]".to_string());
+            let exc = qjs::JS_GetException(ctx);
+            if unsafe { crate::rt::promise::is_oom_reason(ctx, exc) } {
+                let _ = qjs::JS_Throw(ctx, exc);
+                return Err(());
+            }
+            qjs::sofuu_js_free_value(ctx, exc);
+            return Ok(Some("[object Object]".to_string()));
         }
-        let s = qjs::sofuu_js_to_cstring(ctx, result);
-        let out = if s.is_null() {
-            None
-        } else {
-            Some(CStr::from_ptr(s).to_string_lossy().into_owned())
-        };
+        let out = cstring_to_opt(ctx, result);
         qjs::sofuu_js_free_value(ctx, result);
-        if !s.is_null() {
-            qjs::sofuu_js_free_cstring(ctx, s);
-        }
         return out;
     }
-    let s = qjs::sofuu_js_to_cstring(ctx, val);
-    if s.is_null() {
-        return None; /* e.g. Symbol — caller substitutes "<unprintable>" */
-    }
-    let out = Some(CStr::from_ptr(s).to_string_lossy().into_owned());
-    qjs::sofuu_js_free_cstring(ctx, s);
-    out
+    cstring_to_opt(ctx, val)
 }
 
 /// Render one argument with the console's existing rules (JSON for objects,
@@ -79,11 +87,11 @@ unsafe fn js_val_to_str(ctx: *mut JSContext, val: JSValueConst) -> Option<String
 ///
 /// # Safety
 /// `ctx` valid; `val` a live value of `ctx`.
-unsafe fn arg_render(ctx: *mut JSContext, val: JSValueConst) -> String {
+unsafe fn arg_render(ctx: *mut JSContext, val: JSValueConst) -> Result<String, ()> {
     // SAFETY: val is a live value.
-    match unsafe { js_val_to_str(ctx, val) } {
-        Some(s) => s,
-        None => "<unprintable>".to_string(),
+    match unsafe { js_val_to_str(ctx, val) }? {
+        Some(s) => Ok(s),
+        None => Ok("<unprintable>".to_string()),
     }
 }
 
@@ -169,7 +177,7 @@ unsafe fn format_substitute(
     argc: c_int,
     argv: *const JSValueConst,
     next: &mut c_int,
-) -> String {
+) -> Result<String, ()> {
     let mut out = String::with_capacity(fmt.len());
     let mut chars = fmt.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -205,7 +213,7 @@ unsafe fn format_substitute(
         let arg = unsafe { *argv.add(*next as usize) };
         *next += 1;
         let rendered = match dir {
-            's' => unsafe { arg_render(ctx, arg) },
+            's' => unsafe { arg_render(ctx, arg) }?,
             'd' | 'i' => {
                 let n = unsafe { arg_number(ctx, arg) };
                 if n.is_nan() {
@@ -240,7 +248,7 @@ unsafe fn format_substitute(
         };
         out.push_str(&rendered);
     }
-    out
+    Ok(out)
 }
 
 /// Print like console_print() in C: [prefix] arg arg arg [reset]\n to the
@@ -258,18 +266,18 @@ unsafe fn console_print(
     level: &str,
     ansi_prefix: &str,
     ansi_reset: &str,
-) {
+) -> Result<(), ()> {
     let mut body = String::new();
     // R-15: the first argument is a format string only when it IS a string
     // and there is another argument to substitute (Node's util.format rule).
     if argc > 1 && unsafe { qjs::sofuu_js_is_string(*argv) } != 0 {
         // SAFETY: argv holds argc values; every read is index-checked.
-        let fmt_s = unsafe { arg_render(ctx, *argv) };
+        let fmt_s = unsafe { arg_render(ctx, *argv) }?;
         let mut next: c_int = 1;
-        body.push_str(&unsafe { format_substitute(ctx, &fmt_s, argc, argv, &mut next) });
+        body.push_str(&unsafe { format_substitute(ctx, &fmt_s, argc, argv, &mut next) }?);
         while next < argc {
             body.push(' ');
-            body.push_str(&unsafe { arg_render(ctx, *argv.add(next as usize)) });
+            body.push_str(&unsafe { arg_render(ctx, *argv.add(next as usize)) }?);
             next += 1;
         }
     } else {
@@ -278,14 +286,14 @@ unsafe fn console_print(
                 body.push(' ');
             }
             // SAFETY: argv valid for argc.
-            match unsafe { js_val_to_str(ctx, *argv.add(i as usize)) } {
+            match unsafe { js_val_to_str(ctx, *argv.add(i as usize)) }? {
                 Some(s) => body.push_str(&s),
                 None => body.push_str("<unprintable>"),
             }
         }
     }
     if embed_config::log(level, &body) {
-        return; /* host callback consumed it */
+        return Ok(()); /* host callback consumed it */
     }
     let wrote = write!(out, "{}{}{}\n", ansi_prefix, body, ansi_reset)
         .and_then(|()| out.flush());
@@ -299,6 +307,23 @@ unsafe fn console_print(
             crate::rt::broken_pipe_exit();
         }
     }
+    Ok(())
+}
+
+unsafe fn emit_console(
+    ctx: *mut JSContext,
+    argc: c_int,
+    argv: *const JSValueConst,
+    out: &mut dyn Write,
+    level: &str,
+    ansi_prefix: &str,
+    ansi_reset: &str,
+) -> JSValue {
+    if unsafe { console_print(ctx, argc, argv, out, level, ansi_prefix, ansi_reset) }.is_err() {
+        qjs::sofuu_js_exception()
+    } else {
+        qjs::sofuu_js_undefined()
+    }
 }
 
 unsafe extern "C" fn js_console_log(
@@ -308,9 +333,7 @@ unsafe extern "C" fn js_console_log(
     argv: *const JSValueConst,
 ) -> JSValue {
     let mut out = std::io::stdout().lock();
-    console_print(ctx, argc, argv, &mut out, "log", "", "");
-    drop(out);
-    qjs::sofuu_js_undefined()
+    emit_console(ctx, argc, argv, &mut out, "log", "", "")
 }
 
 unsafe extern "C" fn js_console_info(
@@ -320,9 +343,7 @@ unsafe extern "C" fn js_console_info(
     argv: *const JSValueConst,
 ) -> JSValue {
     let mut out = std::io::stdout().lock();
-    console_print(ctx, argc, argv, &mut out, "info", "\x1b[36m", "\x1b[0m");
-    drop(out);
-    qjs::sofuu_js_undefined()
+    emit_console(ctx, argc, argv, &mut out, "info", "\x1b[36m", "\x1b[0m")
 }
 
 unsafe extern "C" fn js_console_warn(
@@ -332,9 +353,7 @@ unsafe extern "C" fn js_console_warn(
     argv: *const JSValueConst,
 ) -> JSValue {
     let mut out = std::io::stderr().lock();
-    console_print(ctx, argc, argv, &mut out, "warn", "\x1b[33m", "\x1b[0m");
-    drop(out);
-    qjs::sofuu_js_undefined()
+    emit_console(ctx, argc, argv, &mut out, "warn", "\x1b[33m", "\x1b[0m")
 }
 
 unsafe extern "C" fn js_console_error(
@@ -344,9 +363,7 @@ unsafe extern "C" fn js_console_error(
     argv: *const JSValueConst,
 ) -> JSValue {
     let mut out = std::io::stderr().lock();
-    console_print(ctx, argc, argv, &mut out, "error", "\x1b[31m", "\x1b[0m");
-    drop(out);
-    qjs::sofuu_js_undefined()
+    emit_console(ctx, argc, argv, &mut out, "error", "\x1b[31m", "\x1b[0m")
 }
 
 unsafe extern "C" fn js_console_assert(
@@ -489,9 +506,7 @@ unsafe extern "C" fn js_console_table(
 ) -> JSValue {
     let mut out = std::io::stdout().lock();
     if argc < 1 || qjs::JS_IsArray(ctx, *argv) == 0 {
-        console_print(ctx, argc, argv, &mut out, "log", "", "");
-        drop(out);
-        return qjs::sofuu_js_undefined();
+        return emit_console(ctx, argc, argv, &mut out, "log", "", "");
     }
 
     let arr = *argv;
@@ -525,9 +540,7 @@ unsafe extern "C" fn js_console_table(
     }
     qjs::sofuu_js_free_value(ctx, row0);
     if col_keys.is_empty() {
-        console_print(ctx, argc, argv, &mut out, "log", "", "");
-        drop(out);
-        return qjs::sofuu_js_undefined();
+        return emit_console(ctx, argc, argv, &mut out, "log", "", "");
     }
 
     /* Collect row count */
@@ -550,7 +563,15 @@ unsafe extern "C" fn js_console_table(
         for c in 0..col_keys.len() {
             let key = CString::new(col_keys[c].as_str()).unwrap_or_default();
             let cell = qjs::sofuu_js_get_property_str(ctx, row, key.as_ptr());
-            let s = js_val_to_str(ctx, cell).unwrap_or_default();
+            let s = match js_val_to_str(ctx, cell) {
+                Ok(opt) => opt.unwrap_or_default(),
+                Err(()) => {
+                    qjs::sofuu_js_free_value(ctx, cell);
+                    qjs::sofuu_js_free_value(ctx, row);
+                    qjs::sofuu_js_free_value(ctx, arr);
+                    return qjs::sofuu_js_exception();
+                }
+            };
             row_cells.push(s.clone());
             qjs::sofuu_js_free_value(ctx, cell);
             if s.len() > widths[c] {

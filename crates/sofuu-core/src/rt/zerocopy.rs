@@ -15,10 +15,27 @@ use sofuu_ffi::bridge::{JSContext, JSValue, JSValueConst};
 use sofuu_ffi::qjs;
 
 /// Represents a 64-byte aligned native heap buffer for high-throughput SIMD vector operations.
+///
+/// A4: buffers of `LARGE_THRESHOLD` bytes or more (and not over-aligned past
+/// a page) come from the tiered mmap pool. Dropping the buffer recycles the
+/// pages into the pool instead of returning them to libmalloc, so repeated
+/// tensor/frame exports stop fragmenting the C heap.
 pub struct AlignedBuffer {
     pub ptr: *mut u8,
     pub layout: Layout,
     pub size: usize,
+    /// `Some` only for pooled buffers; the region is released by `PageBuf`'s
+    /// Drop (recycle or unmap under pressure).
+    pool: Option<sofuu_alloc::pool::PageBuf>,
+}
+
+/// A4: use the pool only when page alignment satisfies the requested
+/// alignment (page sizes are 4 KiB / 16 KiB, both multiples of 64).
+fn try_pooled(size: usize, align: usize) -> Option<sofuu_alloc::pool::PageBuf> {
+    if size < sofuu_alloc::LARGE_THRESHOLD || align > sofuu_alloc::os_vm::page_size() {
+        return None;
+    }
+    sofuu_alloc::pool::MmapBufferPool::global().get(size).ok()
 }
 
 unsafe impl Send for AlignedBuffer {}
@@ -37,13 +54,20 @@ impl AlignedBuffer {
         };
         let layout = Layout::from_size_align(size, align)
             .map_err(|e| format!("invalid memory layout: {e}"))?;
+        if let Some(buf) = try_pooled(size, align) {
+            // The pool hands out reuse-capable pages; zero them like the
+            // System path so a caller can never observe a previous tenant.
+            unsafe { ptr::write_bytes(buf.ptr(), 0, size) };
+            let ptr = buf.ptr();
+            return Ok(Self { ptr, layout, size, pool: Some(buf) });
+        }
         let ptr = unsafe { alloc(layout) };
         if ptr.is_null() {
             return Err(format!("failed to allocate {size} bytes aligned to {align}"));
         }
         // Zero-initialize memory for safety
         unsafe { ptr::write_bytes(ptr, 0, size) };
-        Ok(Self { ptr, layout, size })
+        Ok(Self { ptr, layout, size, pool: None })
     }
 
     /// Allocate `size` bytes **without zero-filling** for write-only scratch
@@ -65,11 +89,15 @@ impl AlignedBuffer {
         };
         let layout = Layout::from_size_align(size, align)
             .map_err(|e| format!("invalid memory layout: {e}"))?;
+        if let Some(buf) = try_pooled(size, align) {
+            let ptr = buf.ptr();
+            return Ok(Self { ptr, layout, size, pool: Some(buf) });
+        }
         let ptr = alloc(layout);
         if ptr.is_null() {
             return Err(format!("failed to allocate {size} bytes aligned to {align}"));
         }
-        Ok(Self { ptr, layout, size })
+        Ok(Self { ptr, layout, size, pool: None })
     }
 }
 
@@ -81,8 +109,13 @@ unsafe extern "C" fn free_aligned_buffer_cb(
     _ptr: *mut c_void,
 ) {
     if !opaque.is_null() {
+        // SAFETY: opaque is the Box<AlignedBuffer> stored by the constructor.
         let buf = Box::from_raw(opaque as *mut AlignedBuffer);
-        dealloc(buf.ptr, buf.layout);
+        if buf.pool.is_none() {
+            // SAFETY: the System path allocated exactly this layout.
+            dealloc(buf.ptr, buf.layout);
+        }
+        // A pooled buffer releases its region through PageBuf's Drop.
     }
 }
 
@@ -133,7 +166,10 @@ pub unsafe fn new_zerocopy_aligned_buffer(
     if qjs::is_exception(ab) {
         // SAFETY: ArrayBuffer creation failed; deallocate buffer immediately.
         let buf = Box::from_raw(boxed);
-        dealloc(buf.ptr, buf.layout);
+        if buf.pool.is_none() {
+            dealloc(buf.ptr, buf.layout);
+        }
+        // Pooled buffers release through PageBuf's Drop when `buf` drops.
         return Err("failed to create JS ArrayBuffer".to_string());
     }
 

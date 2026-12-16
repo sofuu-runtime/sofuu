@@ -1,0 +1,10 @@
+{
+  "routes": [
+    {
+      "url": "/agent-stream",
+      "method": "GET",
+      "status": 200,
+      "json": { "tokens": ["The ", "agent ", "streams ", "tokens ", "deterministically."] }
+    }
+  ]
+}

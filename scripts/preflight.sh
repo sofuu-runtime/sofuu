@@ -125,7 +125,7 @@ section_size() {
     elif printf '%s\n' "$out" | grep -qE '^error(\[|:)|could not compile'; then
         report_fail "$id" "the release build did not compile, so the size cap was not measured — $(printf '%s\n' "$out" | grep -E '^error(\[|:)|could not compile' | head -2 | plain | tr '\n' ' ')"
     else
-        report_fail "$id" "${line:-make size-check exited $rc} — RULES §3.1 caps the release binary at 6186598 bytes"
+        report_fail "$id" "${line:-make size-check exited $rc} — RULES §3.1 caps the release binary at 6291456 bytes"
     fi
 }
 

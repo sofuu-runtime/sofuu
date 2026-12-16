@@ -101,6 +101,12 @@ typedef void (*sofuu_event_cb)(const char *event_json, void *opaque);
  * terminal {"kind":"done","error":{...}} so the one-terminal contract holds
  * even through a panic. The runtime stays usable for the next call. */
 #define SOFUU_ERR_PANIC         -10  /* Rust panic contained at the ABI    */
+/* v2.1 (additive): a funnel/eval/stream call was made from a thread that does
+ * not own the runtime. sofuu_embed.h has always required one runtime per
+ * thread; this makes a violation loud instead of undefined. The call does not
+ * touch the engine, so the owning thread's runtime stays healthy and the
+ * caller can retry on the correct thread. */
+#define SOFUU_ERR_THREAD        -11  /* wrong thread (one runtime per thread) */
 
 /* ── Versioning ────────────────────────────────────────────────── */
 /* Returns the ABI version this library implements (v2 = 2). v2 is FROZEN
@@ -145,11 +151,50 @@ void sofuu_embed_set_log_cb(sofuu_log_cb cb, void *opaque);
  * In embedded mode process.exit(N) throws a catchable ExitError with an
  * `exitCode` property instead of terminating the host process, and the
  * config is visible to JS as globalThis.__sofuu_embed_config.
+ *
+ * STRICT CONTRACT (v2.1, additive — absent/false keeps every host's current
+ * behaviour). A production host sets "strict": true and must then declare,
+ * or the boot is REFUSED with {"ok":false,"error":{"code":"invalid_config"}}
+ * (use sofuu_rt_new_ex to read the reason):
+ *   "config_root": absolute path       ("/data/app/sofuu", never $HOME)
+ *   "heapLimitMb": N                   (JSRuntime memory cap, enforced)
+ *   "maxWallMs": N                     (per sofuu_rt_call/eval budget: a
+ *                                       runaway call returns E_TIMEOUT)
+ *   "fetchTimeoutMs": N                (default AND ceiling for fetch)
+ *   "maxReqBodyMb": N                  (fetch bodies above it are refused
+ *                                       with E_REQ_BODY before any I/O)
+ *   "policy": { … }                    (capability profile; never ambient)
+ * Optional: "brain_path" is verified at boot (damaged/missing stores are
+ * refused), and "brain": {"dim": N, "space": "…"} must match the store's
+ * embedding space. "chaos": {"code":"E_LOCKED","methods":["net.fetch"],
+ * "times":1} (or SOFUU_SDK_CHAOS=CODE[@method,…]) answers the named code
+ * instead of running — the documented way for a host to test its own error
+ * paths. Validation failures never run user JS.
+ *
  * Returns NULL on failure. The returned handle is owned by ONE thread. */
 SofuuRuntime *sofuu_rt_new(const char *config_json);
 
-/* Destroy a runtime and release its engine. NULL-tolerant. */
+/* v2.1 additive: identical to sofuu_rt_new, plus the structured reason when
+ * creation fails. *out_json receives a malloc'd envelope freed with
+ * sofuu_free(): {"ok":true,"result":{"strict":bool}} on success, or
+ * {"ok":false,"error":{"code":"invalid_config"|"bad_config"|"panic",…}}.
+ * NULL-safe for out_json. */
+SofuuRuntime *sofuu_rt_new_ex(const char *config_json, char **out_json);
+
+/* Destroy a runtime and release its engine. NULL-tolerant.
+ * Must be called from the creating thread: the funnel refuses foreign
+ * threads with SOFUU_ERR_THREAD, and freeing there would race the owner. */
 void sofuu_rt_free(SofuuRuntime *rt);
+
+/* v2.1 additive: trim allocator caches to a pressure level.
+ * level 0 = normal (8 MiB warm slack), 1 = warn (2 MiB), 2 = critical (0).
+ * Process-global: one call trims every account (QuickJS, libuv, brain, UI,
+ * emu). `rt` may be NULL — the allocator is process-wide, so a host without
+ * a live runtime can still trim. Level >= 1 also requests a QuickJS GC at
+ * the loop's next safe point.
+ * Returns SOFUU_OK, SOFUU_ERR_INVALID_ARG (level > 2) or SOFUU_ERR_THREAD
+ * (non-NULL runtime called from a thread that does not own it). */
+int sofuu_rt_trim_memory(SofuuRuntime *rt, uint32_t level);
 
 /* ── The generic funnel ────────────────────────────────────────── */
 /* Call a feature by name without a new exported symbol per feature.
@@ -169,6 +214,19 @@ void sofuu_rt_free(SofuuRuntime *rt);
  * SOFUU_OK or a SOFUU_ERR_*. */
 int sofuu_rt_call(SofuuRuntime *rt, const char *method,
                   const char *args_json, char **out_json);
+
+/* v2.1 additive funnel method — the leak/thread audit (no new symbol):
+ *
+ *   sofuu_rt_call(rt, "diag.leakReport", NULL, &out);
+ *
+ * answers {"ok":true,"result":{"runtimeOnThisThread":1,"buffers":0,
+ * "streams":0,"hostTools":0,"strict":false,"heapLimitMb":null,
+ * "maxWallMs":null,"clean":true}} WITHOUT running JS or draining the loop,
+ * so a teardown check cannot start work. Counts are thread-scoped, like the
+ * runtime: "buffers" are the malloc'd envelope strings this thread still
+ * owns (each must reach sofuu_free), "streams" are in-flight cancellable
+ * calls, "hostTools" the registered callbacks. A host whose teardown ends
+ * with clean:true has no leak on that thread. */
 
 /* Streaming / cancellable variant (agent.run, ai.stream, ai.streamLocal).
  *
@@ -212,7 +270,8 @@ int sofuu_rt_call_stream(SofuuRuntime *rt, const char *method,
 /* Request cancellation of a streaming call. Works for both shapes: a
  * stream in flight on this thread is flagged (the ai.stream pump checks
  * it once per chunk), and agent.cancel(id) is nudged when present.
- * Returns SOFUU_OK if the cancel ID was recognized, -1 if not found. */
+ * Returns SOFUU_OK if the cancel ID was recognized, -1 if not found.
+ * The owning thread only: a foreign call returns SOFUU_ERR_THREAD. */
 int sofuu_rt_cancel(SofuuRuntime *rt, uint64_t cancel_id);
 
 /* ── Local-first modules through the funnel ────────────────────── */

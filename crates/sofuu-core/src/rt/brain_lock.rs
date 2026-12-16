@@ -313,7 +313,7 @@ pub fn acquire(brain: &str, mode: Mode) -> Result<BrainLock, LockError> {
      * every in-process reopen (after close(), or a second handle in a test)
      * would be reported as "another writer holds it" and refused. */
     {
-        let mut reg = in_process_registry().lock().expect("lock registry");
+        let reg = in_process_registry().lock().expect("lock registry");
         if let Some(entry) = reg.get(&lock_file) {
             let upgraded = {
                 let mut e = entry.lock().expect("lock entry");

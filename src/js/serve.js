@@ -1912,6 +1912,44 @@
           return;
         }
 
+        /* PQC LAN tunnel (PQC3): present only in `pqc-lan` feature builds
+         * (the __sofuu_pqc_* globals). Hello/handshake are the
+         * unauthenticated bootstrap (the hybrid handshake + dual signature
+         * are the credential); /v1/pqc/echo authenticates by session
+         * header instead of the serve bearer, and its body is a sealed
+         * frame end-to-end. */
+        if (path.indexOf('/v1/pqc/') === 0) {
+          if (typeof globalThis.__sofuu_pqc_server_hello !== 'function') {
+            fail(res, 404, 'pqc-lan feature not enabled in this binary', 'invalid_request_error', 'pqc_disabled');
+            return;
+          }
+          if (method === 'GET' && path === '/v1/pqc/hello') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(globalThis.__sofuu_pqc_server_hello());
+            return;
+          }
+          if (method === 'POST' && path === '/v1/pqc/handshake') {
+            var hsBody = readJson(req);
+            if (!hsBody.ok) { fail(res, 400, hsBody.error, 'invalid_request_error', 'invalid_json'); return; }
+            var hsOut = JSON.parse(globalThis.__sofuu_pqc_handshake(String(hsBody.data.ct || ''), String(hsBody.data.nonce || '')));
+            if (hsOut.error) { fail(res, 401, hsOut.error, 'authentication_error', 'pqc_handshake_failed'); return; }
+            send(res, 200, hsOut);
+            return;
+          }
+          if (method === 'POST' && path === '/v1/pqc/echo') {
+            var pqcSid = (req.headers && (req.headers['x-sofuu-pqc-session'] || req.headers['X-Sofuu-Pqc-Session'])) || '';
+            var opened = JSON.parse(globalThis.__sofuu_pqc_open(String(pqcSid), String(req.body || ''), 'sofuu-pqc-frame-v1'));
+            if (opened.error) { fail(res, 401, opened.error, 'authentication_error', 'pqc_open_failed'); return; }
+            var sealed = globalThis.__sofuu_pqc_seal(String(pqcSid), String(opened.text || ''), 'sofuu-pqc-frame-v1');
+            if (sealed.charAt(0) === '{') { fail(res, 401, sealed, 'authentication_error', 'pqc_seal_failed'); return; }
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            res.end(sealed);
+            return;
+          }
+          fail(res, 404, 'unknown pqc route', 'invalid_request_error', 'not_found');
+          return;
+        }
+
         /* Generalized messaging channels: WhatsApp Cloud API verification and
          * signed event delivery, generic webhook ingress, Telegram webhook
          * mode. These endpoints authenticate their own caller (HMAC over the

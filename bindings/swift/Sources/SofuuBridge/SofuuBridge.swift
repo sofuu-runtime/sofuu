@@ -119,6 +119,14 @@ public final class Sofuu {
         /// local OpenAI-compatible server (Ollama, vLLM, LM Studio).
         public var baseURL: String? = nil
 
+        // S1: Fail-closed strict contract settings (`"strict": true`).
+        public var strict: Bool = false
+        public var heapLimitMb: Int? = nil
+        public var maxWallMs: Int? = nil
+        public var fetchTimeoutMs: Int? = nil
+        public var maxReqBodyMb: Int? = nil
+        public var policy: [String: Any]? = nil
+
         public init() {}
 
         /// Ready-made config for a local OpenAI-compatible server.
@@ -130,24 +138,66 @@ public final class Sofuu {
             return c
         }
 
+        /// Strongly typed strict production config (`S1`/`S2`): refuses boot
+        /// at init unless every guardrail is explicit and valid.
+        public static func strictContract(
+            configRoot: String,
+            heapLimitMb: Int,
+            maxWallMs: Int,
+            fetchTimeoutMs: Int,
+            maxReqBodyMb: Int,
+            policy: [String: Any]
+        ) -> Config {
+            var c = Config()
+            c.strict = true
+            c.configRoot = configRoot
+            c.heapLimitMb = heapLimitMb
+            c.maxWallMs = maxWallMs
+            c.fetchTimeoutMs = fetchTimeoutMs
+            c.maxReqBodyMb = maxReqBodyMb
+            c.policy = policy
+            return c
+        }
+
         var json: String {
             var obj: [String: Any] = ["embedded": embedded]
+            if strict { obj["strict"] = true }
             if !apiKeys.isEmpty { obj["api_keys"] = apiKeys }
             if let configRoot { obj["config_root"] = configRoot }
             if let brainPath { obj["brain_path"] = brainPath }
             if let provider { obj["provider"] = provider }
             if let model { obj["model"] = model }
             if let baseURL { obj["base_url"] = baseURL }
+            if let heapLimitMb { obj["heapLimitMb"] = heapLimitMb }
+            if let maxWallMs { obj["maxWallMs"] = maxWallMs }
+            if let fetchTimeoutMs { obj["fetchTimeoutMs"] = fetchTimeoutMs }
+            if let maxReqBodyMb { obj["maxReqBodyMb"] = maxReqBodyMb }
+            if let policy { obj["policy"] = policy }
             return Sofuu.jsonString(obj)
         }
     }
 
-    /// Create a runtime. Throws if the engine cannot start.
+    /// Create a runtime. Throws `SofuuError` (including structured `invalid_config`
+    /// details when `strict: true`) if the engine cannot start.
     public init(_ config: Config = Config()) throws {
         let json = config.json
-        let created = json.withCString { sofuu_rt_new($0) }
+        var out: UnsafeMutablePointer<CChar>?
+        let created = json.withCString { sofuu_rt_new_ex($0, &out) }
+        let outText: String? = out.map { ptr in
+            defer { sofuu_free(ptr) }
+            return String(cString: ptr)
+        }
         guard let created else {
-            throw SofuuError(code: "internal", message: "sofuu_rt_new returned NULL (bad config?)")
+            if let outText,
+               let data = outText.data(using: .utf8),
+               let env = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let err = env["error"] as? [String: Any] {
+                throw SofuuError(
+                    code: err["code"] as? String ?? "invalid_config",
+                    message: err["message"] as? String ?? outText
+                )
+            }
+            throw SofuuError(code: "internal", message: "sofuu_rt_new_ex returned NULL (bad config?)")
         }
         rt = created
     }
@@ -246,6 +296,18 @@ public final class Sofuu {
         guard let out else {
             throw SofuuError(code: "internal",
                              message: "sofuu_rt_call(\(method)) produced no output (rc=\(rc))")
+        }
+        defer { sofuu_free(out) }
+        return try Sofuu.decodeEnvelope(String(cString: out))
+    }
+
+    /// Evaluate JavaScript source (protected by S1.2 pre-flight when `strict: true`).
+    public func eval(_ source: String) throws -> Any {
+        var out: UnsafeMutablePointer<CChar>?
+        let rc = source.withCString { sofuu_rt_eval(rt, $0, &out) }
+        guard let out else {
+            throw SofuuError(code: "internal",
+                             message: "sofuu_rt_eval produced no output (rc=\(rc))")
         }
         defer { sofuu_free(out) }
         return try Sofuu.decodeEnvelope(String(cString: out))
@@ -639,4 +701,132 @@ public struct MemoryHit {
     public let text: String
     public let score: Double
     public let role: String
+}
+
+// MARK: - Concurrency-safe actor wrapper (S2)
+
+/// Dedicated OS-thread owner for `Sofuu`, paired with Swift `actor` isolation.
+/// Every creation, funnel call, eval, embedding call, and teardown runs on the
+/// exact same OS thread so `SOFUU_ERR_THREAD` cannot occur in Swift callers.
+private final class DedicatedRuntimeWorker {
+    private let cond = NSCondition()
+    private var queue: [() -> Void] = []
+    private var stopped = false
+    private var runtime: Sofuu?
+    private var thread: Thread?
+
+    init(_ config: Sofuu.Config) throws {
+        var initResult: Result<Void, Error>?
+        let ready = NSCondition()
+        let t = Thread { [weak self] in
+            do {
+                let instance = try Sofuu(config)
+                ready.lock()
+                self?.runtime = instance
+                initResult = .success(())
+                ready.signal()
+                ready.unlock()
+                self?.runLoop()
+            } catch {
+                ready.lock()
+                initResult = .failure(error)
+                ready.signal()
+                ready.unlock()
+            }
+        }
+        t.name = "com.sofuu.runtime"
+        self.thread = t
+        t.start()
+
+        ready.lock()
+        while initResult == nil {
+            ready.wait()
+        }
+        let outcome = initResult!
+        ready.unlock()
+        if case .failure(let err) = outcome {
+            throw err
+        }
+    }
+
+    private func runLoop() {
+        while true {
+            cond.lock()
+            while queue.isEmpty && !stopped {
+                cond.wait()
+            }
+            if queue.isEmpty && stopped {
+                runtime = nil
+                cond.unlock()
+                return
+            }
+            let work = queue.removeFirst()
+            cond.unlock()
+            work()
+        }
+    }
+
+    func perform<T>(_ body: @escaping (Sofuu) throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { cont in
+            cond.lock()
+            guard !stopped else {
+                cond.unlock()
+                cont.resume(throwing: SofuuError(code: "closed", message: "SofuuActor runtime has been closed"))
+                return
+            }
+            queue.append { [weak self] in
+                guard let rt = self?.runtime else {
+                    cont.resume(throwing: SofuuError(code: "closed", message: "SofuuActor runtime is unavailable"))
+                    return
+                }
+                do {
+                    cont.resume(returning: try body(rt))
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+            cond.signal()
+            cond.unlock()
+        }
+    }
+
+    func shutdown() {
+        cond.lock()
+        stopped = true
+        cond.signal()
+        cond.unlock()
+    }
+
+    deinit {
+        shutdown()
+    }
+}
+
+/// Thread-confined Swift `actor` facade over `Sofuu` (`S2`).
+public actor SofuuActor {
+    private let worker: DedicatedRuntimeWorker
+
+    public init(_ config: Sofuu.Config = Sofuu.Config()) throws {
+        self.worker = try DedicatedRuntimeWorker(config)
+    }
+
+    public func call(_ method: String, _ args: [String: Any] = [:]) async throws -> Any {
+        try await worker.perform { try $0.call(method, args) }
+    }
+
+    public func eval(_ source: String) async throws -> Any {
+        try await worker.perform { try $0.eval(source) }
+    }
+
+    public func embed(_ text: String, space: String? = nil) async throws -> [Float] {
+        try await worker.perform { try $0.embed(text, space: space) }
+    }
+
+    public func embedBatch(_ texts: [String], space: String? = nil) async throws -> [[Float]] {
+        try await worker.perform { try $0.embedBatch(texts, space: space) }
+    }
+
+    public func close() {
+        worker.shutdown()
+    }
 }

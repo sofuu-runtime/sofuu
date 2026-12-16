@@ -60,6 +60,20 @@ fn main() -> ExitCode {
     // 1. Embedded Payload (Standalone compiled MCP binary mode)
     match sofuu_core::compiler::detect_embedded_payload() {
         Ok(Some(payload)) => {
+            /* C6: `sofuu compile` boots the artifact it just emitted with this
+             * set. Load the program, do not run it. */
+            if std::env::var_os("SOFUU_AOT_VERIFY").is_some() {
+                return match sofuu_core::compiler::aot_probe(&payload) {
+                    Ok(receipt) => {
+                        println!("[aot] ok {receipt}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("[aot] {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             let mut payload_argv: Vec<String> = Vec::with_capacity(args.len() + 1);
             payload_argv.push(args[0].clone());
             payload_argv.push(args[0].clone());

@@ -1,0 +1,504 @@
+//! PQC LAN tunnel — native side (PQC3 of
+//! `PLAN-UI-CATALOG-EXPANSION-AND-PQC-SECURITY` Part B).
+//!
+//! Compiled only under `--features pqc-lan`: the default binary pays
+//! nothing for the crypto (the 5.9 MiB size cap has ~8 KB of headroom,
+//! and the stripped PQC helper alone is ~345 KB). The JS layer
+//! (`src/js/serve.js`) owns the HTTP routes (`/v1/pqc/hello`,
+//! `/v1/pqc/handshake`, `/v1/pqc/echo`); this module owns the keys:
+//!
+//! * a persistent host identity: dual `Ed25519 + ML-DSA-65` signing key
+//!   plus a static `X25519MLKEM768` hybrid key, both derived from one
+//!   160-byte seed (`~/.sofuu/pqc-host-seed.hex`, 0600; override with
+//!   `SOFUU_PQC_HOST_SEED_FILE`, or `SOFUU_PQC_HOST_SEED` for an explicit
+//!   320-char hex seed as used in tests)
+//! * handshake: client encapsulates to the hybrid key; server
+//!   decapsulates, derives the session key with HKDF over the client
+//!   nonce, and dual-signs the transcript — a MITM swapping the server
+//!   key breaks the signature against the pinned identity key
+//! * frames: ChaCha20-Poly1305 (`sofuu-pqc::aead`) with direction-tagged
+//!   counter nonces and replay rejection; sessions expire after 15 min
+//!
+//! Plaintexts cross the JS boundary as UTF-8 strings (the tunnel frames
+//! JSON-RPC text); binary payloads are out of scope for this slice.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sofuu_ffi::bridge::{js_new_string, js_to_string, register_global_fn, JSContext, JSValue};
+use sofuu_pqc::aead;
+use sofuu_pqc::envelope::{DualPublicKey, DualSecretKey, DUAL_PK_LEN, DUAL_SIG_LEN};
+use sofuu_pqc::hybrid::{
+    HybridCiphertext, HybridPublicKey, HybridSecretKey, CT_LEN, PK_LEN as HYBRID_PK_LEN,
+};
+use sofuu_pqc::sha256::{hkdf, sha256};
+
+use crate::rt::crypto::{base64url_decode, base64url_encode, fill_os_random};
+
+const CTX: &[u8] = b"sofuu-lan-pqc-v1";
+const SESSION_INFO: &[u8] = b"sofuu-lan-pqc-v1-session";
+const SESSION_TTL_SECS: u64 = 900;
+const DIR_CLIENT: u8 = 0x43; // 'C' — client -> server frames
+const DIR_SERVER: u8 = 0x53; // 'S' — server -> client frames
+const HOST_SEED_LEN: usize = 160; // dual seed (64) ‖ hybrid seed (96)
+
+struct HostIdentity {
+    dual: DualSecretKey,
+    hybrid: HybridSecretKey,
+}
+
+struct Session {
+    key: [u8; 32],
+    expires: u64,
+    client: bool,
+    send_ctr: u64,
+    recv_ctr: u64,
+}
+
+static HOST: OnceLock<HostIdentity> = OnceLock::new();
+fn sessions() -> &'static Mutex<HashMap<String, Session>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<String, Session>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return Err("odd hex length".into());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    let val = |c: u8| -> Result<u8, String> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err("non-hex character".into()),
+        }
+    };
+    for i in (0..bytes.len()).step_by(2) {
+        out.push((val(bytes[i])? << 4) | val(bytes[i + 1])?);
+    }
+    Ok(out)
+}
+
+fn host_seed() -> [u8; HOST_SEED_LEN] {
+    if let Ok(hex) = std::env::var("SOFUU_PQC_HOST_SEED") {
+        if let Ok(bytes) = hex_decode(hex.trim()) {
+            if bytes.len() == HOST_SEED_LEN {
+                let mut seed = [0u8; HOST_SEED_LEN];
+                seed.copy_from_slice(&bytes);
+                return seed;
+            }
+        }
+        eprintln!(
+            "[sofuu/pqc] SOFUU_PQC_HOST_SEED is not {HOST_SEED_LEN} bytes of hex; \
+             generating an ephemeral host identity instead"
+        );
+    }
+    let path = host_seed_path();
+    if let Some(p) = &path {
+        if let Ok(text) = std::fs::read_to_string(p) {
+            if let Ok(bytes) = hex_decode(text.trim()) {
+                if bytes.len() == HOST_SEED_LEN {
+                    let mut seed = [0u8; HOST_SEED_LEN];
+                    seed.copy_from_slice(&bytes);
+                    return seed;
+                }
+            }
+            eprintln!("[sofuu/pqc] ignoring malformed host seed file {}", p.display());
+        }
+    }
+    let mut seed = [0u8; HOST_SEED_LEN];
+    if fill_os_random(&mut seed).is_err() {
+        // No CSPRNG on this host: fall back to a process-unique mix rather
+        // than refusing to serve (handshake still requires the client to
+        // pin whatever identity comes back).
+        let t = unix_now();
+        for (i, b) in seed.iter_mut().enumerate() {
+            *b = ((i as u64).wrapping_mul(0x9E37_79B9).wrapping_add(t)) as u8;
+        }
+    }
+    if let Some(p) = &path {
+        let _ = write_seed_file(p, &seed);
+    }
+    seed
+}
+
+fn host_seed_path() -> Option<std::path::PathBuf> {
+    if let Ok(f) = std::env::var("SOFUU_PQC_HOST_SEED_FILE") {
+        let f = f.trim();
+        if !f.is_empty() {
+            return Some(std::path::PathBuf::from(f));
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join(".sofuu")
+            .join("pqc-host-seed.hex"),
+    )
+}
+
+fn write_seed_file(path: &std::path::Path, seed: &[u8; HOST_SEED_LEN]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, format!("{}\n", hex_encode(seed)))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn host_identity() -> &'static HostIdentity {
+    HOST.get_or_init(|| {
+        let seed = host_seed();
+        let dual_seed: [u8; 64] = seed[..64].try_into().expect("dual seed slice");
+        let hybrid_seed: [u8; 96] = seed[64..].try_into().expect("hybrid seed slice");
+        HostIdentity {
+            dual: DualSecretKey::from_seed(&dual_seed),
+            hybrid: HybridSecretKey::from_seed(&hybrid_seed),
+        }
+    })
+}
+
+fn derive_session(ss: &[u8; 32], client_nonce: &[u8; 32]) -> ([u8; 32], String) {
+    let mut out = [0u8; 64];
+    hkdf(client_nonce, ss, SESSION_INFO, &mut out);
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&out[..32]);
+    let session_id = hex_encode(&sha256(&out[32..]));
+    (key, session_id)
+}
+
+fn transcript(hybrid_pub: &[u8], ct: &[u8], client_nonce: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(hybrid_pub.len() + ct.len() + 32);
+    buf.extend_from_slice(hybrid_pub);
+    buf.extend_from_slice(ct);
+    buf.extend_from_slice(client_nonce);
+    sha256(&buf)
+}
+
+fn err_json(message: &str) -> String {
+    format!(
+        "{{\"error\":{:?}}}",
+        format!("E_PQC_HANDSHAKE: {message}")
+    )
+}
+
+fn store_session(session_id: String, key: [u8; 32], client: bool) {
+    let expires = unix_now() + SESSION_TTL_SECS;
+    let mut map = sessions().lock().expect("sessions lock");
+    map.retain(|_, s| s.expires > unix_now());
+    map.insert(
+        session_id,
+        Session {
+            key,
+            expires,
+            client,
+            // Counters start at 1 so recv_ctr = 0 unambiguously means
+            // "nothing received yet" (a replayed first frame has ctr 1,
+            // which the strictly-increasing check then rejects).
+            send_ctr: 1,
+            recv_ctr: 0,
+        },
+    );
+}
+
+fn with_session<T>(
+    session_id: &str,
+    f: impl FnOnce(&mut Session) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut map = sessions().lock().expect("sessions lock");
+    let now = unix_now();
+    match map.get_mut(session_id) {
+        None => Err("unknown session".into()),
+        Some(s) if s.expires <= now => {
+            map.remove(session_id);
+            Err("session expired".into())
+        }
+        Some(s) => f(s),
+    }
+}
+
+fn frame_nonce(dir: u8, ctr: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[0] = dir;
+    nonce[1..9].copy_from_slice(&ctr.to_be_bytes());
+    nonce
+}
+
+fn seal_frame(session_id: &str, plaintext: &[u8], aad: &[u8]) -> Result<String, String> {
+    let frame = with_session(session_id, |s| {
+        let dir = if s.client { DIR_CLIENT } else { DIR_SERVER };
+        let ctr = s.send_ctr;
+        s.send_ctr = s.send_ctr.wrapping_add(1);
+        let nonce = frame_nonce(dir, ctr);
+        let (ct, tag) = aead::seal(&s.key, &nonce, aad, plaintext);
+        let mut frame = Vec::with_capacity(8 + ct.len() + 16);
+        frame.extend_from_slice(&ctr.to_be_bytes());
+        frame.extend_from_slice(&ct);
+        frame.extend_from_slice(&tag);
+        Ok(frame)
+    })?;
+    Ok(base64url_encode(&frame))
+}
+
+fn open_frame(session_id: &str, frame_b64: &str, aad: &[u8]) -> Result<Vec<u8>, String> {
+    let frame = base64url_decode(frame_b64.trim()).map_err(|e| format!("frame decode: {e:?}"))?;
+    if frame.len() < 8 + 16 {
+        return Err("frame too short".into());
+    }
+    let ctr = u64::from_be_bytes(frame[..8].try_into().expect("counter slice"));
+    let ct = frame[8..frame.len() - 16].to_vec();
+    let mut tag_arr = [0u8; 16];
+    tag_arr.copy_from_slice(&frame[frame.len() - 16..]);
+    with_session(session_id, |s| {
+        if ctr <= s.recv_ctr {
+            return Err("replayed frame".into());
+        }
+        let dir = if s.client { DIR_SERVER } else { DIR_CLIENT };
+        let nonce = frame_nonce(dir, ctr);
+        let pt = aead::open(&s.key, &nonce, aad, &ct, &tag_arr)
+            .ok_or_else(|| "authentication failed".to_string())?;
+        s.recv_ctr = ctr;
+        Ok(pt)
+    })
+}
+
+fn arg_string(ctx: *mut JSContext, argv: *const sofuu_ffi::qjs::JSValueConst, i: i32) -> String {
+    // SAFETY: callers pass the QuickJS argv array; index is bounds-checked
+    // by the argc the shim received (all our globals require full arity).
+    unsafe { js_to_string(ctx, *argv.add(i as usize)) }.unwrap_or_default()
+}
+
+unsafe extern "C" fn js_server_hello(
+    ctx: *mut JSContext,
+    _this: sofuu_ffi::qjs::JSValueConst,
+    _argc: std::os::raw::c_int,
+    _argv: *const sofuu_ffi::qjs::JSValueConst,
+) -> JSValue {
+    let host = host_identity();
+    let out = format!(
+        "{{\"hybrid_pub\":{:?},\"identity_pub\":{:?},\"params\":\"x25519mlkem768+ml-dsa-65\"}}",
+        hex_encode(&host.hybrid.public_key().to_bytes()),
+        hex_encode(&host.dual.public_key().to_bytes()),
+    );
+    js_new_string(ctx, &out)
+}
+
+unsafe extern "C" fn js_handshake(
+    ctx: *mut JSContext,
+    _this: sofuu_ffi::qjs::JSValueConst,
+    _argc: std::os::raw::c_int,
+    argv: *const sofuu_ffi::qjs::JSValueConst,
+) -> JSValue {
+    let reply = match handshake_inner(&arg_string(ctx, argv, 0), &arg_string(ctx, argv, 1)) {
+        Ok(v) => v,
+        Err(e) => err_json(&e),
+    };
+    js_new_string(ctx, &reply)
+}
+
+fn handshake_inner(ct_hex: &str, nonce_hex: &str) -> Result<String, String> {
+    let ct_bytes = hex_decode(ct_hex)?;
+    if ct_bytes.len() != CT_LEN {
+        return Err(format!(
+            "hybrid ciphertext must be {CT_LEN} bytes, got {}",
+            ct_bytes.len()
+        ));
+    }
+    let nonce_bytes = hex_decode(nonce_hex)?;
+    if nonce_bytes.len() != 32 {
+        return Err("client nonce must be 32 bytes".into());
+    }
+    let mut nonce = [0u8; 32];
+    nonce.copy_from_slice(&nonce_bytes);
+    let host = host_identity();
+    let ct = HybridCiphertext::from_bytes(
+        ct_bytes.as_slice().try_into().expect("ct length checked"),
+    );
+    let ss = host
+        .hybrid
+        .decapsulate(&ct)
+        .map_err(|_| "decapsulation failed".to_string())?;
+    let (key, session_id) = derive_session(ss.as_bytes(), &nonce);
+    let hybrid_pub = host.hybrid.public_key().to_bytes();
+    let tr = transcript(&hybrid_pub, &ct_bytes, &nonce);
+    let sig = host
+        .dual
+        .sign(&tr, CTX)
+        .map_err(|_| "identity signing failed".to_string())?;
+    let sig_bytes = sig.to_bytes();
+    store_session(session_id.clone(), key, false);
+    Ok(format!(
+        "{{\"session_id\":{:?},\"sig_ed\":{:?},\"sig_ml\":{:?},\"expires_at\":{}}}",
+        session_id,
+        hex_encode(&sig_bytes[..64]),
+        hex_encode(&sig_bytes[64..]),
+        unix_now() + SESSION_TTL_SECS,
+    ))
+}
+
+unsafe extern "C" fn js_client_hello(
+    ctx: *mut JSContext,
+    _this: sofuu_ffi::qjs::JSValueConst,
+    _argc: std::os::raw::c_int,
+    argv: *const sofuu_ffi::qjs::JSValueConst,
+) -> JSValue {
+    let reply = match client_hello_inner(&arg_string(ctx, argv, 0)) {
+        Ok(v) => v,
+        Err(e) => err_json(&e),
+    };
+    js_new_string(ctx, &reply)
+}
+
+fn client_hello_inner(server_hybrid_pub_hex: &str) -> Result<String, String> {
+    let pk_bytes = hex_decode(server_hybrid_pub_hex)?;
+    if pk_bytes.len() != HYBRID_PK_LEN {
+        return Err(format!(
+            "server hybrid public key must be {HYBRID_PK_LEN} bytes, got {}",
+            pk_bytes.len()
+        ));
+    }
+    let pk = HybridPublicKey::from_bytes(pk_bytes.as_slice().try_into().expect("pk length"))
+        .map_err(|_| "malformed server hybrid public key".to_string())?;
+    let (ct, ss) = pk
+        .encapsulate_random()
+        .map_err(|_| "encapsulation failed".to_string())?;
+    let mut nonce = [0u8; 32];
+    fill_os_random(&mut nonce).map_err(|e| format!("randomness: {e}"))?;
+    let (key, session_id) = derive_session(ss.as_bytes(), &nonce);
+    store_session(session_id.clone(), key, true);
+    Ok(format!(
+        "{{\"ct\":{:?},\"nonce\":{:?},\"session_id\":{:?}}}",
+        hex_encode(&ct.to_bytes()),
+        hex_encode(&nonce),
+        session_id,
+    ))
+}
+
+unsafe extern "C" fn js_verify_identity(
+    ctx: *mut JSContext,
+    _this: sofuu_ffi::qjs::JSValueConst,
+    _argc: std::os::raw::c_int,
+    argv: *const sofuu_ffi::qjs::JSValueConst,
+) -> JSValue {
+    let ok = verify_identity_inner(
+        &arg_string(ctx, argv, 0),
+        &arg_string(ctx, argv, 1),
+        &arg_string(ctx, argv, 2),
+        &arg_string(ctx, argv, 3),
+        &arg_string(ctx, argv, 4),
+        &arg_string(ctx, argv, 5),
+    );
+    js_new_string(ctx, if ok { "true" } else { "false" })
+}
+
+fn verify_identity_inner(
+    identity_pub_hex: &str,
+    server_hybrid_pub_hex: &str,
+    ct_hex: &str,
+    nonce_hex: &str,
+    sig_ed_hex: &str,
+    sig_ml_hex: &str,
+) -> bool {
+    let (Ok(pk_bytes), Ok(hybrid_bytes), Ok(ct_bytes), Ok(nonce_bytes), Ok(ed), Ok(ml)) = (
+        hex_decode(identity_pub_hex),
+        hex_decode(server_hybrid_pub_hex),
+        hex_decode(ct_hex),
+        hex_decode(nonce_hex),
+        hex_decode(sig_ed_hex),
+        hex_decode(sig_ml_hex),
+    ) else {
+        return false;
+    };
+    if pk_bytes.len() != DUAL_PK_LEN || nonce_bytes.len() != 32 || ed.len() != 64 {
+        return false;
+    }
+    let Ok(pk) = DualPublicKey::from_bytes(pk_bytes.as_slice().try_into().expect("pk len")) else {
+        return false;
+    };
+    let mut sig_bytes = Vec::with_capacity(ed.len() + ml.len());
+    sig_bytes.extend_from_slice(&ed);
+    sig_bytes.extend_from_slice(&ml);
+    if sig_bytes.len() != DUAL_SIG_LEN {
+        return false;
+    }
+    let Ok(sig) = sofuu_pqc::envelope::DualSignature::from_bytes(
+        sig_bytes.as_slice().try_into().expect("sig len"),
+    ) else {
+        return false;
+    };
+    let mut nonce = [0u8; 32];
+    nonce.copy_from_slice(&nonce_bytes);
+    let tr = transcript(&hybrid_bytes, &ct_bytes, &nonce);
+    pk.verify(&tr, CTX, &sig)
+}
+
+unsafe extern "C" fn js_seal(
+    ctx: *mut JSContext,
+    _this: sofuu_ffi::qjs::JSValueConst,
+    _argc: std::os::raw::c_int,
+    argv: *const sofuu_ffi::qjs::JSValueConst,
+) -> JSValue {
+    let reply = match seal_frame(
+        &arg_string(ctx, argv, 0),
+        arg_string(ctx, argv, 1).as_bytes(),
+        arg_string(ctx, argv, 2).as_bytes(),
+    ) {
+        Ok(v) => v,
+        Err(e) => err_json(&e),
+    };
+    js_new_string(ctx, &reply)
+}
+
+unsafe extern "C" fn js_open(
+    ctx: *mut JSContext,
+    _this: sofuu_ffi::qjs::JSValueConst,
+    _argc: std::os::raw::c_int,
+    argv: *const sofuu_ffi::qjs::JSValueConst,
+) -> JSValue {
+    let reply = match open_frame(
+        &arg_string(ctx, argv, 0),
+        &arg_string(ctx, argv, 1),
+        arg_string(ctx, argv, 2).as_bytes(),
+    ) {
+        Ok(pt) => match String::from_utf8(pt) {
+            Ok(text) => format!("{{\"text\":{:?}}}", text),
+            Err(_) => err_json("plaintext is not valid UTF-8"),
+        },
+        Err(e) => err_json(&e),
+    };
+    js_new_string(ctx, &reply)
+}
+
+/// Register the `__sofuu_pqc_*` globals (called from `mod_ui_register`
+/// under `#[cfg(feature = "pqc-lan")]`).
+pub unsafe fn register(ctx: *mut JSContext) {
+    register_global_fn(ctx, "__sofuu_pqc_server_hello", js_server_hello);
+    register_global_fn(ctx, "__sofuu_pqc_handshake", js_handshake);
+    register_global_fn(ctx, "__sofuu_pqc_client_hello", js_client_hello);
+    register_global_fn(ctx, "__sofuu_pqc_verify_identity", js_verify_identity);
+    register_global_fn(ctx, "__sofuu_pqc_seal", js_seal);
+    register_global_fn(ctx, "__sofuu_pqc_open", js_open);
+}

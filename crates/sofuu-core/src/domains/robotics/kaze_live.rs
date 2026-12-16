@@ -468,7 +468,7 @@ fn run_link(
                             let level = if *severity <= 3 { "error" } else if *severity <= 4 { "warning" } else { "info" };
                             push_note(&notes, level, text.clone());
                         }
-                        other => {},
+                        _ => {},
                     }
                     if let Ok(mut t) = tele.lock() {
                         t.apply(&event);

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use sofuu_ffi::SofuuRuntime;
 
+use crate::rt::budget_governor::{BudgetGovernor, WorkerClass};
 use crate::ui_bridge;
 
 pub const USAGE: &str = "\
@@ -1913,7 +1914,7 @@ fn resolve_device_metrics(
     let mut screen_w = num("width");
     let mut screen_h = num("height");
     let mut safe_top = num("safe_top");
-    let mut safe_bottom = num("safe_bottom");
+    let safe_bottom = num("safe_bottom");
     let mut safe_left = num("safe_left");
     let mut safe_right = num("safe_right");
     let status_bar = num("status_bar_height");
@@ -2105,27 +2106,89 @@ fn run_emu_binary(args: &[&str]) -> i32 {
 
 /// Run `sofuu-emu <args>` with `job` on stdin and parse the single JSON line
 /// written to stdout.
+///
+/// U1/U2: the render goes through one persistent `sofuu-emu serve` child so a
+/// filmstrip or a repeated snapshot never pays a new process per capture. A
+/// pipe failure, an over-budget admission or a missing companion falls back to
+/// one bounded one-shot run; the fallback is the only path that can produce
+/// `E_UI_EMU_TIMEOUT`.
 fn spawn_emu(job: &Value, args: &[&str]) -> Result<Value, String> {
+    if args.len() == 3
+        && args[0] == "render"
+        && args[1] == "--job"
+        && args[2] == "-"
+        && std::env::var_os("SOFUU_EMU_NO_SERVE").is_none()
+    {
+        match emu_server_render(job) {
+            Ok(capture) => return Ok(capture),
+            // Only a transport/start failure may fall back to the bounded
+            // one-shot path. Deterministic renderer errors (timeout, budget,
+            // invalid job) are propagated: a third spawn would just repeat
+            // the same failure and multiply the deadline.
+            Err(err) if emu_server_can_fallback(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    spawn_emu_once(job, args)
+}
+
+/// True when `emu_server_render` failed before the renderer produced a
+/// deterministic reply, so the one-shot fallback is legitimate (LC2).
+fn emu_server_can_fallback(err: &str) -> bool {
+    let transport = err.starts_with("E_UI_EMU_PIPE")
+        || err.starts_with("failed to start ")
+        || err.starts_with("failed to locate ");
+    if !transport {
+        return false;
+    }
+    // The server layer already retried once. If that retry reached the
+    // renderer and returned a typed error, do not spawn a third child.
+    match err.split("; retry: ").nth(1) {
+        None => true,
+        Some(retry) => {
+            retry.starts_with("E_UI_EMU_PIPE")
+                || retry.starts_with("failed to start ")
+                || retry.starts_with("failed to locate ")
+        }
+    }
+}
+
+/// One bounded `sofuu-emu <args>` run with drained pipes and an RSS/kernel
+/// ceiling. Used as the fallback, and for commands other than `render`.
+fn spawn_emu_once(job: &Value, args: &[&str]) -> Result<Value, String> {
     use std::io::Write as _;
     let exe = find_emu_binary()?;
-    let mut child = Command::new(&exe)
-        .args(args)
+    crate::rt::runtime_control::admit_spawn(WorkerClass::Emu).map_err(ui_mem_budget)?;
+    let tier = BudgetGovernor::global().tier();
+    let cap = BudgetGovernor::rss_cap_bytes(WorkerClass::Emu, tier);
+    let mut cmd = Command::new(&exe);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    publish_emu_env(&mut cmd, tier);
+    apply_rlimit_as(&mut cmd, BudgetGovernor::rlimit_as_bytes(WorkerClass::Emu, cap));
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start {}: {e}", exe.display()))?;
+    /* U4: Job-Object containment on Windows (no-op on Unix). */
+    let _ = crate::rt::win_job::contain(child.id(), cap);
+    crate::rt::orphan_guard::track(child.id());
+    let slot = crate::rt::runtime_control::track_ephemeral(WorkerClass::Emu, "emu", child.id());
     if let Some(stdin) = child.stdin.as_mut() {
         stdin
             .write_all(job.to_string().as_bytes())
             .map_err(|e| format!("write render job: {e}"))?;
     }
     drop(child.stdin.take());
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("wait for sofuu-emu: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = drain_handle(child.stdout.take());
+    let stderr = drain_handle(child.stderr.take());
+    let status = wait_bounded(&mut child, emu_timeout());
+    crate::rt::orphan_guard::untrack(child.id());
+    let _ = crate::rt::runtime_control::untrack_ephemeral_opt(slot);
+    let stdout = String::from_utf8_lossy(&stdout.take()).to_string();
+    let stderr = String::from_utf8_lossy(&stderr.take()).to_string();
+    let status = status?;
     /* `--fail-on-error` makes sofuu-emu exit 2 AFTER printing the capture
      * JSON. The caller owns the pass/fail decision (it prints the report and
      * exits 2 itself), so a JSON payload wins over the status code. */
@@ -2136,10 +2199,10 @@ fn spawn_emu(job: &Value, args: &[&str]) -> Result<Value, String> {
     {
         return serde_json::from_str(line).map_err(|e| format!("invalid sofuu-emu output: {e}"));
     }
-    if !out.status.success() {
+    if !status.success() {
         return Err(format!(
             "sofuu-emu exited with {}{}",
-            out.status.code().unwrap_or(-1),
+            status.code().unwrap_or(-1),
             if stderr.trim().is_empty() {
                 String::new()
             } else {
@@ -2152,6 +2215,352 @@ fn spawn_emu(job: &Value, args: &[&str]) -> Result<Value, String> {
         if stdout.trim().is_empty() { "" } else { ": " },
         stdout.trim()
     ))
+}
+
+/// Fold a pre-spawn refusal into the renderer's own diagnostic code. The
+/// budget reason is preserved verbatim; only the leading generic
+/// `E_MEM_BUDGET` is replaced so callers see exactly one code.
+fn ui_mem_budget(err: String) -> String {
+    let detail = err.strip_prefix("E_MEM_BUDGET: ").unwrap_or(&err);
+    format!("E_UI_MEM_BUDGET: {detail}")
+}
+
+/// The configured render deadline (`SOFUU_EMU_TIMEOUT_SECS`, default 120 s).
+fn emu_timeout() -> Duration {
+    let secs = std::env::var("SOFUU_EMU_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(120);
+    Duration::from_secs(secs)
+}
+
+/// Publish the live atlas tier to the companion. Set-if-unset: an operator's
+/// explicit value always wins, and the `sofuu-ui` security caps still apply.
+fn publish_emu_env(cmd: &mut Command, tier: crate::rt::budget_governor::MemoryTier) {
+    BudgetGovernor::publish_atlas_env(cmd, tier);
+}
+
+/// Kernel address-space ceiling (Unix only; a no-op elsewhere).
+fn apply_rlimit_as(cmd: &mut Command, bytes: Option<u64>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent_pid = std::process::id() as libc::pid_t;
+        // SAFETY: `setrlimit`, `setpgid`, `prctl`, `getppid` and `_exit` are
+        // async-signal-safe, so this closure allocates nothing and touches no
+        // shared state in the post-fork child.
+        unsafe {
+            cmd.pre_exec(move || {
+                if let Some(bytes) = bytes {
+                    let lim = libc::rlimit {
+                        rlim_cur: bytes,
+                        rlim_max: bytes,
+                    };
+                    libc::setrlimit(libc::RLIMIT_AS, &lim);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = parent_pid;
+                // LC4: own process group so the orphan guard can reap the
+                // companion's descendants on a hard parent death.
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (cmd, bytes);
+}
+
+/// Drain one pipe on its own thread so a chatty child can never deadlock on a
+/// full pipe while the parent waits.
+fn drain_handle<R: std::io::Read + Send + 'static>(handle: Option<R>) -> PipeBuffer {
+    let buf = PipeBuffer::default();
+    let Some(mut handle) = handle else {
+        return buf;
+    };
+    let sink = buf.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        let mut total = 0usize;
+        while let Ok(n) = handle.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            // Cap the retained tail: a runaway child cannot grow the
+            // coordinator's heap, and the last JSON line is all the caller
+            // reads.
+            if total + n <= MAX_EMU_OUTPUT_BYTES {
+                sink.push(&chunk[..n]);
+                total += n;
+            }
+        }
+    });
+    buf
+}
+
+const MAX_EMU_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Default)]
+struct PipeBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl PipeBuffer {
+    fn push(&self, bytes: &[u8]) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(bytes);
+    }
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Poll the child to completion, killing it at the deadline.
+fn wait_bounded(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(e) => return Err(format!("wait for sofuu-emu: {e}")),
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "E_UI_EMU_TIMEOUT: sofuu-emu exceeded {}s (SOFUU_EMU_TIMEOUT_SECS)",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+// ── Persistent `sofuu-emu serve` (U2) ────────────────────────────────────
+
+struct EmuServer {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    /// Bytes read past the last newline. The deadline reader appends here
+    /// rather than handing the pipe to a `BufReader`, because a buffered
+    /// `read_line` cannot be abandoned mid-line.
+    pending: Vec<u8>,
+    slot: Option<String>,
+}
+
+static EMU_SERVER: std::sync::Mutex<Option<EmuServer>> = std::sync::Mutex::new(None);
+
+/// Kill the shared companion on a normal process exit.
+///
+/// The `EMU_SERVER` static is never dropped (Rust does not run static
+/// destructors). Closing the host's pipe already delivers stdin EOF, but a
+/// companion blocked inside a long render only reads that EOF when the render
+/// finishes; the hook removes it immediately instead of waiting for the
+/// render timeout or the 30 s idle watchdog. The Job Object covers Windows;
+/// on Unix the atexit hook runs on normal exit, and stdin EOF remains the
+/// path for a SIGKILLed host.
+#[cfg(unix)]
+extern "C" fn kill_emu_at_exit() {
+    let mut guard = match EMU_SERVER.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if let Some(mut server) = guard.take() {
+        let pid = server.child.id();
+        let _ = server.child.kill();
+        let _ = server.child.wait();
+        crate::rt::orphan_guard::untrack(pid);
+        // Drop at end of scope also untracks the supervisor slot explicitly.
+    }
+}
+
+impl EmuServer {
+    fn start() -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            use std::sync::Once;
+            static ATEXIT: Once = Once::new();
+            ATEXIT.call_once(|| {
+                // SAFETY: the handler only takes the emu-server mutex and
+                // kills/reaps one child; it runs in normal atexit context.
+                unsafe {
+                    libc::atexit(kill_emu_at_exit);
+                }
+            });
+        }
+        let exe = find_emu_binary()?;
+        crate::rt::runtime_control::admit_spawn(WorkerClass::Emu).map_err(ui_mem_budget)?;
+        let tier = BudgetGovernor::global().tier();
+        let cap = BudgetGovernor::rss_cap_bytes(WorkerClass::Emu, tier);
+        let mut cmd = Command::new(&exe);
+        cmd.arg("serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        publish_emu_env(&mut cmd, tier);
+        apply_rlimit_as(&mut cmd, BudgetGovernor::rlimit_as_bytes(WorkerClass::Emu, cap));
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to start {} serve: {e}", exe.display()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "E_UI_EMU_PIPE: serve has no stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "E_UI_EMU_PIPE: serve has no stdout".to_string())?;
+        // Keep stderr drained; the protocol lives on stdout.
+        let _ = drain_handle(child.stderr.take());
+        let _ = crate::rt::win_job::contain(child.id(), cap);
+        crate::rt::orphan_guard::track(child.id());
+        let slot = crate::rt::runtime_control::track_ephemeral(WorkerClass::Emu, "emu-serve", child.id());
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+            pending: Vec::new(),
+            slot,
+        })
+    }
+
+    fn render(&mut self, job: &Value) -> Result<Value, String> {
+        use std::io::Write as _;
+        let mut line = serde_json::to_string(job).map_err(|e| e.to_string())?;
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("E_UI_EMU_PIPE: {e}"))?;
+        let reply = read_line_deadline(&mut self.stdout, &mut self.pending, emu_timeout())?;
+        let reply: Value =
+            serde_json::from_str(reply.trim()).map_err(|e| format!("invalid serve reply: {e}"))?;
+        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(format!(
+                "sofuu-emu serve: {}",
+                reply
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+            ));
+        }
+        Ok(reply.get("capture").cloned().unwrap_or(Value::Null))
+    }
+}
+
+impl Drop for EmuServer {
+    fn drop(&mut self) {
+        // Closing stdin is the documented EOF exit; the child also has its
+        // own idle-exit watchdog.
+        let pid = self.child.id();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        crate::rt::orphan_guard::untrack(pid);
+        if let Some(key) = self.slot.take() {
+            crate::rt::runtime_control::untrack_ephemeral_opt(Some(key));
+        }
+    }
+}
+
+/// Render one job through the shared `serve` child, restarting it once after
+/// a pipe failure. Any failure returns to the one-shot fallback.
+fn emu_server_render(job: &Value) -> Result<Value, String> {
+    let mut guard = EMU_SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(EmuServer::start()?);
+    }
+    let first = guard.as_mut().expect("just installed").render(job);
+    match first {
+        Ok(v) => Ok(v),
+        Err(first_error) if !emu_server_can_fallback(&first_error) => {
+            // Deterministic renderer reply (e.g. E_UI_EMU_TIMEOUT or a bad
+            // scene): the companion is alive and answered; keep it and do
+            // not spawn a second child for the same failure.
+            Err(first_error)
+        }
+        Err(first_error) => {
+            // The child may have died (OOM kill, crash). Replace it once.
+            *guard = None;
+            let mut server = EmuServer::start()?;
+            let retry = server.render(job);
+            if retry.is_ok() {
+                *guard = Some(server);
+            }
+            // On a second failure `server` drops here and takes its child
+            // with it. Storing it would leave an unresponsive renderer alive
+            // for the rest of the host's life (statics are never dropped at
+            // exit), which is exactly the orphan this path must not create.
+            retry.map_err(|e| format!("{first_error}; retry: {e}"))
+        }
+    }
+}
+
+/// Read one newline-terminated line with a deadline.
+///
+/// The pipe is never handed to a buffered reader: `BufRead::read_line` blocks
+/// until the newline arrives, so a companion that writes a prefix and stalls
+/// would hold the caller forever no matter what `poll` returned first. Bytes
+/// are accumulated in `pending`, which therefore survives across calls.
+fn read_line_deadline(
+    stdout: &mut std::process::ChildStdout,
+    pending: &mut Vec<u8>,
+    timeout: Duration,
+) -> Result<String, String> {
+    use std::io::Read as _;
+    let started = Instant::now();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if let Some(pos) = pending.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=pos).collect();
+            return Ok(String::from_utf8_lossy(&line).to_string());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err("E_UI_EMU_TIMEOUT: sofuu-emu serve did not answer".to_string());
+            }
+            let mut pfd = libc::pollfd {
+                fd: stdout.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+            // SAFETY: one valid pollfd, no signal mask.
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("E_UI_EMU_PIPE: poll: {err}"));
+            }
+            if rc == 0 {
+                return Err("E_UI_EMU_TIMEOUT: sofuu-emu serve did not answer".to_string());
+            }
+        }
+        #[cfg(not(unix))]
+        if started.elapsed() >= timeout {
+            return Err("E_UI_EMU_TIMEOUT: sofuu-emu serve did not answer".to_string());
+        }
+        match stdout.read(&mut chunk) {
+            Ok(0) => return Err("E_UI_EMU_PIPE: serve closed stdout".to_string()),
+            Ok(n) => pending.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("E_UI_EMU_PIPE: {e}")),
+        }
+    }
 }
 
 /// Locate the companion binary next to `sofuu`, in the workspace target dir,
@@ -2203,6 +2612,74 @@ pub fn find_emu_binary() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deterministic_emu_errors_do_not_fall_back_to_a_third_spawn() {
+        assert!(!emu_server_can_fallback(
+            "E_UI_EMU_TIMEOUT: sofuu-emu serve did not answer"
+        ));
+        assert!(!emu_server_can_fallback("E_UI_EMU_MEM_BUDGET: 120 MiB > 64 MiB"));
+        assert!(!emu_server_can_fallback("sofuu-emu serve: invalid scene job"));
+        assert!(!emu_server_can_fallback(
+            "E_UI_EMU_PIPE: broken pipe; retry: E_UI_EMU_TIMEOUT: timeout"
+        ));
+        assert!(emu_server_can_fallback("E_UI_EMU_PIPE: broken pipe"));
+        assert!(emu_server_can_fallback(
+            "E_UI_EMU_PIPE: server gone; retry: E_UI_EMU_PIPE: closed stdout"
+        ));
+        assert!(emu_server_can_fallback("failed to start /x/sofuu-emu serve: ENOENT"));
+    }
+
+    #[test]
+    fn deterministic_emu_timeout_spawns_only_once() {
+        use std::os::unix::fs::PermissionsExt;
+        struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.1.take() {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("sofuu-emu-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("spawn.log");
+        let exe = dir.join("fake-emu");
+        std::fs::write(
+            &exe,
+            "#!/bin/sh\necho \"$$ $*\" >> \"$FAKE_EMU_LOG\"\nif [ \"$1\" = \"serve\" ]; then\n  IFS= read -r _line\n  printf '{\"ok\":false,\"error\":\"E_UI_EMU_TIMEOUT: fake render timeout\"}\\n'\n  exit 0\nfi\nprintf '{\"ok\":true,\"capture\":{}}\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _bin = EnvRestore("SOFUU_EMU_BIN", std::env::var_os("SOFUU_EMU_BIN"));
+        let _no_serve = EnvRestore("SOFUU_EMU_NO_SERVE", std::env::var_os("SOFUU_EMU_NO_SERVE"));
+        let _log = EnvRestore("FAKE_EMU_LOG", std::env::var_os("FAKE_EMU_LOG"));
+        std::env::set_var("SOFUU_EMU_BIN", &exe);
+        std::env::remove_var("SOFUU_EMU_NO_SERVE");
+        std::env::set_var("FAKE_EMU_LOG", &log);
+
+        let err = spawn_emu(
+            &json!({"app":{}, "config":{}}),
+            &["render", "--job", "-"],
+        )
+        .expect_err("the deterministic timeout must propagate");
+        assert!(err.contains("E_UI_EMU_TIMEOUT"), "{err}");
+        let spawns = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            spawns.lines().count(),
+            1,
+            "a deterministic timeout must not spawn another renderer: {spawns}"
+        );
+        if let Ok(mut guard) = EMU_SERVER.lock() {
+            if let Some(mut server) = guard.take() {
+                let _ = server.child.kill();
+                let _ = server.child.wait();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn action_events_are_semantic() {

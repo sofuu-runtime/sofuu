@@ -113,10 +113,15 @@ pub struct SofuuRuntime {
 }
 
 /// `struct SofuuEngine { JSRuntime *rt; JSContext *ctx; }` (engine.h).
+///
+/// A5 adds a third, Rust-only tail field: the `QjsHeap` Arc handed to
+/// `JS_NewRuntime2` as the malloc opaque. The C ABI only ever reads `rt` and
+/// `ctx` (via `sofuu_engine_ctx`), so their offsets are unchanged.
 #[repr(C)]
 pub struct SofuuEngine {
     rt: *mut qjs::JSRuntime,
     ctx: *mut qjs::JSContext,
+    heap: *mut std::ffi::c_void,
 }
 
 // Two real QuickJS exports the ffi bindings do not mirror yet. Declared here
@@ -316,12 +321,6 @@ fn governed_js_gc_threshold(class: WorkerClass) -> usize {
     BudgetGovernor::global().js_gc_threshold(class)
 }
 
-#[cfg(test)]
-pub(crate) fn gc_threshold_for_test(mb: u64) -> usize {
-    mb.saturating_mul(1024 * 1024)
-        .clamp(MIN_JS_GC_THRESHOLD, MAX_JS_GC_THRESHOLD) as usize
-}
-
 /// PLAN-ADAPTIVE-COORDINATOR L1: the engine really is sized by the governor
 /// for a declared role — not merely able to be. The bounds are the plan's
 /// table, so a future governor edit that returns 4 GiB fails here.
@@ -390,6 +389,26 @@ pub unsafe fn idle_gc_tick(ctx: *mut qjs::JSContext) {
         // SAFETY: rt is the runtime that owns ctx (loop thread).
         unsafe { qjs::JS_RunGC(rt) };
     }
+}
+
+/// `idle_gc_tick` with a pressure bypass: when a live OS pressure event asked
+/// for a GC, the 1 s rate limit is skipped exactly once. Called from the loop
+/// thread only.
+///
+/// # Safety
+/// `ctx` must be the live runtime context.
+pub unsafe fn idle_gc_tick_pressure(ctx: *mut qjs::JSContext) {
+    if crate::rt::budget_governor::take_pressure_gc_request() && !ctx.is_null() {
+        LAST_IDLE_GC_MS.store(monotonic_ms(), Ordering::Relaxed);
+        let rt = qjs::JS_GetRuntime(ctx);
+        if !rt.is_null() {
+            // SAFETY: rt is the runtime that owns ctx (loop thread).
+            unsafe { qjs::JS_RunGC(rt) };
+        }
+        return;
+    }
+    // SAFETY: forwarded unchanged from the caller's contract.
+    unsafe { idle_gc_tick(ctx) }
 }
 
 /// Physical memory in bytes, when the platform can report it.
@@ -588,10 +607,18 @@ pub unsafe extern "C" fn engine_eval_repl(
 // ── Engine construction / teardown ───────────────────────────────
 
 unsafe fn engine_create() -> *mut SofuuEngine {
-    let eng = Box::new(SofuuEngine { rt: ptr::null_mut(), ctx: ptr::null_mut() });
-    // SAFETY: JS_NewRuntime/JS_NewContext are the canonical init path.
-    let rt = unsafe { qjs::JS_NewRuntime() };
+    // A5: every production runtime is metered. The heap opaque stays alive
+    // until `JS_FreeRuntime` has returned every block through `js_free`, then
+    // `engine_destroy` reclaims the Arc.
+    let heap = sofuu_alloc::qjs::QjsHeap::new(sofuu_alloc::qjs::next_runtime_id());
+    let heap_ptr = heap.into_opaque();
+    // SAFETY: JS_NewRuntime2/JS_NewContext are the canonical init path.
+    let rt = unsafe {
+        qjs::JS_NewRuntime2(&sofuu_alloc::qjs::MALLOC_FUNCTIONS, heap_ptr)
+    };
     if rt.is_null() {
+        // SAFETY: heap_ptr came from `into_opaque` and no runtime owns it.
+        drop(unsafe { sofuu_alloc::qjs::QjsHeap::from_opaque(heap_ptr) });
         return ptr::null_mut();
     }
     // Memory limit (C-03: a quarter of RAM clamped to [512MB, 4GB], not the
@@ -605,8 +632,10 @@ unsafe fn engine_create() -> *mut SofuuEngine {
     unsafe { qjs::JS_SetGCThreshold(rt, gc_threshold) };
     let ctx = unsafe { qjs::JS_NewContext(rt) };
     if ctx.is_null() {
-        // SAFETY: rt is orphaned and must be released.
+        // SAFETY: rt is orphaned and must be released; the runtime's free
+        // callback returns every block before the heap opaque is reclaimed.
         unsafe { qjs::JS_FreeRuntime(rt) };
+        drop(unsafe { sofuu_alloc::qjs::QjsHeap::from_opaque(heap_ptr) });
         return ptr::null_mut();
     }
     // Standard helpers (eval, parseInt, …).
@@ -619,12 +648,11 @@ unsafe fn engine_create() -> *mut SofuuEngine {
     // MS4.5: a dedicated libuv loop per engine (the legacy global loop is
     // only the fallback for hand-built contexts).
     unsafe { crate::rt::event_loop::sofuu_loop_init_for(ctx) };
-    let eng = Box::into_raw(eng);
-    // SAFETY: eng owns exactly these rt/ctx (no leaks on any path above).
-    unsafe {
-        (*eng).rt = rt;
-        (*eng).ctx = ctx;
-    }
+    let eng = Box::into_raw(Box::new(SofuuEngine {
+        rt,
+        ctx,
+        heap: heap_ptr,
+    }));
     eng
 }
 
@@ -791,6 +819,69 @@ unsafe fn engine_register_builtins(eng: *mut SofuuEngine) -> Result<(), &'static
             "__sofuu_budget_rule",
             js_sofuu_budget_rule,
         )
+    };
+
+    /* U3: the chat/agent drivers publish their activity phase so unused
+     * workers are torn down during a turn instead of after it. Unknown names
+     * and a missing coordinator are both silent no-ops: telemetry must never
+     * break a turn. */
+    unsafe extern "C" fn js_sofuu_activity(
+        ctx: *mut qjs::JSContext,
+        _this: qjs::JSValueConst,
+        argc: c_int,
+        argv: *const qjs::JSValueConst,
+    ) -> qjs::JSValue {
+        if argc < 1 || argv.is_null() {
+            return qjs::sofuu_js_undefined();
+        }
+        let raw = unsafe { qjs::sofuu_js_to_cstring(ctx, *argv) };
+        if raw.is_null() {
+            return qjs::sofuu_js_undefined();
+        }
+        let name = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+        unsafe { qjs::sofuu_js_free_cstring(ctx, raw) };
+        let Some(rt) = crate::rt::runtime_control::installed() else {
+            return qjs::sofuu_js_undefined();
+        };
+        let phase = match name.as_str() {
+            "recall" => Some(crate::rt::supervisor::ActivePhase::Recall),
+            "code" => Some(crate::rt::supervisor::ActivePhase::Code),
+            "tool" | "toolcall" | "tool_call" => Some(crate::rt::supervisor::ActivePhase::ToolCall),
+            "ui" => Some(crate::rt::supervisor::ActivePhase::Ui),
+            "idle" => Some(crate::rt::supervisor::ActivePhase::Idle),
+            _ => None,
+        };
+        if let Some(phase) = phase {
+            rt.supervisor
+                .set_phase(phase, crate::rt::runtime_control::now_ms());
+        }
+        qjs::sofuu_js_undefined()
+    }
+    unsafe {
+        sofuu_ffi::bridge::register_global_fn(ctx, "__sofuu_activity", js_sofuu_activity)
+    };
+
+    /* U3: `set_ui_visible` for a host that owns the window itself. */
+    unsafe extern "C" fn js_sofuu_ui_visible(
+        ctx: *mut qjs::JSContext,
+        _this: qjs::JSValueConst,
+        argc: c_int,
+        argv: *const qjs::JSValueConst,
+    ) -> qjs::JSValue {
+        if argc < 1 || argv.is_null() {
+            return qjs::sofuu_js_undefined();
+        }
+        let Some(rt) = crate::rt::runtime_control::installed() else {
+            return qjs::sofuu_js_undefined();
+        };
+        // SAFETY: argv[0] is a live JSValueConst owned by the caller.
+        let visible = unsafe { qjs::JS_ToBool(ctx, *argv) } != 0;
+        rt.supervisor
+            .set_ui_visible(visible, crate::rt::runtime_control::now_ms());
+        qjs::sofuu_js_undefined()
+    }
+    unsafe {
+        sofuu_ffi::bridge::register_global_fn(ctx, "__sofuu_ui_visible", js_sofuu_ui_visible)
     };
 
     // Phase 3: Zero-Copy TypedArray & Native Memory Bridge (sofuu.memory.* / sofuu.buffer.*)
@@ -1487,6 +1578,17 @@ pub unsafe extern "C" fn sofuu_module_loader(
         &name
     };
 
+    /* Parse probes (rt/syntax.rs) compile a module under a synthetic
+     * "<sofuu-parse:path>" name so a probe never registers itself, or a
+     * dependency, under a real specifier that the app will later import.
+     * QuickJS resolves relative imports against that base, so the loader is
+     * handed "<sofuu-parse:...>" names: recover the real path for the read,
+     * but compile the child under its synthetic name too, keeping both the
+     * isolation and the missing-dependency verdict. */
+    let parse_probe = name
+        .strip_prefix("<sofuu-parse:")
+        .map(|rest| rest.strip_suffix('>').unwrap_or(rest));
+
     /* CP-076..078 (AUDIT-2026-11-08): `@sofuu/<ns>` is a virtual module that
      * re-exports the runtime's own namespace, so a program can import its
      * bindings instead of reaching for a global (and `@sofuu/runtime` answers
@@ -1592,7 +1694,19 @@ pub unsafe extern "C" fn sofuu_module_loader(
             .into_owned()
     };
 
-    let path = resolve_module_path(&base, &name);
+    let (path, compile_name) = match parse_probe {
+        Some(real) => {
+            // The probe's synthetic base carries the caller's filename; use
+            // it to resolve the import on disk, but compile as the probe.
+            let target = if real.starts_with('/') {
+                real.to_string()
+            } else {
+                format!("./{real}")
+            };
+            (resolve_module_path("./", &target), Some(name.clone()))
+        }
+        None => (resolve_module_path(&base, &name), None),
+    };
 
     /* A resolved .node entry point is a compiled addon, not JavaScript —
      * refuse it before compiling a Mach-O/ELF file as a module. */
@@ -1618,8 +1732,10 @@ pub unsafe extern "C" fn sofuu_module_loader(
                 name, path, e
             );
             let from = Path::new(&base).parent().unwrap_or_else(|| Path::new("."));
-            if let Some(why) = crate::npm::explain_module_not_found(from, &name) {
-                msg = crate::rt::diagnostics::resolution_message(&name, &why);
+            if parse_probe.is_none() {
+                if let Some(why) = crate::npm::explain_module_not_found(from, &name) {
+                    msg = crate::rt::diagnostics::resolution_message(&name, &why);
+                }
             }
             if let Some(hint) = crate::rt::diagnostics::native_package_hint(norm_name) {
                 msg.push_str(&format!("\n  → Recommendation: {hint}."));
@@ -1659,7 +1775,10 @@ pub unsafe extern "C" fn sofuu_module_loader(
     }
 
     // Compile module — pass the resolved path as filename for stack traces.
-    let path_c = CString::new(path.as_str()).unwrap_or_default();
+    // A parse probe keeps its synthetic name: its imports must never enter
+    // the registry under the real specifier the app will later import.
+    let filename = compile_name.as_deref().unwrap_or(path.as_str());
+    let path_c = CString::new(filename).unwrap_or_default();
     // SAFETY: src_ptr is NUL-terminated (read_file/strip/cjs_to_esm all
     // guarantee the sentinel), len is the payload length; path_c valid.
     let func = unsafe {
@@ -1686,9 +1805,13 @@ pub unsafe extern "C" fn sofuu_module_loader(
 
     // Update the opaque base to THIS module's resolved path so transitive
     // imports resolve relative to its directory (update_loader_base owns
-    // the storage; path is still owned by this frame's String).
-    let rt = unsafe { qjs::JS_GetRuntime(ctx) };
-    unsafe { update_loader_base(rt, path.as_str()) };
+    // the storage; path is still owned by this frame's String). A parse
+    // probe carries its directory in its synthetic name and must not move
+    // the engine's real loader base.
+    if compile_name.is_none() {
+        let rt = unsafe { qjs::JS_GetRuntime(ctx) };
+        unsafe { update_loader_base(rt, path.as_str()) };
+    }
 
     // SAFETY: func is a live module value; the module def outlives it.
     unsafe { qjs::sofuu_js_free_value(ctx, func) };
@@ -2106,6 +2229,58 @@ unsafe fn eval_source(
 ///
 /// Exit-code precedence is `engine_eval_string`'s, so a compiled agent and
 /// `sofuu run agent.ts` agree on what a throw, a rejection and
+/// C6: prove a payload's bytecode loads without running it.
+///
+/// This is the first half of `eval_compiled_and_run` (gzip sniff +
+/// `JS_ReadObject`) and deliberately stops there: the compile-time boot probe
+/// validates the ARTIFACT, and `JS_EvalFunction` would execute the agent. A
+/// probe that ran the program would be measuring the program instead.
+///
+/// # Safety
+/// `ctx` must be a live QuickJS context on the engine thread.
+pub unsafe fn compiled_bytecode_loads(
+    ctx: *mut qjs::JSContext,
+    bytecode: &[u8],
+    name: &str,
+) -> Result<u64, String> {
+    if ctx.is_null() {
+        return Err(format!("{name}: no engine context"));
+    }
+    if bytecode.is_empty() {
+        return Err(format!("{name}: no compiled program to load"));
+    }
+    let mut inflated = Vec::new();
+    let bc: &[u8] = if bytecode.len() >= 2 && bytecode[0] == 0x1f && bytecode[1] == 0x8b {
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(bytecode), &mut inflated)
+            .map_err(|e| format!("{name}: the compiled program is a corrupt gzip stream: {e}"))?;
+        &inflated
+    } else {
+        bytecode
+    };
+    let loaded = bc.len() as u64;
+    let fun = unsafe { qjs::JS_ReadObject(ctx, bc.as_ptr(), bc.len(), qjs::JS_READ_OBJ_BYTECODE) };
+    if unsafe { qjs::is_exception(fun) } {
+        let exc = unsafe { qjs::JS_GetException(ctx) };
+        let raw = unsafe { qjs::sofuu_js_to_cstring(ctx, exc) };
+        let detail = if raw.is_null() {
+            "unknown load error".to_string()
+        } else {
+            let s = unsafe { std::ffi::CStr::from_ptr(raw) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { qjs::sofuu_js_free_cstring(ctx, raw) };
+            s
+        };
+        unsafe {
+            qjs::sofuu_js_free_value(ctx, exc);
+            qjs::sofuu_js_free_value(ctx, fun);
+        }
+        return Err(format!("{name}: the compiled program does not load: {detail}"));
+    }
+    unsafe { qjs::sofuu_js_free_value(ctx, fun) };
+    Ok(loaded)
+}
+
 /// `process.exitCode` mean.
 ///
 /// # Safety
@@ -2317,6 +2492,12 @@ unsafe fn engine_destroy(eng: *mut SofuuEngine) {
     unsafe { qjs::JS_RunGC((*eng).rt) };
     unsafe { qjs::JS_FreeContext((*eng).ctx) };
     unsafe { qjs::JS_FreeRuntime((*eng).rt) };
+    // A5: the runtime returned every block through `js_free`; reclaim the
+    // heap opaque last so a late callback can never see a freed Arc.
+    if !(*eng).heap.is_null() {
+        drop(unsafe { sofuu_alloc::qjs::QjsHeap::from_opaque((*eng).heap) });
+        (*eng).heap = ptr::null_mut();
+    }
     // C-01: the status is per-context — drop this engine's entry so a later
     // engine in the same process starts with a clean exit state.
     RUN_STATUS.with(|m| {
@@ -2617,7 +2798,11 @@ mod tests {
             assert!(!rt.is_null(), "no QuickJS runtime");
             let ctx = qjs::JS_NewContext(rt);
             assert!(!ctx.is_null(), "no QuickJS context");
-            Box::into_raw(Box::new(SofuuEngine { rt, ctx }))
+            Box::into_raw(Box::new(SofuuEngine {
+                rt,
+                ctx,
+                heap: ptr::null_mut(),
+            }))
         }
     }
 

@@ -811,7 +811,7 @@ fn rewrite_ctor_param_props(src: &str) -> String {
             i += 1;
             continue;
         }
-        let mut p = skip_ws(b, i + 11, len);
+        let p = skip_ws(b, i + 11, len);
         if p >= len || b[p] != b'(' {
             i += 1;
             continue;

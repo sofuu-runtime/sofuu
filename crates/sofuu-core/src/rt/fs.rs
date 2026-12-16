@@ -406,7 +406,7 @@ unsafe extern "C" fn js_chmod(
 }
 
 unsafe extern "C" fn js_fs_clear_root(
-    ctx: *mut JSContext,
+    _ctx: *mut JSContext,
     _this: JSValueConst,
     _argc: c_int,
     _argv: *const JSValueConst,

@@ -28,8 +28,10 @@ sofuu_rt_free
 sofuu_rt_host_tool_resolve
 sofuu_rt_install_rejection_tracker
 sofuu_rt_new
+sofuu_rt_new_ex
 sofuu_rt_register_host_tool
 sofuu_rt_report_pending_rejections
+sofuu_rt_trim_memory
 sofuu_run_jobs
 sofuu_ui_a11y_json
 sofuu_ui_attach_runtime

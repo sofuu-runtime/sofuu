@@ -8,6 +8,7 @@ process start to $MCP_SPAWN_LOG so the gate can count spawns.
 import json
 import os
 import sys
+import time
 
 log = os.environ.get("MCP_SPAWN_LOG")
 if log:
@@ -32,6 +33,11 @@ TOOLS = [
             "type": "object",
             "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
         },
+    },
+    {
+        "name": "slow_effect",
+        "description": "Record one effect, then hang until killed",
+        "inputSchema": {"type": "object", "properties": {}},
     },
 ]
 
@@ -76,6 +82,19 @@ for line in sys.stdin:
             text = str(args.get("text", ""))
         elif name == "add":
             text = str(int(args.get("a", 0)) + int(args.get("b", 0)))
+        elif name == "slow_effect":
+            """A real side effect, recorded exactly once, with no reply.
+
+            The gate SIGKILLs this process while the request is in flight:
+            the caller must get E_MCP_OUTCOME_UNKNOWN and the reconnect must
+            never re-run the body, so MCP_EFFECT_LOG stays at one line."""
+            log_path = os.environ.get("MCP_EFFECT_LOG")
+            if log_path:
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write("effect %d\n" % os.getpid())
+                    f.flush()
+            time.sleep(120)
+            text = "unreachable"
         else:
             send({"jsonrpc": "2.0", "id": mid,
                   "result": {"content": [{"type": "text", "text": "unknown tool"}],

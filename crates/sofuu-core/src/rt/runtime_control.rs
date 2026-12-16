@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::rt::budget_governor::WorkerClass;
 use crate::rt::supervisor::Supervisor;
 use crate::rt::wal;
 
@@ -103,7 +104,8 @@ pub fn live_coordinators() -> Vec<RegistryEntry> {
     out
 }
 
-fn now_ms() -> u64 {
+/// Process-local monotonic milliseconds (the coordinator's clock).
+pub fn now_ms() -> u64 {
     use std::sync::OnceLock;
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -231,6 +233,7 @@ fn handle_control(stream: UnixStream, supervisor: &Supervisor) -> Result<(), Str
                 ),
                 "quiescent": supervisor.is_quiescent(),
                 "workers": workers,
+                "allocator": allocator_status_json(),
             })
         }
         other => serde_json::json!({ "ok": false, "error": format!("unknown command {other}") }),
@@ -241,6 +244,45 @@ fn handle_control(stream: UnixStream, supervisor: &Supervisor) -> Result<(), Str
         .write_all(&body)
         .and_then(|_| writer.write_all(b"\n"))
         .map_err(|e| format!("control reply: {e}"))
+}
+
+
+/// A1/A5: the process-wide allocator view for `runtime status --json`.
+/// Values come from the live registry, never from a sample cache; a process
+/// with no allocator activity reports zero accounts and zero bytes.
+fn allocator_status_json() -> serde_json::Value {
+    let accounts: Vec<serde_json::Value> = sofuu_alloc::account::global_stats()
+        .into_iter()
+        .map(|a| {
+            serde_json::json!({
+                "id": a.id.name(),
+                "kind": a.id.kind(),
+                "instance": a.id.instance(),
+                "live_bytes": a.live_bytes,
+                "peak_bytes": a.peak_bytes,
+                "soft_limit": a.soft_limit,
+                "hard_limit": a.hard_limit,
+                "purges": a.purges,
+            })
+        })
+        .collect();
+    let pool = sofuu_alloc::pool::MmapBufferPool::global().stats();
+    serde_json::json!({
+        "live_bytes": sofuu_alloc::account::global_live_bytes(),
+        "accounts": accounts,
+        "pool": {
+            "retained_bytes": pool.retained_bytes,
+            "live_buffers": pool.live_buffers,
+            "live_bytes": pool.live_bytes,
+            "hits": pool.hits,
+            "misses": pool.misses,
+            "releases": pool.releases,
+            "tier": pool.tier.as_str(),
+        },
+        // False means libuv kept its own allocator (UV_EBUSY); the account
+        // then honestly reports zero rather than a fabricated credit.
+        "libuv_metered": sofuu_alloc::uv::installed(),
+    })
 }
 
 /// Ask one live coordinator to run a command. Returns its JSON reply.
@@ -275,8 +317,52 @@ pub struct CoordinatorRuntime {
 impl CoordinatorRuntime {
     pub fn start() -> Result<Self, String> {
         let supervisor = Supervisor::new();
+        /* U3: a managed command starts in `Idle`, which engages phase
+         * eviction. A bare `Supervisor` (one-shot CLI, unit tests) never
+         * engages, so Plan 1's TTL-only behaviour is preserved there. */
+        supervisor.set_phase(crate::rt::supervisor::ActivePhase::Idle, now_ms());
         let control = ControlServer::start(supervisor.clone())?;
         let stop = Arc::new(AtomicBool::new(false));
+
+        /* U3: a live OS pressure notification must not wait for the 250 ms
+         * sampler. The dispatch source invalidates the cached snapshot and
+         * calls back here; the callback drains idle workers and drops the
+         * governor cache immediately. The separate allocator track will
+         * subscribe `purge(tier)` to this same hook. */
+        let hook_supervisor = supervisor.clone();
+        crate::rt::budget_governor::set_pressure_observer(move |tier| {
+            crate::rt::budget_governor::BudgetGovernor::global().invalidate();
+            // A1/A5: the allocator track rides the same live OOM seam. Purge
+            // hooks only lock arenas/slabs/pools; they never touch a QuickJS
+            // context, so running on the dispatch thread is safe.
+            let alloc_tier = match tier {
+                crate::rt::budget_governor::MemoryTier::Normal => {
+                    sofuu_alloc::account::MemoryTier::Normal
+                }
+                crate::rt::budget_governor::MemoryTier::Warn => {
+                    sofuu_alloc::account::MemoryTier::Warn
+                }
+                crate::rt::budget_governor::MemoryTier::Critical => {
+                    sofuu_alloc::account::MemoryTier::Critical
+                }
+            };
+            let _ = sofuu_alloc::account::purge(alloc_tier);
+            let now = now_ms();
+            match tier {
+                crate::rt::budget_governor::MemoryTier::Normal => {}
+                crate::rt::budget_governor::MemoryTier::Warn => {
+                    let _ = hook_supervisor.drain_idle(now);
+                }
+                crate::rt::budget_governor::MemoryTier::Critical => {
+                    // Immediate eviction; the JS loop performs the GC at its
+                    // next safe point (a background thread must never touch a
+                    // QuickJS context).
+                    let _ = hook_supervisor.drain_idle(now);
+                }
+            }
+        });
+        let _ = crate::rt::budget_governor::install_pressure_source();
+
         let thread_stop = stop.clone();
         let sup = supervisor.clone();
         let maintenance = std::thread::Builder::new()
@@ -288,6 +374,7 @@ impl CoordinatorRuntime {
                         break;
                     }
                     let _ = sup.sweep(now_ms());
+                    crate::rt::win_job::sweep();
                 }
             })
             .map_err(|e| format!("maintenance thread: {e}"))?;
@@ -303,6 +390,76 @@ impl CoordinatorRuntime {
         self.control.socket()
     }
 }
+
+// ── Spawn admission & ephemeral tracking (U0) ────────────────────────────
+
+/// Admit one spawn before it happens. With a live coordinator this uses the
+/// full Stop-Before-Spawn path; a one-shot CLI invocation (which installs no
+/// coordinator) falls back to a process-local budget check against the
+/// governor snapshot, so admission is never silently skipped.
+pub fn admit_spawn(class: WorkerClass) -> Result<(), String> {
+    let now = now_ms();
+    if let Some(rt) = installed() {
+        return rt
+            .supervisor
+            .admit_spawn(class, now)
+            .map_err(|e| e.to_string());
+    }
+    let snapshot = crate::rt::budget_governor::BudgetGovernor::global().sample();
+    match crate::rt::budget_governor::BudgetGovernor::plan_spawn(&snapshot, class, &[]) {
+        crate::rt::budget_governor::SpawnPlan::Deny {
+            needed_bytes,
+            spendable_bytes,
+        } => Err(format!(
+            "E_MEM_BUDGET: {} needs {needed_bytes} B, {spendable_bytes} B spendable",
+            class.as_str()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Register a caller-owned child with the live coordinator (no-op without
+/// one). The returned key must be passed to [`untrack_ephemeral`] after the
+/// caller reaps the child.
+pub fn track_ephemeral(class: WorkerClass, label: &str, pid: u32) -> Option<String> {
+    if pid <= 1 {
+        return None;
+    }
+    let rt = installed()?;
+    rt.supervisor
+        .register_ephemeral(
+            class,
+            label,
+            Box::new(crate::rt::supervisor::PidOnly::new(pid, label)),
+            None,
+            now_ms(),
+        )
+        .ok()
+}
+
+/// Forget a tracked caller-owned child (its owner has already reaped it).
+pub fn untrack_ephemeral(key: &str) {
+    if let Some(rt) = installed() {
+        rt.supervisor.unregister_ephemeral(key);
+    }
+    // The key shape is `ephemeral:{label}:{pid}:{start}`; release any Job
+    // Object handle held for that child (no-op outside Windows).
+    let pid = key
+        .split(':')
+        .nth(2)
+        .and_then(|s| s.parse::<u32>().ok());
+    if let Some(pid) = pid {
+        crate::rt::win_job::release(pid);
+    }
+}
+
+/// Option convenience for call sites that hold a slot that may be absent.
+pub fn untrack_ephemeral_opt(key: Option<String>) {
+    if let Some(key) = key {
+        untrack_ephemeral(&key);
+    }
+}
+
 
 impl Drop for CoordinatorRuntime {
     fn drop(&mut self) {

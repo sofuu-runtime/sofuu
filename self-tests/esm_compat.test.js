@@ -46,3 +46,27 @@ test("node built-ins import through the ESM loader", () => {
   expect(os.platform()).toBeTruthy();
   expect(util.inspect).toBeDefined();
 });
+
+test("parse-only module probes resolve relative imports without registering them", () => {
+  // sofuu.parse compiles a module under a synthetic name so a probe cannot
+  // shadow the real specifier a later import uses. Relative imports inherit
+  // that synthetic base; the loader must still find the file on disk.
+  const dir = globalThis.__sofuuTestTmpDir || os.tmpdir();
+  const stamp = String(process.pid);
+  const dep = dir + "/sofuu-parse-dep-" + stamp + ".js";
+  const main = dir + "/sofuu-parse-main-" + stamp + ".js";
+  writeFileSync(dep, "export function add(a, b) { return a + b; }\n");
+  const source =
+    'import { add } from "./sofuu-parse-dep-' + stamp +
+    '.js"; export const sum = add(2, 3);\n';
+  const verdict = sofuu.parse(source, { filename: main, module: true });
+  expect(verdict.ok).toBe(true);
+
+  // A missing dependency stays a dependency verdict, never a syntax one.
+  const missing = sofuu.parse(
+    'import x from "./sofuu-missing-' + stamp + '.js";\n',
+    { filename: main, module: true }
+  );
+  expect(missing.ok).toBe(false);
+  expect(missing.type === "SyntaxError").toBe(false);
+});

@@ -157,6 +157,25 @@ pub enum SupervisorError {
     Quarantined(String),
     NoFactory,
     Spawn(String),
+    /// Pre-spawn admission refused: the child does not fit the spendable
+    /// budget even after every legal Stop-Before-Spawn eviction.
+    MemBudget {
+        class: WorkerClass,
+        needed_bytes: u64,
+        spendable_bytes: u64,
+    },
+}
+
+impl SupervisorError {
+    /// The stable diagnostic code surfaced to CLI/JS callers.
+    pub fn code(&self) -> &'static str {
+        match self {
+            SupervisorError::MemBudget { .. } => "E_MEM_BUDGET",
+            SupervisorError::Quarantined(_) => "E_WORKER_CRASH_LOOP",
+            SupervisorError::Spawn(_) => "E_WORKER_SPAWN",
+            _ => "E_WORKER_STATE",
+        }
+    }
 }
 
 impl std::fmt::Display for SupervisorError {
@@ -169,6 +188,17 @@ impl std::fmt::Display for SupervisorError {
             SupervisorError::Quarantined(k) => write!(f, "worker {k} is quarantined"),
             SupervisorError::NoFactory => write!(f, "no respawn factory is configured"),
             SupervisorError::Spawn(e) => write!(f, "respawn failed: {e}"),
+            SupervisorError::MemBudget {
+                class,
+                needed_bytes,
+                spendable_bytes,
+            } => write!(
+                f,
+                "E_MEM_BUDGET: {} needs {} B, {} B spendable",
+                class.as_str(),
+                needed_bytes,
+                spendable_bytes
+            ),
         }
     }
 }
@@ -255,6 +285,16 @@ struct Entry {
     envelope: Option<Envelope>,
     proc: Option<Box<dyn WorkerProcess>>,
     last_error: Option<String>,
+    /// A caller-owned companion (`sofuu-emu`, `sofuu.spawn`) that has no
+    /// handshake: the supervisor tracks and bounds it but never asks it to
+    /// drain over a protocol it does not speak.
+    ephemeral: bool,
+    /// Sustained-footprint ceiling for this slot, if any.
+    rss_cap_bytes: Option<u64>,
+    /// Consecutive sweeps over the cap; one sample is noise, two is a leak.
+    over_cap_samples: u32,
+    /// Last observed footprint (diagnostics only).
+    footprint_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -272,6 +312,9 @@ pub struct WorkerStatus {
     pub ttl_ms: u64,
     pub deaths_30s: usize,
     pub last_error: Option<String>,
+    pub ephemeral: bool,
+    pub footprint_bytes: Option<u64>,
+    pub rss_cap_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -281,6 +324,8 @@ pub struct SweepReport {
     pub quarantined: Vec<String>,
     pub unexpected_exits: Vec<String>,
     pub crash_cards: Vec<String>,
+    /// Workers stopped by the sustained-RSS watchdog this tick.
+    pub mem_killed: Vec<String>,
 }
 
 /// One OS-observed process exit, still unreaped. `start_time` is the identity
@@ -289,6 +334,178 @@ pub struct SweepReport {
 pub struct ExitEvent {
     pub pid: u32,
     pub start_time: Option<u64>,
+}
+
+/// A `WorkerProcess` for a child the caller owns and reaps itself.
+///
+/// `try_exit` observes a dead child without consuming its wait status
+/// (`waitid(..., WNOWAIT)` on Unix, `WaitForSingleObject` + exit code on
+/// Windows); the owning `libuv`/`std::process::Child` still reaps it. A
+/// non-child or identity-mismatched PID is treated as gone instead of being
+/// signalled. Identity is pinned at registration so a recycled PID cannot be
+/// mistaken for the original child.
+pub struct PidOnly {
+    pid: u32,
+    uuid: String,
+    start_time: Option<u64>,
+}
+
+impl PidOnly {
+    pub fn new(pid: u32, label: &str) -> Self {
+        let start_time = process_start_abstime(pid);
+        Self {
+            pid,
+            uuid: format!("ephemeral:{label}:{pid}:{}", start_time.unwrap_or(0)),
+            start_time,
+        }
+    }
+
+    #[cfg(unix)]
+    fn try_exit_non_child(&self) -> Option<WorkerExit> {
+        if !self.identity_matches() {
+            // The PID now belongs to an unrelated process: our child is gone.
+            return Some(WorkerExit {
+                code: None,
+                signal: None,
+            });
+        }
+        // SAFETY: signal 0 performs existence/permission checking only.
+        let rc = unsafe { libc::kill(self.pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return None;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EPERM) => None,
+            Some(libc::ESRCH) => Some(WorkerExit {
+                code: Some(-1),
+                signal: None,
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl WorkerProcess for PidOnly {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+    fn instance_uuid(&self) -> &str {
+        &self.uuid
+    }
+    fn try_exit(&mut self) -> Option<WorkerExit> {
+        #[cfg(unix)]
+        {
+            // Observe an exited child WITHOUT consuming its wait status:
+            // `waited` keeps the zombie waitable so the owning libuv/Child
+            // handle can still reap it and fire its exit callback. A
+            // plain waitpid here would steal the owner's status.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                #[cfg(target_os = "macos")]
+                let (spid, code, status) = unsafe {
+                    (info.si_pid(), info.si_code, info.si_status())
+                };
+                #[cfg(not(target_os = "macos"))]
+                let (spid, code, status) = unsafe {
+                    (info.si_pid(), info.si_code, info.si_status())
+                };
+                if spid == 0 {
+                    return None;
+                }
+                return Some(match code {
+                    libc::CLD_EXITED => WorkerExit {
+                        code: Some(status),
+                        signal: None,
+                    },
+                    libc::CLD_KILLED | libc::CLD_DUMPED => WorkerExit {
+                        code: None,
+                        signal: Some(status),
+                    },
+                    _ => WorkerExit {
+                        code: None,
+                        signal: None,
+                    },
+                });
+            }
+            // Not our direct child (already reaped, or orphaned): fall back
+            // to liveness pinned by the recorded start time.
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::ECHILD) || err == Some(libc::EINVAL) {
+                return self.try_exit_non_child();
+            }
+            None
+        }
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+                fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+                fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+                fn CloseHandle(handle: *mut c_void) -> i32;
+            }
+            const SYNCHRONIZE: u32 = 0x0010_0000;
+            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+            const WAIT_OBJECT_0: u32 = 0;
+            // SAFETY: process handle is closed on every path.
+            unsafe {
+                let h = OpenProcess(
+                    SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    self.pid,
+                );
+                if h.is_null() {
+                    return Some(WorkerExit {
+                        code: None,
+                        signal: None,
+                    });
+                }
+                let waited = WaitForSingleObject(h, 0);
+                let mut code: u32 = 0;
+                let got = GetExitCodeProcess(h, &mut code);
+                CloseHandle(h);
+                if waited == WAIT_OBJECT_0 && got != 0 {
+                    Some(WorkerExit {
+                        code: Some(code as i32),
+                        signal: None,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+    fn prepare_shutdown(&mut self, _epoch: u64) -> PrepareReply {
+        PrepareReply::Failed("caller-owned child has no shutdown handshake".to_string())
+    }
+    fn terminate(&mut self) {
+        if self.identity_matches() {
+            // SAFETY: identity was verified immediately above.
+            unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+    fn kill(&mut self) {
+        if self.identity_matches() {
+            // SAFETY: identity was verified immediately above.
+            unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+    fn start_time(&self) -> Option<u64> {
+        self.start_time
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -634,6 +851,9 @@ pub struct Supervisor {
     inner: Mutex<Inner>,
     /// Kernel exit notifications; see `ExitWatcher`.
     watcher: Mutex<ExitWatcher>,
+    /// Phase-aware scheduling (U3). Independent of `inner` so a phase change
+    /// never contends with registration or the sweep's worker map.
+    activity: Mutex<ActivityScheduler>,
     /// Explicit base TTLs override the tier-derived defaults (tests, operators).
     brain_ttl_ms: Option<u64>,
     mcp_ttl_ms: Option<u64>,
@@ -665,6 +885,7 @@ impl Supervisor {
                 next_epoch: 1,
             }),
             watcher: Mutex::new(ExitWatcher::new()),
+            activity: Mutex::new(ActivityScheduler::new()),
             brain_ttl_ms,
             mcp_ttl_ms,
             spawn,
@@ -674,6 +895,68 @@ impl Supervisor {
 
     pub fn continuity(&self) -> &ContinuityCache {
         &self.continuity
+    }
+
+    /// Drive the phase-aware scheduler (U3). The first call engages
+    /// phase eviction; before that the supervisor keeps TTL-only behaviour.
+    pub fn set_phase(&self, phase: ActivePhase, now_ms: u64) {
+        self.activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_phase(phase, now_ms);
+    }
+
+    /// Tell the scheduler whether a window is on screen. Hiding starts the
+    /// grace clock after which an unneeded `W_UI` is torn down.
+    pub fn set_ui_visible(&self, visible: bool, now_ms: u64) {
+        self.activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_ui_visible(visible, now_ms);
+    }
+
+    /// The scheduler's current view, for `runtime status --json`.
+    pub fn activity_snapshot(&self) -> serde_json::Value {
+        let a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::json!({
+            "phase": a.phase,
+            "phase_since_ms": a.phase_since_ms,
+            "ui_visible": a.ui_visible,
+            "ui_hidden_since_ms": a.ui_hidden_since_ms,
+            "engaged": a.engaged,
+        })
+    }
+
+    /// Phase eviction for one slot. Returns true when the slot was handled.
+    /// Caller-owned (ephemeral) children are never evicted by the phase: the
+    /// spawner owns their lifetime.
+    fn enforce_phase_need(&self, key: &str, now_ms: u64, report: &mut SweepReport) -> bool {
+        let evict = {
+            let activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            if !activity.engaged {
+                return false;
+            }
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match inner.workers.get(key) {
+                Some(entry) if entry.state == WorkerState::Active => {
+                    // W_MCP children are registered as ephemeral slots (their
+                    // owner is the MCP client, not a protocol worker) but a
+                    // phase transition to Code still has to reap them: they
+                    // are StopNow there. Other ephemeral children (emu,
+                    // caller-owned subprocesses) keep their owner's lifetime.
+                    let eligible = !entry.ephemeral
+                        || entry.kind == crate::rt::budget_governor::WorkerClass::Mcp;
+                    eligible
+                        && entry.leases == 0
+                        && activity.need(entry.kind, now_ms) == Need::StopNow
+                }
+                _ => false,
+            }
+        };
+        if !evict {
+            return false;
+        }
+        self.begin_drain(key, now_ms, report)
     }
 
     /// Kernel watcher diagnostics (registered watches, events, fallbacks).
@@ -694,9 +977,10 @@ impl Supervisor {
         envelope: Option<Envelope>,
         now_ms: u64,
     ) -> Result<String, SupervisorError> {
-        if matches!(kind, WorkerClass::Coordinator | WorkerClass::Micro) {
+        if !kind.is_supervised() {
             return Err(SupervisorError::NotAWorker(kind));
         }
+        let tier = BudgetGovernor::global().tier();
         let key = process.instance_uuid().to_string();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.workers.insert(
@@ -717,6 +1001,10 @@ impl Supervisor {
                 envelope,
                 proc: Some(process),
                 last_error: None,
+                ephemeral: false,
+                rss_cap_bytes: BudgetGovernor::rss_cap_bytes(kind, tier),
+                over_cap_samples: 0,
+                footprint_bytes: None,
             },
         );
         trace(
@@ -724,6 +1012,86 @@ impl Supervisor {
             serde_json::json!({ "key": key, "kind": kind.as_str() }),
         );
         Ok(key)
+    }
+
+    /// Register a caller-owned child (companion or `sofuu.spawn`) so
+    /// `runtime status`, aggregate footprint sampling and the RSS watchdog
+    /// can see it. There is no protocol handshake and no TTL: the caller
+    /// owns the lifetime and calls [`Supervisor::unregister_ephemeral`] when
+    /// the child is reaped. `cap_bytes` overrides the class default.
+    pub fn register_ephemeral(
+        &self,
+        kind: WorkerClass,
+        label: impl Into<String>,
+        process: Box<dyn WorkerProcess>,
+        cap_bytes: Option<u64>,
+        now_ms: u64,
+    ) -> Result<String, SupervisorError> {
+        if !kind.is_supervised() {
+            return Err(SupervisorError::NotAWorker(kind));
+        }
+        let tier = BudgetGovernor::global().tier();
+        let key = process.instance_uuid().to_string();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.workers.insert(
+            key.clone(),
+            Entry {
+                kind,
+                label: label.into(),
+                state: WorkerState::Active,
+                epoch: 0,
+                leases: 0,
+                last_used_ms: now_ms,
+                registered_ms: now_ms,
+                drain_started_ms: None,
+                teardown_ms: None,
+                intentional: false,
+                deaths: VecDeque::new(),
+                thrash_backoffs: 0,
+                envelope: None,
+                proc: Some(process),
+                last_error: None,
+                ephemeral: true,
+                rss_cap_bytes: cap_bytes.or_else(|| BudgetGovernor::rss_cap_bytes(kind, tier)),
+                over_cap_samples: 0,
+                footprint_bytes: None,
+            },
+        );
+        trace(
+            "worker_spawn",
+            serde_json::json!({ "key": key, "kind": kind.as_str(), "ephemeral": true }),
+        );
+        Ok(key)
+    }
+
+    /// Forget an ephemeral slot whose child the caller already reaped. This
+    /// never signals the PID: the caller owns the process.
+    pub fn unregister_ephemeral(&self, key: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let is_ephemeral = inner
+            .workers
+            .get(key)
+            .is_some_and(|e| e.ephemeral);
+        if !is_ephemeral {
+            return false;
+        }
+        inner.workers.remove(key);
+        let notify = inner.drain_notify.clone();
+        drop(inner);
+        notify.notify_all();
+        trace("worker_retire", serde_json::json!({ "key": key, "ephemeral": true }));
+        true
+    }
+
+    /// The slot key for a registered child, by PID. Used by the spawn seams
+    /// that only learn the PID after `spawn()` succeeds.
+    pub fn key_for_pid(&self, pid: u32) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .workers
+            .iter()
+            .find(|(_, e)| e.proc.as_ref().is_some_and(|p| p.pid() == pid))
+            .map(|(k, _)| k.clone())
     }
 
     /// Re-attach a caller-owned handle after the supervisor stopped or lost
@@ -970,7 +1338,18 @@ impl Supervisor {
                     continue;
                 }
             }
-            // 2. Drain an active, unleased worker whose TTL expired.
+            // 2. Sustained-footprint watchdog. This is the only place a live
+            //    PID is polled for size, and it uses the bare per-PID query so
+            //    it never overwrites the aggregate snapshot cache.
+            if self.enforce_rss_cap(&key, now_ms, &mut report) {
+                continue;
+            }
+            // 3. Phase eviction: a class the current phase does not need at
+            //    all is torn down now instead of waiting out an idle TTL.
+            if self.enforce_phase_need(&key, now_ms, &mut report) {
+                continue;
+            }
+            // 4. Drain an active, unleased worker whose TTL expired.
             let ttl = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 match inner.workers.get(&key) {
@@ -993,7 +1372,7 @@ impl Supervisor {
                     continue;
                 }
             }
-            // 3. Escalate a drain that overran its deadline.
+            // 4. Escalate a drain that overran its deadline.
             let hung = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner.workers.get(&key).is_some_and(|e| {
@@ -1009,7 +1388,124 @@ impl Supervisor {
         report
     }
 
+    /// Sustained RSS enforcement for one slot. Returns true when the slot was
+    /// handled (killed or removed) and the caller must stop processing it.
+    ///
+    /// One over-cap sample is noise (a raster spike, a lazy font mmap); two
+    /// consecutive 250 ms samples is a sustained breach, which is what the
+    /// 2026-12-11 incident looked like. Ephemeral children are killed and
+    /// forgotten in the same tick so `runtime status` never shows a corpse.
+    fn enforce_rss_cap(&self, key: &str, now_ms: u64, report: &mut SweepReport) -> bool {
+        let (cap, pid, ephem, kind) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = inner.workers.get(key) else {
+                return false;
+            };
+            let Some(cap) = entry.rss_cap_bytes else {
+                return false;
+            };
+            if entry.state != WorkerState::Active {
+                return false;
+            }
+            let Some(pid) = entry.proc.as_ref().map(|p| p.pid()) else {
+                return false;
+            };
+            (cap, pid, entry.ephemeral, entry.kind)
+        };
+        if std::env::var_os("SOFUU_NO_RSS_WATCHDOG").is_some() {
+            return false;
+        }
+        if kind == crate::rt::budget_governor::WorkerClass::Emu
+            && std::env::var_os("SOFUU_EMU_NO_WATCHDOG").is_some()
+        {
+            return false;
+        }
+        let identity_ok = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .workers
+                .get(key)
+                .and_then(|entry| entry.proc.as_ref())
+                .is_some_and(|proc| proc.identity_matches())
+        };
+        if !identity_ok {
+            // The PID was recycled or is gone: never sample or attribute a
+            // different process's footprint to this slot.
+            return false;
+        }
+        let Some(bytes) = crate::rt::budget_governor::pid_footprint_bytes(pid) else {
+            return false;
+        };
+        let over = bytes > cap;
+        let kill = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = inner.workers.get_mut(key) else {
+                return false;
+            };
+            entry.footprint_bytes = Some(bytes);
+            if !over {
+                entry.over_cap_samples = 0;
+                return false;
+            }
+            entry.over_cap_samples = entry.over_cap_samples.saturating_add(1);
+            entry.over_cap_samples >= 2
+        };
+        if !kill {
+            return false;
+        }
+        let (terminated, envelope) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = inner.workers.get_mut(key) else {
+                return false;
+            };
+            let terminated = if let Some(proc) = entry.proc.as_mut() {
+                if proc.identity_matches() {
+                    proc.kill();
+                    let _ = proc.try_exit();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            entry.state = WorkerState::Failed;
+            entry.intentional = true;
+            entry.teardown_ms = Some(now_ms);
+            entry.last_error = Some(format!(
+                "E_UI_MEM_BUDGET: {bytes} B > {cap} B cap"
+            ));
+            entry.proc = None;
+            (terminated, entry.envelope.clone())
+        };
+        if let Some(env) = envelope {
+            let _ = self.continuity.put(env);
+        }
+        trace(
+            "worker_mem_kill",
+            serde_json::json!({
+                "key": key,
+                "pid": pid,
+                "footprint_bytes": bytes,
+                "cap_bytes": cap,
+                "ephemeral": ephem,
+                "terminated": terminated,
+            }),
+        );
+        report.mem_killed.push(key.to_string());
+        if ephem {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.workers.remove(key);
+        }
+        true
+    }
+
     fn effective_ttl_ms(&self, entry: &Entry, tier: MemoryTier) -> u64 {
+        // Companions and caller-owned subprocesses have no supervisor TTL:
+        // their exit (or the RSS watchdog) ends them.
+        if entry.ephemeral {
+            return 0;
+        }
         let base = match entry.kind {
             WorkerClass::Brain => self
                 .brain_ttl_ms
@@ -1019,7 +1515,10 @@ impl Supervisor {
                 .unwrap_or_else(|| BudgetGovernor::mcp_idle_ttl_secs(tier) * 1000),
             // Rule A: destroyed immediately once the task/window finishes.
             WorkerClass::Ui | WorkerClass::Agent => 0,
-            WorkerClass::Coordinator | WorkerClass::Micro => 0,
+            WorkerClass::Coordinator
+            | WorkerClass::Micro
+            | WorkerClass::Emu
+            | WorkerClass::Subprocess => 0,
         };
         if base == 0 {
             return 0;
@@ -1031,7 +1530,7 @@ impl Supervisor {
     /// Two-phase teardown of one worker. Returns true when the pass handled
     /// the worker (drained, aborted, or left it unchanged on NACK).
     fn begin_drain(&self, key: &str, now_ms: u64, report: &mut SweepReport) -> bool {
-        let (epoch, proc) = {
+        let (epoch, proc, ephemeral) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.next_epoch = inner.next_epoch.wrapping_add(1).max(1);
             let epoch = inner.next_epoch;
@@ -1044,12 +1543,42 @@ impl Supervisor {
             entry.state = WorkerState::Draining;
             entry.epoch = epoch;
             entry.drain_started_ms = Some(now_ms);
-            (epoch, entry.proc.take())
+            (epoch, entry.proc.take(), entry.ephemeral)
         };
         let Some(mut proc) = proc else {
             self.finish_stopped(key, now_ms, None, false);
             return true;
         };
+        // A caller-owned child has no `PrepareShutdown`; terminate it with the
+        // same deadline escalation and forget the slot.
+        if ephemeral {
+            if proc.identity_matches() {
+                proc.terminate();
+            }
+            let started = Instant::now();
+            let mut exited = proc.try_exit();
+            while exited.is_none() && started.elapsed() < Duration::from_millis(EXIT_DEADLINE_MS) {
+                std::thread::sleep(Duration::from_millis(5));
+                exited = proc.try_exit();
+            }
+            if exited.is_none() {
+                if proc.identity_matches() {
+                    proc.kill();
+                }
+                let _ = proc.try_exit();
+            }
+            self.finish_stopped(key, now_ms, None, true);
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.workers.remove(key);
+            }
+            report.drained.push(key.to_string());
+            trace(
+                "worker_kill",
+                serde_json::json!({ "key": key, "ephemeral": true, "intentional": true }),
+            );
+            return true;
+        }
         let reply = proc.prepare_shutdown(epoch);
         match reply {
             PrepareReply::AckReady { envelope, stats } => {
@@ -1209,13 +1738,23 @@ impl Supervisor {
             Clean,
             FirstDeath,
             Quarantine,
+            EphemeralGone,
         }
         let action = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = inner.workers.get_mut(key) else {
                 return;
             };
-            if entry.intentional || (entry.state == WorkerState::Draining && entry.intentional) {
+            // A caller-owned child has no respawn contract: its exit is the
+            // normal end of the spawn (the caller decides what it meant).
+            if entry.ephemeral {
+                entry.proc = None;
+                entry.state = WorkerState::Stopped;
+                entry.teardown_ms = Some(now_ms);
+                Action::EphemeralGone
+            } else if entry.intentional
+                || (entry.state == WorkerState::Draining && entry.intentional)
+            {
                 entry.proc = None;
                 entry.state = WorkerState::Stopped;
                 entry.teardown_ms = Some(now_ms);
@@ -1248,6 +1787,13 @@ impl Supervisor {
         };
         match action {
             Action::Clean => {
+                report.drained.push(key.to_string());
+            }
+            Action::EphemeralGone => {
+                {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.workers.remove(key);
+                }
                 report.drained.push(key.to_string());
             }
             Action::Quarantine => {
@@ -1399,7 +1945,7 @@ impl Supervisor {
             inner
                 .workers
                 .iter()
-                .filter(|(_, e)| e.state == WorkerState::Active && e.leases == 0)
+                .filter(|(_, e)| e.state == WorkerState::Active && e.leases == 0 && !e.ephemeral)
                 .map(|(k, _)| k.clone())
                 .collect()
         };
@@ -1453,6 +1999,9 @@ impl Supervisor {
                 ttl_ms: self.effective_ttl_ms(e, tier),
                 deaths_30s: e.deaths.len(),
                 last_error: e.last_error.clone(),
+                ephemeral: e.ephemeral,
+                footprint_bytes: e.footprint_bytes,
+                rss_cap_bytes: e.rss_cap_bytes,
             })
             .collect();
         rows.sort_by(|a, b| a.key.cmp(&b.key));
@@ -1521,6 +2070,37 @@ impl Supervisor {
         Ok(plan)
     }
 
+    /// Pre-spawn admission (U0): Stop-Before-Spawn first, then refuse when the
+    /// freed budget still cannot hold the new child. Callers run this
+    /// immediately before `spawn()` and fail closed with `E_MEM_BUDGET`.
+    pub fn admit_spawn(
+        &self,
+        class: WorkerClass,
+        now_ms: u64,
+    ) -> Result<(), SupervisorError> {
+        let plan = self.stop_before_spawn(class, now_ms)?;
+        if let SpawnPlan::Deny {
+            needed_bytes,
+            spendable_bytes,
+        } = plan
+        {
+            trace(
+                "spawn_refused",
+                serde_json::json!({
+                    "class": class.as_str(),
+                    "needed_bytes": needed_bytes,
+                    "spendable_bytes": spendable_bytes,
+                }),
+            );
+            return Err(SupervisorError::MemBudget {
+                class,
+                needed_bytes,
+                spendable_bytes,
+            });
+        }
+        Ok(())
+    }
+
     /// A quiescence check used by the endurance gate: true when no worker is
     /// active and no lease is outstanding.
     pub fn is_quiescent(&self) -> bool {
@@ -1559,6 +2139,10 @@ pub struct ActivityScheduler {
     pub ui_hidden_since_ms: Option<u64>,
     pub ui_hidden_grace_ms: u64,
     pub last_tool_ms: u64,
+    /// Set once a host has driven the scheduler explicitly. A bare
+    /// `Supervisor` (one-shot CLI, unit tests) keeps Plan 1's TTL-only
+    /// behaviour instead of evicting on the default `Idle` phase.
+    pub engaged: bool,
 }
 
 impl Default for ActivityScheduler {
@@ -1576,10 +2160,12 @@ impl ActivityScheduler {
             ui_hidden_since_ms: None,
             ui_hidden_grace_ms: 2_000,
             last_tool_ms: 0,
+            engaged: false,
         }
     }
 
     pub fn set_phase(&mut self, phase: ActivePhase, now_ms: u64) {
+        self.engaged = true;
         if self.phase != phase {
             trace(
                 "phase_change",
@@ -1594,6 +2180,7 @@ impl ActivityScheduler {
     }
 
     pub fn set_ui_visible(&mut self, visible: bool, now_ms: u64) {
+        self.engaged = true;
         if self.ui_visible == visible {
             return;
         }
@@ -1609,8 +2196,17 @@ impl ActivityScheduler {
         });
         match (self.phase, class) {
             (_, WorkerClass::Coordinator | WorkerClass::Micro) => Need::Standby,
+            // Companions and user subprocesses are caller-owned: neither the
+            // phase nor the visibility clock may evict them.
+            (_, WorkerClass::Emu | WorkerClass::Subprocess) => Need::Standby,
+            // A window that is on screen is needed in every phase; a window
+            // that was just hidden keeps a short grace window for the close
+            // animation before it becomes a teardown candidate.
+            (_, WorkerClass::Ui) if self.ui_visible => Need::NeededNow,
+            (_, WorkerClass::Ui) if ui_past_grace => Need::StopNow,
+            (_, WorkerClass::Ui) => Need::Standby,
             (ActivePhase::Idle, WorkerClass::Brain | WorkerClass::Mcp) => Need::Standby,
-            (ActivePhase::Idle, WorkerClass::Agent | WorkerClass::Ui) => Need::StopNow,
+            (ActivePhase::Idle, WorkerClass::Agent) => Need::StopNow,
             (ActivePhase::Recall, WorkerClass::Brain) => Need::NeededNow,
             (ActivePhase::Recall, WorkerClass::Agent) => Need::NeededNow,
             (ActivePhase::Recall, WorkerClass::Mcp) => Need::Standby,
@@ -1620,12 +2216,9 @@ impl ActivityScheduler {
             (ActivePhase::ToolCall, WorkerClass::Mcp) => Need::NeededNow,
             (ActivePhase::ToolCall, WorkerClass::Agent) => Need::NeededNow,
             (ActivePhase::ToolCall, WorkerClass::Brain) => Need::Standby,
-            (ActivePhase::Ui, WorkerClass::Ui) => Need::NeededNow,
             (ActivePhase::Ui, WorkerClass::Agent) => Need::Standby,
             (ActivePhase::Ui, WorkerClass::Brain) => Need::Standby,
             (ActivePhase::Ui, WorkerClass::Mcp) => Need::Standby,
-            (_, WorkerClass::Ui) if ui_past_grace => Need::StopNow,
-            (_, WorkerClass::Ui) => Need::Standby,
         }
     }
 
@@ -1745,7 +2338,6 @@ mod tests {
     enum MockReply {
         Ack,
         Nack,
-        Fail,
     }
 
     impl MockProc {
@@ -1825,7 +2417,6 @@ mod tests {
                         critical_guards: 0,
                     },
                 },
-                MockReply::Fail => PrepareReply::Failed("control channel lost".to_string()),
             }
         }
         fn terminate(&mut self) {
@@ -2198,6 +2789,162 @@ mod tests {
         assert_eq!(s.state(&key), Some(WorkerState::Active));
     }
 
+    // ── U0/U1/U3: ephemeral slots, phase eviction, RSS watchdog ─────────
+
+    #[test]
+    fn an_ephemeral_slot_is_visible_but_never_ttl_drained() {
+        let s = sup(10, 10);
+        let key = s
+            .register_ephemeral(
+                WorkerClass::Subprocess,
+                "spawn",
+                MockProc::new(301, "eph-1"),
+                None,
+                0,
+            )
+            .unwrap();
+        let rows = s.status(5_000);
+        let row = rows.iter().find(|r| r.key == key).expect("slot is visible");
+        assert!(row.ephemeral);
+        assert_eq!(row.ttl_ms, 0, "a caller-owned child has no supervisor TTL");
+        assert_eq!(row.pid, Some(301));
+        assert_eq!(row.kind, WorkerClass::Subprocess);
+        assert!(s.worker_pids().contains(&301));
+
+        // A 10 ms class TTL must not touch it: the spawner owns the lifetime.
+        let report = s.sweep(5_000);
+        assert!(report.drained.is_empty(), "{report:?}");
+        assert_eq!(s.state(&key), Some(WorkerState::Active));
+
+        assert!(s.unregister_ephemeral(&key));
+        assert!(s.status(5_000).iter().all(|r| r.key != key));
+        assert!(!s.unregister_ephemeral(&key), "forgetting twice is a no-op");
+    }
+
+    #[test]
+    fn unregister_ephemeral_never_removes_a_handshaken_worker() {
+        let s = sup(60_000, 60_000);
+        let key = s
+            .register(
+                WorkerClass::Brain,
+                "brain",
+                MockProc::new(302, "i-owned"),
+                None,
+                0,
+            )
+            .unwrap();
+        assert!(!s.unregister_ephemeral(&key));
+        assert_eq!(s.state(&key), Some(WorkerState::Active));
+    }
+
+    #[test]
+    fn phase_eviction_stops_an_unneeded_class_on_the_sweep() {
+        let s = sup(60_000, 60_000);
+        s.register(
+            WorkerClass::Mcp,
+            "blender",
+            MockProc::new(303, "i-mcp"),
+            None,
+            0,
+        )
+        .unwrap();
+        s.register(
+            WorkerClass::Brain,
+            "brain",
+            MockProc::new(304, "i-brain"),
+            None,
+            0,
+        )
+        .unwrap();
+        // Not engaged: a bare supervisor keeps Plan 1's TTL-only behaviour.
+        assert!(s.sweep(1_000).drained.is_empty());
+
+        s.set_phase(ActivePhase::Code, 1_000);
+        let report = s.sweep(1_100);
+        assert!(report.drained.contains(&"i-mcp".to_string()), "{report:?}");
+        assert!(
+            !report.drained.contains(&"i-brain".to_string()),
+            "the brain is standby in Code, not garbage"
+        );
+        assert_eq!(s.state("i-mcp"), Some(WorkerState::Stopped));
+        assert_eq!(s.state("i-brain"), Some(WorkerState::Active));
+    }
+
+    #[test]
+    fn a_visible_window_is_never_phase_evicted() {
+        let s = sup(60_000, 60_000);
+        s.register(
+            WorkerClass::Ui,
+            "window",
+            MockProc::new(305, "i-ui"),
+            None,
+            0,
+        )
+        .unwrap();
+        s.set_ui_visible(true, 0);
+        s.set_phase(ActivePhase::Idle, 0);
+        assert!(s.sweep(10_000).drained.is_empty());
+        // Hiding it starts the grace clock; after that the renderer is a
+        // teardown candidate in every phase.
+        s.set_ui_visible(false, 10_000);
+        let report = s.sweep(20_000);
+        assert_eq!(report.drained, vec!["i-ui".to_string()]);
+    }
+
+    #[test]
+    fn a_sustained_rss_breach_kills_on_the_second_sweep() {
+        if std::env::var_os("SOFUU_NO_RSS_WATCHDOG").is_some() {
+            return; // operator escape hatch is on for this host
+        }
+        let s = sup(60_000, 60_000);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        // A 1-byte ceiling makes any live process a sustained breach, so the
+        // test exercises the two-sample rule without allocating 80 MB.
+        let key = s
+            .register_ephemeral(
+                WorkerClass::Subprocess,
+                "spawn",
+                Box::new(PidOnly::new(child.id(), "spawn")),
+                Some(1),
+                0,
+            )
+            .unwrap();
+        let first = s.sweep(1_000);
+        assert!(first.mem_killed.is_empty(), "one sample is noise: {first:?}");
+        let second = s.sweep(1_250);
+        assert_eq!(second.mem_killed, vec![key.clone()]);
+        assert!(
+            s.status(1_300).iter().all(|r| r.key != key),
+            "an ephemeral kill forgets the slot in the same tick"
+        );
+        // The child was signalled; the test owns the reap.
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn supervisor_errors_carry_a_stable_code() {
+        assert_eq!(
+            SupervisorError::MemBudget {
+                class: WorkerClass::Emu,
+                needed_bytes: 1,
+                spendable_bytes: 0,
+            }
+            .code(),
+            "E_MEM_BUDGET"
+        );
+        assert_eq!(
+            SupervisorError::Quarantined("k".into()).code(),
+            "E_WORKER_CRASH_LOOP"
+        );
+        assert_eq!(
+            SupervisorError::NotAWorker(WorkerClass::Coordinator).code(),
+            "E_WORKER_STATE"
+        );
+    }
+
     // ── §6.1.4 kernel exit watching ─────────────────────────────────────
 
     /// A real child plus the start time captured at handshake, so the
@@ -2288,7 +3035,7 @@ mod tests {
         // Unexpected: someone SIGKILLs the worker. The kernel watch is the
         // only reason the supervisor learns about it; there is no waitpid
         // probe on every tick.
-        let mut child = spawn_sleep();
+        let child = spawn_sleep();
         let pid = child.id();
         let start = process_start_abstime(pid).expect("child start time");
         let s = sup(60_000, 60_000);
@@ -2466,5 +3213,126 @@ mod tests {
     fn decoy_still_alive(pid: u32) -> bool {
         // SAFETY: signal 0 probes liveness without delivering a signal.
         unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn pid_only_try_exit_reports_exit_without_stealing_wait_status() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 7")
+            .spawn()
+            .expect("spawn sh");
+        let pid = child.id();
+        let mut proc = PidOnly::new(pid, "emu-serve");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut exit = None;
+        while Instant::now() < deadline {
+            exit = proc.try_exit();
+            if exit.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let exit = exit.expect("PidOnly::try_exit must report a dead child");
+        assert_eq!(exit.code, Some(7), "exit status must be observed: {exit:?}");
+        // WNOWAIT left the status for the real owner (std Child::wait).
+        let status = child.wait().expect("owner still reaps its child");
+        assert_eq!(status.code(), Some(7), "the owner must get the real wait status");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn ephemeral_emu_slot_clears_on_sweep_after_idle_exit() {
+        // LC2: an emu-serve child that exits on its own idle timer is observed
+        // by PidOnly::try_exit on the next sweep without stealing its wait
+        // status, so the phantom slot and its 256 MiB budget claim disappear.
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 0.05; exit 0")
+            .spawn()
+            .expect("spawn sh");
+        let pid = child.id();
+        let s = sup(60_000, 60_000);
+        let key = s
+            .register_ephemeral(
+                WorkerClass::Emu,
+                "emu-serve",
+                Box::new(PidOnly::new(pid, "emu-serve")),
+                None,
+                0,
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        let report = s.sweep(1_000);
+        assert!(
+            report.drained.contains(&key),
+            "an exited emu-serve slot must clear on the first sweep: {report:?}"
+        );
+        assert!(s.status(1_100).iter().all(|r| r.key != key));
+        let status = child.wait().expect("owner still reaps its child");
+        assert!(status.success());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn ephemeral_mcp_slot_is_evicted_on_phase_code() {
+        let child = spawn_sleep();
+        let pid = child.id();
+        let s = sup(60_000, 60_000);
+        let key = s
+            .register_ephemeral(
+                WorkerClass::Mcp,
+                "mcp",
+                Box::new(PidOnly::new(pid, "mcp")),
+                None,
+                0,
+            )
+            .unwrap();
+        s.set_phase(ActivePhase::Code, 1_000);
+        let report = s.sweep(1_100);
+        assert!(
+            report.drained.contains(&key),
+            "Code phase must reap the ephemeral MCP slot: {report:?}"
+        );
+        assert!(s.status(1_200).iter().all(|r| r.key != key));
+        let mut child = child;
+        let _ = child.wait();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn rss_cap_skips_a_mismatched_start_time() {
+        if std::env::var_os("SOFUU_NO_RSS_WATCHDOG").is_some() {
+            return;
+        }
+        let mut child = spawn_sleep();
+        let pid = child.id();
+        let mut proc = PidOnly::new(pid, "spawn");
+        proc.start_time = proc.start_time.map(|t| t.wrapping_add(1));
+        let s = sup(60_000, 60_000);
+        let key = s
+            .register_ephemeral(
+                WorkerClass::Subprocess,
+                "spawn",
+                Box::new(proc),
+                Some(1),
+                0,
+            )
+            .unwrap();
+        let first = s.sweep(1_000);
+        let second = s.sweep(1_250);
+        assert!(first.mem_killed.is_empty(), "{first:?}");
+        assert!(second.mem_killed.is_empty(), "{second:?}");
+        assert!(
+            s.status(1_300)
+                .iter()
+                .find(|r| r.key == key)
+                .is_some_and(|r| r.footprint_bytes.is_none()),
+            "a mismatched PID must not be sampled for its footprint"
+        );
+        assert!(decoy_still_alive(pid), "the unrelated process must survive");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

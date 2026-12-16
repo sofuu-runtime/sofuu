@@ -30,7 +30,10 @@
 // no file IO. Module compilation uses a synthetic module name
 // ("<sofuu-parse:...>") so a probe can never register itself in
 // ctx->loaded_modules under a real specifier and shadow the file's own
-// later import.
+// later import. The ESM loader (rt/engine.rs) recognises that prefix:
+// relative imports are read from the real path the synthetic name carries
+// but compiled under their synthetic name too, so the dependency check is
+// real while the registry stays isolated.
 //
 // "ts: true" strips TypeScript type syntax first (crate::ts::strip keeps
 // byte offsets and newlines, so reported line numbers stay accurate).
@@ -107,8 +110,16 @@ unsafe fn compile_only(ctx: *mut JSContext, src: &str, filename: &str, module: b
 
     // The parser reports fileName/lineNumber only when it has a name, and
     // module probes are registered under it - hence the synthetic prefix.
+    // The name must carry a directory: QuickJS's relative-import resolver
+    // keeps only the part before the last '/', so a bare "file.js" would
+    // drop the prefix from every import and send it to the npm loader.
     let label = if module {
-        format!("<sofuu-parse:{}>", filename)
+        let rooted = if filename.contains('/') {
+            filename.to_string()
+        } else {
+            format!("./{filename}")
+        };
+        format!("<sofuu-parse:{}>", rooted)
     } else {
         filename.to_string()
     };

@@ -12,7 +12,7 @@
 [![MCP Native](https://img.shields.io/badge/MCP-Native-purple.svg)](https://docs.sofuu.xyz/plugins/)
 [![Docs](https://img.shields.io/badge/docs-sofuu.xyz-blue.svg)](https://docs.sofuu.xyz/)
 
-> *Beta software in active development. Feature readiness and platform verification vary across targets — see [BENCHMARKS.md](BENCHMARKS.md), [COMPAT.md](COMPAT.md), [TESTING.md](TESTING.md), and [REMAINING-MISSING-AND-BUGS.md](REMAINING-MISSING-AND-BUGS.md).*
+> *Beta software in active development. Feature readiness and platform verification vary across targets — see [BENCHMARKS.md](BENCHMARKS.md), [COMPAT.md](COMPAT.md), and [TESTING.md](TESTING.md).*
 
 ---
 
@@ -23,7 +23,7 @@ Sofuu unifies the AI application substrate inside a single native runtime (Rust,
 ### What Ships at the Core
 
 * **Autonomous Agent Runtime (`sofuu.agent`, `sofuu.ai`):** Multi-step agent loops, cooperative scheduling, sub-agents, deterministic step/token budgets, prompt-cache prefix support, fallback model routing, and native streaming across OpenAI, Anthropic, and compatible endpoints (`vLLM`, `llama.cpp`, Ollama, OpenRouter).
-* **Kaze Language & Standalone Compilation (`sofuu compile`):** Compile JavaScript, TypeScript, or pure `.kaze` AI routines ([KAZE-VISION.md](KAZE-VISION.md), [KAZE-EMBEDDED.md](KAZE-EMBEDDED.md), [example-agents](example-agents/README.md)) into single executables across profile sizes (`micro`, `lean`, `full`).
+* **Kaze Language & Standalone Compilation (`sofuu compile`):** Compile JavaScript, TypeScript, or pure `.kaze` AI routines ([example-agents](example-agents/README.md)) into single executables across profile sizes (`micro`, `lean`, `full`).
 * **Model Context Protocol (`sofuu.mcp`):** Native MCP client and server (`stdio`, Streamable HTTP, SSE, and zero-spawn `direct` in-process transport), configurable tool policies, and standalone MCP server binaries (`sofuu mcp build`).
 * **On-Device Cognitive Memory (`sofuu.memory`):** Built-in encrypted QTSQ local vector storage, decay/consolidation, offline 768-dim trigram embeddings (`sofuu.ai.embedLocal`), and portable `.qtsq` containers with SIMD search.
 * **Safety, Diagnostics & Observability:** Policy/sandbox isolation (`sofuu.sandbox`, SSRF/path/secret guards), unified `v1` error envelopes, Scouter mathematical context/memory health checks (`sofuu.scouter`), JSONL run traces (`sofuu runs`, `sofuu resume`), plus built-in `sofuu lint` and isolated `sofuu test`.

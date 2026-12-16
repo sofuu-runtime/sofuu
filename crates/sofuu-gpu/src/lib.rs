@@ -337,8 +337,9 @@ mod tests {
     }
 
     use sofuu_ui::{
-        EFFECT_AURORA, EFFECT_BORDER_BEAM, EFFECT_CURSOR_GLOW, EFFECT_PULSE_RING, EFFECT_SHIMMER,
-        EFFECT_TOUCH_RIPPLE, EFFECT_VOICE_ORB, PARTICLE_CIRCLE, PARTICLE_RIBBON, PARTICLE_SPARK,
+        EFFECT_AURORA, EFFECT_BORDER_BEAM, EFFECT_CURSOR_GLOW, EFFECT_GRAIN, EFFECT_PIXELATE,
+        EFFECT_PULSE_RING, EFFECT_RGB_SPLIT, EFFECT_SCANLINES, EFFECT_SHIMMER, EFFECT_TOUCH_RIPPLE,
+        EFFECT_VIGNETTE, EFFECT_VOICE_ORB, PARTICLE_CIRCLE, PARTICLE_RIBBON, PARTICLE_SPARK,
     };
 
     #[test]
@@ -364,8 +365,13 @@ mod tests {
                 EFFECT_AURORA,
                 EFFECT_PULSE_RING,
                 EFFECT_VOICE_ORB,
+                EFFECT_RGB_SPLIT,
+                EFFECT_GRAIN,
+                EFFECT_SCANLINES,
+                EFFECT_VIGNETTE,
+                EFFECT_PIXELATE,
             ],
-            [0, 1, 2, 3, 4, 5, 6]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         assert_eq!(
             [PARTICLE_CIRCLE, PARTICLE_RIBBON, PARTICLE_SPARK],
@@ -381,6 +387,11 @@ mod tests {
             "aurora",
             "pulse_ring",
             "voice_orb",
+            "rgb_split",
+            "grain",
+            "scanlines",
+            "vignette",
+            "pixelate",
         ];
         for (id, name) in msl_effects.iter().enumerate() {
             let arm = format!("case {id}u: c = effect_{name}(in); break;");
@@ -406,7 +417,7 @@ mod tests {
             sofuu_ui::shaders::GLSL_ES3_SRC,
             sofuu_ui::shaders::GLSL_450_SRC,
         ] {
-            for id in 0..=6u32 {
+            for id in 0..=11u32 {
                 assert!(
                     src.contains(&format!("v_kind == {id}u")),
                     "GLSL effect branch {id} missing"

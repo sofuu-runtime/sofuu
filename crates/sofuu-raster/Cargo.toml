@@ -11,4 +11,5 @@ path = "src/lib.rs"
 
 [dependencies]
 sofuu-ui = { workspace = true }
+sofuu-alloc = { path = "../sofuu-alloc" }
 png = { version = "0.17", default-features = false }

@@ -187,6 +187,10 @@ typedef struct kaze_arena_t {
     void *raw;       /* first block's malloc pointer; init_heap only */
     kaze_arena_block_t *first; /* anchor block of the chain; NULL for caller storage */
     kaze_arena_block_t *cur;   /* block that base/cap/offset describe */
+    /* Hard ceiling for the whole owned chain in usable bytes; 0 = uncapped.
+     * kz_vm_create pins this from its arena_bytes argument so a VM arena can
+     * grow for bounded fixed/parse overhead but never without bound (CA4). */
+    size_t max_bytes;
 } kaze_arena_t;
 
 /* Chained blocks grow geometrically from the initial capacity up to this many

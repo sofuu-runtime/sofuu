@@ -10,6 +10,7 @@ name = "sofuu_ffi"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+sofuu-alloc = { path = "../sofuu-alloc" }
 libc = "0.2"
 
 # M10: NO dev-dependency on sofuu-core. The lib tests used to link it to

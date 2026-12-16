@@ -993,9 +993,32 @@ kz_vm_t *kz_vm_create(const uint8_t *bc, size_t bc_len, size_t arena_bytes, uint
         kz_copy(g_vm_last_error, sizeof g_vm_last_error, "the module is empty");
         return NULL;
     }
-    if (!kaze_arena_init_heap(&arena, bytes)) {
-        kz_copy(g_vm_last_error, sizeof g_vm_last_error, "cannot reserve the VM arena");
-        return NULL;
+    /* CA4: cap the chained VM arena. The caller's arena_bytes funds program
+     * values; the VM's fixed header/bytecode/local pool and the parse tables
+     * (bounded by the bytecode length) are covered by a deterministic
+     * allowance, so a runaway script fails closed with E_KAZE_MEMORY instead
+     * of growing until the host OOMs. The first block already includes the
+     * fixed footprint so ordinary modules never trigger a chain just to hold
+     * their own local pool and capture buffer. */
+    {
+        size_t fixed_overhead = sizeof(kz_vm_t) + bc_len
+            + (size_t)(KZ_CAP_JSON_MAX + 1u) + (size_t)4096u
+            + (size_t)KZ_VM_MAX_FRAMES * (size_t)KZ_VM_MAX_LOCALS * sizeof(kz_value);
+        size_t parse_overhead = 0u;
+        size_t initial;
+        if (bc_len <= (SIZE_MAX - (size_t)512u * 1024u) / 16u) {
+            parse_overhead = bc_len * 16u + (size_t)512u * 1024u;
+        }
+        initial = (fixed_overhead <= SIZE_MAX - bytes) ? bytes + fixed_overhead : SIZE_MAX;
+        if (!kaze_arena_init_heap(&arena, initial)) {
+            kz_copy(g_vm_last_error, sizeof g_vm_last_error, "cannot reserve the VM arena");
+            return NULL;
+        }
+        if (parse_overhead <= SIZE_MAX - initial) {
+            arena.max_bytes = initial + parse_overhead;
+        } else {
+            arena.max_bytes = SIZE_MAX;
+        }
     }
     vm = (kz_vm_t *)kmalloc(&arena, sizeof *vm);
     if (vm == NULL) {

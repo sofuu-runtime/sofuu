@@ -58,6 +58,11 @@ mod gl {
         ctx: *mut c_void,
         gles: Option<GlesRenderer>,
         target: Option<Target>,
+        /// CA4: explicit non-Metal staging arena for GL readback. The raw
+        /// bottom-up `glReadPixels` buffer comes from this retained arena
+        /// (account `GpuStaging`), is reset per frame, and is decommitted by
+        /// `purge(Warn|Critical)`. macOS Metal's zero-copy path is untouched.
+        staging: std::sync::Arc<sofuu_alloc::SofuuArena>,
     }
 
     // The context is created and used through `&mut self`; the C shim's
@@ -103,11 +108,17 @@ mod gl {
                 unsafe { (sys.destroy)(ctx) };
                 return Err(err);
             }
+            let staging = sofuu_alloc::SofuuArena::new_shared(
+                1024 * 1024,
+                sofuu_alloc::ArenaMode::RetainOneChunk,
+                sofuu_alloc::account::MemoryAccount::global(sofuu_alloc::AccountId::GpuStaging),
+            );
             Ok(Self {
                 sys,
                 ctx,
                 gles: Some(gles),
                 target: None,
+                staging,
             })
         }
 
@@ -173,13 +184,21 @@ mod gl {
                 .ok_or_else(|| "E_UI_GL_INIT: renderer was dropped".to_string())?;
             gles.bind_offscreen_target(target.fbo);
             gles.render(uniforms, dl)?;
-            let mut bottom_up = vec![0u8; width as usize * height as usize * 4];
-            gles.read_offscreen(width, height, &mut bottom_up)?;
+            let len = width as usize * height as usize * 4;
+            // SAFETY: the previous frame's ArenaBuf was dropped before render
+            // returned; this method holds `&mut self`.
+            unsafe { self.staging.reset_shared() };
+            let mut staging_buf = self
+                .staging
+                .alloc_zeroed(len, 4)
+                .map_err(|e| format!("E_MEM_BUDGET: gpu staging {len} B refused: {e}"))?;
+            let bottom_up = staging_buf.as_mut_slice();
+            gles.read_offscreen(width, height, bottom_up)?;
             gles.bind_offscreen_target(0);
 
             // GL reads bottom-up; PNG and the Metal backend are top-down.
             let stride = width as usize * 4;
-            let mut top_down = vec![0u8; bottom_up.len()];
+            let mut top_down = vec![0u8; len];
             for y in 0..height as usize {
                 let src = (height as usize - 1 - y) * stride;
                 let dst = y * stride;

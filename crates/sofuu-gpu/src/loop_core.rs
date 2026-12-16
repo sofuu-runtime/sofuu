@@ -1249,7 +1249,7 @@ fn capture_frame(
     } else {
         let mut renderer = crate::offscreen::OffscreenRenderer::new(&engine.atlas)?;
         let rgba = renderer.render(&uniforms, frame, physical_w, physical_h)?;
-        (rgba, renderer.backend_name().to_string())
+        (sofuu_raster::image::PixelBuf::from_vec(rgba), renderer.backend_name().to_string())
     };
     write_png(&request.path, physical_w, physical_h, &rgba)?;
 

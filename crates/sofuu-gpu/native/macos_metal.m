@@ -1410,7 +1410,9 @@ typedef struct {
 @implementation SofuuBlurSlot
 @end
 
-@interface SofuuMacWindow : NSObject
+@interface SofuuMacWindow : NSObject {
+    NSUInteger uploadQuiet[9];
+}
 @property (nonatomic, strong) NSWindow* window;
 @property (nonatomic, strong) SofuuMetalView* view;
 @property (nonatomic, strong) SofuuWindowDelegate* delegate;
@@ -1452,9 +1454,13 @@ typedef struct {
  * command buffer that owns each slot; reuse waits for it first. */
 @property (nonatomic, assign) NSUInteger uploadSlot;
 @property (nonatomic, strong) NSMutableArray* uploadCommands;
+- (NSUInteger*)uploadQuietSlot:(NSUInteger)index;
 @end
 
 @implementation SofuuMacWindow
+- (NSUInteger*)uploadQuietSlot:(NSUInteger)index {
+    return &uploadQuiet[index % 9];
+}
 @end
 
 static id<MTLRenderPipelineState> make_pipeline(
@@ -1658,27 +1664,72 @@ static uint64_t compute_backdrop_cache_key(
  * The returned buffer is bound at `*offsetOut` (slot * stride), never at 0,
  * so the previous two frames' bytes stay intact while the GPU reads them.
  * Growing reallocates all three slots to the same rounded power-of-two
- * stride; nothing here is freed between frames, which is what makes a
- * steady-state 120 Hz stream allocation-free. */
+ * stride, which is what makes a steady-state 120 Hz stream allocation-free.
+ *
+ * The ring also shrinks: an overgrown slot is a high-water mark, and a
+ * one-off 4 MiB table must not pin that memory for the renderer's lifetime.
+ * `quietFrames` counts consecutive frames whose need is either zero or
+ * below a quarter of the capacity; after SOFUU_UPLOAD_QUIET_FRAMES of them
+ * the ring is reallocated at `max(4096, ceil_pow2(bytes))`. A frame that
+ * needs its capacity resets the counter, so a single quiet frame cannot
+ * trigger an allocate/grow cycle. */
+enum {
+    SOFUU_UPLOAD_RING_FLOOR = 4096,
+    SOFUU_UPLOAD_QUIET_FRAMES = 8,
+};
+
+static NSUInteger upload_ring_capacity(NSUInteger bytes) {
+    NSUInteger cap = SOFUU_UPLOAD_RING_FLOOR;
+    while (cap < bytes) cap *= 2;
+    return cap;
+}
+
+static id<MTLBuffer> upload_ring_alloc(id<MTLDevice> device, NSUInteger cap) {
+    return [device newBufferWithLength:cap * 3
+                               options:MTLResourceStorageModeShared];
+}
+
 static id<MTLBuffer> ensure_upload_buffer(
     id<MTLDevice> device,
     id<MTLBuffer> buf,
     const void* data,
     NSUInteger bytes,
     NSUInteger slot,
-    NSUInteger* offsetOut
+    NSUInteger* offsetOut,
+    NSUInteger* quietFrames
 ) {
     if (bytes == 0 || data == NULL) {
         if (offsetOut) *offsetOut = 0;
+        /* An unused ring still ages: bursty instance types (backdrops,
+         * particles) would otherwise keep their largest frame forever. */
+        NSUInteger stride = buf ? buf.length / 3 : 0;
+        if (buf && stride > SOFUU_UPLOAD_RING_FLOOR) {
+            if (++(*quietFrames) >= SOFUU_UPLOAD_QUIET_FRAMES) {
+                *quietFrames = 0;
+                return upload_ring_alloc(device, SOFUU_UPLOAD_RING_FLOOR);
+            }
+        } else if (quietFrames) {
+            *quietFrames = 0;
+        }
         return buf;
     }
     NSUInteger stride = buf ? buf.length / 3 : 0;
     if (!buf || stride < bytes) {
-        NSUInteger cap = 4096;
-        while (cap < bytes) cap *= 2;
-        buf = [device newBufferWithLength:cap * 3
-                                  options:MTLResourceStorageModeShared];
+        NSUInteger cap = upload_ring_capacity(bytes);
+        buf = upload_ring_alloc(device, cap);
         stride = cap;
+        if (quietFrames) *quietFrames = 0;
+    } else if (stride / 4 > bytes) {
+        if (++(*quietFrames) >= SOFUU_UPLOAD_QUIET_FRAMES) {
+            *quietFrames = 0;
+            NSUInteger cap = upload_ring_capacity(bytes);
+            if (cap < stride) {
+                buf = upload_ring_alloc(device, cap);
+                stride = cap;
+            }
+        }
+    } else if (quietFrames) {
+        *quietFrames = 0;
     }
     NSUInteger offset = slot * stride;
     memcpy((uint8_t*)buf.contents + offset, data, bytes);
@@ -2235,15 +2286,17 @@ static int render_drawlist(
         }
         NSUInteger clipOff = 0, quadOff = 0, ribbonOff = 0, strokeOff = 0;
         NSUInteger glyphOff = 0, iconOff = 0, effectOff = 0, particleOff = 0, backdropOff = 0;
-        if (clips_count > 0) win.clipBuf = ensure_upload_buffer(win.device, win.clipBuf, clips, (NSUInteger)clips_count * 16, slot, &clipOff);
-        if (quads_count > 0) win.quadBuf = ensure_upload_buffer(win.device, win.quadBuf, quads, (NSUInteger)quads_count * 80, slot, &quadOff);
-        if (ribbons_count > 0) win.ribbonBuf = ensure_upload_buffer(win.device, win.ribbonBuf, ribbons, (NSUInteger)ribbons_count * 48, slot, &ribbonOff);
-        if (strokes_count > 0) win.strokeBuf = ensure_upload_buffer(win.device, win.strokeBuf, strokes, (NSUInteger)strokes_count * 48, slot, &strokeOff);
-        if (glyphs_count > 0) win.glyphBuf = ensure_upload_buffer(win.device, win.glyphBuf, glyphs, (NSUInteger)glyphs_count * 48, slot, &glyphOff);
-        if (icons_count > 0) win.iconBuf = ensure_upload_buffer(win.device, win.iconBuf, icons, (NSUInteger)icons_count * 48, slot, &iconOff);
-        if (effects_count > 0) win.effectBuf = ensure_upload_buffer(win.device, win.effectBuf, effects, (NSUInteger)effects_count * 80, slot, &effectOff);
-        if (particles_count > 0) win.particleBuf = ensure_upload_buffer(win.device, win.particleBuf, particles, (NSUInteger)particles_count * 32, slot, &particleOff);
-        if (backdrops_count > 0) win.backdropBuf = ensure_upload_buffer(win.device, win.backdropBuf, backdrops, (NSUInteger)backdrops_count * 64, slot, &backdropOff);
+        /* Always tick all nine rings, even at count 0: the quiet-frame
+         * counter is what lets an unused ring give its watermark back. */
+        win.clipBuf = ensure_upload_buffer(win.device, win.clipBuf, clips, (NSUInteger)clips_count * 16, slot, &clipOff, [win uploadQuietSlot:0]);
+        win.quadBuf = ensure_upload_buffer(win.device, win.quadBuf, quads, (NSUInteger)quads_count * 80, slot, &quadOff, [win uploadQuietSlot:1]);
+        win.ribbonBuf = ensure_upload_buffer(win.device, win.ribbonBuf, ribbons, (NSUInteger)ribbons_count * 48, slot, &ribbonOff, [win uploadQuietSlot:2]);
+        win.strokeBuf = ensure_upload_buffer(win.device, win.strokeBuf, strokes, (NSUInteger)strokes_count * 48, slot, &strokeOff, [win uploadQuietSlot:3]);
+        win.glyphBuf = ensure_upload_buffer(win.device, win.glyphBuf, glyphs, (NSUInteger)glyphs_count * 48, slot, &glyphOff, [win uploadQuietSlot:4]);
+        win.iconBuf = ensure_upload_buffer(win.device, win.iconBuf, icons, (NSUInteger)icons_count * 48, slot, &iconOff, [win uploadQuietSlot:5]);
+        win.effectBuf = ensure_upload_buffer(win.device, win.effectBuf, effects, (NSUInteger)effects_count * 80, slot, &effectOff, [win uploadQuietSlot:6]);
+        win.particleBuf = ensure_upload_buffer(win.device, win.particleBuf, particles, (NSUInteger)particles_count * 32, slot, &particleOff, [win uploadQuietSlot:7]);
+        win.backdropBuf = ensure_upload_buffer(win.device, win.backdropBuf, backdrops, (NSUInteger)backdrops_count * 64, slot, &backdropOff, [win uploadQuietSlot:8]);
 
         id<MTLBuffer> clipB = clips_count > 0 ? win.clipBuf : nil;
         id<MTLBuffer> quadB = quads_count > 0 ? win.quadBuf : nil;

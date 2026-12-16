@@ -19,7 +19,7 @@ use sofuu_ui::a11y::FlatNode;
 
 use super::dbus::{
     self, Message, Value, ERROR, FIELD_DESTINATION, FIELD_ERROR_NAME, FIELD_INTERFACE,
-    FIELD_MEMBER, FIELD_PATH, FIELD_REPLY_SERIAL, FIELD_SENDER, FIELD_SIGNATURE, METHOD_CALL,
+    FIELD_MEMBER, FIELD_PATH, FIELD_REPLY_SERIAL, FIELD_SENDER, METHOD_CALL,
     METHOD_RETURN,
 };
 
@@ -808,7 +808,6 @@ fn introspect_xml() -> String {
 struct Bus {
     stream: UnixStream,
     serial: u32,
-    buffer: Vec<u8>,
 }
 
 impl Bus {
@@ -818,7 +817,6 @@ impl Bus {
         let mut bus = Self {
             stream,
             serial: 1,
-            buffer: Vec::new(),
         };
         bus.authenticate()?;
         Ok(bus)
@@ -866,13 +864,6 @@ impl Bus {
             revents: 0,
         };
         unsafe { libc::poll(&mut pfd, 1, timeout_ms) > 0 }
-    }
-
-    fn read_exact(&mut self, len: usize) -> std::io::Result<()> {
-        let mut buf = vec![0u8; len];
-        self.stream.read_exact(&mut buf)?;
-        self.buffer = buf;
-        Ok(())
     }
 
     fn read_message(&mut self) -> Result<Option<Message>, String> {

@@ -1,0 +1,18 @@
+[package]
+name = "sofuu-alloc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency pure-Rust memory subsystem: OS VM substrate, per-subsystem accounts, arenas, slabs, pools, and C-heap bridges"
+
+[features]
+default = []
+# A6 phase 1: pass-through counting GlobalAlloc for per-binary Rust-heap
+# telemetry. Never enabled in the shipped binary.
+counting = []
+# A6 phase 2: segregated 16 B - 8 KiB GlobalAlloc. Enabled only if the
+# retention benchmark proves >20% small-object retention after purge.
+small-slab = []
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

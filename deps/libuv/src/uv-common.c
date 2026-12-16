@@ -52,6 +52,12 @@ static uv__allocator_t uv__allocator = {
   free,
 };
 
+/* CA1: one-way replacement latch. `uv_replace_allocator` is only valid
+ * before libuv has allocated anything; overwriting the callbacks after a
+ * block or loop exists would hand foreign pointers to the new free. */
+static int uv__allocator_replaced = 0;
+static int uv__allocator_used = 0;
+
 char* uv__strdup(const char* s) {
   size_t len = strlen(s) + 1;
   char* m = uv__malloc(len);
@@ -73,6 +79,7 @@ char* uv__strndup(const char* s, size_t n) {
 }
 
 void* uv__malloc(size_t size) {
+  uv__allocator_used = 1;
   if (size > 0)
     return uv__allocator.local_malloc(size);
   return NULL;
@@ -84,16 +91,19 @@ void uv__free(void* ptr) {
   /* Libuv expects that free() does not clobber errno.  The system allocator
    * honors that assumption but custom allocators may not be so careful.
    */
+  uv__allocator_used = 1;
   saved_errno = errno;
   uv__allocator.local_free(ptr);
   errno = saved_errno;
 }
 
 void* uv__calloc(size_t count, size_t size) {
+  uv__allocator_used = 1;
   return uv__allocator.local_calloc(count, size);
 }
 
 void* uv__realloc(void* ptr, size_t size) {
+  uv__allocator_used = 1;
   if (size > 0)
     return uv__allocator.local_realloc(ptr, size);
   uv__free(ptr);
@@ -120,10 +130,14 @@ int uv_replace_allocator(uv_malloc_func malloc_func,
     return UV_EINVAL;
   }
 
+  if (uv__allocator_replaced || uv__allocator_used)
+    return UV_EBUSY;
+
   uv__allocator.local_malloc = malloc_func;
   uv__allocator.local_realloc = realloc_func;
   uv__allocator.local_calloc = calloc_func;
   uv__allocator.local_free = free_func;
+  uv__allocator_replaced = 1;
 
   return 0;
 }

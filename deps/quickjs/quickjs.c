@@ -272,6 +272,8 @@ struct JSRuntime {
     JSValue current_async_context;
     /* true if inside an out of memory error, to avoid recursing */
     BOOL in_out_of_memory : 8;
+    /* true if inside a stack overflow error, to avoid recursing via JS_ThrowError2 */
+    BOOL in_stack_overflow : 8;
 
     struct JSStackFrame *current_stack_frame;
 
@@ -6714,7 +6716,7 @@ static JSValue JS_ThrowError(JSContext *ctx, JSErrorEnum error_num,
 
     /* the backtrace is added later if called from a bytecode function */
     sf = rt->current_stack_frame;
-    add_backtrace = !rt->in_out_of_memory &&
+    add_backtrace = !rt->in_out_of_memory && !rt->in_stack_overflow &&
         (!sf || (JS_GetFunctionBytecode(sf->cur_func) == NULL));
     return JS_ThrowError2(ctx, error_num, fmt, ap, add_backtrace);
 }
@@ -6834,7 +6836,13 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
 
 static JSValue JS_ThrowStackOverflow(JSContext *ctx)
 {
-    return JS_ThrowInternalError(ctx, "stack overflow");
+    JSRuntime *rt = ctx->rt;
+    if (!rt->in_stack_overflow) {
+        rt->in_stack_overflow = TRUE;
+        JS_ThrowInternalError(ctx, "stack overflow");
+        rt->in_stack_overflow = FALSE;
+    }
+    return JS_EXCEPTION;
 }
 
 static JSValue JS_ThrowTypeErrorNotAnObject(JSContext *ctx)

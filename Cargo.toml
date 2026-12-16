@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/sofuu-alloc",
     "crates/sofuu-core",
     "crates/sofuu-ffi",
     "crates/sofuu-capi",
@@ -27,6 +28,7 @@ exclude = ["sofuu-ui", "crates/vendor/httparse"]
 # Default workspace builds keep CLI/agent binaries strictly separate from the standalone GPU UI library.
 # Build/test the UI library separately with: `cargo build -p sofuu-gpu --release` / `(cd sofuu-ui && cargo test)`.
 default-members = [
+    "crates/sofuu-alloc",
     "crates/sofuu-core",
     "crates/sofuu-ffi",
     "crates/sofuu-capi",

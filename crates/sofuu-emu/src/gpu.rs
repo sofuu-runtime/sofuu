@@ -11,6 +11,8 @@ use std::sync::{Mutex, OnceLock};
 
 use sofuu_ui::{DrawList, FrameUniforms, GlyphAtlas};
 
+use crate::image::PixelBuf;
+
 type CreateFn = unsafe extern "C" fn() -> *mut c_void;
 type CreateWithFn = unsafe extern "C" fn(*const std::ffi::c_char) -> *mut c_void;
 type BackendFn = unsafe extern "C" fn(*mut c_void) -> *const std::ffi::c_char;
@@ -358,7 +360,7 @@ pub fn render(
     atlas: &GlyphAtlas,
     logical: [f32; 2],
     scale: f32,
-) -> Result<Option<(Vec<u8>, f64, &'static str)>, String> {
+) -> Result<Option<(PixelBuf, f64, &'static str)>, String> {
     let requested = requested();
     if requested == "software" {
         return Ok(None);
@@ -391,7 +393,7 @@ pub fn render(
         }
     };
     let actual = r.actual;
-    let mut out = vec![0u8; width as usize * height as usize * 4];
+    let mut out = PixelBuf::zeroed(width as usize * height as usize * 4);
     let start = std::time::Instant::now();
     let rc = unsafe {
         (r.lib.render)(
@@ -419,7 +421,7 @@ pub fn render(
             dl.backdrops.len() as u32,
             dl.cmds.as_ptr().cast(),
             dl.cmds.len() as u32,
-            out.as_mut_ptr(),
+            out.as_mut_ptr() as *mut u8,
             out.len(),
         )
     };

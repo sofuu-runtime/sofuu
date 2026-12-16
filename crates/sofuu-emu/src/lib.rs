@@ -42,6 +42,43 @@ pub use screenshot::{
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// CA4: per-job retained scratch arena for `sofuu-emu serve` (account `Emu`).
+/// `new_shared` subscribes it to `sofuu_alloc::purge(Warn|Critical)`, so the
+/// warm chunk is decommitted on memory pressure; `serve` resets it after each
+/// render job via [`reset_job_arena`].
+fn job_arena() -> &'static std::sync::Arc<sofuu_alloc::SofuuArena> {
+    static ARENA: std::sync::OnceLock<std::sync::Arc<sofuu_alloc::SofuuArena>> =
+        std::sync::OnceLock::new();
+    ARENA.get_or_init(|| {
+        sofuu_alloc::SofuuArena::new_shared(
+            1024 * 1024,
+            sofuu_alloc::ArenaMode::RetainOneChunk,
+            sofuu_alloc::account::MemoryAccount::global(sofuu_alloc::AccountId::Emu),
+        )
+    })
+}
+
+static JOB_ARENA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run one job's transient scratch on the retained arena. The arena is reset
+/// before the closure starts; callers must not retain any `ArenaBuf` after it
+/// returns.
+pub fn with_job_arena<R>(f: impl FnOnce(&sofuu_alloc::SofuuArena) -> R) -> R {
+    let _guard = JOB_ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the mutex serializes scopes, and the previous scope's ArenaBufs
+    // were dropped before it returned.
+    unsafe { job_arena().reset_shared() };
+    f(job_arena())
+}
+
+/// Drop one job's scratch (serve calls this after every response and drains
+/// render commands call it after each job).
+pub fn reset_job_arena() {
+    let _guard = JOB_ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: no ArenaBuf from an in-flight scope is live here.
+    unsafe { job_arena().reset_shared() };
+}
+
 /// JSON manifest of every profile, device preset and audit default.
 ///
 /// Used by `sofuu-emu profiles` and by MCP tool discovery so agents can pick a

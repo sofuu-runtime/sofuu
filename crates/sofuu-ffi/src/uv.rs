@@ -87,6 +87,14 @@ impl LoopPtr {
 // ── extern decls (only the surface the runtime uses) ─────────────
 
 extern "C" {
+    /// `uv_replace_allocator` (libuv >= 1.45): must run before the first
+    /// libuv allocation, else libuv returns UV_EBUSY and keeps its own.
+    pub fn uv_replace_allocator(
+        malloc_func: sofuu_alloc::uv::MallocFn,
+        realloc_func: sofuu_alloc::uv::ReallocFn,
+        calloc_func: sofuu_alloc::uv::CallocFn,
+        free_func: sofuu_alloc::uv::FreeFn,
+    ) -> c_int;
     pub fn uv_loop_init(loop_: *mut UvLoop) -> c_int;
     pub fn uv_loop_close(loop_: *mut UvLoop) -> c_int;
     pub fn uv_loop_alive(loop_: *const UvLoop) -> c_int;
@@ -278,6 +286,49 @@ extern "C" {
     pub fn uv_udp_set_broadcast(handle: *mut UvUdp, on: c_int) -> c_int;
 
     pub fn uv_strerror(err: c_int) -> *const c_char;
+}
+
+
+/// A5: install the metered libuv allocator. Idempotent; returns whether
+/// libuv is now metered. A `false` result means libuv had already allocated
+/// (UV_EBUSY) and the status surface must report it rather than claim the
+/// account is live.
+///
+/// # Safety
+/// Must run on the main thread before the first `uv_loop_init` (the runtime
+/// calls it from `sofuu_loop_init*`).
+pub unsafe fn install_metered_allocator() -> bool {
+    // Serialize concurrent runtime inits (sofuu-capi may create runtimes on
+    // several threads): the install must run exactly once, before the first
+    // libuv allocation, and every later caller must observe the same result.
+    static UV_ALLOC_INIT: std::sync::Once = std::sync::Once::new();
+    static UV_ALLOC_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    UV_ALLOC_INIT.call_once(|| {
+        let ok = if sofuu_alloc::uv::installed() {
+            true
+        } else if sofuu_alloc::uv::replace_failed() {
+            false
+        } else {
+            let (m, r, c, f) = sofuu_alloc::uv::functions();
+            match (m, r, c, f) {
+                (Some(m), Some(r), Some(c), Some(f)) => {
+                    // SAFETY: libuv owns the four C-ABI callbacks for the
+                    // process lifetime; they only touch our static
+                    // account/pool, which live in process-lifetime statics.
+                    let rc = unsafe { uv_replace_allocator(m, r, c, f) };
+                    let ok = rc == 0;
+                    sofuu_alloc::uv::mark_installed(ok);
+                    ok
+                }
+                _ => {
+                    sofuu_alloc::uv::mark_installed(false);
+                    false
+                }
+            }
+        };
+        UV_ALLOC_OK.store(ok, std::sync::atomic::Ordering::Release);
+    });
+    UV_ALLOC_OK.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// IPv4 socket address, filled by `uv_ip4_addr` and consumed as a
@@ -578,12 +629,12 @@ mod spawn_tests {
         unsafe {
         let loop_storage = libc::malloc(sofuu_uv_loop_size()) as *mut UvLoop;
         uv_loop_init(loop_storage);
-        let lp = unsafe { LoopPtr::new(loop_storage) };
+        let lp = LoopPtr::new(loop_storage);
 
         let out = libc::malloc(sofuu_uv_pipe_size()) as *mut UvPipe;
         let proc = libc::malloc(sofuu_uv_process_size()) as *mut UvProcess;
-        let init_rc = unsafe { uv_pipe_init(lp.as_ptr(), out, 0) };
-        let t0 = unsafe { *(out.add(16 / 8) as *mut c_int) };
+        let init_rc = uv_pipe_init(lp.as_ptr(), out, 0);
+        let t0 = *(out.add(16 / 8) as *mut c_int);
         eprintln!("[mini] pipe_init_rc={} type_after_init={}", init_rc, t0);
 
         let mut m = Box::new(Mini {
@@ -593,7 +644,7 @@ mod spawn_tests {
             got_len: 0,
             done: std::sync::atomic::AtomicI32::new(0),
         });
-        unsafe { *(out as *mut *mut Mini) = &mut *m };
+        *(out as *mut *mut Mini) = &mut *m;
 
         let file = CString::new("sh").unwrap();
         let arg1 = CString::new("-c").unwrap();
@@ -618,33 +669,31 @@ mod spawn_tests {
             gid: 0,
         };
         let m_ptr = Box::into_raw(m);
-        unsafe { *(out as *mut *mut Mini) = m_ptr };
-        let spawn_rc = unsafe { uv_spawn(lp.as_ptr(), proc, &opts) };
+        *(out as *mut *mut Mini) = m_ptr;
+        let spawn_rc = uv_spawn(lp.as_ptr(), proc, &opts);
         // PROBE: uv_handle_t { data(0), loop_(8), type(16), flags(20) }
-        let typev = unsafe { *(out.add(16 / 8) as *mut c_int) };
-        let flags = unsafe { *(out.add(20 / 8) as *mut c_int) };
+        let typev = *(out.add(16 / 8) as *mut c_int);
+        let flags = *(out.add(20 / 8) as *mut c_int);
         eprintln!("[mini] spawn={} type={} flags=0x{:x}", spawn_rc, typev, flags);
         assert_eq!(spawn_rc, 0, "spawn");
-        unsafe { *(proc as *mut *mut Mini) = m_ptr };
-        let rs = unsafe { uv_read_start(out as *mut UvStream, Some(mini_alloc), Some(mini_read)) };
+        *(proc as *mut *mut Mini) = m_ptr;
+        let rs = uv_read_start(out as *mut UvStream, Some(mini_alloc), Some(mini_read));
         eprintln!("[mini] spawn={} read_start={}", spawn_rc, rs);
         assert_eq!(rs, 0, "read_start must not be ENOTCONN");
 
-        while unsafe { (*m_ptr).done.load(std::sync::atomic::Ordering::SeqCst) } == 0 {
-            unsafe { uv_run(lp.as_ptr(), UV_RUN_ONCE) };
+        while (*m_ptr).done.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            uv_run(lp.as_ptr(), UV_RUN_ONCE);
         }
         let close_rc;
-        unsafe {
-            uv_read_stop(out as *mut UvStream);
-            uv_close(out as *mut UvHandle, None);
-            // P3 (AUDIT-2026-09-07): the process handle was never closed, so
-            // uv_loop_close returned EBUSY and the result was ignored — the
-            // test leaked the handle. Close it and drain the loop so the
-            // close callbacks run, then REQUIRE a clean close.
-            uv_close(proc as *mut UvHandle, None);
-            while uv_run(lp.as_ptr(), UV_RUN_ONCE) != 0 {}
-            close_rc = uv_loop_close(lp.as_ptr());
-        }
+        uv_read_stop(out as *mut UvStream);
+        uv_close(out as *mut UvHandle, None);
+        // P3 (AUDIT-2026-09-07): the process handle was never closed, so
+        // uv_loop_close returned EBUSY and the result was ignored — the
+        // test leaked the handle. Close it and drain the loop so the
+        // close callbacks run, then REQUIRE a clean close.
+        uv_close(proc as *mut UvHandle, None);
+        while uv_run(lp.as_ptr(), UV_RUN_ONCE) != 0 {}
+        close_rc = uv_loop_close(lp.as_ptr());
         // P3: from_bytes_with_nul_unchecked panicked if got_len hit the
         // 64-byte cap with no terminator (index out of bounds) — read the
         // buffer defensively instead.

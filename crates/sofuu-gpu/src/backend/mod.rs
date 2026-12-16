@@ -200,7 +200,13 @@ impl WindowGeometry {
             && self.window.x + self.window.w <= self.visible.x + self.visible.w + TOL
     }
 
-    /// `screen + gap + strip` equals the content rect on the strip axis.
+    /// `screen + gap + strip` fits inside the content rect on the strip
+    /// axis. This is containment, not exact equality: a window larger
+    /// than the layout (e.g. a compositor-forced fullscreen surface on
+    /// Linux, whose size the app does not control) still fits as long as
+    /// the screen and strip are fully inside it. A window *smaller* than
+    /// screen + gap + strip fails, which is the `steals screen width`
+    /// regression the journey guards against.
     pub fn strip_fits(&self, gap: f32) -> bool {
         const TOL: f32 = 1.0;
         if self.strip.w <= 0.0 || self.strip.h <= 0.0 {
@@ -208,12 +214,14 @@ impl WindowGeometry {
         }
         // Side strip: it starts to the right of the screen and shares height.
         if self.strip.x >= self.screen.x + self.screen.w - TOL {
-            return (self.window.w - (self.screen.w + gap + self.strip.w)).abs() <= TOL
-                && (self.window.h - self.screen.h.max(self.strip.h)).abs() <= TOL;
+            return self.window.w + TOL >= self.screen.w + gap + self.strip.w
+                && self.window.h + TOL >= self.screen.h.max(self.strip.h)
+                && self.strip.x + self.strip.w
+                    <= self.screen.x + self.screen.w + gap + self.strip.w + TOL;
         }
         // Top strip: it sits above the screen and shares width.
-        (self.window.h - (self.screen.h + gap + self.strip.h)).abs() <= TOL
-            && (self.window.w - self.screen.w.max(self.strip.w)).abs() <= TOL
+        self.window.h + TOL >= self.screen.h + gap + self.strip.h
+            && self.window.w + TOL >= self.screen.w.max(self.strip.w)
     }
 
     pub fn to_json(&self, gap: f32) -> serde_json::Value {
@@ -443,6 +451,18 @@ mod geometry_tests {
         let mut g = sample();
         g.window.w = 411.43 + 176.0;
         assert!(!g.strip_fits(2.0));
+    }
+
+    #[test]
+    fn oversized_fullscreen_window_still_fits() {
+        // A compositor-forced fullscreen window (1080p output, device
+        // screen + strip laid out at their exact sizes inside it) fits
+        // by containment even though the window is far larger than
+        // screen + gap + strip — the Pi 5 labwc fullscreen case.
+        let mut g = sample();
+        g.window.w = 1920.0;
+        g.window.h = 1080.0;
+        assert!(g.strip_fits(2.0));
     }
 
     #[test]

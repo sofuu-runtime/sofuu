@@ -7,21 +7,131 @@
 
 use std::path::Path;
 
+use sofuu_alloc::pool::MmapBufferPool;
+use sofuu_alloc::PageBuf;
+use sofuu_alloc::LARGE_THRESHOLD;
+
 pub const TRANSPARENT: [u8; 4] = [0, 0, 0, 0];
+
+/// Pixel storage for a capture: large buffers (>= 16 KiB) come from the
+/// shared `MmapBufferPool` so dropping a frame returns its pages to the pool
+/// (and to the OS on pressure/trim) instead of leaving them in glibc/libc++
+/// small bins. Small images stay on the heap to avoid mmap churn in tests.
+#[derive(Debug)]
+pub enum PixelBuf {
+    Heap(Vec<u8>),
+    Pooled(PageBuf),
+}
+
+impl PixelBuf {
+    pub fn zeroed(len: usize) -> Self {
+        if len >= LARGE_THRESHOLD {
+            if let Ok(mut buf) = MmapBufferPool::global().get(len) {
+                buf.as_mut_slice().fill(0);
+                return Self::Pooled(buf);
+            }
+        }
+        Self::Heap(vec![0u8; len])
+    }
+
+    pub fn from_vec(v: Vec<u8>) -> Self {
+        if v.len() >= LARGE_THRESHOLD {
+            if let Ok(mut buf) = MmapBufferPool::global().get(v.len()) {
+                buf.as_mut_slice().copy_from_slice(&v);
+                return Self::Pooled(buf);
+            }
+        }
+        Self::Heap(v)
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Heap(v) => v.len(),
+            Self::Pooled(b) => b.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(v) => v,
+            Self::Pooled(b) => b,
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(v) => v,
+            Self::Pooled(b) => b,
+        }
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.as_slice().as_ptr()
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.as_mut_slice().as_mut_ptr()
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Heap(v) => v.truncate(len),
+            Self::Pooled(b) => b.set_len(len),
+        }
+    }
+}
+
+impl std::ops::Deref for PixelBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for PixelBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl AsRef<[u8]> for PixelBuf {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Clone for PixelBuf {
+    fn clone(&self) -> Self {
+        let src = self.as_slice();
+        let mut out = Self::zeroed(src.len());
+        out.as_mut_slice().copy_from_slice(src);
+        out
+    }
+}
+
+impl PartialEq for PixelBuf {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RgbaImage {
     pub width: u32,
     pub height: u32,
     /// Straight-alpha sRGB RGBA, row-major.
-    pub pixels: Vec<u8>,
+    pub pixels: PixelBuf,
 }
 
 impl RgbaImage {
     pub fn new(width: u32, height: u32, fill: [u8; 4]) -> Self {
-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let mut pixels = PixelBuf::zeroed(width as usize * height as usize * 4);
         if fill != TRANSPARENT {
-            for px in pixels.chunks_exact_mut(4) {
+            for px in pixels.as_mut_slice().chunks_exact_mut(4) {
                 px.copy_from_slice(&fill);
             }
         }
@@ -226,8 +336,8 @@ impl RgbaImage {
         out
     }
 
-    pub fn encode_png(&self) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
+    pub fn encode_png(&self) -> Result<PixelBuf, String> {
+        let mut out = PoolWriter::new();
         {
             let mut enc = png::Encoder::new(&mut out, self.width, self.height);
             enc.set_color(png::ColorType::Rgba);
@@ -235,10 +345,10 @@ impl RgbaImage {
             enc.set_compression(png::Compression::Fast);
             let mut writer = enc.write_header().map_err(|e| format!("png header: {e}"))?;
             writer
-                .write_image_data(&self.pixels)
+                .write_image_data(self.pixels.as_slice())
                 .map_err(|e| format!("png data: {e}"))?;
         }
-        Ok(out)
+        Ok(out.finish())
     }
 
     pub fn save_png(&self, path: impl AsRef<Path>) -> Result<(), String> {
@@ -249,8 +359,58 @@ impl RgbaImage {
                     .map_err(|e| format!("{}: {e}", parent.display()))?;
             }
         }
-        std::fs::write(path.as_ref(), bytes)
+        std::fs::write(path.as_ref(), bytes.as_slice())
             .map_err(|e| format!("{}: {e}", path.as_ref().display()))
+    }
+}
+
+/// Growable PNG output buffer backed by `PixelBuf`: once an encode crosses
+/// 16 KiB the working buffer is a pool page, and `finish` hands that pooled
+/// buffer back so the caller drops it to the pool/OS after writing.
+struct PoolWriter {
+    buf: PixelBuf,
+    len: usize,
+}
+
+impl PoolWriter {
+    fn new() -> Self {
+        Self {
+            buf: PixelBuf::zeroed(0),
+            len: 0,
+        }
+    }
+
+    fn ensure(&mut self, extra: usize) {
+        let need = self.len.saturating_add(extra);
+        if need <= self.buf.len() {
+            return;
+        }
+        let mut cap = self.buf.len().max(8192);
+        while cap < need {
+            cap = cap.saturating_mul(2);
+        }
+        let mut next = PixelBuf::zeroed(cap);
+        next.as_mut_slice()[..self.len].copy_from_slice(&self.buf.as_slice()[..self.len]);
+        self.buf = next;
+    }
+
+    fn finish(mut self) -> PixelBuf {
+        self.buf.truncate(self.len);
+        self.buf
+    }
+}
+
+impl std::io::Write for PoolWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.ensure(data.len());
+        let end = self.len + data.len();
+        self.buf.as_mut_slice()[self.len..end].copy_from_slice(data);
+        self.len = end;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

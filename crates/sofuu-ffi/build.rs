@@ -93,11 +93,11 @@ fn main() {
     let mut cc = cc::Build::new();
     cc.opt_level_str("z")
         .warnings(false)
-        .include(&deps.join("quickjs"))
-        .include(&deps.join("libuv").join("include"))
+        .include(deps.join("quickjs"))
+        .include(deps.join("libuv").join("include"))
         .include(&src)
-        .include(&src.join("simd"))
-        .include(&deps.join("http-parser"))
+        .include(src.join("simd"))
+        .include(deps.join("http-parser"))
         .define("_GNU_SOURCE", None)
         .define("CONFIG_VERSION", "\"2024-01-13\"")
         .flag_if_supported("-Wno-unused-parameter")
@@ -115,7 +115,7 @@ fn main() {
     // don't fully cover (unistd.h, sys/time.h, dirent.h). A compat include
     // dir provides them; only visible to cl.exe, gcc/clang never see it.
     if is_msvc {
-        cc.include(&deps.join("quickjs/msvc-compat"));
+        cc.include(deps.join("quickjs/msvc-compat"));
     }
 
     // SIMD: pick the right kernel for the host arch.
@@ -209,7 +209,7 @@ fn main() {
         .std("c++17")
         .warnings(false)
         .include(&src)
-        .include(&src.join("simd"))
+        .include(src.join("simd"))
         .include(&out_dir) // generated kernels_metal.h (below)
         .file(src.join("simd/infer_kernels.cpp"));
     match cpp_opt.parse::<u32>() {

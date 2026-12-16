@@ -304,10 +304,22 @@ static size_t kaze_arena_live_bytes(const kaze_arena_t *arena)
 
 static void *kaze_arena_grow(kaze_arena_t *arena, size_t size)
 {
+    size_t live = kaze_arena_live_bytes(arena);
     size_t target = kaze_arena_growth_size(arena, size);
     size_t limit = kaze_arena_max_bytes();
 
-    if (limit != 0u && kaze_arena_live_bytes(arena) + target > limit) {
+    if (arena->max_bytes != 0u) {
+        if (live > arena->max_bytes || size > arena->max_bytes - live) {
+            return NULL; /* hard cap: caller reports E_KAZE_MEMORY */
+        }
+        if (target > arena->max_bytes - live) {
+            target = arena->max_bytes - live;
+        }
+        if (target < size) {
+            target = size;
+        }
+    }
+    if (limit != 0u && live + target > limit) {
         (void)kaze_trap(KAZE_ERR_OOM,
                         "the arena reached KAZE_ARENA_MAX_BYTES; raise the cap or reduce the working set");
         exit(70);
@@ -381,6 +393,9 @@ void kaze_arena_adopt(kaze_arena_t *dst, kaze_arena_t *src)
     } else {
         dst->first = src->first;
         dst->cur = src->cur ? src->cur : src->first;
+    }
+    if (src->max_bytes != 0u && (dst->max_bytes == 0u || src->max_bytes < dst->max_bytes)) {
+        dst->max_bytes = src->max_bytes;
     }
     memset(src, 0, sizeof *src);
 }

@@ -540,9 +540,10 @@ pub const JS_WRITE_OBJ_BYTECODE: c_int = 1 << 0;
 pub const JS_READ_OBJ_BYTECODE: c_int = 1 << 0;
 pub const JS_READ_OBJ_ROM_DATA: c_int = 1 << 1;
 
-/// `JS_CFUNC_generic` and `JS_CFUNC_constructor` (quickjs.h JSCFunctionEnum) for JS_NewCFunction2.
-pub const JS_CFUNC_generic: c_int = 0;
-pub const JS_CFUNC_constructor: c_int = 2;
+/// `JS_CFUNC_GENERIC` and `JS_CFUNC_CONSTRUCTOR` (quickjs.h JSCFunctionEnum)
+/// for JS_NewCFunction2.
+pub const JS_CFUNC_GENERIC: c_int = 0;
+pub const JS_CFUNC_CONSTRUCTOR: c_int = 2;
 
 // ── Direct C exports (linkable from Rust) ─────────────────────────
 
@@ -561,6 +562,13 @@ extern "C" {
     ) -> JSValue;
     pub fn JS_EvalFunction(ctx: *mut JSContext, fun_obj: JSValue) -> JSValue;
     pub fn JS_NewRuntime() -> *mut JSRuntime;
+    /// A5: metered runtime. `mf` is the `sofuu_alloc::qjs::MALLOC_FUNCTIONS`
+    /// table; `opaque` is a `QjsHeap` Arc pointer owned until
+    /// `JS_FreeRuntime` + `QjsHeap::from_opaque`.
+    pub fn JS_NewRuntime2(
+        mf: *const sofuu_alloc::qjs::JSMallocFunctions,
+        opaque: *mut c_void,
+    ) -> *mut JSRuntime;
     pub fn JS_FreeRuntime(rt: *mut JSRuntime);
     pub fn JS_NewContext(rt: *mut JSRuntime) -> *mut JSContext;
     pub fn JS_FreeContext(ctx: *mut JSContext);

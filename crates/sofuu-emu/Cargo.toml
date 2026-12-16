@@ -20,3 +20,4 @@ sofuu-raster = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 libc = "0.2"
+sofuu-alloc = { path = "../sofuu-alloc" }

@@ -161,12 +161,40 @@ pub fn annotate_audit(
     app_size: [f32; 2],
     scale: f32,
 ) {
+    crate::with_job_arena(|arena| {
+        annotate_audit_inner(arena, img, report, rules, app_origin, app_size, scale);
+    });
+}
+
+fn annotate_audit_inner(
+    arena: &sofuu_alloc::SofuuArena,
+    img: &mut RgbaImage,
+    report: &AuditReport,
+    rules: &AuditRules,
+    app_origin: [f32; 2],
+    app_size: [f32; 2],
+    scale: f32,
+) {
     let atlas = GlyphAtlas::builtin();
     let mut ov = Overlay::new(&atlas, app_size);
     /* Labels are opaque badges: two violations on one node (or a node hugging
      * the keyboard guide) used to paint their text on top of each other.
-     * Claim every badge rectangle and push a colliding one straight down. */
-    let mut placed: Vec<[f32; 4]> = Vec::new();
+     * Claim every badge rectangle and push a colliding one straight down.
+     * CA4: the placement table lives in the per-job retained arena; an
+     * allocation failure falls back to a local heap table. */
+    let cap = report.nodes.len() + report.issues.len() + 2;
+    let mut arena_buf = arena.alloc_zeroed(cap * 16, 4).ok();
+    let mut heap_placed: Vec<[f32; 4]> = Vec::new();
+    let placed: &mut [[f32; 4]] = match arena_buf.as_mut() {
+        // SAFETY: `alloc_zeroed` returned cap*16 bytes with 4-byte alignment;
+        // `[f32;4]` is 16 bytes and f32 needs 4-byte alignment.
+        Some(b) => unsafe { std::slice::from_raw_parts_mut(b.ptr() as *mut [f32; 4], cap) },
+        None => {
+            heap_placed.resize(cap, [0.0; 4]);
+            heap_placed.as_mut_slice()
+        }
+    };
+    let mut placed_len = 0usize;
     fn overlaps(placed: &[[f32; 4]], x: f32, y: f32, w: f32, h: f32) -> bool {
         placed
             .iter()
@@ -176,7 +204,8 @@ pub fn annotate_audit(
      * pushes down and one hugging the keyboard pushes up instead of being
      * clamped onto the guide line. */
     fn claim(
-        placed: &mut Vec<[f32; 4]>,
+        placed: &mut [[f32; 4]],
+        placed_len: &mut usize,
         x: f32,
         y: f32,
         w: f32,
@@ -184,22 +213,29 @@ pub fn annotate_audit(
         bounds: [f32; 2],
     ) -> (f32, f32) {
         let step = h + 2.0;
-        let mut candidates = vec![y];
+        let mut candidates = [0.0f32; 65];
+        candidates[0] = y;
         for i in 1..=32 {
-            candidates.push(y + i as f32 * step);
-            candidates.push(y - i as f32 * step);
+            candidates[i * 2 - 1] = y + i as f32 * step;
+            candidates[i * 2] = y - i as f32 * step;
         }
         for yy in candidates {
             if yy < 0.0 || yy + h > bounds[1] {
                 continue;
             }
-            if !overlaps(placed, x, yy, w, h) {
-                placed.push([x, yy, w, h]);
+            if !overlaps(&placed[..*placed_len], x, yy, w, h) {
+                if *placed_len < placed.len() {
+                    placed[*placed_len] = [x, yy, w, h];
+                    *placed_len += 1;
+                }
                 return (x, yy);
             }
         }
         let yy = y.clamp(0.0, (bounds[1] - h).max(0.0));
-        placed.push([x, yy, w, h]);
+        if *placed_len < placed.len() {
+            placed[*placed_len] = [x, yy, w, h];
+            *placed_len += 1;
+        }
         (x, yy)
     }
 
@@ -241,7 +277,7 @@ pub fn annotate_audit(
         let y = app_size[1] - rules.safe.bottom;
         ov.dashed_line(0.0, y, app_size[0], y, 1.0, scale_alpha(BLUE, 170.0), 5.0);
         let (tw, th) = ov.atlas.measure("HOME", 8.0, true);
-        let (lx, ly) = claim(&mut placed, 6.0, y + 2.0, tw + 6.0, th + 2.0, app_size);
+        let (lx, ly) = claim(placed, &mut placed_len, 6.0, y + 2.0, tw + 6.0, th + 2.0, app_size);
         ov.label("HOME", lx, ly, 8.0, BLUE, Some(rgba8(0, 0, 0, 170)));
     }
     if rules.keyboard_open && rules.keyboard_height > 0.0 {
@@ -249,7 +285,7 @@ pub fn annotate_audit(
         ov.dashed_line(0.0, y, app_size[0], y, 1.5, scale_alpha(RED, 220.0), 6.0);
         ov.quad(0.0, y, app_size[0], app_size[1] - y, rgba8(239, 68, 68, 22));
         let (tw, th) = ov.atlas.measure("KEYBOARD", 9.0, true);
-        let (lx, ly) = claim(&mut placed, 8.0, y + 4.0, tw + 6.0, th + 2.0, app_size);
+        let (lx, ly) = claim(placed, &mut placed_len, 8.0, y + 4.0, tw + 6.0, th + 2.0, app_size);
         ov.label(
             "KEYBOARD",
             lx,
@@ -278,7 +314,7 @@ pub fn annotate_audit(
         let (tw, th) = ov.atlas.measure(&badge, 9.0, true);
         let bx = (x + 2.0).min((app_size[0] - tw - 10.0).max(0.0));
         let preferred = if y >= th + 4.0 { y - th - 3.0 } else { y + 2.0 };
-        let (lx, ly) = claim(&mut placed, bx, preferred, tw + 6.0, th + 2.0, app_size);
+        let (lx, ly) = claim(placed, &mut placed_len, bx, preferred, tw + 6.0, th + 2.0, app_size);
         ov.quad(lx, ly, tw + 6.0, th + 2.0, rgba8(0, 0, 0, 175));
         ov.label(
             &badge,
@@ -315,7 +351,7 @@ pub fn annotate_audit(
         } else {
             (y + h + 2.0).min(app_size[1] - th - 2.0)
         };
-        let (lx, ly) = claim(&mut placed, bx, preferred, tw + 6.0, th + 2.0, app_size);
+        let (lx, ly) = claim(placed, &mut placed_len, bx, preferred, tw + 6.0, th + 2.0, app_size);
         ov.quad(lx, ly, tw + 6.0, th + 2.0, rgba8(0, 0, 0, 205));
         ov.label(&text, lx, ly, 8.0, color, None);
     }

@@ -123,13 +123,17 @@
     return s;
   }
 
-  /** True on a real app host (Android, macOS, iOS), where the shared runtime
-   *  agent can run. sofuu-emu keeps the deterministic store so journeys stay
-   *  offline, and desktop/emulator bundles keep the sample history. */
+  /** True on a real app host (Android, macOS, iOS, Linux, Windows), where the
+   *  shared runtime agent can run. sofuu-emu keeps the deterministic store so
+   *  journeys stay offline, and desktop/emulator bundles keep the sample history.
+   *  `sofuu-desktop-shell` also fills `__sofuu_emu_device` for layout geometry
+   *  (window size is a device), so the desktop-shell opt-in overrides that
+   *  emulator guard; a pure emu run (no desktop-shell flag) stays offline. */
   function deviceAgent() {
     var host = g.__v2 && g.__v2.host;
-    return !!((host === 'android' || host === 'macos' || host === 'ios') &&
-      !g.__sofuu_emu_device &&
+    return !!((host === 'android' || host === 'macos' || host === 'ios' ||
+      host === 'linux' || host === 'windows') &&
+      (!g.__sofuu_emu_device || g.__sofuu_desktop_shell === true) &&
       g.sofuu && g.sofuu.agent && typeof g.sofuu.agent.run === 'function');
   }
 

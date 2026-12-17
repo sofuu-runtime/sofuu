@@ -15,14 +15,20 @@
 
   var state = {
     status: 'idle',
-    host: 'studio-mac',
-    ip: '192.168.1.24',
-    pin: '042917',
+    host: '',
+    ip: '',
+    pin: '',
     seq: 0,
     cursor: 0,
     replay: 0,
     notice: null,
-    paired: false
+    paired: false,
+    model: '',
+    sessionId: '',
+    epoch: '',
+    streaming: false,
+    loaded: false,
+    probing: false
   };
 
   function sync() {
@@ -30,7 +36,7 @@
   }
 
   function host(action, args, onDone) {
-    var B = g.SofuuAndroid;
+    var B = g.SofuuHost || g.SofuuAndroid;
     if (!B) {
       onDone({ ok: false, code: 'E_HOST_UNAVAILABLE' });
       return;
@@ -53,25 +59,59 @@
     return 'Not paired';
   }
 
+  function adopt(env) {
+    if (!env || !env.ok) return;
+    state.paired = !!env.paired;
+    state.status = env.connected ? 'connected' : (state.paired ? 'offline' : 'idle');
+    if (env.address) state.ip = String(env.address).replace(/^https?:\/\//, '');
+    if (env.hostName) state.host = String(env.hostName);
+    else if (env.host) state.host = String(env.host);
+    if (env.model !== undefined) state.model = String(env.model || '');
+    state.cursor = Number(env.cursor) || 0;
+    state.seq = state.cursor;
+    state.epoch = env.epoch ? String(env.epoch) : state.epoch;
+    state.replay = Number(env.replay) || 0;
+    state.streaming = !!env.streaming;
+    if (env.sessionId) state.sessionId = String(env.sessionId);
+  }
+
+  function probe() {
+    if (state.loaded || state.probing) return;
+    state.probing = true;
+    host('host.status', {}, function (env) {
+      state.probing = false;
+      state.loaded = true;
+      if (env && env.ok) {
+        adopt(env);
+        if (!state.paired) state.notice = 'Not paired — enter the address and PIN from `sofuu host`.';
+      } else {
+        state.notice = (env && env.code) ? String(env.code) : 'E_HOST_UNAVAILABLE';
+      }
+      sync();
+    });
+  }
+
   function pair() {
+    if (!state.ip || !state.pin) {
+      state.status = state.paired ? 'connected' : 'idle';
+      state.notice = 'Enter the host address and PIN printed by `sofuu host`.';
+      sync();
+      return;
+    }
     state.status = 'pairing';
     state.notice = 'POST /v1/pair · 6-digit PIN';
     sync();
-    host('lan.request', {
-      url: 'http://' + state.ip + ':8787/v1/pair',
-      method: 'POST',
-      json: { pin: state.pin, device: 'sofuu-android-v2' }
-    }, function (env) {
+    host('host.pair', { address: state.ip, pin: state.pin }, function (env) {
       if (env && env.ok) {
+        adopt(env);
         state.paired = true;
         state.status = 'connected';
-        state.seq += 1;
-        state.cursor += 1;
-        state.notice = 'Paired with ' + state.host + ' · cursor #' + state.cursor;
+        state.notice = 'Paired with ' + (state.host || 'host') + ' · cursor #' + state.cursor;
         V.sessions.setRemote(true);
       } else {
         state.status = 'offline';
         state.notice = (env && env.code) ? String(env.code) : 'E_HOST_UNAVAILABLE';
+        if (env && env.message) state.notice += ' · ' + env.message;
       }
       sync();
     });
@@ -79,33 +119,80 @@
 
   function reconnect() {
     state.status = 'reconnecting';
-    state.notice = 'GET /v1/sessions/stream?cursor=' + state.cursor;
+    state.notice = 'GET /v1/sessions → snapshot latestSeq';
     sync();
-    host('lan.request', {
-      url: 'http://' + state.ip + ':8787/v1/sessions/stream?cursor=' + state.cursor,
-      method: 'GET',
-      stream: true,
-      json: { cursor: state.cursor }
-    }, function (env) {
+    host('host.reconnect', {}, function (env) {
       if (env && env.ok) {
+        adopt(env);
+        state.paired = true;
         state.status = 'connected';
-        state.seq += 1;
-        state.replay += 3;
-        state.cursor += 4;
-        state.notice = 'Replayed 3 missed events · cursor #' + state.cursor;
+        state.notice = 'Replayed ' + state.replay + ' missed events · cursor #' + state.cursor;
+        V.sessions.setRemote(true);
       } else {
-        state.status = 'reconnecting';
+        state.status = (env && env.code === 'E_HOST_NOT_PAIRED') ? 'idle' : 'offline';
         state.notice = (env && env.code) ? String(env.code) : 'E_HOST_UNAVAILABLE';
+        if (env && env.message) state.notice += ' · ' + env.message;
       }
       sync();
     });
   }
 
   function disconnect() {
-    state.status = 'offline';
-    state.paired = false;
-    state.notice = 'Disconnected · local drafts preserved';
-    V.sessions.setRemote(false);
+    host('host.disconnect', {}, function (env) {
+      state.paired = false;
+      state.status = 'idle';
+      state.host = '';
+      state.cursor = 0;
+      state.seq = 0;
+      state.replay = 0;
+      state.epoch = '';
+      state.sessionId = '';
+      state.streaming = false;
+      state.notice = (env && env.ok)
+        ? 'Disconnected · local drafts preserved'
+        : ((env && env.code) ? String(env.code) : 'E_HOST_UNAVAILABLE');
+      V.sessions.setRemote(false);
+      sync();
+    });
+  }
+
+  /* host.event: live SSE frames from the host (desktop curl follower or the
+   * Android coroutine follower). Ring frames move the cursor; a drop flips
+   * the screen offline with its typed code so the pill never lies. */
+  function onHostEvent(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    if (ev.kind === 'stream') {
+      var drop = ev.payload || {};
+      if (drop.type !== 'drop') return;
+      state.streaming = false;
+      state.status = state.paired ? 'offline' : 'idle';
+      state.notice = (drop.code || 'E_SSE_DROP') + (drop.message ? ' · ' + drop.message : '');
+      sync();
+      return;
+    }
+    var seq = (typeof ev.seq === 'number') ? ev.seq : 0;
+    if (ev.sid && !state.sessionId) state.sessionId = String(ev.sid);
+    if (ev.kind === 'sync') {
+      var p = ev.payload || {};
+      if (p.epoch) state.epoch = String(p.epoch);
+      if (typeof p.latestSeq === 'number') {
+        state.seq = p.latestSeq;
+        state.cursor = p.type === 'reset' ? p.latestSeq : Math.max(state.cursor, p.latestSeq);
+        if (p.type === 'reset') state.replay = 0;
+      }
+      if (state.paired) state.status = 'connected';
+      sync();
+      return;
+    }
+    if (seq > state.cursor) state.cursor = seq;
+    if (seq > state.seq) state.seq = seq;
+    if (ev.kind === 'start') state.streaming = true;
+    if (ev.kind === 'done' || ev.kind === 'stop') state.streaming = false;
+    if (ev.kind === 'answer_delta') return;
+    if (ev.kind === 'approval_request') {
+      var ap = ev.payload || {};
+      state.notice = 'Approval requested · ' + (ap.tool || ap.name || 'review in chat');
+    }
     sync();
   }
 
@@ -140,6 +227,7 @@
   }
 
   function build(env, t) {
+    probe();
     var cardStyle = { bg: t.card, border: t.border, border_width: 1, radius: I.radius4(14) };
     return {
       title: 'Remote Mac',
@@ -192,10 +280,10 @@
               size: T.type.titleSmall, color: t.text, mono: true, weight: 700,
               padding: { bottom: 8 }
             }),
-            statRow('remote_host', 'Mac', state.host, t),
+            statRow('remote_host', 'Host', state.host || '—', t),
             statRow('remote_workspace', 'Workspace', (g.__v2 && g.__v2.workspace) || 'workspace', t),
-            statRow('remote_model', 'Model', 'Sofuu 1 · 30B', t),
-            statRow('remote_runs', 'Active runs', state.status === 'connected' ? '1' : '0', t),
+            statRow('remote_model', 'Model', state.model || '—', t),
+            statRow('remote_runs', 'Active runs', state.status === 'connected' ? (state.streaming ? '1' : '0') : '0', t),
             statRow('remote_cursor', 'Cursor seq', '#' + state.cursor, t),
             statRow('remote_replay', 'Replayed events', String(state.replay), t)
           ], { width: { fill: 1 }, padding: 14, gap: 6, align: 'stretch', style: cardStyle })
@@ -216,6 +304,10 @@
         style: { bg: t.bg }
       })
     };
+  }
+
+  if (g.SofuuHost && typeof g.SofuuHost.on === 'function') {
+    g.SofuuHost.on('host.event', onHostEvent);
   }
 
   V.remote = { state: state, pair: pair, reconnect: reconnect, disconnect: disconnect, build: build };

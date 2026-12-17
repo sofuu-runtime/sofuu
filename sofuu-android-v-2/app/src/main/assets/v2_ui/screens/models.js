@@ -3,8 +3,7 @@
  *
  * The rows are real selectable model entries. `models.listLocal` is attempted
  * through the host; when the host does not expose a filesystem listing the
- * screen says so and shows the sample catalog instead of pretending it read
- * the device.
+ * screen says so and shows no fabricated local models.
  */
 (function () {
   'use strict';
@@ -15,61 +14,120 @@
   var I = V.ui;
 
   var state = {
-    local: [
-      { name: 'sofuu-1-30b-q4.gguf', size: '18.4 GB', ctx: '32k', active: true },
-      { name: 'llama-3.2-1b-q8.gguf', size: '1.3 GB', ctx: '8k', active: false },
-      { name: 'qwen3-8b-q4.gguf', size: '4.9 GB', ctx: '32k', active: false }
-    ],
-    profiles: [
-      { name: 'Local llama.cpp', detail: '127.0.0.1:8080 · chatml', active: false },
-      { name: 'OpenRouter', detail: 'cloud · encrypted key', active: false }
-    ],
-    source: 'sample catalog',
+    local: [],
+    profiles: [],
+    source: 'not probed',
     notice: null,
-    probed: false
+    probed: false,
+    profile: '',
+    memory: null
   };
 
   function sync() {
     if (typeof V.mount === 'function') V.mount();
   }
 
+  function humanSize(bytes) {
+    if (typeof bytes !== 'number' || !isFinite(bytes) || bytes <= 0) return '—';
+    if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(1) + ' GB';
+    if (bytes >= 1048576) return Math.round(bytes / 1048576) + ' MB';
+    if (bytes >= 1024) return Math.round(bytes / 1024) + ' KB';
+    return bytes + ' B';
+  }
+
+  function noteFailure(prefix, env) {
+    state.source = prefix + ' · ' + ((env && env.code) ? String(env.code) : 'E_HOST_UNAVAILABLE');
+  }
+
   function probe() {
     if (state.probed) return;
     state.probed = true;
-    var B = g.SofuuAndroid;
+    var B = g.SofuuHost || g.SofuuAndroid;
     if (!B) {
-      state.source = 'sample catalog · bridge.js is not loaded';
+      state.source = 'host bridge unavailable';
       return;
     }
     B.request('models.listLocal', {}, function (env) {
-      if (env && env.ok && Array.isArray(env.items) && env.items.length) {
-        state.local = env.items.map(function (it, i) {
+      if (env && env.ok && Array.isArray(env.items)) {
+        state.local = env.items.map(function (it) {
+          var size = '—';
+          if (it.sizeText) size = String(it.sizeText);
+          else if (typeof it.size === 'number') size = humanSize(it.size);
           return {
-            name: String(it.name || ('model-' + i + '.gguf')),
-            size: it.size ? String(it.size) : '—',
+            name: String(it.name || 'model'),
+            size: size,
             ctx: it.ctx ? String(it.ctx) : '—',
-            active: i === 0
+            active: false
           };
         });
-        state.source = 'device listing';
-      } else if (env && env.ok) {
-        state.source = 'sample catalog · no local models found';
+        state.source = env.items.length
+          ? 'device listing · ' + env.items.length + ' file(s)'
+          : 'no local models — copy a .gguf into the app models directory';
       } else {
-        state.source = 'sample catalog · host has no filesystem listing';
+        state.local = [];
+        noteFailure('models.listLocal failed', env);
       }
+      sync();
+    });
+    B.request('memory.status', {}, function (env) {
+      if (env && env.ok) {
+        state.memory = {
+          lowMemory: !!env.lowMemory,
+          availMem: Number(env.availMem) || 0,
+          totalMem: Number(env.totalMem) || 0
+        };
+      }
+      sync();
+    });
+    B.request('settings.get', {}, function (env) {
+      var all = (env && env.ok && env.settings) || {};
+      var parsed = [];
+      if (all.modelProfiles) {
+        try { parsed = JSON.parse(String(all.modelProfiles)); } catch (e) { parsed = []; }
+      }
+      if (!Array.isArray(parsed)) parsed = [];
+      state.profile = String(all['models.profile'] || '');
+      state.profiles = parsed.map(function (p) {
+        return {
+          id: String(p.id || p.name || ''),
+          name: String(p.name || p.id || 'Profile'),
+          detail: String(p.detail || p.provider || 'cloud API profile'),
+          active: String(p.id || p.name || '') === state.profile
+        };
+      });
       sync();
     });
   }
 
   function selectLocal(index) {
     for (var i = 0; i < state.local.length; i++) state.local[i].active = (i === index);
-    state.notice = 'Selected ' + state.local[index].name;
+    var picked = state.local[index];
+    state.notice = 'Selected ' + picked.name;
+    var B = g.SofuuHost || g.SofuuAndroid;
+    if (B) {
+      B.request('models.selectprofile', { profile: 'local:' + picked.name, model: picked.name }, function (env) {
+        state.notice = (env && env.ok)
+          ? ('Selected ' + picked.name)
+          : ('Selection not persisted · ' + ((env && env.code) ? String(env.code) : 'E_HOST_UNAVAILABLE'));
+        sync();
+      });
+    }
     sync();
   }
 
   function selectProfile(index) {
     for (var i = 0; i < state.profiles.length; i++) state.profiles[i].active = (i === index);
-    state.notice = 'Profile: ' + state.profiles[index].name;
+    var picked = state.profiles[index];
+    state.notice = 'Profile: ' + picked.name;
+    var B = g.SofuuHost || g.SofuuAndroid;
+    if (B) {
+      B.request('models.selectprofile', { profile: String(picked.id || picked.name) }, function (env) {
+        state.notice = (env && env.ok)
+          ? ('Profile: ' + picked.name)
+          : ('Profile not saved · ' + ((env && env.code) ? String(env.code) : 'E_HOST_UNAVAILABLE'));
+        sync();
+      });
+    }
     sync();
   }
 
@@ -147,6 +205,22 @@
     for (var j = 0; j < state.profiles.length; j++) {
       profileRows.push(profileRow('model_api_' + j, state.profiles[j], j, t));
     }
+    if (!state.profiles.length) {
+      profileRows.push(ui.text('models_api_empty', 'No API profiles configured. Keys set in Settings stay in the secure store and are never rendered.', {
+        size: T.type.labelSmall, color: t.muted, mono: true, wrap: true
+      }));
+    }
+    if (!state.local.length && state.probed) {
+      localRows.push(ui.text('models_local_empty', 'No local model files found.', {
+        size: T.type.labelSmall, color: t.muted, mono: true, wrap: true
+      }));
+    }
+    var memTotal = state.memory ? state.memory.totalMem : 0;
+    var memUsed = state.memory ? Math.max(0, state.memory.totalMem - state.memory.availMem) : 0;
+    var memLabel = (state.memory && memTotal)
+      ? ('Memory footprint · ' + humanSize(memUsed) + ' / ' + humanSize(memTotal))
+      : 'Memory footprint · unavailable';
+    var memFraction = memTotal ? Math.min(1, memUsed / memTotal) : 0;
     return {
       title: 'Models',
       theme: env.dark ? 'dark' : 'light',
@@ -164,11 +238,11 @@
             ui.col('models_local_rows', localRows, {
               width: { fill: 1 }, gap: 2, align: 'stretch'
             }),
-            ui.text('models_memory_label', 'Memory footprint · 3.8 GB / 16 GB', {
+            ui.text('models_memory_label', memLabel, {
               size: T.type.labelSmall, color: t.muted, mono: true,
               padding: { top: 12, bottom: 5 }
             }),
-            bar('models_memory_bar', 0.24, t, env)
+            bar('models_memory_bar', memFraction, t, env)
           ], { width: { fill: 1 }, padding: 14, gap: 0, align: 'stretch', style: cardStyle }),
           ui.col('models_api_card', [
             ui.text('models_api_title', 'Cloud API profiles', {
@@ -178,7 +252,7 @@
             ui.col('models_api_rows', profileRows, {
               width: { fill: 1 }, gap: 2, align: 'stretch'
             }),
-            ui.text('models_api_hint', 'Keys live in the Android Keystore on device; the emulator never stores them.', {
+            ui.text('models_api_hint', 'Keys live in the platform secure store; the emulator never stores them.', {
               size: T.type.labelSmall, color: t.muted, mono: true, wrap: true,
               padding: { top: 10 }
             })

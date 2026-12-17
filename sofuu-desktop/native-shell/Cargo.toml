@@ -13,3 +13,4 @@ path = "src/main.rs"
 sofuu-core = { path = "../../crates/sofuu-core" }
 sofuu-ffi = { path = "../../crates/sofuu-ffi" }
 serde_json = "1"
+sofuu-ui = { workspace = true, features = ["kit-r2-ai-desktop", "kit-r3-viz-media", "kit-r4-full", "fx-extended"] }

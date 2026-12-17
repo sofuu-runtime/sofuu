@@ -428,6 +428,41 @@ mod tests {
         assert!(js.contains("\"theme\":\"dark\""));
         assert!(js.contains("\"workspace\":\"repo\""));
         assert!(js.contains("__sofuu_emu_device"));
+        assert!(js.contains("__sofuu_desktop_shell=true"));
         assert!(!js.contains("__sofuu_emu_live"));
+    }
+
+    #[test]
+    fn desktop_shell_prelude_enables_the_device_agent_branch() {
+        let Some(rt) = SofuuRuntime::init() else {
+            return;
+        };
+        let sessions = include_str!(
+            "../../../sofuu-android-v-2/app/src/main/assets/v2_ui/sessions.js"
+        );
+        assert_eq!(
+            rt.eval_string(sessions, "<v2-sessions.js>"),
+            0,
+            "sessions.js did not evaluate"
+        );
+        // The desktop prelude fills __sofuu_emu_device for layout geometry and
+        // sets __sofuu_desktop_shell; only the latter may flip deviceAgent().
+        let probe = r#"(function(){var g=globalThis;
+            g.__v2={host:'macos'};
+            g.__sofuu_emu_device={device:'macbook-air-13'};
+            g.sofuu.agent.run=function(){return Promise.resolve({answer:'x'});};
+            var s=g.SofuuV2.sessions;
+            function title(){s.state.list.length=0;s.state.active=null;s.ensure();return s.current().title;}
+            g.__sofuu_desktop_shell=true;var desktop=title();
+            delete g.__sofuu_desktop_shell;var emu=title();
+            g.__sofuu_desktop_shell=false;var emuFlag=title();
+            return JSON.stringify({desktop:desktop,emu:emu,emuFlag:emuFlag});})()"#;
+        let raw = rt
+            .eval_string_value(probe)
+            .expect("deviceAgent probe returned no value");
+        let seen: serde_json::Value = serde_json::from_str(&raw).expect("probe JSON");
+        assert_eq!(seen["desktop"], "New chat");
+        assert_eq!(seen["emu"], "GPU parity review");
+        assert_eq!(seen["emuFlag"], "GPU parity review");
     }
 }

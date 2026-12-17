@@ -2400,6 +2400,11 @@ struct McpPrompt {
 struct McpServer {
     ctx: *mut JSContext,
     self_val: JSValue,
+    /* While started, libuv holds only a raw pointer to this Box: a server
+     * created inside a bundle factory loses its last JS reference when the
+     * factory returns and the GC would free it under the stdin handle. A
+     * dup'd anchor is an external root until stop() (same as http_server). */
+    anchor: JSValue,
     /* MC-051 (AUDIT-2026-11-08): the identity the caller gave
      * sofuu.mcp.serve({name, version}) — mirrored verbatim in the
      * initialize result's serverInfo. Defaults preserved when omitted. */
@@ -2435,6 +2440,9 @@ unsafe extern "C" fn mcp_server_finalizer(rt: *mut qjs::JSRuntime, val: JSValue)
     }
     for pr in (*srv).prompts.iter() {
         qjs::sofuu_js_free_value_rt(rt, pr.handler);
+    }
+    if !qjs::is_undefined((*srv).anchor) {
+        qjs::sofuu_js_free_value_rt(rt, (*srv).anchor);
     }
     drop(Box::from_raw(srv));
 }
@@ -3510,6 +3518,9 @@ unsafe extern "C" fn js_server_start(
     if srv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"Invalid MCPServer".as_ptr());
     }
+    if qjs::is_undefined((*srv).anchor) {
+        (*srv).anchor = qjs::sofuu_js_dup_value(ctx, this_val);
+    }
 
     let loop_ = sofuu_loop_get();
     let stdin_pipe = libc::malloc(uv::sofuu_uv_pipe_size()) as *mut UvPipe;
@@ -3557,6 +3568,10 @@ unsafe extern "C" fn js_server_stop(
         uv::uv_read_stop((*srv).stdin_pipe as *mut UvStream);
     }
     (*srv).started = 0;
+    if !qjs::is_undefined((*srv).anchor) {
+        qjs::sofuu_js_free_value(ctx, (*srv).anchor);
+        (*srv).anchor = qjs::sofuu_js_undefined();
+    }
     qjs::sofuu_js_undefined()
 }
 
@@ -3629,6 +3644,7 @@ unsafe extern "C" fn js_mcp_serve(
     let srv = Box::new(McpServer {
         ctx,
         self_val: qjs::sofuu_js_undefined(),
+        anchor: qjs::sofuu_js_undefined(),
         name,
         version,
         tools: Vec::new(),

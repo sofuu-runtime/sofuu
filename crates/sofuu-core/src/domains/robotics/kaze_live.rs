@@ -593,6 +593,9 @@ impl LiveHost {
         sim: SimState,
         backends: &[(String, String)],
         pins: &[(String, u16)],
+        simulated: Vec<String>,
+        blocked_live: Vec<String>,
+        alert_sink: Option<String>,
     ) -> Result<LiveHost, String> {
         let mut live = None;
         for (family, device) in backends {
@@ -607,9 +610,16 @@ impl LiveHost {
             let root = std::env::var_os("KAZE_GPIO_ROOT").map(std::path::PathBuf::from);
             Some(crate::rt::gpio::GpioBus::new(pins, root.as_deref()))
         };
-        // No simulator behind a live host: a family with no live backend is
-        // unavailable, never simulated.
-        Ok(LiveHost { sim: RuntimeHost::new(sim, Vec::new(), Vec::new()), live, gpio })
+        // The live link sits in front of the ordinary runtime host, which keeps
+        // the selected simulated families, the blocked-live fence and the
+        // alert sink that a non-live run would get. Memory stores are wrapped
+        // above by `build_cap_host`; a family with no live backend stays
+        // unavailable and is never simulated implicitly.
+        Ok(LiveHost {
+            sim: RuntimeHost::with_alert(sim, simulated, blocked_live, alert_sink),
+            live,
+            gpio,
+        })
     }
 
     /// A host around an already-open link. Tests use it to drive the real
@@ -617,6 +627,21 @@ impl LiveHost {
     #[cfg(test)]
     pub fn with_link(sim: SimState, link: DroneLink) -> LiveHost {
         LiveHost { sim: RuntimeHost::new(sim, Vec::new(), Vec::new()), live: Some(link), gpio: None }
+    }
+
+    /// A link that never answers, for tests that need a `LiveHost` value
+    /// without a socket. Commands time out; memory and logs stay in-process.
+    #[cfg(test)]
+    pub(crate) fn silent_link() -> DroneLink {
+        struct SilentIo;
+        impl Io for SilentIo {
+            fn write(&mut self, _bytes: &[u8]) -> std::io::Result<()> { Ok(()) }
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> { Ok(0) }
+        }
+        let device = "udp:127.0.0.1:14550";
+        let core = LinkCore::new(device, HardwarePolicy::from_policy(&policy_for_device(device)));
+        DroneLink::with_io(core, Box::new(SilentIo), device.to_string(), 1, 500)
+            .expect("the silent test link must start")
     }
 
     /// The GPIO wiring, for `--json` reports and tests.
@@ -697,6 +722,34 @@ impl CapHost for LiveHost {
 
     fn logs(&self) -> &[(String, String)] {
         self.sim.logs()
+    }
+
+    fn check_action_capacity(&self) -> Result<(), String> {
+        self.sim.check_action_capacity()
+    }
+
+    fn note_action(
+        &mut self,
+        family: &str,
+        op: &str,
+        args: &[String],
+        result: String,
+        mode: ActionMode,
+        backend: &str,
+    ) {
+        self.sim.note_action(family, op, args, result, mode, backend);
+    }
+
+    fn check_async_dispatch(&self) -> Result<(), String> {
+        self.sim.check_async_dispatch()
+    }
+
+    fn note_async_completion(&mut self, family: &str, op: &str, succeeded: bool) {
+        self.sim.note_async_completion(family, op, succeeded);
+    }
+
+    fn note_async_unknown(&mut self, family: &str, op: &str) {
+        self.sim.note_async_unknown(family, op);
     }
 }
 
@@ -1194,4 +1247,3 @@ mod tests {
             .contains(&mavlink::cmd::NAV_TAKEOFF));
     }
 }
-

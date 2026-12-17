@@ -962,6 +962,33 @@ unsafe fn install_lazy_drivers(ctx: *mut JSContext) {
     }}
   }}
   {props}
+  /* FX-CORE-1: sofuu.mcp is eager (rt/mcp.rs), but the JS wrappers for
+   * connect, serve and loadConfig are installed by the lazy tools driver.
+   * Touching any of them must inflate tools once, the same way reading
+   * sofuu.tools does. Capture whatever native value exists first, and let
+   * the tools driver's assignment (setter) replace it with its wrapper while
+   * inflation is still running; re-entrant reads during that load see the
+   * captured value instead of recursing. */
+  (function() {{
+    var m = S.mcp;
+    if (!m || typeof m !== 'object') return;
+    function gate(name) {{
+      var value = m[name], loaded = false;
+      try {{
+        Object.defineProperty(m, name, {{
+          configurable: true, enumerable: true,
+          get: function () {{
+            if (!loaded) {{ loaded = true; try {{ S.tools; }} catch (e) {{}} }}
+            return value;
+          }},
+          set: function (v) {{ loaded = true; value = v; }}
+        }});
+      }} catch (e) {{}}
+    }}
+    gate('connect');
+    gate('serve');
+    gate('loadConfig');
+  }})();
 }})();"#
     );
     crate::shipped::eval_shipped(ctx as *mut c_void, &script, "<lazy-drivers>");
@@ -1323,5 +1350,103 @@ mod tests {
         let raw2 = r#"{"context":"c","question":"q","opts":{}}"#;
         let req2: RlmRequest = serde_json::from_str::<RequestJson>(raw2).expect("parse").into();
         assert!(req2.opts.system.is_empty());
+    }
+
+    /// PLAN-FIX-CLI-HELP-AND-DRIVER-WIRING: `sofuu.mcp` is registered eagerly,
+    /// but `loadConfig` is only installed by the lazy tools driver. First touch
+    /// of `sofuu.mcp.loadConfig` (without reading `sofuu.tools`) must inflate the
+    /// driver once and yield the async loader.
+    #[test]
+    fn mcp_load_config_first_touch_inflates_tools() {
+        let _guard = crate::rt::test_loop_lock();
+        let rt = sofuu_ffi::SofuuRuntime::init().expect("runtime init");
+        let rc = rt.eval_string(
+            r#"(function () {
+  var d = Object.getOwnPropertyDescriptor(sofuu, 'tools');
+  if (!d || typeof d.get !== 'function') throw new Error('tools lazy getter missing');
+  var fn = sofuu.mcp.loadConfig;
+  if (typeof fn !== 'function') throw new Error('mcp.loadConfig is ' + typeof fn);
+  if (!sofuu.tools || sofuu.tools._loaded !== true) throw new Error('tools driver not inflated');
+  globalThis.__mcpCfg = null;
+  fn({ path: '/nonexistent-mcp.json' }).then(
+    function (c) { globalThis.__mcpCfg = c; },
+    function (e) { globalThis.__mcpCfg = { err: String(e) }; });
+})();"#,
+            "<mcp-loadconfig>",
+        );
+        assert_eq!(rc, 0, "first touch of sofuu.mcp.loadConfig must not throw");
+        rt.run_jobs();
+        assert_eq!(
+            rt.eval_string(
+                "if (!globalThis.__mcpCfg) throw new Error('loadConfig promise did not settle');\
+                 if (globalThis.__mcpCfg.err) throw new Error('loadConfig rejected: ' + globalThis.__mcpCfg.err);\
+                 if (globalThis.__mcpCfg.ok !== true) throw new Error('unexpected cfg: ' + JSON.stringify(globalThis.__mcpCfg));",
+                "<mcp-loadconfig-check>"
+            ),
+            0
+        );
+    }
+
+    /// FX-CORE-1: the tools driver also replaces sofuu.mcp.connect; the lazy
+    /// gate must inflate the driver on first touch and hand back the wrapper,
+    /// while the driver itself still sees the captured native function during
+    /// inflation.
+    #[test]
+    fn mcp_connect_first_touch_inflates_tools() {
+        let _guard = crate::rt::test_loop_lock();
+        let rt = sofuu_ffi::SofuuRuntime::init().expect("runtime init");
+        let rc = rt.eval_string(
+            r#"(function () {
+  var d = Object.getOwnPropertyDescriptor(sofuu.mcp, 'connect');
+  if (!d || typeof d.get !== 'function') throw new Error('mcp.connect lazy getter missing');
+  if (sofuu.mcp.__paged === true) throw new Error('mcp.connect was already wrapped before first touch');
+  var connect = sofuu.mcp.connect;
+  if (typeof connect !== 'function') throw new Error('mcp.connect is ' + typeof connect);
+  if (!sofuu.tools || sofuu.tools._loaded !== true) throw new Error('tools driver not inflated');
+  if (sofuu.mcp.__paged !== true) throw new Error('mcp.connect wrapper was not installed');
+  globalThis.__mcpConnect = null;
+  connect({ transport: 'http' }).then(
+    function () { globalThis.__mcpConnect = { ok: true }; },
+    function (e) { globalThis.__mcpConnect = { err: String((e && e.message) || e) }; });
+})();"#,
+            "<mcp-connect>",
+        );
+        assert_eq!(rc, 0, "first touch of sofuu.mcp.connect must not throw");
+        rt.run_jobs();
+        assert_eq!(
+            rt.eval_string(
+                r#"if (!globalThis.__mcpConnect) throw new Error('connect promise did not settle');
+if (globalThis.__mcpConnect.ok) throw new Error('http without a url must not succeed');
+if (globalThis.__mcpConnect.err.indexOf('needs a url') < 0) throw new Error('unexpected reject: ' + globalThis.__mcpConnect.err);"#,
+                "<mcp-connect-check>"
+            ),
+            0
+        );
+    }
+
+    /// FX-CORE-1: same lazy gate for sofuu.mcp.serve. The wrapper is only
+    /// visible because the driver was inflated by the getter.
+    #[test]
+    fn mcp_serve_first_touch_inflates_tools() {
+        let _guard = crate::rt::test_loop_lock();
+        let rt = sofuu_ffi::SofuuRuntime::init().expect("runtime init");
+        let rc = rt.eval_string(
+            r#"(function () {
+  var d = Object.getOwnPropertyDescriptor(sofuu.mcp, 'serve');
+  if (!d || typeof d.get !== 'function') throw new Error('mcp.serve lazy getter missing');
+  if (sofuu.mcp.__serveWrapped === true) throw new Error('mcp.serve was already wrapped before first touch');
+  var serve = sofuu.mcp.serve;
+  if (typeof serve !== 'function') throw new Error('mcp.serve is ' + typeof serve);
+  if (!sofuu.tools || sofuu.tools._loaded !== true) throw new Error('tools driver not inflated');
+  if (sofuu.mcp.__serveWrapped !== true) throw new Error('mcp.serve wrapper was not installed');
+  var srv = serve({ name: 'lazy-serve-test' });
+  if (!srv || srv._isDirectServer !== true) throw new Error('serve did not return the wrapped server');
+  if (srv._name !== 'lazy-serve-test') throw new Error('serve lost the requested name: ' + srv._name);
+  if (typeof srv.tool !== 'function') throw new Error('wrapped server lost tool()');
+})();"#,
+            "<mcp-serve>",
+        );
+        assert_eq!(rc, 0, "first touch of sofuu.mcp.serve must not throw");
+        rt.run_jobs();
     }
 }

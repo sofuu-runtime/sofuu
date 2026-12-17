@@ -43,6 +43,13 @@ fn run_compiled_payload(payload: &sofuu_core::compiler::EmbeddedPayload) -> Exit
     };
     install_micro_prelude(&rt);
 
+    /* An embedded brain is seeded before the program runs, exactly as the
+     * agent profile does. A brain that cannot mount is reported and does not
+     * stop the run: the program still owns the decision to call memory. */
+    if let Err(e) = sofuu_core::compiler::materialize_brain(payload) {
+        eprintln!("[sofuu-micro] embedded brain not mounted: {e}");
+    }
+
     // SAFETY: engine_ctx() is this runtime's live QuickJS context.
     let rc = unsafe {
         sofuu_core::rt::engine::eval_compiled_and_run(
@@ -63,7 +70,16 @@ fn main() -> ExitCode {
             /* C6: `sofuu compile` boots the artifact it just emitted with this
              * set. Load the program, do not run it. */
             if std::env::var_os("SOFUU_AOT_VERIFY").is_some() {
-                return match sofuu_core::compiler::aot_probe(&payload) {
+                /* Probe the runtime micro really boots: a full-runtime probe
+                 * would verify surfaces this artifact never receives. */
+                let rt = match SofuuRuntime::init_micro() {
+                    Some(rt) => rt,
+                    None => {
+                        eprintln!("[aot] runtime init failed");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                return match sofuu_core::compiler::aot_probe_with_runtime(&payload, &rt) {
                     Ok(receipt) => {
                         println!("[aot] ok {receipt}");
                         ExitCode::SUCCESS

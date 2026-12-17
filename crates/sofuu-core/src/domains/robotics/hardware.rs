@@ -57,9 +57,11 @@ impl Denial {
 /// The backend names a `--cap <family>=<backend>` grant may carry.
 ///
 /// `sim` is an explicit drone/rover test simulator, `real` asks for live
-/// hardware, and `mavlink` for a MAVLink link. `memory=ephemeral` explicitly
-/// selects Kaze's per-run in-memory CMA; it is validated separately below.
-pub const BACKENDS: &[&str] = &["sim", "real", "mavlink"];
+/// hardware, `mavlink` for a MAVLink link, and `gpio` for the device family's
+/// Linux GPIO line backend (`--pin name=<line>` names the line).
+/// `memory=ephemeral` explicitly selects Kaze's per-run in-memory CMA; it is
+/// validated separately below.
+pub const BACKENDS: &[&str] = &["sim", "real", "mavlink", "gpio"];
 
 /// The live backends a family actually has. A family missing from this table
 /// has none, so a grant naming one is refused at grant time instead of being
@@ -67,6 +69,7 @@ pub const BACKENDS: &[&str] = &["sim", "real", "mavlink"];
 pub fn live_backends(family: &str) -> &'static [&'static str] {
     match family {
         "drone" => &["real", "mavlink"],
+        "device" => &["gpio"],
         _ => &[],
     }
 }
@@ -145,7 +148,7 @@ pub fn validate_grant(family: &str, backend: &str) -> Result<(), Denial> {
         "E_CAP_INVALID",
         "H-2/backend",
         format!(
-            "'{}' is not a capability backend: choose an applicable sim, real, mavlink or memory=ephemeral backend (a drone may also name udp:HOST:PORT, udpout:HOST:PORT or uart:PATH@BAUD)",
+            "'{}' is not a capability backend: choose sim, real, mavlink, gpio or memory=ephemeral (drone: udp:HOST:PORT, udpout:HOST:PORT or uart:PATH@BAUD; device: --cap device=gpio --pin)",
             name
         ),
     ))
@@ -482,6 +485,11 @@ mod tests {
         }
         assert!(validate_grant("drone", "udp:127.0.0.1:14550").is_ok());
         assert!(validate_grant("drone", "uart:/dev/ttyAMA0@921600").is_ok());
+        // The device family's one live backend is an explicitly granted GPIO
+        // line backend; `real` stays refused for it (the loop below).
+        assert!(validate_grant("device", "gpio").is_ok());
+        assert!(validate_grant("fan", "gpio").is_ok());
+        assert_eq!(validate_grant("sensor", "gpio").unwrap_err().code, "E_CAP_INVALID");
         // The grant the audit found accepted.
         let d = validate_grant("sensor", "bogus").unwrap_err();
         assert_eq!(d.code, "E_CAP_INVALID");

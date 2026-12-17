@@ -982,44 +982,30 @@ truncated:
 
 /* ── VM lifecycle ────────────────────────────────────────────────────── */
 
-kz_vm_t *kz_vm_create(const uint8_t *bc, size_t bc_len, size_t arena_bytes, uint64_t fuel_limit)
+/* Arena sizing shared by the heap and caller-owned constructors: the
+ * caller's program budget plus the VM's fixed footprint, plus the parse
+ * allowance on top. */
+static size_t kz_vm_arena_initial(size_t bc_len, size_t arena_bytes, size_t *parse_overhead_out)
+{
+    size_t bytes = arena_bytes == 0 ? (size_t)64 * 1024 * 1024 : arena_bytes;
+    size_t fixed_overhead = sizeof(kz_vm_t) + bc_len
+        + (size_t)(KZ_CAP_JSON_MAX + 1u) + (size_t)4096u
+        + (size_t)KZ_VM_MAX_FRAMES * (size_t)KZ_VM_MAX_LOCALS * sizeof(kz_value);
+    size_t parse_overhead = 0u;
+    if (bc_len <= (SIZE_MAX - (size_t)512u * 1024u) / 16u) {
+        parse_overhead = bc_len * 16u + (size_t)512u * 1024u;
+    }
+    *parse_overhead_out = parse_overhead;
+    return (fixed_overhead <= SIZE_MAX - bytes) ? bytes + fixed_overhead : SIZE_MAX;
+}
+
+/* Build the VM inside an already initialized arena. Takes ownership of the
+ * arena: every failure path frees it. Both public constructors finish here. */
+static kz_vm_t *kz_vm_create_in(kaze_arena_t arena, const uint8_t *bc, size_t bc_len,
+                                uint64_t fuel_limit)
 {
     kz_vm_t *vm;
-    kaze_arena_t arena;
-    size_t bytes = arena_bytes == 0 ? (size_t)64 * 1024 * 1024 : arena_bytes;
 
-    g_vm_last_error[0] = 0;
-    if (bc == NULL || bc_len == 0) {
-        kz_copy(g_vm_last_error, sizeof g_vm_last_error, "the module is empty");
-        return NULL;
-    }
-    /* CA4: cap the chained VM arena. The caller's arena_bytes funds program
-     * values; the VM's fixed header/bytecode/local pool and the parse tables
-     * (bounded by the bytecode length) are covered by a deterministic
-     * allowance, so a runaway script fails closed with E_KAZE_MEMORY instead
-     * of growing until the host OOMs. The first block already includes the
-     * fixed footprint so ordinary modules never trigger a chain just to hold
-     * their own local pool and capture buffer. */
-    {
-        size_t fixed_overhead = sizeof(kz_vm_t) + bc_len
-            + (size_t)(KZ_CAP_JSON_MAX + 1u) + (size_t)4096u
-            + (size_t)KZ_VM_MAX_FRAMES * (size_t)KZ_VM_MAX_LOCALS * sizeof(kz_value);
-        size_t parse_overhead = 0u;
-        size_t initial;
-        if (bc_len <= (SIZE_MAX - (size_t)512u * 1024u) / 16u) {
-            parse_overhead = bc_len * 16u + (size_t)512u * 1024u;
-        }
-        initial = (fixed_overhead <= SIZE_MAX - bytes) ? bytes + fixed_overhead : SIZE_MAX;
-        if (!kaze_arena_init_heap(&arena, initial)) {
-            kz_copy(g_vm_last_error, sizeof g_vm_last_error, "cannot reserve the VM arena");
-            return NULL;
-        }
-        if (parse_overhead <= SIZE_MAX - initial) {
-            arena.max_bytes = initial + parse_overhead;
-        } else {
-            arena.max_bytes = SIZE_MAX;
-        }
-    }
     vm = (kz_vm_t *)kmalloc(&arena, sizeof *vm);
     if (vm == NULL) {
         kaze_arena_free(&arena);
@@ -1059,6 +1045,82 @@ kz_vm_t *kz_vm_create(const uint8_t *bc, size_t bc_len, size_t arena_bytes, uint
         return NULL;
     }
     return vm;
+}
+
+kz_vm_t *kz_vm_create(const uint8_t *bc, size_t bc_len, size_t arena_bytes, uint64_t fuel_limit)
+{
+    kaze_arena_t arena;
+    size_t parse_overhead = 0u;
+    size_t initial;
+
+    g_vm_last_error[0] = 0;
+    if (bc == NULL || bc_len == 0) {
+        kz_copy(g_vm_last_error, sizeof g_vm_last_error, "the module is empty");
+        return NULL;
+    }
+    /* CA4: cap the chained VM arena. The caller's arena_bytes funds program
+     * values; the VM's fixed header/bytecode/local pool and the parse tables
+     * (bounded by the bytecode length) are covered by a deterministic
+     * allowance, so a runaway script fails closed with E_KAZE_MEMORY instead
+     * of growing until the host OOMs. The first block already includes the
+     * fixed footprint so ordinary modules never trigger a chain just to hold
+     * their own local pool and capture buffer. */
+    initial = kz_vm_arena_initial(bc_len, arena_bytes, &parse_overhead);
+    if (!kaze_arena_init_heap(&arena, initial)) {
+        kz_copy(g_vm_last_error, sizeof g_vm_last_error, "cannot reserve the VM arena");
+        return NULL;
+    }
+    if (parse_overhead <= SIZE_MAX - initial) {
+        arena.max_bytes = initial + parse_overhead;
+    } else {
+        arena.max_bytes = SIZE_MAX;
+    }
+    return kz_vm_create_in(arena, bc, bc_len, fuel_limit);
+}
+
+/* Bytes a caller-owned VM arena needs for kz_vm_create_in_arena: the same
+ * sizing as kz_vm_create, so both constructors accept the same scripts. */
+size_t kz_vm_arena_need(size_t bc_len, size_t arena_bytes)
+{
+    size_t parse_overhead = 0u;
+    size_t initial = kz_vm_arena_initial(bc_len, arena_bytes, &parse_overhead);
+    return parse_overhead <= SIZE_MAX - initial ? initial + parse_overhead : SIZE_MAX;
+}
+
+/* Create the VM over caller-owned storage. That buffer is the only arena the
+ * VM gets: it never grows, and a request past its end fails closed with
+ * E_KAZE_MEMORY. kz_vm_destroy does not free the storage; it stays the
+ * caller's until the caller releases it. */
+kz_vm_t *kz_vm_create_in_arena(const uint8_t *bc, size_t bc_len, void *buffer,
+                               size_t capacity, size_t arena_bytes, uint64_t fuel_limit)
+{
+    kaze_arena_t arena;
+    size_t parse_overhead = 0u;
+    size_t initial;
+
+    g_vm_last_error[0] = 0;
+    if (bc == NULL || bc_len == 0) {
+        kz_copy(g_vm_last_error, sizeof g_vm_last_error, "the module is empty");
+        return NULL;
+    }
+    initial = kz_vm_arena_initial(bc_len, arena_bytes, &parse_overhead);
+    if (buffer == NULL || capacity < initial) {
+        kz_copy(g_vm_last_error, sizeof g_vm_last_error,
+                "the caller-owned VM arena is smaller than the VM needs");
+        return NULL;
+    }
+    kaze_arena_init(&arena, buffer, capacity);
+    if (arena.base == NULL || arena.cap < initial) {
+        kz_copy(g_vm_last_error, sizeof g_vm_last_error,
+                "the caller-owned VM arena is smaller than the VM needs");
+        return NULL;
+    }
+    if (parse_overhead <= SIZE_MAX - initial) {
+        arena.max_bytes = initial + parse_overhead;
+    } else {
+        arena.max_bytes = SIZE_MAX;
+    }
+    return kz_vm_create_in(arena, bc, bc_len, fuel_limit);
 }
 
 void kz_vm_destroy(kz_vm_t *vm)

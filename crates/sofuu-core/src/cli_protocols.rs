@@ -390,8 +390,9 @@ server.start();
             let target = match args.get(3).map(|s| s.as_str()) {
                 Some("claude-desktop" | "claude") => "claude",
                 Some("cursor") => "cursor",
+                Some("windsurf") => "windsurf",
                 _ => {
-                    eprintln!("Usage: sofuu mcp link <claude-desktop|cursor> [--local]");
+                    eprintln!("Usage: sofuu mcp link <claude-desktop|cursor|windsurf> [--local]");
                     return 1;
                 }
             };
@@ -410,6 +411,10 @@ server.start();
                     std::path::PathBuf::from(&home)
                         .join(".config/Claude/claude_desktop_config.json")
                 }
+            } else if target == "windsurf" {
+                // Windsurf (Codeium) keeps its MCP servers in the same
+                // `mcpServers` shape, under ~/.codeium/windsurf/mcp_config.json.
+                std::path::PathBuf::from(&home).join(".codeium/windsurf/mcp_config.json")
             } else {
                 if is_local || std::path::Path::new(".cursor").is_dir() {
                     std::path::PathBuf::from(".cursor/mcp.json")
@@ -524,6 +529,8 @@ server.start();
 
             let ide_display = if target == "claude" {
                 "Claude Desktop"
+            } else if target == "windsurf" {
+                "Windsurf"
             } else {
                 "Cursor"
             };

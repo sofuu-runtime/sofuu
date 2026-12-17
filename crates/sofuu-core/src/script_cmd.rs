@@ -200,7 +200,7 @@ pub fn print_help() {
          \x20 --policy <file>        Operator R7 policy. tools.allow or\n\
          \x20                       tools.deny must be present or every\n\
          \x20                       capability call is denied.\n\
-         \x20 --pin <name>=<line>  Configure a device pin (live devices disabled)\n\
+         \x20 --pin <name>=<line>  Device line map; needs --cap device=gpio\n\
          \x20 --entry <name>         Routine to run (default: main, or the only one)\n\
          \x20 --arg <name>=<json>    Bind a parameter (repeatable)\n\
          \x20 --config <file>        Load routine arguments from a JSON file\n\
@@ -215,9 +215,8 @@ pub fn print_help() {
          \x20 --no-policy            Deny every capability call: no effect\n\
          \x20                       reaches a backend.\n\
          \x20 --json                 Machine-readable report\n\n\
-         Unavailable in this build: live vehicle and GPIO dispatch (a granted\n\
-         live backend is refused), and every non-robotics capability without a\n\
-         configured real backend.\n\n\
+         Live: drone=mavlink|real|udp:HOST:PORT|uart:PATH@BAUD; device=gpio (--pin);\n\
+         memory=ephemeral|durable|file:…; alert=stdout|stderr|file:…. Others fail closed.\n\n\
          exit status:\n\
          \x20 0 the script ran   1 it did not   2 the command line was wrong\n\
          \x20 The report's \"status\" field names the outcome: success, denied,\n\
@@ -239,6 +238,7 @@ fn print_subcommand_help(sub: &str) {
              \x20                            A bare grant selects NO backend and\n\
              \x20                            never a simulator; drone=sim / rover=sim\n\
              \x20                            are labelled physical test simulators.\n\
+             \x20 --pin <name>=<line>        Device line map (needs --cap device=gpio)\n\
              \x20 --entry <name>             Routine to run (default: main)\n\
              \x20 --arg <name>=<json>        Bind a parameter (repeatable)\n\
              \x20 --config <file>            Load routine arguments from JSON\n\
@@ -253,7 +253,8 @@ fn print_subcommand_help(sub: &str) {
              \x20 --no-policy                Deny every capability call: no effect\n\
              \x20                            reaches a backend\n\
              \x20 --json                     Machine-readable report\n\n\
-             Unavailable in this build: live vehicle and GPIO dispatch.\n\
+             Live: drone=mavlink|real|udp:HOST:PORT|uart:PATH@BAUD; device=gpio (--pin);\n\
+             memory=ephemeral|durable|file:…; alert=stdout|stderr|file:….\n\
              Exit status: 0 ran, 1 did not, 2 the command line was wrong. The\n\
              report's \"status\" field names the outcome: success, denied,\n\
              unavailable, unknown, usage or error.\n"
@@ -572,6 +573,11 @@ fn options_from(f: &Flags) -> Result<RunOptions, OptErr> {
             return Err(OptErr::Grant(format!("--cap {}: {}", family, d.reason)));
         }
     }
+    // ROB-1: a pin map is not a grant, and a gpio grant without a pin names
+    // no line. Both are refused before the script runs, with a grant error.
+    if let Err(reason) = sfs::check_gpio_grant(&f.backend, &f.pins) {
+        return Err(OptErr::Grant(reason));
+    }
     let sim = sim_state(f)?;
     /* KZ-035 (AUDIT-2026-11-08): the guided E_KAZE_PARAM message offers
      * "or positional argument", so the runner honours it: after the script
@@ -853,7 +859,11 @@ fn bridge_options(
     out.insert("heapBytes".into(), serde_json::json!(opts.heap_bytes));
     out.insert("ticks".into(), serde_json::json!(opts.ticks));
     out.insert("tickMs".into(), serde_json::json!(opts.tick_ms));
-    out.insert("timeoutMs".into(), serde_json::json!(opts.timeout_ms));
+    // RunOptions::default().timeout_ms is 0 ("unset"), while the bridge only
+    // accepts a positive timeoutMs. Omit it so the bridge's own default applies.
+    if opts.timeout_ms > 0 {
+        out.insert("timeoutMs".into(), serde_json::json!(opts.timeout_ms));
+    }
     if !opts.grants.is_empty() {
         out.insert("grants".into(), serde_json::json!(opts.grants));
     }
@@ -1542,6 +1552,10 @@ mod tests {
         assert_eq!(built["policy"], serde_json::json!({"tools": {"allow": ["kaze.*"]}}));
         assert_eq!(built["fuel"], serde_json::json!(opts.fuel));
         assert_eq!(built["heapBytes"], serde_json::json!(opts.heap_bytes));
+        assert!(
+            built.get("timeoutMs").is_none(),
+            "an unset (0) timeout must be omitted, not sent as an invalid zero"
+        );
 
         // `--no-policy` is a deliberate refusal: the bridge must not be
         // handed a policy document it never received. The command line
@@ -1760,5 +1774,41 @@ mod tests {
 
         let missing = sfs::KazeError::new("E_CAP_MISSING", "no backend selected for drone.arm");
         assert_eq!(kaze_error_json(&missing, "")["status"], serde_json::json!("unavailable"));
+    }
+
+    /// ROB-1: `--cap device=gpio --pin fan=17` reaches RunOptions as both the
+    /// explicit device grant and the pin map. Neither half stands in for the
+    /// other.
+    #[test]
+    fn a_gpio_pin_and_its_device_grant_reach_run_options() {
+        let f = flags_of(&["--no-policy", "--cap", "device=gpio", "--pin", "fan=17"]);
+        let opts = match options_from(&f) {
+            Ok(opts) => opts,
+            Err(e) => panic!("options: {}", e.message()),
+        };
+        assert_eq!(opts.pins, vec![("fan".to_string(), 17u16)]);
+        assert!(opts
+            .backend
+            .iter()
+            .any(|(family, backend)| family == "device" && backend == "gpio"));
+        assert!(opts.grants.contains(&"device".to_string()));
+
+        // A pin alone is a line map, not a backend grant.
+        let err = options_from(&flags_of(&["--no-policy", "--pin", "fan=17"]))
+            .expect_err("a pin without a gpio grant must be refused");
+        assert_eq!(err.code(), "E_CAP_INVALID", "{}", err.message());
+        assert!(err.message().contains("--cap device=gpio"), "{}", err.message());
+
+        // A gpio grant with no line named has nothing to drive either.
+        let err = options_from(&flags_of(&["--no-policy", "--cap", "device=gpio"]))
+            .expect_err("a gpio grant without a pin must be refused");
+        assert_eq!(err.code(), "E_CAP_INVALID", "{}", err.message());
+        assert!(err.message().contains("--pin"), "{}", err.message());
+
+        // device=real was, and stays, refused: an unpinned hardware family may
+        // not be granted instead of failing closed at the first call.
+        let err = options_from(&flags_of(&["--no-policy", "--cap", "device=real"]))
+            .expect_err("device=real must stay refused");
+        assert_eq!(err.code(), "E_CAP_INVALID", "{}", err.message());
     }
 }

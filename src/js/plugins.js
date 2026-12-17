@@ -3636,12 +3636,52 @@
     }
     return { loaded: total, sources: sources };
   };
+  /* builtin-plugins/<name>/<name>.ts at the source checkout: resolved lazily
+   * for @builtin/<name> and advertised by plugin list. Roots: SOFUU_ROOT,
+   * cwd ancestors, executable ancestors (target/debug -> ../..). */
+  function pathDir(p) {
+    var s = String(p || '').replace(/\\/g, '/');
+    var i = s.lastIndexOf('/');
+    return i < 0 ? '' : (i ? s.slice(0, i) : '/');
+  }
+  async function builtinPluginPath(name) {
+    var safe = String(name || '').toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]*$/.test(safe) || !sofuu.fs || typeof sofuu.fs.exists !== 'function') return null;
+    var rel = '/builtin-plugins/' + safe + '/' + safe + '.ts';
+    var starts = [envOf().SOFUU_ROOT || ''];
+    try {
+      starts.push(cwdOf());
+      var av = (typeof process !== 'undefined' && process.argv && process.argv[0]) ? String(process.argv[0]) : '';
+      starts.push(av ? pathDir(av) : '');
+    } catch (eArgv) {}
+    var limits = [1, 8, 5];
+    for (var k = 0; k < starts.length; k++) {
+      var d = String(starts[k] || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      for (var i = 0; i < limits[k] && d; i++) {
+        try { if (await sofuu.fs.exists(d + rel)) return d + rel; } catch (eEx) {}
+        var up = pathDir(d);
+        if (!up || up === d) break;
+        d = up === '/' ? '' : up;
+      }
+    }
+    return null;
+  }
+
   P.discoverAll = async function discoverAll() {
     var results = { local: null, global: null, manifest: null };
     try { results.local = await P.discover('./plugins'); } catch (e1) { /* no local plugin directory is the normal case; discoverAll reports null for it. */ }
     var home = envOf().HOME || envOf().USERPROFILE || '';
     if (home) { try { results.global = await P.discover(home + '/.sofuu/plugins'); } catch (e2) { /* no global plugin directory is the normal case. */ } }
     try { results.manifest = await P.loadManifest('./sofuu.json'); } catch (e3) { /* a project without sofuu.json simply has no plugin manifest. */ }
+    /* Advertise the builtin loader without loading it: the source is read
+     * only when the user runs plugin add. */
+    try {
+      var bp = await builtinPluginPath('collab');
+      if (bp) {
+        var ld = (results.local && results.local.loaded || []).concat(results.global && results.global.loaded || []);
+        results.builtin = [{ name: '@builtin/collab', path: bp, installed: ld.some(function (x) { return x.file === 'collab.ts'; }) }];
+      }
+    } catch (e4) {}
     return results;
   };
 
@@ -3734,8 +3774,13 @@
         console.log(JSON.stringify({ plugins: list, discovery: disc }, null, 2));
         return;
       }
+      var builtins = (disc && disc.builtin) || [];
+      var bnote = '';
+      for (var bi = 0; bi < builtins.length; bi++) {
+        if (!builtins[bi].installed) bnote += '\n  builtin available: ' + builtins[bi].name + '  (install: sofuu plugin add ' + builtins[bi].name + ')';
+      }
       if (!list.length) {
-        console.log('(no plugins discovered -- place .js/.ts files in ./plugins/ or ~/.sofuu/plugins/)');
+        console.log('(no plugins discovered -- place .js/.ts files in ./plugins/ or ~/.sofuu/plugins/)' + bnote);
         return;
       }
       /* COUNT is "how many registrations came from this plugin file" — the
@@ -3766,6 +3811,7 @@
           console.log('  broken: ' + disc.local.broken[b].file + ' -- ' + disc.local.broken[b].error);
         }
       }
+      if (bnote) console.log(bnote);
     } catch (e) {
       console.error(String((e && e.message) || e));
       return cliExit(1);
@@ -4235,8 +4281,17 @@ export default defineTool({\n\
     try {
       var norm = String(name || '').toLowerCase().trim();
       var entry = OFFICIAL_PLUGINS[norm] || OFFICIAL_PLUGINS[norm.replace(/^sofuu-plugin-/, '')];
+      /* @builtin/<name> is the opt-in loader for first-party plugins that
+       * stay on disk in builtin-plugins/<name>/<name>.ts (single source of
+       * truth, no embedded copy, zero boot cost). Installing copies the
+       * source into ./plugins/, where normal discovery finds it. */
+      var builtinPath = '';
+      if (!entry && norm.slice(0, 9) === '@builtin/') {
+        builtinPath = (await builtinPluginPath(norm.slice(9))) || '';
+        if (builtinPath) entry = { file: norm.slice(9) + '.ts', builtin: true };
+      }
       if (!entry) {
-        console.error('Unknown plugin "' + name + '". Available official plugins: llamacpp, ollama, firecrawl, github');
+        console.error('Unknown plugin "' + name + '". Available official plugins: llamacpp, ollama, firecrawl, github; builtin: @builtin/collab');
         console.error('To scaffold a new custom plugin, run: sofuu plugin init <name>');
         return cliExit(1);
       }
@@ -4253,12 +4308,16 @@ export default defineTool({\n\
         return cliExit(1);
       }
       var content = '';
-      try {
-        var existing = await fsReadFile('./plugins/' + entry.file);
-        if (existing) content = String(existing);
-      } catch (eRd) { /* no existing file reads as empty; the template below fills content, and a missing file is the normal first-copy path. */ }
-      if (!content && typeof entry.content === 'function') {
-        content = entry.content();
+      if (builtinPath) {
+        try { content = String(await fsReadFile(builtinPath)); } catch (eB) { content = ''; }
+      } else {
+        try {
+          var existing = await fsReadFile('./plugins/' + entry.file);
+          if (existing) content = String(existing);
+        } catch (eRd) { /* no existing file reads as empty; the template below fills content, and a missing file is the normal first-copy path. */ }
+        if (!content && typeof entry.content === 'function') {
+          content = entry.content();
+        }
       }
       if (!content) {
         console.error('Failed to resolve template content for ' + name);

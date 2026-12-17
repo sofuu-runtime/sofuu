@@ -580,6 +580,20 @@ pub struct MountedBrain {
 /// the runtime cannot read.
 pub fn aot_probe(payload: &EmbeddedPayload) -> Result<String, String> {
     let rt = sofuu_ffi::SofuuRuntime::init().ok_or_else(|| "runtime init failed".to_string())?;
+    aot_probe_with_runtime(payload, &rt)
+}
+
+/// C6 over the runtime the artifact will actually boot with.
+///
+/// sofuu-micro initialises SofuuRuntime::init_micro(); probing it with the
+/// FULL runtime would verify surfaces a micro artifact never receives, and
+/// could pass a build that fails at first launch. Callers hand over the same
+/// runtime they will run in — aot_probe is the full-runtime shorthand used by
+/// sofuu and sofuu-agent.
+pub fn aot_probe_with_runtime(
+    payload: &EmbeddedPayload,
+    rt: &sofuu_ffi::SofuuRuntime,
+) -> Result<String, String> {
     // SAFETY: engine_ctx() is this runtime's live context; loading a bytecode
     // object does not execute it.
     let loaded = unsafe {
@@ -857,6 +871,20 @@ fn strict_refusal(entry: &str, audit: &Audit) -> CompileError {
     err("E_COMPILE_STRICT", message)
 }
 
+/// Whether a capability the audit recorded exists only in the lean/full
+/// runtimes. SofuuRuntime::init_micro() installs the MCP/tool prelude and
+/// omits the memory store, inference (ai), Kaze, UI, wasm, and the agent,
+/// RLM and drone stacks.
+fn micro_unsupported_surface(op: &str, target: &str) -> bool {
+    matches!(op, "memory.open" | "ui.render" | "wasm.invoke" | "kaze.run")
+        || op.starts_with("ai.")
+        || op.starts_with("kaze.")
+        || op.starts_with("agent.")
+        || op.starts_with("rlm.")
+        || op.starts_with("drone.")
+        || target.starts_with("kaze.")
+}
+
 /// C6: boot the staged artifact with `SOFUU_AOT_VERIFY=1` and a hard deadline.
 ///
 /// The probe loads the payload's bytecode (gzip + `JS_ReadObject`) and mounts
@@ -865,9 +893,12 @@ fn strict_refusal(entry: &str, audit: &Audit) -> CompileError {
 /// the deadline rather than trusted to return.
 fn aot_verify(path: &str) -> Result<(), String> {
     use std::process::{Command, Stdio};
+    /* Command::new does a PATH lookup when the path has no slash: a relative
+     * `-o hello` would never reach the staged file. Resolve before spawning. */
+    let exe = std::fs::canonicalize(path).map_err(|e| format!("cannot resolve {path}: {e}"))?;
     let scratch = std::env::temp_dir().join(format!("sofuu-aot-{}", std::process::id()));
     let home = scratch.join("home");
-    let mut child = Command::new(path)
+    let mut child = Command::new(&exe)
         .env("SOFUU_AOT_VERIFY", "1")
         .env("HOME", &home)
         .env_remove("SOFUU_PLAIN")
@@ -1151,6 +1182,16 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
         "relaxed"
     };
 
+    /* A micro artifact boots SofuuRuntime::init_micro(), which omits
+     * memory/QTSQ and every agent surface. Refuse the request here, not at
+     * the artifact's first launch. */
+    if opts.profile == CompileProfile::Micro && opts.embed_brain.is_some() {
+        return Err(err(
+            "E_COMPILE",
+            "--profile micro has no memory/QTSQ; --embed-brain needs lean or full",
+        ));
+    }
+
     /* C4: verify an embedded brain NOW, not at the artifact's first launch.
      * `verify_report` is the same scrub `sofuu brain verify` runs: manifest,
      * segment digests, missing files. */
@@ -1188,6 +1229,9 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
 
     let mut audit = Audit::default();
     let mut source_sha: Option<String> = None;
+    /* A .kaze entry is audited on the Kaze source, not the generated JS
+     * bootstrap (see bundle_entry). */
+    let is_kaze = entry_path.extension().is_some_and(|ext| ext == "kaze");
 
     let (bytecode_stored, gzipped, bytecode_raw, brain, brain_dim) = if let Ok(Some(existing)) = embedded_payload(&entry_bytes) {
         /* Recompiling an existing artifact. Its source is not on hand, so the
@@ -1254,7 +1298,25 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
          *    `awaiting` is the CP-007 second form (see the retry in step 2);
          *    a Kaze entry has only one form, so the flag is a no-op there. */
         let mut bundle_entry = |awaiting: bool| -> Result<String, CompileError> {
-            let source = if entry_path.extension().is_some_and(|ext| ext == "kaze") {
+            /* C2–C4 for a .kaze entry run on the Kaze source (needs: + native
+             * check), not on the JS bootstrap: the bootstrap is the runtime's
+             * own loader and reads --policy/--config through sofuu.fs by
+             * construction. Audit FIRST: a syntax error is a strict finding,
+             * not a generator failure. */
+            if is_kaze {
+                let kaze_src = std::str::from_utf8(&entry_bytes).unwrap_or("");
+                let scan = crate::lint_cmd::audit_kaze_source(
+                    kaze_src,
+                    entry,
+                    policy_value,
+                    require_policy,
+                );
+                if enforce && scan.blocking().is_some() {
+                    return Err(strict_refusal(entry, &scan));
+                }
+                audit = scan;
+            }
+            let source = if is_kaze {
                 generate_kaze_agent_bootstrap(entry_path, &entry_bytes)?
             } else {
                 let bundled = if awaiting {
@@ -1273,18 +1335,15 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
                 })?
             };
 
-            /* C2–C4 run on the exact source that will be compiled, for both
-             * the ordinary and the top-level-await form. */
-            let scan = crate::lint_cmd::audit_source(
-                &source,
-                entry,
-                policy_value,
-                require_policy,
-            );
-            if enforce && scan.blocking().is_some() {
-                return Err(strict_refusal(entry, &scan));
+            /* C2–C4 on the exact source that will be compiled, for both the
+             * ordinary and the top-level-await form. */
+            if !is_kaze {
+                let scan = crate::lint_cmd::audit_source(&source, entry, policy_value, require_policy);
+                if enforce && scan.blocking().is_some() {
+                    return Err(strict_refusal(entry, &scan));
+                }
+                audit = scan;
             }
-            audit = scan;
             source_sha = Some(compiler_strict::sha256_hex(source.as_bytes()));
             Ok(source)
         };
@@ -1339,6 +1398,29 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
         };
         (bc_stored, gz, bytecode_raw, br, dim)
     };
+
+    /* Profile honesty: micro omits memory, ai, kaze, ui, wasm and the agent
+     * stack. A surface the audited build requires that init_micro() does not
+     * install is refused now, instead of failing when the program first
+     * calls it. */
+    if opts.profile == CompileProfile::Micro {
+        if is_kaze {
+            return Err(err(
+                "E_COMPILE",
+                "--profile micro has no Kaze runtime; use --profile lean or full for .kaze",
+            ));
+        }
+        if let Some(c) = audit
+            .caps
+            .iter()
+            .find(|c| micro_unsupported_surface(&c.op, &c.target))
+        {
+            return Err(err(
+                "E_COMPILE",
+                format!("--profile micro lacks {} ({}); use lean or full", c.op, c.target),
+            ));
+        }
+    }
 
     /* 5. Base binary resolution:
      *    By default (CompileProfile::Lean), the compiler selects the leanest

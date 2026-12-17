@@ -165,6 +165,9 @@ fn accepted_backends(family: &str) -> Vec<&'static str> {
         "mavlink",
         "udp:127.0.0.1:14550",
         "uart:/dev/ttyAMA0@921600",
+        // The device family's live backend (ROB-1/2): only valid together
+        // with a named `--pin name=<line>`, which is not probed here.
+        "gpio",
         "ephemeral",
         "durable",
         "stdout",
@@ -1146,7 +1149,7 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
             cfg.model
         ));
     }
-    unavailable("physical backends: live vehicle and GPIO dispatch is disabled in this build — a granted live backend is refused before any hardware is opened");
+    unverified("physical backends: live vehicle/GPIO dispatch exists only via explicit grants — drone: --cap drone=udp:HOST:PORT | udpout:HOST:PORT | uart:PATH@BAUD | mavlink | real; device: --cap device=gpio --pin name=<line> — this check opened no hardware and ran no live command");
     unverified("physical test simulator: drone=sim / rover=sim selects the labelled simulator; this check selected none and ran no simulated command");
 
     // ── 9. Kaze capability backends ─────────────────────────────────
@@ -1525,7 +1528,9 @@ mod tests {
         // Simulation is a drone/rover testing facility and nothing else.
         assert_eq!(accepted_backends("rover"), vec!["sim"]);
         assert!(accepted_backends("sensor").is_empty());
-        assert!(accepted_backends("device").is_empty());
+        // The device family's live backend is the GPIO line backend (ROB-1/2),
+        // probed from the same validator that accepts --cap device=gpio.
+        assert_eq!(accepted_backends("device"), vec!["gpio"]);
 
         assert_eq!(
             accepted_backends("memory"),

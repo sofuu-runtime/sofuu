@@ -307,7 +307,10 @@ fn create_async_run(
         ..sofuu_ffi::kaze::HostCbs::default()
     };
 
-    let mut vm = sofuu_ffi::kaze::Vm::new(
+    // FX-CORE-3: the async path shares the synchronous run path's arena
+    // ceiling instead of growing on the C heap; an exhausted arena becomes
+    // E_KAZE_MEMORY like any other out-of-memory from the VM.
+    let mut vm = sofuu_ffi::kaze::Vm::new_arena_backed(
         &prepared.bytecode,
         limits.arena_bytes.max(1024 * 1024),
         limits.fuel,

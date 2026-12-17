@@ -14,8 +14,6 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::ts;
-
 // ── §1 Import specifier extraction ──────────────────────────────
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,7 +78,7 @@ fn skip_block_comment(src: &[u8], mut pos: usize, len: usize) -> usize {
 }
 
 /// Returns true when `/` at `pos` starts a regex literal (not `//`, `/*`, or division).
-fn is_regex_start(src: &[u8], pos: usize, len: usize) -> bool {
+pub(crate) fn is_regex_start(src: &[u8], pos: usize, len: usize) -> bool {
     if pos >= len || src[pos] != b'/' {
         return false;
     }
@@ -117,7 +115,7 @@ fn is_regex_start(src: &[u8], pos: usize, len: usize) -> bool {
 }
 
 /// Skips a JS regex literal `/.../` including `[...]` char classes and `\.` escapes.
-fn skip_regex(src: &[u8], mut pos: usize, len: usize) -> usize {
+pub(crate) fn skip_regex(src: &[u8], mut pos: usize, len: usize) -> usize {
     pos += 1; // skip opening '/'
     let mut in_class = false;
     while pos < len {
@@ -459,7 +457,10 @@ fn try_extensions(abs: &Path) -> Option<PathBuf> {
         return Some(abs.to_path_buf());
     }
     let base = abs.to_string_lossy().into_owned();
-    for ext in [".js", ".mjs", ".ts", "/index.js", "/index.ts"] {
+    for ext in [
+        ".js", ".mjs", ".ts", ".jsx", ".tsx", ".mts", "/index.js", "/index.ts",
+        "/index.jsx", "/index.tsx", "/index.mts",
+    ] {
         let cand = PathBuf::from(format!("{base}{ext}"));
         if is_reg_file(&cand) {
             return Some(cand);
@@ -566,12 +567,9 @@ pub fn build_graph(
             .ok_or("graph index lost")?;
         graph.mods[idx].source = source.clone();
 
-        // Strip TS if needed.
-        let src = if m.abs_path.extension().map(|e| e == "ts").unwrap_or(false) {
-            ts::strip(&source)
-        } else {
-            source.clone()
-        };
+        // JSX → h() and TS stripping. Imports stay as written (the bundler
+        // resolves them below).
+        let src = bundle_module_source(&m.abs_path, &source)?;
 
         let specs = collect_specifiers(&src);
         let mod_dir = m.abs_path.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -1255,6 +1253,12 @@ function __r(id){\n\
     }\n\
     var nmods=(typeof globalThis!=='undefined'&&globalThis.__sofuu_node_modules);\n\
     if(nmods&&nmods[clean])return (__m[id]=nmods[clean]);\n\
+    if(clean==='sofuu/ui'||clean==='sofuu/ai'||clean==='sofuu/router'||clean==='sofuu/store'){\n\
+      var ui=(typeof globalThis!=='undefined'&&globalThis.sofuu&&globalThis.sofuu.ui)||{};\n\
+      if(!ui.h&&typeof globalThis!=='undefined'&&typeof globalThis.h==='function')ui=Object.assign({},ui,{h:globalThis.h,Fragment:globalThis.Fragment});\n\
+      if(!ui.h){ui=Object.assign({},ui,{h:function(t,p){var c=[];for(var i=2;i<arguments.length;i++)c.push(arguments[i]);return{type:t,props:p||{},children:c};},Fragment:'Fragment'});}\n\
+      return (__m[id]=ui);\n\
+    }\n\
     if(clean==='sofuu'&&typeof globalThis!=='undefined'&&globalThis.sofuu)return (__m[id]=globalThis.sofuu);\n\
     if(clean==='kaze'&&typeof globalThis!=='undefined'&&globalThis.sofuu&&globalThis.sofuu.kaze)return (__m[id]=globalThis.sofuu.kaze);\n\
     if(clean==='zod'&&typeof globalThis!=='undefined'&&globalThis.sofuu&&globalThis.sofuu.plugins)return (__m[id]=globalThis.sofuu.plugins.z);\n\
@@ -1301,6 +1305,9 @@ pub fn emit_bundle_with(graph: &Graph, async_entry: bool) -> String {
         }
     }
     out.push_str(&format!("\n/* === entry === */\nvar __entry=__r('{}');\n", graph.entry_id));
+    // The core `sofuu build` HTML bootstrap mounts the entry's default / named
+    // root exports into #root; expose them without leaking a module global.
+    out.push_str("if(typeof globalThis!=='undefined')globalThis.__SOFUU_APP__=__entry;\n");
     /* An async entry factory returns its promise to __r, which drops it: the
      * body still runs (synchronously up to the first await, then on the job
      * queue), and a rejection surfaces through the runtime's unhandled-
@@ -1335,16 +1342,34 @@ fn bundle_with(
 ) -> Result<String, String> {
     let mut graph = build_graph(entry, npm_resolve)?;
     for i in 0..graph.mods.len() {
-        let src = if graph.mods[i].abs_path.extension().map(|e| e == "ts").unwrap_or(false) {
-            ts::strip(&graph.mods[i].source)
-        } else {
-            graph.mods[i].source.clone()
-        };
+        let src = bundle_module_source(&graph.mods[i].abs_path, &graph.mods[i].source)?;
         let m = graph.mods[i].clone();
         let transformed = transform_module(&graph, &m, &src, npm_resolve);
         graph.mods[i].transformed = Some(transformed);
     }
     Ok(emit_bundle_with(&graph, async_entry))
+}
+
+/// Transpile a bundle module: JSX → h() and TS type stripping. Bare import
+/// specifiers are left untouched because this bundler resolves them itself
+/// (and §transpile_code§ deliberately does no import rewriting or h injection).
+fn bundle_module_source(path: &Path, source: &str) -> Result<String, String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if !matches!(ext, "jsx" | "tsx" | "ts" | "mts") {
+        return Ok(source.to_string());
+    }
+    /* JSX lowers to plain `h(...)` / `Fragment` calls. transpile_code stays
+     * additive (it never rewrites imports), so the bundler adds one virtual
+     * import for those helpers here; it resolves at runtime through
+     * `__sofuu_node_modules['sofuu/ui']` (browser bootstrap) or the PREAMBLE
+     * compatibility fallback (sofuu run / sofuu bundle output). */
+    let input = if matches!(ext, "jsx" | "tsx") {
+        crate::frontend::transpile::ensure_jsx_helpers(source, "sofuu/ui")
+    } else {
+        source.to_string()
+    };
+    crate::frontend::transpile::transpile_code(&input, matches!(ext, "ts" | "tsx" | "mts"))
+        .map_err(|e| format!("{}: {}", path.display(), e))
 }
 
 #[cfg(test)]
@@ -1565,5 +1590,31 @@ mod tests {
         assert!(out.contains("function __d(id,factory)"));
         assert!(out.contains("__d('./e.js',function(exports,require)"));
         assert!(out.contains("var __entry=__r('./e.js');"));
+    }
+
+    #[test]
+    fn bundles_jsx_with_injected_ui_helpers() {
+        let dir = std::env::temp_dir().join(format!("sofuu-bundler-jsx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("page.jsx");
+        std::fs::write(&entry, "import { useState } from 'sofuu/ui';\nexport default function Page(){ const [n] = useState(1); return <h1 className=\"title\">Hello {n}</h1>; }\n").unwrap();
+        let out = bundle(&entry, &|_, _| None).unwrap();
+        assert!(out.contains("h(\"h1\"") || out.contains("h('h1'"), "JSX was not lowered: {out}");
+        assert!(out.contains("sofuu/ui"), "JSX helper import missing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundles_tsx_and_mts_through_transpile_code() {
+        let dir = std::env::temp_dir().join(format!("sofuu-bundler-tsx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("main.mts");
+        std::fs::write(&entry, "const answer: number = 42;\nexport default answer;\n").unwrap();
+        let out = bundle(&entry, &|_, _| None).unwrap();
+        assert!(!out.contains(": number"), "TS annotation leaked into bundle");
+        assert!(out.contains("42"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -18,6 +18,7 @@
 // Nothing in this module kills a process or writes a file. It only measures
 // and advises; the supervisor (rt/supervisor.rs) owns lifecycle enforcement.
 
+#[cfg(target_os = "macos")]
 use std::ffi::CStr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};

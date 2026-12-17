@@ -113,6 +113,13 @@ typedef struct kz_host_cbs_t {
 } kz_host_cbs_t;
 
 kz_vm_t *kz_vm_create(const uint8_t *bc, size_t bc_len, size_t arena_bytes, uint64_t fuel_limit);
+/* Same VM, but the arena is caller-owned storage instead of heap blocks:
+ * pass a buffer of at least kz_vm_arena_need(bc_len, arena_bytes) bytes.
+ * The buffer never grows; exhaustion is E_KAZE_MEMORY, and the caller keeps
+ * the storage after kz_vm_destroy. */
+size_t   kz_vm_arena_need(size_t bc_len, size_t arena_bytes);
+kz_vm_t *kz_vm_create_in_arena(const uint8_t *bc, size_t bc_len, void *buffer,
+                               size_t capacity, size_t arena_bytes, uint64_t fuel_limit);
 void     kz_vm_destroy(kz_vm_t *vm);
 int      kz_vm_set_host(kz_vm_t *vm, const kz_host_cbs_t *cbs);
 /* The collection budget (arrays, maps, points), separate from the arena. */

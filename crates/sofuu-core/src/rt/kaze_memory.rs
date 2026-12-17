@@ -59,7 +59,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Number, Value as Json};
 
 use crate::memory::cma::Cma;
-use crate::sfs::caps::{Action, ActionMode, CapHost, RuntimeHost};
+use crate::sfs::caps::{Action, ActionMode, CapHost};
 
 const DIM: usize = 64;
 const MAX_RECORDS: usize = 256;
@@ -85,13 +85,13 @@ fn validate_label(value: Option<&Json>) -> Result<String, String> {
 }
 
 pub(crate) struct EphemeralMemoryHost {
-    base: RuntimeHost,
+    base: Box<dyn CapHost>,
     store: Cma,
     accepted_bytes: usize,
 }
 
 impl EphemeralMemoryHost {
-    pub(crate) fn new(base: RuntimeHost) -> Self {
+    pub(crate) fn new(base: Box<dyn CapHost>) -> Self {
         let mut store = Cma::new(DIM);
         // Do not merge different values merely because their embeddings are
         // similar. Identical label/value records are still deduplicated by CMA.
@@ -123,7 +123,7 @@ impl EphemeralMemoryHost {
         let vector = crate::embedding::hash_features_at(&label, DIM);
         self.store.remember_outcome(&vector, &record, "kaze", 0);
         self.accepted_bytes += record.len();
-        self.base.note_with_backend(
+        self.base.note_action(
             "memory",
             "save",
             &["<redacted>".into()],
@@ -152,7 +152,7 @@ impl EphemeralMemoryHost {
             }
         }
         let count = matches.len();
-        self.base.note_with_backend(
+        self.base.note_action(
             "memory",
             "recall",
             &["<redacted>".into()],
@@ -168,11 +168,11 @@ impl CapHost for EphemeralMemoryHost {
     fn call(&mut self, family: &str, op: &str, args: &[Json]) -> Result<Json, String> {
         match (family, op) {
             ("memory", "save") => {
-                self.base.check_trace_capacity()?;
+                self.base.check_action_capacity()?;
                 self.save(args)
             }
             ("memory", "recall") => {
-                self.base.check_trace_capacity()?;
+                self.base.check_action_capacity()?;
                 self.recall(args)
             }
             _ => self.base.call(family, op, args),
@@ -185,6 +185,15 @@ impl CapHost for EphemeralMemoryHost {
     fn logs(&self) -> &[(String, String)] {
         self.base.logs()
     }
+    fn check_async_dispatch(&self) -> Result<(), String> {
+        self.base.check_async_dispatch()
+    }
+    fn note_async_completion(&mut self, family: &str, op: &str, succeeded: bool) {
+        self.base.note_async_completion(family, op, succeeded)
+    }
+    fn note_async_unknown(&mut self, family: &str, op: &str) {
+        self.base.note_async_unknown(family, op)
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -194,7 +203,7 @@ struct StoredRecord {
 }
 
 pub(crate) struct DurableMemoryHost {
-    base: RuntimeHost,
+    base: Box<dyn CapHost>,
     path: PathBuf,
     /// Exclusive cross-process lock for the WRITE path. It is taken lazily on
     /// the first `save` — a read-only run leaves no side files — and held for
@@ -204,7 +213,7 @@ pub(crate) struct DurableMemoryHost {
 }
 
 impl DurableMemoryHost {
-    pub(crate) fn new(base: RuntimeHost, path: PathBuf) -> Result<Self, String> {
+    pub(crate) fn new(base: Box<dyn CapHost>, path: PathBuf) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -345,7 +354,7 @@ impl DurableMemoryHost {
         }
         records.push(StoredRecord { label, value });
         self.write_records(&records)?;
-        self.base.note_with_backend(
+        self.base.note_action(
             "memory",
             "save",
             &["<redacted>".into()],
@@ -369,7 +378,7 @@ impl DurableMemoryHost {
             }
         }
         let count = matches.len();
-        self.base.note_with_backend(
+        self.base.note_action(
             "memory",
             "recall",
             &["<redacted>".into()],
@@ -385,11 +394,11 @@ impl CapHost for DurableMemoryHost {
     fn call(&mut self, family: &str, op: &str, args: &[Json]) -> Result<Json, String> {
         match (family, op) {
             ("memory", "save") => {
-                self.base.check_trace_capacity()?;
+                self.base.check_action_capacity()?;
                 self.save(args)
             }
             ("memory", "recall") => {
-                self.base.check_trace_capacity()?;
+                self.base.check_action_capacity()?;
                 self.recall(args)
             }
             _ => self.base.call(family, op, args),
@@ -401,6 +410,15 @@ impl CapHost for DurableMemoryHost {
     }
     fn logs(&self) -> &[(String, String)] {
         self.base.logs()
+    }
+    fn check_async_dispatch(&self) -> Result<(), String> {
+        self.base.check_async_dispatch()
+    }
+    fn note_async_completion(&mut self, family: &str, op: &str, succeeded: bool) {
+        self.base.note_async_completion(family, op, succeeded)
+    }
+    fn note_async_unknown(&mut self, family: &str, op: &str) {
+        self.base.note_async_unknown(family, op)
     }
 }
 
@@ -440,10 +458,10 @@ fn validate_json(value: &Json, depth: usize, nodes: &mut usize) -> Result<Json, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sfs::caps::SimState;
+    use crate::sfs::caps::{RuntimeHost, SimState};
 
-    fn base_host() -> RuntimeHost {
-        RuntimeHost::new(SimState::default(), Vec::new(), Vec::new())
+    fn base_host() -> Box<dyn CapHost> {
+        Box::new(RuntimeHost::new(SimState::default(), Vec::new(), Vec::new()))
     }
 
     fn tmp_path(tag: &str) -> PathBuf {
@@ -482,8 +500,7 @@ mod tests {
 
     #[test]
     fn a_full_trace_refuses_the_memory_write_before_it_occurs() {
-        let base = RuntimeHost::new(SimState::default(), Vec::new(), Vec::new());
-        let mut host = EphemeralMemoryHost::new(base);
+        let mut host = EphemeralMemoryHost::new(base_host());
         let detector = Json::String("secrets".into());
         let data = Json::String("value".into());
         let label = Json::String("label".into());

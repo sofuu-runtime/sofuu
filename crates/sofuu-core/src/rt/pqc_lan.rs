@@ -34,7 +34,7 @@ use sofuu_pqc::hybrid::{
 };
 use sofuu_pqc::sha256::{hkdf, sha256};
 
-use crate::rt::crypto::{base64url_decode, base64url_encode, fill_os_random};
+use crate::rt::crypto::{base64url_decode, base64url_encode};
 
 const CTX: &[u8] = b"sofuu-lan-pqc-v1";
 const SESSION_INFO: &[u8] = b"sofuu-lan-pqc-v1-session";
@@ -56,7 +56,7 @@ struct Session {
     recv_ctr: u64,
 }
 
-static HOST: OnceLock<HostIdentity> = OnceLock::new();
+static HOST: OnceLock<Result<HostIdentity, String>> = OnceLock::new();
 fn sessions() -> &'static Mutex<HashMap<String, Session>> {
     static SESSIONS: OnceLock<Mutex<HashMap<String, Session>>> = OnceLock::new();
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -98,18 +98,18 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn host_seed() -> [u8; HOST_SEED_LEN] {
+fn host_seed() -> Result<[u8; HOST_SEED_LEN], String> {
     if let Ok(hex) = std::env::var("SOFUU_PQC_HOST_SEED") {
         if let Ok(bytes) = hex_decode(hex.trim()) {
             if bytes.len() == HOST_SEED_LEN {
                 let mut seed = [0u8; HOST_SEED_LEN];
                 seed.copy_from_slice(&bytes);
-                return seed;
+                return Ok(seed);
             }
         }
         eprintln!(
             "[sofuu/pqc] SOFUU_PQC_HOST_SEED is not {HOST_SEED_LEN} bytes of hex; \
-             generating an ephemeral host identity instead"
+             falling back to the host seed file"
         );
     }
     let path = host_seed_path();
@@ -119,26 +119,32 @@ fn host_seed() -> [u8; HOST_SEED_LEN] {
                 if bytes.len() == HOST_SEED_LEN {
                     let mut seed = [0u8; HOST_SEED_LEN];
                     seed.copy_from_slice(&bytes);
-                    return seed;
+                    return Ok(seed);
                 }
             }
             eprintln!("[sofuu/pqc] ignoring malformed host seed file {}", p.display());
         }
     }
-    let mut seed = [0u8; HOST_SEED_LEN];
-    if fill_os_random(&mut seed).is_err() {
-        // No CSPRNG on this host: fall back to a process-unique mix rather
-        // than refusing to serve (handshake still requires the client to
-        // pin whatever identity comes back).
-        let t = unix_now();
-        for (i, b) in seed.iter_mut().enumerate() {
-            *b = ((i as u64).wrapping_mul(0x9E37_79B9).wrapping_add(t)) as u8;
-        }
-    }
+    let seed = fresh_host_seed(|buf| sofuu_pqc::fill_os_random(buf).is_ok())?;
     if let Some(p) = &path {
         let _ = write_seed_file(p, &seed);
     }
-    seed
+    Ok(seed)
+}
+
+/// Generate a fresh host seed from OS entropy; on failure return the hard
+/// E_CRYPTO_RNG error rather than inventing a clock-derived seed.
+fn fresh_host_seed(
+    random: impl FnOnce(&mut [u8]) -> bool,
+) -> Result<[u8; HOST_SEED_LEN], String> {
+    let mut seed = [0u8; HOST_SEED_LEN];
+    if !random(&mut seed) {
+        return Err(
+            "E_CRYPTO_RNG: OS entropy unavailable for PQC host seed"
+                .to_string(),
+        );
+    }
+    Ok(seed)
 }
 
 fn host_seed_path() -> Option<std::path::PathBuf> {
@@ -169,16 +175,18 @@ fn write_seed_file(path: &std::path::Path, seed: &[u8; HOST_SEED_LEN]) -> std::i
     Ok(())
 }
 
-fn host_identity() -> &'static HostIdentity {
+fn host_identity() -> Result<&'static HostIdentity, String> {
     HOST.get_or_init(|| {
-        let seed = host_seed();
+        let seed = host_seed()?;
         let dual_seed: [u8; 64] = seed[..64].try_into().expect("dual seed slice");
         let hybrid_seed: [u8; 96] = seed[64..].try_into().expect("hybrid seed slice");
-        HostIdentity {
+        Ok(HostIdentity {
             dual: DualSecretKey::from_seed(&dual_seed),
             hybrid: HybridSecretKey::from_seed(&hybrid_seed),
-        }
+        })
     })
+    .as_ref()
+    .map_err(Clone::clone)
 }
 
 fn derive_session(ss: &[u8; 32], client_nonce: &[u8; 32]) -> ([u8; 32], String) {
@@ -205,9 +213,20 @@ fn err_json(message: &str) -> String {
     )
 }
 
-fn store_session(session_id: String, key: [u8; 32], client: bool) {
+/// Lock the process-wide session table without ever panicking on a
+/// poisoned mutex: a poisoned table becomes a structured error, not an abort.
+fn lock_or_err<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
+    m.lock()
+        .map_err(|_| "E_PQC_SESSION: session lock poisoned".to_string())
+}
+
+fn session_lock() -> Result<std::sync::MutexGuard<'static, HashMap<String, Session>>, String> {
+    lock_or_err(sessions())
+}
+
+fn store_session(session_id: String, key: [u8; 32], client: bool) -> Result<(), String> {
     let expires = unix_now() + SESSION_TTL_SECS;
-    let mut map = sessions().lock().expect("sessions lock");
+    let mut map = session_lock()?;
     map.retain(|_, s| s.expires > unix_now());
     map.insert(
         session_id,
@@ -222,13 +241,14 @@ fn store_session(session_id: String, key: [u8; 32], client: bool) {
             recv_ctr: 0,
         },
     );
+    Ok(())
 }
 
 fn with_session<T>(
     session_id: &str,
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut map = sessions().lock().expect("sessions lock");
+    let mut map = session_lock()?;
     let now = unix_now();
     match map.get_mut(session_id) {
         None => Err("unknown session".into()),
@@ -297,13 +317,15 @@ unsafe extern "C" fn js_server_hello(
     _argc: std::os::raw::c_int,
     _argv: *const sofuu_ffi::qjs::JSValueConst,
 ) -> JSValue {
-    let host = host_identity();
-    let out = format!(
-        "{{\"hybrid_pub\":{:?},\"identity_pub\":{:?},\"params\":\"x25519mlkem768+ml-dsa-65\"}}",
-        hex_encode(&host.hybrid.public_key().to_bytes()),
-        hex_encode(&host.dual.public_key().to_bytes()),
-    );
-    js_new_string(ctx, &out)
+    let reply = match host_identity() {
+        Ok(host) => format!(
+            "{{\"hybrid_pub\":{:?},\"identity_pub\":{:?},\"params\":\"x25519mlkem768+ml-dsa-65\"}}",
+            hex_encode(&host.hybrid.public_key().to_bytes()),
+            hex_encode(&host.dual.public_key().to_bytes()),
+        ),
+        Err(e) => err_json(&e),
+    };
+    js_new_string(ctx, &reply)
 }
 
 unsafe extern "C" fn js_handshake(
@@ -333,7 +355,7 @@ fn handshake_inner(ct_hex: &str, nonce_hex: &str) -> Result<String, String> {
     }
     let mut nonce = [0u8; 32];
     nonce.copy_from_slice(&nonce_bytes);
-    let host = host_identity();
+    let host = host_identity()?;
     let ct = HybridCiphertext::from_bytes(
         ct_bytes.as_slice().try_into().expect("ct length checked"),
     );
@@ -349,7 +371,7 @@ fn handshake_inner(ct_hex: &str, nonce_hex: &str) -> Result<String, String> {
         .sign(&tr, CTX)
         .map_err(|_| "identity signing failed".to_string())?;
     let sig_bytes = sig.to_bytes();
-    store_session(session_id.clone(), key, false);
+    store_session(session_id.clone(), key, false)?;
     Ok(format!(
         "{{\"session_id\":{:?},\"sig_ed\":{:?},\"sig_ml\":{:?},\"expires_at\":{}}}",
         session_id,
@@ -386,9 +408,11 @@ fn client_hello_inner(server_hybrid_pub_hex: &str) -> Result<String, String> {
         .encapsulate_random()
         .map_err(|_| "encapsulation failed".to_string())?;
     let mut nonce = [0u8; 32];
-    fill_os_random(&mut nonce).map_err(|e| format!("randomness: {e}"))?;
+    sofuu_pqc::fill_os_random(&mut nonce).map_err(|_| {
+        "E_CRYPTO_RNG: OS entropy unavailable for client nonce".to_string()
+    })?;
     let (key, session_id) = derive_session(ss.as_bytes(), &nonce);
-    store_session(session_id.clone(), key, true);
+    store_session(session_id.clone(), key, true)?;
     Ok(format!(
         "{{\"ct\":{:?},\"nonce\":{:?},\"session_id\":{:?}}}",
         hex_encode(&ct.to_bytes()),
@@ -501,4 +525,52 @@ pub unsafe fn register(ctx: *mut JSContext) {
     register_global_fn(ctx, "__sofuu_pqc_verify_identity", js_verify_identity);
     register_global_fn(ctx, "__sofuu_pqc_seal", js_seal);
     register_global_fn(ctx, "__sofuu_pqc_open", js_open);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn pqc_lan_poisoned_session_lock_returns_structured_json_error() {
+        let m = Arc::new(Mutex::new(0u8));
+        let m2 = Arc::clone(&m);
+        let _ = std::thread::spawn(move || {
+            let _held = m2.lock().expect("fresh lock");
+            panic!("poison the lock on purpose");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        let err = lock_or_err(&m)
+            .err()
+            .expect("a poisoned lock must be a structured error, not a panic");
+        assert!(err.contains("E_PQC_SESSION"), "{err}");
+        let json = err_json(&err);
+        let v: serde_json::Value = serde_json::from_str(&json).expect("structured JSON error");
+        assert!(v["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("E_PQC_SESSION")));
+    }
+
+    #[test]
+    fn pqc_lan_fresh_seed_fails_closed_with_e_crypto_rng() {
+        let err = fresh_host_seed(|_| false).expect_err("entropy failure must be fatal");
+        assert!(err.contains("E_CRYPTO_RNG"), "{err}");
+        let got = fresh_host_seed(|buf| {
+            buf.fill(0x5a);
+            true
+        })
+        .expect("seed");
+        assert_eq!(got, [0x5a; HOST_SEED_LEN]);
+    }
+
+    #[test]
+    fn pqc_lan_host_seed_reads_hex_override() {
+        let hex = "ab".repeat(HOST_SEED_LEN);
+        std::env::set_var("SOFUU_PQC_HOST_SEED", &hex);
+        let got = host_seed().expect("explicit hex seed must be accepted");
+        std::env::remove_var("SOFUU_PQC_HOST_SEED");
+        assert_eq!(got, [0xab; HOST_SEED_LEN]);
+    }
 }

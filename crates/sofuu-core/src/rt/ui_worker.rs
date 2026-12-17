@@ -180,6 +180,12 @@ impl UiChild {
             .spawn()
             .map_err(|e| format!("E_UI_WORKER_SPAWN: cannot start {}: {e}", exe.display()))?;
         let pid = child.id();
+        // RES-1: a macOS renderer has neither PDEATHSIG nor a Job Object. A
+        // killed coordinator would leave its window parentless, so announce
+        // the child to the orphan guard that sweeps tracked process groups
+        // when this process dies (including SIGKILL). No-op off macOS.
+        #[cfg(target_os = "macos")]
+        crate::rt::orphan_guard::track(pid);
         // U4: on Windows the renderer joins its own Job Object so a crashed
         // coordinator cannot orphan a window (no-op on other platforms).
         let ui_cap = crate::rt::budget_governor::BudgetGovernor::rss_cap_bytes(
@@ -187,14 +193,23 @@ impl UiChild {
             crate::rt::budget_governor::BudgetGovernor::global().tier(),
         );
         let _ = crate::rt::win_job::contain(pid, ui_cap);
+        // FX-CORE-3: every early return from here until UiChild exists drops
+        // a plain std::process::Child (which does not kill) before UiChild's
+        // Drop can untrack it. Release the orphan-guard announcement on those
+        // paths instead of leaving a dead PID in the kill list.
+        let cleanup = |msg: String| -> String {
+            #[cfg(target_os = "macos")]
+            crate::rt::orphan_guard::untrack(pid);
+            msg
+        };
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| "E_UI_WORKER_SPAWN: no stdin pipe".to_string())?;
+            .ok_or_else(|| cleanup("E_UI_WORKER_SPAWN: no stdin pipe".to_string()))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| "E_UI_WORKER_SPAWN: no stdout pipe".to_string())?;
+            .ok_or_else(|| cleanup("E_UI_WORKER_SPAWN: no stdout pipe".to_string()))?;
 
         let state = Arc::new(ClientState {
             events: Mutex::new(VecDeque::new()),
@@ -212,7 +227,7 @@ impl UiChild {
         std::thread::Builder::new()
             .name("sofuu-ui-child-reader".to_string())
             .spawn(move || read_loop(stdout, reader_state))
-            .map_err(|e| format!("E_UI_WORKER_SPAWN: reader thread: {e}"))?;
+            .map_err(|e| cleanup(format!("E_UI_WORKER_SPAWN: reader thread: {e}")))?;
 
         let client = UiChild {
             pid,
@@ -431,7 +446,12 @@ impl UiChild {
             {
                 let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
                 match child.try_wait() {
-                    Ok(Some(_)) => return true,
+                    Ok(Some(_)) => {
+                        // Reaped: forget it before its PID can be reused.
+                        #[cfg(target_os = "macos")]
+                        crate::rt::orphan_guard::untrack(self.pid);
+                        return true;
+                    }
                     Ok(None) => {}
                     Err(_) => return true,
                 }
@@ -460,6 +480,10 @@ impl Drop for UiChild {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // The child is reaped by now, so its PID is safe to drop from the
+        // guard list (a no-op if shutdown already untracked it).
+        #[cfg(target_os = "macos")]
+        crate::rt::orphan_guard::untrack(self.pid);
     }
 }
 

@@ -79,10 +79,55 @@ pub(crate) fn os_random(out: &mut [u8]) -> Result<(), ml_kem::Error> {
         .map_err(|_| ml_kem::Error::RandomnessUnavailable)
 }
 
+/// Fill `out` with system randomness on Windows via CNG (`bcrypt.dll`).
+///
+/// `BCryptGenRandom` with a null algorithm handle and
+/// `BCRYPT_USE_SYSTEM_PREFERRED_RNG` uses the OS-selected cryptographic RNG
+/// and needs no extra crate. Unverified in CI: this host is macOS.
+#[cfg(windows)]
+pub(crate) fn os_random(out: &mut [u8]) -> Result<(), ml_kem::Error> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut core::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let len = u32::try_from(out.len()).map_err(|_| ml_kem::Error::RandomnessUnavailable)?;
+    // SAFETY: `out` is a valid mutable slice of exactly `len` bytes and the
+    // null algorithm handle with BCRYPT_USE_SYSTEM_PREFERRED_RNG selects the
+    // system-preferred RNG per the CNG documentation.
+    let status = unsafe {
+        BCryptGenRandom(
+            core::ptr::null_mut(),
+            out.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(ml_kem::Error::RandomnessUnavailable)
+    }
+}
+
 /// Fill `out` with system randomness.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn os_random(_out: &mut [u8]) -> Result<(), ml_kem::Error> {
     Err(ml_kem::Error::RandomnessUnavailable)
+}
+
+/// Fill `out` from the operating-system CSPRNG.
+///
+/// Public counterpart of the crate-internal `os_random`, for callers that
+/// need system entropy (for example the PQC LAN host identity seed) without
+/// depending on a primitive-specific error type.
+pub fn fill_os_random(out: &mut [u8]) -> Result<(), Error> {
+    os_random(out)
 }
 
 #[cfg(test)]
@@ -94,6 +139,13 @@ mod tests {
         let mut buf = [0xa5u8; 64];
         buf.wipe();
         assert_eq!(buf, [0u8; 64]);
+    }
+
+    #[test]
+    fn fill_os_random_public_wrapper_works() {
+        let mut a = [0u8; 32];
+        fill_os_random(&mut a).expect("os csprng");
+        assert_ne!(a, [0u8; 32]);
     }
 
     #[cfg(unix)]

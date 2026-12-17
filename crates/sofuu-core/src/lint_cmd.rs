@@ -791,6 +791,50 @@ fn find_word(m: &[char], word: &str) -> Vec<usize> {
     out
 }
 
+/// Like [`find_word`], but refuses a match preceded by a `.` as well.
+/// `find_word` treats the dot as a non-identifier boundary, so
+/// `other.sofuu.wasm()` would otherwise claim the `sofuu.wasm` surface.
+/// Capability needles are dotted API prefixes; a property of some other
+/// object is not that surface.
+fn find_dotted_word(m: &[char], word: &str) -> Vec<usize> {
+    let w: Vec<char> = word.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + w.len() <= m.len() {
+        if m[i..i + w.len()] == w[..] {
+            let before = i == 0 || (!is_ident(m[i - 1]) && m[i - 1] != '.');
+            let after = i + w.len() == m.len() || !is_ident(m[i + w.len()]);
+            if before && after {
+                out.push(i);
+            }
+            i += w.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Does the masked source contain a call of `api` (written with its trailing
+/// parenthesis, e.g. `"stat("`)? `find_word` alone cannot answer this: its
+/// after-boundary would inspect the first argument of `stat(x)`, which is an
+/// identifier, and reject the legitimate call. Match the identifier word and
+/// then allow only whitespace before the opening paren.
+fn has_call(m: &[char], api: &str) -> bool {
+    let name = api.strip_suffix('(').unwrap_or(api);
+    let n = name.chars().count();
+    for pos in find_word(m, name) {
+        let mut j = pos + n;
+        while j < m.len() && m[j].is_whitespace() {
+            j += 1;
+        }
+        if j < m.len() && m[j] == '(' {
+            return true;
+        }
+    }
+    false
+}
+
 fn line_col(chars: &[char], idx: usize) -> (usize, usize) {
     let mut line = 1;
     let mut col = 1;
@@ -894,6 +938,11 @@ pub fn audit_source(
 ) -> crate::compiler_strict::Audit {
     use crate::compiler_strict::{Audit, Capability, Issue};
 
+    /* The bundler's __r shim (PREAMBLE) names sofuu.kaze for ESM interop and
+     * ships in every bundle. Scan the user-authored remainder only, or that
+     * boilerplate would claim kaze.run for even a console.log program. */
+    let code = code.strip_prefix(crate::bundler::PREAMBLE).unwrap_or(code);
+
     let mut audit = Audit::default();
     let caps = scan_caps(code);
     audit.caps = caps
@@ -991,6 +1040,205 @@ pub fn audit_source(
         }
     }
 
+    /* Parity with sofuu lint: the same swallow and unresolved-import
+     * findings are recorded in the manifest. Neither blocks a build
+     * (see blocks_a_strict_build), exactly as they are warnings in lint. */
+    let mut lint_findings: Vec<Finding> = Vec::new();
+    check_swallows(entry_display, code, &mut lint_findings);
+    check_imports(entry_display, code, &mut lint_findings);
+    for f in lint_findings {
+        audit.issues.push(Issue {
+            code: f.code.to_string(),
+            line: f.line,
+            message: f.message,
+            fatal: blocks_a_strict_build(f.code),
+        });
+    }
+
+    audit
+}
+
+// ── Kaze compiler gate ─────────────────────────────────────────
+
+/// The capability family a needs entry resolves to — the same rule the
+/// runtime gate applies (domains::robotics::hardware::authorise). An
+/// mcp("name") / plugin("name") declaration names the family itself.
+fn kaze_need_family(need: &str) -> String {
+    for prefix in ["mcp(", "plugin("] {
+        if let Some(rest) = need.strip_prefix(prefix) {
+            return rest
+                .trim_end_matches(')')
+                .trim_matches('"')
+                .trim()
+                .to_string();
+        }
+    }
+    crate::sfs::caps::family_of(need).to_string()
+}
+
+/// Mirror hardware::authorise's policy rules for one declared Kaze family.
+/// Returns (issue code, message) when the attached policy does not authorise
+/// it. The runtime gate requires a tools allow/deny section: the evaluator's
+/// default-allow must not make an unrelated policy look like a Kaze grant.
+fn kaze_policy_denial(policy: &serde_json::Value, family: &str) -> Option<(&'static str, String)> {
+    let tool = format!("kaze.{family}.*");
+    let has_tool_rules = policy
+        .get("tools")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|t| t.contains_key("allow") || t.contains_key("deny"));
+    if !has_tool_rules {
+        return Some((
+            "E_STRICT_CAPABILITY",
+            format!("policy needs tools.allow or tools.deny for {tool}"),
+        ));
+    }
+    if policy
+        .pointer("/tools/allow")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        return Some((
+            "E_STRICT_CAPABILITY",
+            format!("tools.allow is empty: {tool} not authorized"),
+        ));
+    }
+    let decision = crate::rt::policy::evaluate(
+        &serde_json::json!({"op": "tool.run", "tool": tool}),
+        policy,
+    );
+    match decision
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .unwrap_or("deny")
+    {
+        "allow" => None,
+        "ask" => Some((
+            "E_STRICT_APPROVAL",
+            format!("{tool} needs interactive approval; compiled agents run headless"),
+        )),
+        _ => {
+            let rule = decision.get("rule").and_then(|v| v.as_str()).unwrap_or("");
+            let reason = decision
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("the policy denies it");
+            Some((
+                "E_STRICT_CAPABILITY",
+                format!("{tool} denied by policy ({rule}): {reason}"),
+            ))
+        }
+    }
+}
+
+/// The strict gate for a .kaze entry.
+///
+/// The generated JS bootstrap is the runtime's own loader: it reads
+/// --policy / --config with sofuu.fs and parses the 12-factor argument
+/// surface. Scanning that loader reported filesystem access the script never
+/// asked for. A Kaze program declares what it needs in needs: — that
+/// declaration is the embedded policy. This audits the declaration against an
+/// attached policy when there is one, and reuses check_kaze's native
+/// diagnostics for syntax, secrets, endpoints and literal parameter defaults.
+///
+/// `_require_policy` is accepted only for signature symmetry with
+/// [`audit_source`] and is deliberately ignored. Kaze has no closed-world
+/// capability requirement independent of `needs:`: the declaration is the
+/// policy the program carries, so a bare `.kaze` entry passes the strict
+/// gate without `--policy`. When a policy is attached it must still cover
+/// every declared family (deny → `E_STRICT_CAPABILITY`, ask →
+/// `E_STRICT_APPROVAL`). Requiring an external policy here would reject every
+/// self-contained Kaze agent.
+pub fn audit_kaze_source(
+    code: &str,
+    entry_display: &str,
+    policy: Option<&serde_json::Value>,
+    _require_policy: bool,
+) -> crate::compiler_strict::Audit {
+    use crate::compiler_strict::{Audit, Capability, Issue};
+
+    let mut audit = Audit::default();
+    let prepared = crate::domains::kaze::prepare(code, entry_display);
+    let mut findings = Vec::new();
+    check_kaze_result(entry_display, code, prepared.as_ref().err(), &mut findings);
+    for f in findings {
+        /* Same rule as a JS audit: error-level findings block, warnings are
+         * recorded in the manifest. A literal parameter default is promoted
+         * to a schema error: 12-factor binding can only address a signature
+         * that is a schema, not a baked-in value. */
+        let (code, fatal) = match f.code {
+            "LINT_KAZE_PARSE" => ("E_STRICT_KAZE_PARSE", true),
+            "LINT_KAZE_SECRET" => ("E_STRICT_KAZE_SECRET", true),
+            "LINT_KAZE_PARAM_DEFAULT" => ("E_STRICT_KAZE_PARAM_SCHEMA", true),
+            other => (other, false),
+        };
+        audit.issues.push(Issue {
+            code: code.to_string(),
+            line: f.line,
+            message: f.message,
+            fatal,
+        });
+    }
+
+    let Ok(prepared) = prepared else {
+        return audit;
+    };
+
+    /* 12-factor schema: --arg, AGENT_<PARAM> and agent.config.json all
+     * address a routine parameter by name. The compiled loader lower-cases
+     * AGENT_* names, so an upper-case parameter is unreachable through the
+     * env tier. Require lower_snake_case. */
+    for item in &prepared.items {
+        for param in &item.params {
+            let ok = param
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                && param
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            if !ok {
+                audit.issues.push(Issue {
+                    code: "E_STRICT_KAZE_PARAM_SCHEMA".to_string(),
+                    line: item.line.max(1) as usize,
+                    message: format!(
+                        "routine '{}' parameter '{}' must be lower_snake_case: AGENT_<PARAM> is lower-cased and cannot bind it",
+                        item.name, param
+                    ),
+                    fatal: true,
+                });
+            }
+        }
+    }
+
+    /* needs: is the policy the script carries. With no external policy the
+     * declaration itself authorises those families — that is the Kaze
+     * capability model. An attached policy must still cover every declared
+     * family using the runtime gate's own rules. */
+    let mut seen = std::collections::HashSet::new();
+    for need in &prepared.needs {
+        let family = kaze_need_family(need);
+        if family.is_empty() {
+            continue;
+        }
+        let target = format!("kaze.{family}.*");
+        if !seen.insert(target.clone()) {
+            continue;
+        }
+        audit.caps.push(Capability {
+            op: "tool.run".to_string(),
+            target: target.clone(),
+        });
+        let Some(policy) = policy else { continue };
+        if let Some((code, message)) = kaze_policy_denial(policy, &family) {
+            audit.issues.push(Issue {
+                code: code.to_string(),
+                line: 1,
+                message,
+                fatal: true,
+            });
+        }
+    }
+
     audit
 }
 
@@ -1035,7 +1283,8 @@ fn scan_caps(src: &str) -> Vec<CapReq> {
             at = start + needle.len();
         }
     }
-    if !find_word(&s.chars().collect::<Vec<_>>(), "fetch").is_empty() && !out.iter().any(|c| c.op == "net.fetch") {
+    let schars: Vec<char> = s.chars().collect();
+    if !find_word(&schars, "fetch").is_empty() && !out.iter().any(|c| c.op == "net.fetch") {
         add("net.fetch", "<dynamic>".into(), serde_json::json!({"op":"net.fetch","host":"<dynamic>"}), &mut out);
     }
 
@@ -1048,21 +1297,47 @@ fn scan_caps(src: &str) -> Vec<CapReq> {
     ];
     for (apis, op) in [(reads.as_slice(), "fs.read"), (writes.as_slice(), "fs.write")] {
         for api in apis {
-            if s.contains(api) {
+            /* Boundary-aware: raw `.contains("rm(")` matched confirm(),
+             * transform() and inform(); `.contains("stat(")` matched
+             * my_stat(). Require the method word on an identifier boundary
+             * and a following call parenthesis. */
+            if has_call(&schars, api) {
                 add(op, "<script>".into(), serde_json::json!({"op": op, "path": "<script>"}), &mut out);
             }
         }
     }
+    /* Boundary-aware surface detection: a bare substring test flagged
+     * my_wasm_note and gui.open. A dotted API prefix must start and end on
+     * an identifier boundary (sofuu.wasm.invoke matches, mysofuu.wasmX does
+     * not). */
+    let mchars: Vec<char> = s.chars().collect();
+    let vchars: Vec<char> = visible.chars().collect();
+    for (needle, op, target) in [
+        ("sofuu.wasm", "wasm.invoke", "<wasm>"),
+        ("sofuu.ui", "ui.render", "<ui>"),
+        ("sofuu.mcp", "mcp.call", "<mcp>"),
+        ("sofuu.spawn", "shell.spawn", "<spawn>"),
+        ("sofuu.exec", "shell.spawn", "<exec>"),
+        ("sofuu.ai", "ai.invoke", "<ai>"),
+        ("sofuu.kaze", "kaze.run", "<kaze>"),
+        ("sofuu.memory", "memory.open", "<memory>"),
+        ("memory.open", "memory.open", "<memory>"),
+        ("sofuu.agent", "agent.run", "<agent>"),
+        ("sofuu.rlm", "rlm.query", "<rlm>"),
+        ("sofuu.drone", "drone.run", "<drone>"),
+    ] {
+        if !find_dotted_word(&mchars, needle).is_empty() {
+            add(op, target.into(), serde_json::json!({"op": op}), &mut out);
+        }
+    }
+    /* Import specifiers live inside strings, which mask_js blanks: scan the
+     * comments-only view so require('child_process') and its friends count. */
     for (needle, op, target) in [
         ("child_process", "shell.spawn", "<child_process>"),
-        ("spawn(", "shell.spawn", "<spawn>"),
-        ("execSync(", "shell.spawn", "<execSync>"),
-        ("mcp.", "mcp.call", "<mcp>"),
-        ("wasm", "wasm.invoke", "<wasm>"),
-        ("memory.open", "memory.open", "<memory>"),
-        ("ui.", "ui.render", "<ui>"),
+        ("execSync", "shell.spawn", "<execSync>"),
+        ("execFileSync", "shell.spawn", "<execFileSync>"),
     ] {
-        if s.contains(needle) {
+        if !find_word(&vchars, needle).is_empty() {
             add(op, target.into(), serde_json::json!({"op": op}), &mut out);
         }
     }
@@ -1356,9 +1631,21 @@ fn check_budget_traps(path: &str, code: &str, findings: &mut Vec<Finding>) {
 // ── Kaze ──────────────────────────────────────────────────────
 
 fn check_kaze(path: &str, code: &str, findings: &mut Vec<Finding>) {
-    match crate::domains::kaze::prepare_file(path) {
-        Ok(_) => {}
-        Err(e) => push(
+    let prepared = crate::domains::kaze::prepare_file(path);
+    check_kaze_result(path, code, prepared.as_ref().err(), findings);
+}
+
+/// The Kaze findings for one source, given the result of its single
+/// `prepare` call. Shared so `audit_kaze_source` never re-reads the file
+/// from disk (the compiler audits exactly the bytes it read).
+fn check_kaze_result(
+    path: &str,
+    code: &str,
+    prepare_error: Option<&crate::domains::kaze::KazeError>,
+    findings: &mut Vec<Finding>,
+) {
+    if let Some(e) = prepare_error {
+        push(
             findings,
             Severity::Error,
             false,
@@ -1369,7 +1656,7 @@ fn check_kaze(path: &str, code: &str, findings: &mut Vec<Finding>) {
             1,
             format!("{}: {}", e.code, e.message),
             "sofuu script check <file> renders the same diagnostic with source context",
-        ),
+        );
     }
 
     for (line_no, line) in code.lines().enumerate() {
@@ -2291,5 +2578,172 @@ mod tests {
             a.issues.iter().map(|i| i.code.as_str()).collect::<Vec<_>>()
         );
         assert!(a.blocking().is_none());
+    }
+
+    #[test]
+    fn capability_scanner_matches_api_prefixes_on_identifier_boundaries() {
+        let noise = "const note = 'my_wasm_note'; gui.open(); const m = wasm; ui.paint(); mcp.count;\n\
+                     const q = 'mysofuu.wasmX'; const sofuu = { wasm_note: 1 };\n";
+        let caps = scan_caps(noise);
+        assert!(
+            caps.is_empty(),
+            "identifier-embedded substrings are not capabilities: {:?}",
+            caps.iter().map(|c| (c.op, c.target.as_str())).collect::<Vec<_>>()
+        );
+
+        let caps = scan_caps(
+            "sofuu.wasm.instantiate(); sofuu.ui.render(); sofuu.mcp.call('x'); \
+             sofuu.spawn('ls'); sofuu.ai.prompt('q'); sofuu.memory.open(); sofuu.kaze.run();",
+        );
+        for op in [
+            "wasm.invoke",
+            "ui.render",
+            "mcp.call",
+            "shell.spawn",
+            "ai.invoke",
+            "memory.open",
+            "kaze.run",
+        ] {
+            assert!(caps.iter().any(|c| c.op == op), "missing {op}");
+        }
+    }
+
+    #[test]
+    fn capability_scanner_reads_import_specifiers_inside_strings() {
+        let caps = scan_caps("const cp = require('child_process'); cp.execSync('ls');\n");
+        assert!(
+            caps.iter().any(|c| c.op == "shell.spawn"),
+            "{:?}",
+            caps.iter().map(|c| c.op).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn capability_scanner_ignores_ordinary_calls_and_foreign_dotted_prefixes() {
+        /* Fixed substrings: confirm()/transform()/inform() contain "rm(" and
+         * my_stat() contains "stat(", but none is a filesystem call. */
+        let caps = scan_caps(
+            "confirm('ok'); transform(x); inform(x); my_stat(); \
+             const other = { sofuu: { wasm: { invoke() {} }, ui: { render() {} } } }; \
+             other.sofuu.wasm.invoke(); other.sofuu.ui.render();",
+        );
+        assert!(
+            caps.is_empty(),
+            "ordinary calls and foreign dotted prefixes are not capabilities: {:?}",
+            caps.iter().map(|c| (c.op, c.target.as_str())).collect::<Vec<_>>()
+        );
+
+        /* The genuine calls are still detected. */
+        let caps = scan_caps(
+            "readFileSync('a'); writeFileSync('b', 'c'); stat('x'); \
+             sofuu.wasm.instantiate(); sofuu.agent.run('a'); sofuu.rlm.query('c', 'q'); sofuu.drone.mission(d, m);",
+        );
+        for op in ["fs.read", "fs.write", "wasm.invoke", "agent.run", "rlm.query", "drone.run"] {
+            assert!(caps.iter().any(|c| c.op == op), "missing {op}: {:?}", caps.iter().map(|c| c.op).collect::<Vec<_>>());
+        }
+        assert!(
+            !scan_caps("globalThis.sofuu.wasm.invoke();").iter().any(|c| c.op == "wasm.invoke"),
+            "a dotted property of another object is not the sofuu surface"
+        );
+    }
+
+    #[test]
+    fn audit_source_ignores_the_bundler_preamble() {
+        let bundled = format!("{}{}", crate::bundler::PREAMBLE, "console.log('hi');\n");
+        let a = audit_source(&bundled, "bundle.js", None, true);
+        assert!(a.blocking().is_none(), "{:?}", fatal_codes(&a));
+        assert!(a.caps.is_empty(), "the preamble is not user code");
+    }
+
+    fn kaze_audit(src: &str, policy: Option<&serde_json::Value>) -> crate::compiler_strict::Audit {
+        audit_kaze_source(src, "agent.kaze", policy, true)
+    }
+
+    #[test]
+    fn kaze_audit_turns_needs_into_policy_capabilities() {
+        let src = "needs: log, lidar, ai\n\naction main():\n    return 1\n";
+        let a = kaze_audit(src, None);
+        assert!(a.blocking().is_none(), "{:?}", fatal_codes(&a));
+        let targets: Vec<&str> = a.caps.iter().map(|c| c.target.as_str()).collect();
+        assert_eq!(targets, vec!["kaze.log.*", "kaze.sensor.*", "kaze.ai.*"]);
+        assert!(a.caps.iter().all(|c| c.op == "tool.run"));
+    }
+
+    #[test]
+    fn kaze_audit_requires_the_attached_policy_to_cover_needs() {
+        let src = "needs: log\n\naction main():\n    return 1\n";
+        let allow: serde_json::Value = serde_json::json!({"tools":{"allow":["kaze.*"]}});
+        let ok = kaze_audit(src, Some(&allow));
+        assert!(ok.blocking().is_none(), "{:?}", fatal_codes(&ok));
+
+        let wrong: serde_json::Value = serde_json::json!({"tools":{"allow":["kaze.drone.*"]}});
+        let denied = kaze_audit(src, Some(&wrong));
+        assert!(fatal_codes(&denied).contains(&"E_STRICT_CAPABILITY"), "{:?}", fatal_codes(&denied));
+
+        let no_rules: serde_json::Value = serde_json::json!({"net":{"allow":["example.com"]}});
+        let missing = kaze_audit(src, Some(&no_rules));
+        assert!(fatal_codes(&missing).contains(&"E_STRICT_CAPABILITY"), "{:?}", fatal_codes(&missing));
+
+        let empty: serde_json::Value = serde_json::json!({"tools":{"allow":[]}});
+        let empty = kaze_audit(src, Some(&empty));
+        assert!(fatal_codes(&empty).contains(&"E_STRICT_CAPABILITY"), "{:?}", fatal_codes(&empty));
+    }
+
+    #[test]
+    fn kaze_audit_refuses_a_policy_that_would_ask_at_runtime() {
+        let src = "needs: log\n\naction main():\n    return 1\n";
+        let ask: serde_json::Value =
+            serde_json::json!({"tools":{"allow":["kaze.*"]},"approval":{"mode":"always"}});
+        let a = kaze_audit(src, Some(&ask));
+        assert!(fatal_codes(&a).contains(&"E_STRICT_APPROVAL"), "{:?}", fatal_codes(&a));
+    }
+
+    #[test]
+    fn kaze_audit_maps_parse_secret_and_param_findings() {
+        let parse = audit_kaze_source("action main(:\n", "bad.kaze", None, true);
+        assert!(fatal_codes(&parse).contains(&"E_STRICT_KAZE_PARSE"), "{:?}", fatal_codes(&parse));
+
+        let secret_src = "needs: log\n\naction main():\n    let k = \"sk-abcdefghijklmnopqrstuvwx\"\n    return 1\n";
+        let secret = audit_kaze_source(secret_src, "s.kaze", None, true);
+        assert!(fatal_codes(&secret).contains(&"E_STRICT_KAZE_SECRET"), "{:?}", fatal_codes(&secret));
+
+        let literal = "needs: log\n\naction main(token=\"abc\"):\n    return 1\n";
+        let schema = audit_kaze_source(literal, "d.kaze", None, true);
+        assert!(
+            fatal_codes(&schema).contains(&"E_STRICT_KAZE_PARAM_SCHEMA"),
+            "{:?}",
+            fatal_codes(&schema)
+        );
+    }
+
+    #[test]
+    fn kaze_audit_requires_lowercase_parameter_names() {
+        /* The Kaze lexer splits `my-param` into two IDENT params, so the
+         * schema check sees names that are identifiers by construction. */
+        let hyphen = audit_kaze_source(
+            "needs: log\n\naction main(my-param):\n    return 1\n",
+            "agent.kaze",
+            None,
+            true,
+        );
+        assert!(hyphen.blocking().is_none(), "{:?}", fatal_codes(&hyphen));
+        let upper = audit_kaze_source(
+            "needs: log\n\naction main(userId):\n    return 1\n",
+            "agent.kaze",
+            None,
+            true,
+        );
+        assert!(
+            fatal_codes(&upper).contains(&"E_STRICT_KAZE_PARAM_SCHEMA"),
+            "{:?}",
+            upper.issues
+        );
+        let ok = audit_kaze_source(
+            "needs: log\n\naction main(user_id):\n    return 1\n",
+            "agent.kaze",
+            None,
+            true,
+        );
+        assert!(ok.blocking().is_none(), "{:?}", fatal_codes(&ok));
     }
 }

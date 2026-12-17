@@ -37,7 +37,12 @@ pub struct GpioBus {
     /// Lines this process exported, so `drop` can release them.
     exported: Vec<u16>,
     /// Set once the chardev ABI had to be used.
+    #[cfg(target_os = "linux")]
     chardev: bool,
+    /// Open v2 line-request descriptors by line number. A chardev line is not
+    /// exported in sysfs, so clearing this map is what releases it.
+    #[cfg(target_os = "linux")]
+    lines: HashMap<u16, chardev::LineRequest>,
     /// The last failure of a background pulse. A pulse that could not lower
     /// the line may have left it high, so the next operation reports it.
     pulse_error: Arc<Mutex<Option<String>>>,
@@ -50,7 +55,10 @@ impl GpioBus {
             root: root.map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(SYSFS_ROOT)),
             pins: pins.iter().cloned().collect(),
             exported: Vec::new(),
+            #[cfg(target_os = "linux")]
             chardev: false,
+            #[cfg(target_os = "linux")]
+            lines: HashMap::new(),
             pulse_error: Arc::new(Mutex::new(None)),
         }
     }
@@ -79,10 +87,31 @@ impl GpioBus {
         let pin = self
             .pin_of(name)
             .ok_or_else(|| format!("E_KAZE_LINK: no GPIO pin is configured for '{}'", name))?;
-        let path = self.exported_path(pin)?.join("value");
-        let raw = std::fs::read_to_string(&path)
-            .map_err(|e| format!("E_KAZE_LINK: cannot read {}: {}", path.display(), e))?;
-        Ok(raw.trim() != "0")
+        #[cfg(target_os = "linux")]
+        if self.chardev {
+            return self.chardev_get(pin);
+        }
+        let sysfs = match self.exported_path(pin) {
+            Ok(dir) => match std::fs::read_to_string(dir.join("value")) {
+                Ok(raw) => return Ok(raw.trim() != "0"),
+                Err(e) => format!("E_KAZE_LINK: read {}: {}", dir.display(), e),
+            },
+            Err(e) => e,
+        };
+        #[cfg(target_os = "linux")]
+        {
+            match self.chardev_get(pin) {
+                Ok(on) => {
+                    self.chardev = true;
+                    Ok(on)
+                }
+                Err(chardev) => Err(format!("{}; chardev: {}", sysfs, chardev)),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(sysfs)
+        }
     }
 
     /// Raise the line, then lower it after `seconds` from a background thread so
@@ -93,7 +122,14 @@ impl GpioBus {
             .pin_of(name)
             .ok_or_else(|| format!("E_KAZE_LINK: no GPIO pin is configured for '{}'", name))?;
         self.write_line(pin, true)?;
-        let root = self.root.clone();
+        #[cfg(target_os = "linux")]
+        let target = if self.chardev {
+            PulseTarget::Chardev(self.lines.get(&pin).unwrap().try_clone()?)
+        } else {
+            PulseTarget::Sysfs(self.root.join(format!("gpio{}", pin)).join("value"))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let target = PulseTarget::Sysfs(self.root.join(format!("gpio{}", pin)).join("value"));
         let ms = (seconds.max(0.0) * 1000.0).round() as u64;
         let failure = Arc::clone(&self.pulse_error);
         let device = name.to_string();
@@ -101,8 +137,12 @@ impl GpioBus {
             .name(format!("kaze-gpio-pulse-{}", pin))
             .spawn(move || {
                 thread::sleep(Duration::from_millis(ms));
-                let path = root.join(format!("gpio{}", pin)).join("value");
-                if let Err(e) = write_value_str(&path, "0") {
+                let lowered: Result<(), String> = match &target {
+                    PulseTarget::Sysfs(path) => write_value_str(path, "0").map_err(|e| e.to_string()),
+                    #[cfg(target_os = "linux")]
+                    PulseTarget::Chardev(line) => line.set(false),
+                };
+                if let Err(e) = lowered {
                     // The line may still be high. Say so instead of losing the
                     // failure: a stuck relay is a physical fault, not a detail.
                     let message = format!(
@@ -144,7 +184,14 @@ impl GpioBus {
 
     /// Which GPIO backend this bus drives, for provenance in a trace.
     pub fn backend_name(&self) -> &'static str {
-        if self.chardev { "chardev" } else { "sysfs" }
+        #[cfg(target_os = "linux")]
+        {
+            if self.chardev { "chardev" } else { "sysfs" }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            "sysfs"
+        }
     }
 
     /* ── internals ─────────────────────────────────────────────────────── */
@@ -174,20 +221,85 @@ impl GpioBus {
     }
 
     fn write_line(&mut self, pin: u16, on: bool) -> Result<(), String> {
-        let dir = self.exported_path(pin)?;
-        let path = dir.join("value");
-        write_value_str(&path, if on { "1" } else { "0" })
-            .map_err(|e| format!("E_KAZE_LINK: cannot drive GPIO {} ({}): {}", pin, path.display(), e))
+        #[cfg(target_os = "linux")]
+        if self.chardev {
+            return self.chardev_set(pin, on);
+        }
+        let sysfs = match self.exported_path(pin) {
+            Ok(dir) => {
+                let path = dir.join("value");
+                match write_value_str(&path, if on { "1" } else { "0" }) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => format!("E_KAZE_LINK: write GPIO {}: {}", pin, e),
+                }
+            }
+            Err(e) => e,
+        };
+        // sysfs is gone or unwritable (a Pi 5 ships without it): open the same
+        // line through the v2 chardev ABI instead of failing on an old path.
+        #[cfg(target_os = "linux")]
+        {
+            match self.chardev_set(pin, on) {
+                Ok(()) => {
+                    self.chardev = true;
+                    Ok(())
+                }
+                Err(chardev) => Err(format!("{}; chardev: {}", sysfs, chardev)),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(sysfs)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn chardev_line(&mut self, pin: u16, is_output: bool) -> Result<(), String> {
+        if let Some(line) = self.lines.get(&pin) {
+            if line.is_output() == is_output {
+                return Ok(());
+            }
+            /* A v2 line request fixes the direction when the line is
+             * requested. Reading a line that was driven as an output (or
+             * driving one that was opened as an input) needs a fresh
+             * request; dropping the old descriptor releases the line. */
+            self.lines.remove(&pin);
+        }
+        let line = chardev::LineRequest::open(pin, is_output)?;
+        self.lines.insert(pin, line);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn chardev_set(&mut self, pin: u16, on: bool) -> Result<(), String> {
+        self.chardev_line(pin, true)?;
+        self.lines.get(&pin).unwrap().set(on)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn chardev_get(&mut self, pin: u16) -> Result<bool, String> {
+        self.chardev_line(pin, false)?;
+        self.lines.get(&pin).unwrap().get()
     }
 }
 
 impl Drop for GpioBus {
     fn drop(&mut self) {
+        // Closing a v2 line request releases the line.
+        #[cfg(target_os = "linux")]
+        self.lines.clear();
         // Release only what we exported; leave the operator's lines alone.
         for pin in self.exported.drain(..) {
             let _ = write_value(&self.root.join("unexport"), pin as i32);
         }
     }
+}
+
+/// What the background pulse timer has to lower once the delay has passed.
+enum PulseTarget {
+    Sysfs(PathBuf),
+    #[cfg(target_os = "linux")]
+    Chardev(chardev::LineRequest),
 }
 
 fn write_value(path: &Path, value: i32) -> std::io::Result<()> {
@@ -203,6 +315,190 @@ fn write_value_str(path: &Path, value: &str) -> std::io::Result<()> {
 /// True when a pulse timer is still armed (used by the status surface).
 pub fn pulse_pending(flag: &Arc<AtomicBool>) -> bool {
     flag.load(Ordering::SeqCst)
+}
+
+/// The Linux GPIO v2 line ABI (`<linux/gpio.h>`), spoken directly so the
+/// runtime needs no libgpiod dependency: one line request, then get/set-value
+/// ioctls on the returned descriptor.
+#[cfg(target_os = "linux")]
+mod chardev {
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    // _IOWR(0xB4, 0x07, struct gpio_v2_line_request) and the two line-value
+    // ioctls from uapi/linux/gpio.h. `libc::Ioctl` is `c_ulong` on glibc and
+    // `c_int` on musl, so converting via u32 avoids target-ABI drift.
+    const GPIO_V2_GET_LINE_IOCTL: libc::Ioctl = 0xC250_B407_u32 as libc::Ioctl;
+    const GPIO_V2_LINE_GET_VALUES_IOCTL: libc::Ioctl = 0xC010_B40E_u32 as libc::Ioctl;
+    const GPIO_V2_LINE_SET_VALUES_IOCTL: libc::Ioctl = 0xC010_B40F_u32 as libc::Ioctl;
+    /* uapi/linux/gpio.h enum gpio_v2_line_flag: ACTIVE_LOW is bit 1,
+     * INPUT bit 2, OUTPUT bit 3. Numeric values rather than bindings so the
+     * same code builds against glibc and musl headers alike. */
+    const GPIO_V2_LINE_FLAG_INPUT: u64 = 1 << 2;
+    const GPIO_V2_LINE_FLAG_OUTPUT: u64 = 1 << 3;
+    const GPIO_V2_LINES_MAX: usize = 64;
+    const GPIO_V2_LINE_NUM_ATTRS_MAX: usize = 10;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct LineAttribute {
+        id: u32,
+        padding: u32,
+        value: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct LineConfigAttribute {
+        attr: LineAttribute,
+        mask: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LineConfig {
+        flags: u64,
+        num_attrs: u32,
+        padding: [u32; 5],
+        attrs: [LineConfigAttribute; GPIO_V2_LINE_NUM_ATTRS_MAX],
+    }
+
+    impl Default for LineConfig {
+        fn default() -> Self {
+            LineConfig {
+                flags: 0,
+                num_attrs: 0,
+                padding: [0; 5],
+                attrs: [LineConfigAttribute::default(); GPIO_V2_LINE_NUM_ATTRS_MAX],
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct LineRequestRaw {
+        offsets: [u32; GPIO_V2_LINES_MAX],
+        consumer: [u8; 32],
+        config: LineConfig,
+        num_lines: u32,
+        event_buffer_size: u32,
+        padding: [u32; 5],
+        fd: i32,
+    }
+
+    impl Default for LineRequestRaw {
+        fn default() -> Self {
+            LineRequestRaw {
+                offsets: [0; GPIO_V2_LINES_MAX],
+                consumer: [0; 32],
+                config: LineConfig::default(),
+                num_lines: 0,
+                event_buffer_size: 0,
+                padding: [0; 5],
+                fd: -1,
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct LineValues {
+        bits: u64,
+        mask: u64,
+    }
+
+    // The ioctl numbers above only mean anything if these layouts match the
+    // kernel's uapi structs (uapi/linux/gpio.h, v2 ABI).
+    const _: () = assert!(std::mem::size_of::<LineAttribute>() == 16);
+    const _: () = assert!(std::mem::size_of::<LineConfigAttribute>() == 24);
+    const _: () = assert!(std::mem::size_of::<LineConfig>() == 272);
+    const _: () = assert!(std::mem::size_of::<LineRequestRaw>() == 592);
+    const _: () = assert!(std::mem::size_of::<LineValues>() == 16);
+
+    /// The descriptor of one requested line; dropping it releases the line.
+    pub(super) struct LineRequest {
+        file: File,
+        is_output: bool,
+    }
+
+    impl LineRequest {
+        pub(super) fn open(pin: u16, is_output: bool) -> Result<LineRequest, String> {
+            let path = std::env::var("KAZE_GPIO_CHIP")
+                .unwrap_or_else(|_| "/dev/gpiochip0".to_string());
+            let chip = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(|e| format!("cannot open GPIO chip {}: {}", path, e))?;
+            let mut req = LineRequestRaw::default();
+            req.offsets[0] = u32::from(pin);
+            let consumer = b"sofuu-kaze-gpio";
+            req.consumer[..consumer.len()].copy_from_slice(consumer);
+            req.num_lines = 1;
+            req.config.flags = if is_output {
+                GPIO_V2_LINE_FLAG_OUTPUT
+            } else {
+                GPIO_V2_LINE_FLAG_INPUT
+            };
+
+            let rc = unsafe { libc::ioctl(chip.as_raw_fd(), GPIO_V2_GET_LINE_IOCTL, &mut req) };
+            if rc < 0 {
+                return Err(format!(
+                    "GPIO_V2_GET_LINE_IOCTL for line {} on {}: {}",
+                    pin,
+                    path,
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if req.fd < 0 {
+                return Err(format!(
+                    "GPIO_V2_GET_LINE_IOCTL for line {} on {} returned no descriptor",
+                    pin, path
+                ));
+            }
+            // SAFETY: the kernel wrote a fresh line descriptor into `req.fd`;
+            // this `File` now owns it and closes it when dropped.
+            Ok(LineRequest { file: unsafe { File::from_raw_fd(req.fd) }, is_output })
+        }
+
+        pub(super) fn is_output(&self) -> bool {
+            self.is_output
+        }
+
+        pub(super) fn set(&self, on: bool) -> Result<(), String> {
+            let mut values = LineValues { bits: u64::from(on), mask: 1 };
+            let rc = unsafe {
+                libc::ioctl(self.file.as_raw_fd(), GPIO_V2_LINE_SET_VALUES_IOCTL, &mut values)
+            };
+            if rc < 0 {
+                return Err(format!(
+                    "GPIO_V2_LINE_SET_VALUES_IOCTL: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn get(&self) -> Result<bool, String> {
+            let mut values = LineValues { bits: 0, mask: 1 };
+            let rc = unsafe {
+                libc::ioctl(self.file.as_raw_fd(), GPIO_V2_LINE_GET_VALUES_IOCTL, &mut values)
+            };
+            if rc < 0 {
+                return Err(format!(
+                    "GPIO_V2_LINE_GET_VALUES_IOCTL: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(values.bits & 1 != 0)
+        }
+
+        pub(super) fn try_clone(&self) -> Result<LineRequest, String> {
+            self.file
+                .try_clone()
+                .map(|file| LineRequest { file, is_output: self.is_output })
+                .map_err(|e| format!("E_KAZE_LINK: cannot share the chardev line: {}", e))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -268,4 +564,3 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
-

@@ -51,6 +51,15 @@ extern "C" {
         arena_bytes: usize,
         fuel_limit: u64,
     ) -> *mut VmRaw;
+    fn kz_vm_arena_need(bc_len: usize, arena_bytes: usize) -> usize;
+    fn kz_vm_create_in_arena(
+        bc: *const u8,
+        bc_len: usize,
+        buffer: *mut c_void,
+        capacity: usize,
+        arena_bytes: usize,
+        fuel_limit: u64,
+    ) -> *mut VmRaw;
     fn kz_vm_destroy(vm: *mut VmRaw);
     fn kz_vm_set_host(vm: *mut VmRaw, cbs: *const HostCbs) -> c_int;
     fn kz_vm_set_heap_limit(vm: *mut VmRaw, heap_bytes: usize) -> c_int;
@@ -270,6 +279,9 @@ pub struct ItemInfo {
 /// A resumable VM instance. `step` never blocks and never exits the process.
 pub struct Vm {
     raw: *mut VmRaw,
+    /// The [SofuuArena] chunk handed to the C VM by `new_arena_backed`.
+    /// Kept alive for the whole VM; drops after `kz_vm_destroy` in `Drop`.
+    _arena: Option<sofuu_alloc::SofuuArena>,
 }
 
 impl Vm {
@@ -278,8 +290,35 @@ impl Vm {
         if raw.is_null() {
             None
         } else {
-            Some(Vm { raw })
+            Some(Vm { raw, _arena: None })
         }
+    }
+
+    /// Same VM, but its arena is one [SofuuArena] chunk charged to the Kaze
+    /// account instead of C heap blocks. Sizing and the E_KAZE_MEMORY ceiling
+    /// match `new`; the chunk is handed straight to C and never grows.
+    pub fn new_arena_backed(bc: &[u8], arena_bytes: usize, fuel_limit: u64) -> Option<Self> {
+        let need = unsafe { kz_vm_arena_need(bc.len(), arena_bytes) };
+        let capacity = need.checked_add(16)?;
+        let arena = sofuu_alloc::SofuuArena::new(
+            capacity,
+            sofuu_alloc::ArenaMode::DropAll,
+            sofuu_alloc::MemoryAccount::global(sofuu_alloc::AccountId::Kaze(0)),
+        );
+        let buf = arena
+            .alloc(capacity, sofuu_alloc::os_vm::page_size())
+            .ok()?;
+        let base = buf.ptr();
+        let cap = buf.len();
+        // The chunk lives as long as `arena`, which moves into the Vm below.
+        std::mem::forget(buf);
+        let raw = unsafe {
+            kz_vm_create_in_arena(bc.as_ptr(), bc.len(), base.cast(), cap, arena_bytes, fuel_limit)
+        };
+        if raw.is_null() {
+            return None;
+        }
+        Some(Vm { raw, _arena: Some(arena) })
     }
 
     pub fn last_error() -> String {
@@ -616,5 +655,42 @@ mod tests {
         assert_eq!(status, SLICE_DONE, "{}", vm.error_message());
         assert_eq!(vm.value_text(), "7");
         assert_eq!(vm.finish().text, "7");
+    }
+
+    fn kaze_account_live() -> usize {
+        sofuu_alloc::global_stats()
+            .iter()
+            .filter(|s| matches!(s.id, sofuu_alloc::AccountId::Kaze(_)))
+            .map(|s| s.live_bytes)
+            .sum()
+    }
+
+    #[test]
+    fn arena_backed_vm_runs_and_releases_its_kaze_account() {
+        let mut c = Compiler::new(8 * 1024 * 1024).expect("compiler handle");
+        let src = "action main():\n    return 41 + 1\n";
+        let hex = c.compile(src);
+        assert!(hex.ok, "{}", hex.text);
+        let bytes: Vec<u8> = (0..hex.text.len() / 2)
+            .map(|i| u8::from_str_radix(&hex.text[i * 2..i * 2 + 2], 16).unwrap())
+            .collect();
+        let before = kaze_account_live();
+        let mut vm = Vm::new_arena_backed(&bytes, 4 * 1024 * 1024, 200_000).expect("vm");
+        let held = kaze_account_live();
+        assert!(held >= before + 4 * 1024 * 1024, "the arena is charged to Kaze: {held}");
+        let main = vm.item_index("main").expect("main");
+        assert!(vm.start(main, None));
+        let mut status = SLICE_YIELD;
+        for _ in 0..1000 {
+            let (s, _) = vm.step(256);
+            status = s;
+            if s != SLICE_YIELD {
+                break;
+            }
+        }
+        assert_eq!(status, SLICE_DONE, "{}", vm.error_message());
+        assert_eq!(vm.value_text(), "42");
+        drop(vm);
+        assert_eq!(kaze_account_live(), before, "the arena charge is returned on drop");
     }
 }

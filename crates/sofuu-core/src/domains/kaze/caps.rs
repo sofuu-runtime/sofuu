@@ -278,6 +278,21 @@ pub trait CapHost {
     fn check_async_dispatch(&self) -> Result<(), String> { Ok(()) }
     fn note_async_completion(&mut self, _family: &str, _op: &str, _succeeded: bool) {}
     fn note_async_unknown(&mut self, _family: &str, _op: &str) {}
+    /// Reserve room for one action trace record. A wrapper layer (the memory
+    /// hosts) asks BEFORE it commits an effect, so the per-run trace limit is
+    /// still enforced when the host is wrapped.
+    fn check_action_capacity(&self) -> Result<(), String> { Ok(()) }
+    /// Append an action to the host's trace from a wrapper layer, so memory
+    /// operations share the same ordered trace as every other call.
+    fn note_action(
+        &mut self,
+        _family: &str,
+        _op: &str,
+        _args: &[String],
+        _result: String,
+        _mode: ActionMode,
+        _backend: &str,
+    ) {}
 }
 
 /// Ordinary host dispatcher (`log`, `policy`, `alert`, optional `SimHost`).
@@ -355,6 +370,22 @@ impl RuntimeHost {
 impl CapHost for RuntimeHost {
     fn actions(&self) -> &[Action] { &self.actions }
     fn logs(&self) -> &[(String, String)] { &self.logs }
+
+    fn check_action_capacity(&self) -> Result<(), String> {
+        self.check_trace_capacity()
+    }
+
+    fn note_action(
+        &mut self,
+        family: &str,
+        op: &str,
+        args: &[String],
+        result: String,
+        mode: ActionMode,
+        backend: &str,
+    ) {
+        self.note_with_backend(family, op, args, result, mode, backend);
+    }
 
     fn check_async_dispatch(&self) -> Result<(), String> {
         self.check_trace_capacity()

@@ -200,6 +200,9 @@ fn print_help() {
     println!("  sofuu script check <f>   Validate Kaze syntax, physical units, and capability declarations");
     println!("  sofuu script compile <f> Compile Kaze to deterministic 4-byte .kazebc bytecode (-o <out>)");
     println!("  sofuu script repl        Interactive Kaze physical unit and expression REPL");
+    println!("  sofuu script to-machine <f> Transpile Kaze to canonical machine S-expr");
+    println!("  sofuu script to-human <f>   Transpile Kaze to canonical human syntax");
+    println!("  sofuu script emit-c <f>     Emit portable ISO C99 source from a Kaze script");
     println!();
     println!("\x1b[1mAutonomous 24/7 Supervisor Daemon:\x1b[0m");
     println!("  sofuu daemon run <bin>   Run standalone agent under in-process supervisor (--every <duration>)");
@@ -223,16 +226,12 @@ fn print_help() {
     println!("  sofuu gateway            Loopback webhook ingress for channels.json (--port, --host)");
     println!();
     println!("\x1b[1mRobotics, Drones & Physical Computing:\x1b[0m");
-    println!("  sofuu drone status       Query autopilot link, heartbeat, GPS fix, battery, and flight mode");
-    println!("  sofuu drone connect <t>  Connect MAVLink telemetry link (udp:14550, serial:/dev/ttyAMA0@921600)");
-    println!("  sofuu drone arm|disarm   Arm or disarm flight controller motors behind safety gate");
-    println!("  sofuu drone takeoff <m>  Execute takeoff to target altitude in meters (safety ceiling enforced)");
-    println!("  sofuu drone land|rtl     Command vehicle to land or return-to-launch");
-    println!("  sofuu drone goto <lat> <lon> <alt> Navigate to GPS waypoint under geofence policy");
-    println!("  sofuu drone observe      Stream live MAVLink attitude, position, and GPS telemetry packets");
-    println!("  sofuu drone mission <f>  Upload and execute a waypoint mission file");
-    println!("  sofuu drone init         Scaffold an autonomous drone mission profile");
-    println!("  sofuu drone why          Explain active hardware policy and flight boundary constraints");
+    println!("  sofuu drone observe      Receive MAVLink telemetry and emit the 1 Hz heartbeat");
+    println!("  sofuu drone status       Query link, heartbeat, GPS fix, battery, and flight mode");
+    println!("  sofuu drone send --command <MAV_CMD> Send one gated MAVLink command (e.g. NAV_RETURN_TO_LAUNCH)");
+    println!("  sofuu drone mission <f>  Pre-flight and fly a waypoint mission file (--dry-run)");
+    println!("  sofuu drone init <name>  Scaffold a drone mission policy template and example");
+    println!("  sofuu drone why <m>      Explain what the hardware safety gate would decide");
     println!();
     println!("\x1b[1mDeveloper Workflow (Lint & Test):\x1b[0m");
     println!("  sofuu lint [paths]       Static reliability/safety/contract checks (JS/TS, Kaze, plugins, configs)");
@@ -245,6 +244,7 @@ fn print_help() {
     println!("  sofuu plugin run <tool>  Execute a plugin tool under 5-shield safety boundaries");
     println!("  sofuu plugin test <tool> Alias of `plugin run`: execute the tool with the arguments you supply");
     println!("  sofuu plugin init <name> Scaffold a new plugin project (--category=tool|service|...)");
+    println!("  sofuu plugin serve [n...] Serve installed plugins as an MCP server (--transport=stdio|http --port=8765)");
     println!();
     println!("\x1b[1mSecurity, Policies & Conformance:\x1b[0m");
     println!("  sofuu policy init        Scaffold a default R7 security policy file (sofuu.policy.json)");
@@ -278,6 +278,9 @@ fn print_help() {
     println!("  sofuu swarm worker       Join distributed edge AI swarm cluster over LAN (layer pipelining)");
     println!("  sofuu swarm leader       Host edge AI swarm cluster and orchestrate distributed inference");
     println!("  sofuu dev [dir]          Start AI-native full-stack dev server with hot reload (experimental)");
+    println!("  sofuu web [dir]          Alias of `sofuu dev`");
+    println!("  sofuu build [dir]        Build the frontend to a production dist/ directory");
+    println!("  sofuu preview [dir]      Serve a built dist/ directory without file watching");
     println!("  sofuu doctor             Run environment health check (QTSQ, Metal GPU, SIMD, policy)");
     println!("  sofuu version            Print version, commit hash, and target architecture");
     println!("  sofuu --js-gc-threshold <m> Set the QuickJS GC threshold in MiB (default 8-16 by host)");
@@ -361,11 +364,19 @@ fn print_subcommand_help(cmd: &str) -> bool {
         "gateway" => print_gateway_help(),
         "infer" => print_infer_help(),
         "dev" | "web" => print_dev_help(),
+        "build" => sofuu_core::frontend::build::print_build_help(),
+        "preview" => println!("Usage: sofuu preview [dir] [-p <port>] [--host <addr>] [--model <gguf>] [--mock]\n\nServe a `sofuu build` output without file-watch polling."),
         "chat" => print_chat_help(),
         "run" | "eval" => print_run_help(cmd),
         "repl" => println!(
             "Usage: sofuu repl\n\n\
              JavaScript REPL. Dot-commands: .help .clear .exit .version\n"
+        ),
+        "runtime" => println!(
+            "Usage: sofuu runtime <drain|status> [--json]\n\n\
+             Control the on-demand worker coordinator without starting a runtime.\n\
+               status   Show live workers, leases and TTLs\n\
+               drain    Ask every running coordinator to stop its idle workers now\n"
         ),
         "bundle" => println!(
             "Usage: sofuu bundle <entry.js> [-o <out.js>]\n\n\
@@ -479,7 +490,7 @@ fn print_subcommand_help(cmd: &str) -> bool {
                     sofuu mcp remove <name>\n\
                     sofuu mcp init <name>\n\
                     sofuu mcp build <entry.ts|js> [-o <out>]\n\
-                    sofuu mcp link <claude-desktop | cursor>\n\n\
+                    sofuu mcp link <claude-desktop | cursor | windsurf>\n\n\
              Manage MCP servers, scaffold new servers, inspect tools, compile micro-binaries, and link to IDEs.\n"
         ),
         "conformance" => println!(
@@ -504,7 +515,7 @@ fn print_serve_help() {
          POST /share) with Bearer-token auth. The server runs as a shipped JS\n\
          driver on the normal runtime.\n\n\
          \x1b[1mOptions:\x1b[0m\n\
-           -b, --brain <path>     brain store path (default: ~/.sofuu/brain.qtsq)\n\
+           -b, --brain <path>     brain store path (default: ~/.sofuu_brain.qtsq)\n\
            -m, --model <path>     local GGUF model to serve\n\
                --model-id <id>    model id advertised to clients\n\
                --infer            enable on-server inference for /share\n\
@@ -593,11 +604,13 @@ fn print_gateway_help() {    println!(
 fn print_dev_help() {
     println!(
         "\x1b[1mUsage:\x1b[0m sofuu dev [dir] [options]\n\n\
-         Start the AI-native full-stack dev server (frontend engine + SSR) (experimental).\n\n\
+         Start the AI-native frontend dev server (JSX/TSX bundling, live reload) (experimental).\n\n\
          \x1b[1mOptions:\x1b[0m\n\
            -p, --port <n>       listen port (default: 3000)\n\
            -h, --host <addr>    listen address (default: 127.0.0.1)\n\
-           -m, --model <path>   local GGUF model for the dev assistant\n"
+           -m, --model <path>   local GGUF model for the dev assistant\n\
+           --mock               opt in to a labelled mock AI stream (no model call)\n\
+           --open               open the app in the default browser\n"
     );
 }
 
@@ -740,6 +753,7 @@ fn print_plugin_help() {
            run <tool_name> [args_json]          execute one plugin tool\n\
            test <tool_name> [args_json]         alias of run, isolated execution\n\
            init <name> [--category=<kind>]      scaffold a plugin\n\
+           serve [names...] [--transport=stdio|http]  expose plugins over MCP\n\
            add <name> [--global] [--force]      install an official plugin (llamacpp, ollama)\n\n\
          \x1b[1mOptions:\x1b[0m\n\
                --policy <file>    policy file applied before the plugin runs\n"
@@ -2560,6 +2574,51 @@ fn cmd_sdk_verify(args: &[String]) -> ExitCode {
 ///
 /// Static by construction: the file is parsed, never executed. That is what
 /// makes it safe to inspect a binary someone else built.
+/// Locate the optional `sofuu-web` companion binary (next to `sofuu`,
+/// in the workspace target dir, on PATH, or via SOFUU_WEB_BIN). When it is
+/// present the Vite/Next-class engine in crates/sofuu-web owns `dev/web/build/
+/// preview`; the small built-in fallback below stays usable when it is absent.
+fn find_web_binary() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("SOFUU_WEB_BIN") {
+        let path = std::path::PathBuf::from(p);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let name = if cfg!(windows) { "sofuu-web.exe" } else { "sofuu-web" };
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(name));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("release").join(name));
+                candidates.push(parent.join("debug").join(name));
+            }
+        }
+    }
+    candidates.push(std::path::PathBuf::from("target/release").join(name));
+    candidates.push(std::path::PathBuf::from("target/debug").join(name));
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join(name));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Delegate the frontend verbs to the companion. Returns None when no
+/// companion is installed so the caller can use the in-process fallback.
+fn run_web_companion(args: &[String]) -> Option<ExitCode> {
+    let bin = find_web_binary()?;
+    match std::process::Command::new(&bin).args(args).status() {
+        Ok(status) => Some(ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8)),
+        Err(e) => {
+            eprintln!("\x1b[31mError:\x1b[0m could not run {}: {e}", bin.display());
+            Some(ExitCode::FAILURE)
+        }
+    }
+}
+
 fn cmd_inspect_binary(args: &[String]) -> ExitCode {
     let Some(path) = args.get(2).filter(|p| !p.starts_with('-')) else {
         eprintln!("Usage: sofuu inspect-binary <bin> [--json]");
@@ -4838,10 +4897,13 @@ fn main() -> ExitCode {
             js_exit_code(&rt, rc)
         }
         "dev" | "web" => {
+            if let Some(code) = run_web_companion(&args[1..]) { return code; }
             let mut port = 3000u16;
             let mut host = "127.0.0.1".to_string();
             let mut root_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let mut model_path = None;
+            let mut mock = false;
+            let mut open = false;
 
             let mut i = 2;
             while i < args.len() {
@@ -4870,6 +4932,14 @@ fn main() -> ExitCode {
                             i += 1;
                         }
                     }
+                    "--mock" => {
+                        mock = true;
+                        i += 1;
+                    }
+                    "--open" => {
+                        open = true;
+                        i += 1;
+                    }
                     dir if !dir.starts_with('-') => {
                         root_dir = std::path::PathBuf::from(dir);
                         i += 1;
@@ -4885,6 +4955,8 @@ fn main() -> ExitCode {
                 host,
                 port,
                 model_path,
+                mock,
+                open,
             };
 
             if let Err(e) = sofuu_core::frontend::start_dev_server(cfg) {
@@ -4894,9 +4966,30 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+        "build" => {
+            if let Some(code) = run_web_companion(&args[1..]) { return code; }
+            let rc = sofuu_core::frontend::build::run_build_cli(&args[2..]);
+            ExitCode::from(rc.clamp(0, 255) as u8)
+        }
+        "preview" => {
+            if let Some(code) = run_web_companion(&args[1..]) { return code; }
+            let rc = sofuu_core::frontend::build::run_preview_cli(&args[2..]);
+            ExitCode::from(rc.clamp(0, 255) as u8)
+        }
         "inspect-binary" => cmd_inspect_binary(&args),
         "sdk-verify" => cmd_sdk_verify(&args),
         "compile" => {
+            // FX-WEB: the standalone web compiler is a companion (sofuu-web);
+            // only that binary knows how to emit a browser/SSR project.
+            if args.iter().skip(2).any(|a| a == "--web") {
+                if let Some(code) = run_web_companion(&args[1..]) {
+                    return code;
+                }
+                eprintln!(
+                    "\x1b[31mError:\x1b[0m 'sofuu compile --web' needs the sofuu-web companion (build with: cargo build -p sofuu-web)"
+                );
+                return ExitCode::FAILURE;
+            }
             let opts = match parse_compile_args(&args[2..]) {
                 Ok(o) => o,
                 Err(e) => {

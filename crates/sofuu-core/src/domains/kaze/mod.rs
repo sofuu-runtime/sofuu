@@ -268,7 +268,9 @@ fn bytecode_has_line_map(bytes: &[u8]) -> bool {
 }
 
 pub fn load_bytecode(bytes: Vec<u8>, name: &str) -> Result<Prepared, KazeError> {
-    let vm = sofuu_ffi::kaze::Vm::new(&bytes, 1024 * 1024, 1).ok_or_else(|| {
+    // The metadata pass is a VM too: use the same SofuuArena backing as the
+    // run path so no Kaze VM allocates from the C heap (FX-CORE-3).
+    let vm = sofuu_ffi::kaze::Vm::new_arena_backed(&bytes, 1024 * 1024, 1).ok_or_else(|| {
         KazeError::new("E_KAZE_BADCODE", sofuu_ffi::kaze::Vm::last_error())
     })?;
     let count = vm.item_count();
@@ -573,38 +575,76 @@ pub(crate) fn build_cap_host(
     selection: &[BackendSelection],
     declared: &[String],
 ) -> Result<Box<dyn CapHost>, KazeError> {
+    check_gpio_grant(&opts.backend, &opts.pins).map_err(|e| KazeError::new("E_CAP_INVALID", e))?;
     let has_live_drone = selection
         .iter()
         .any(|s| s.family == "drone" && !s.backend.is_empty() && !s.simulated);
-    if has_live_drone || !opts.pins.is_empty() {
+    let alert_sink = selection
+        .iter()
+        .find(|s| s.family == "alert" && !s.backend.is_empty())
+        .map(|s| s.backend.clone());
+    let simulated = simulated_families(selection);
+    let blocked_live = blocked_live_families(selection, !opts.pins.is_empty());
+    let base_host: Box<dyn CapHost> = if has_live_drone || !opts.pins.is_empty() {
         let backends: Vec<(String, String)> = selection
             .iter()
             .map(|s| (s.family.clone(), s.backend.clone()))
             .collect();
-        return crate::domains::robotics::kaze_live::LiveHost::new(
+        let live = crate::domains::robotics::kaze_live::LiveHost::new(
             opts.sim.clone(),
             &backends,
             &opts.pins,
+            simulated,
+            blocked_live,
+            alert_sink,
         )
-        .map(|h| Box::new(h) as Box<dyn CapHost>)
         .map_err(|msg| {
             if let Some((code, rest)) = msg.split_once(": ") {
                 KazeError::new(code, rest)
             } else {
                 KazeError::new("E_KAZE_LINK", msg)
             }
-        });
-    }
-    let alert_sink = selection
+        })?;
+        Box::new(live)
+    } else {
+        Box::new(RuntimeHost::with_alert(
+            opts.sim.clone(),
+            simulated,
+            blocked_live,
+            alert_sink,
+        ))
+    };
+    wrap_memory_host(base_host, selection, declared)
+}
+
+/// ROB-1: one grant, one meaning. `--pin name=<line>` is only a line map and
+/// `--cap device=gpio` is the backend grant; neither stands in for the other.
+/// Pins never implicitly grant the device family, and a gpio grant with no
+/// named pin is refused instead of being left to fail at the first call.
+pub fn check_gpio_grant(
+    backend: &[(String, String)],
+    pins: &[(String, u16)],
+) -> Result<(), String> {
+    let gpio = backend
         .iter()
-        .find(|s| s.family == "alert" && !s.backend.is_empty())
-        .map(|s| s.backend.clone());
-    let base_host = RuntimeHost::with_alert(
-        opts.sim.clone(),
-        simulated_families(selection),
-        blocked_live_families(selection, !opts.pins.is_empty()),
-        alert_sink,
-    );
+        .any(|(family, backend)| caps::family_of(family) == "device" && backend.trim() == "gpio");
+    if !pins.is_empty() && !gpio {
+        return Err(format!("--pin needs --cap device=gpio ({} pin(s))", pins.len()));
+    }
+    if gpio && pins.is_empty() {
+        return Err("--cap device=gpio needs a --pin <name>=<line>".to_string());
+    }
+    Ok(())
+}
+
+/// Wrap the base host (live or runtime) in the selected memory store. Both
+/// host shapes take this one path, so a live drone or GPIO script keeps the
+/// same `memory=...` backend as a simulated one.
+fn wrap_memory_host(
+    base_host: Box<dyn CapHost>,
+    selection: &[BackendSelection],
+    declared: &[String],
+) -> Result<Box<dyn CapHost>, KazeError> {
     let declares_memory = declared.iter().any(|d| caps::family_of(d) == "memory");
     let memory_backend = selection
         .iter()
@@ -638,7 +678,7 @@ pub(crate) fn build_cap_host(
                 .map_err(|e| KazeError::new("E_CONFIG", e))?,
             ))
         }
-        _ => Ok(Box::new(base_host)),
+        _ => Ok(base_host),
     }
 }
 
@@ -930,7 +970,9 @@ fn run_prepared(prepared: Prepared, opts: &RunOptions) -> Result<RunReport, Kaze
         ..sofuu_ffi::kaze::HostCbs::default()
     };
 
-    let mut vm = sofuu_ffi::kaze::Vm::new(
+    // T7/RES-3: the VM arena is a SofuuArena chunk charged to the Kaze
+    // account (bounded, purge-aware) instead of the C heap.
+    let mut vm = sofuu_ffi::kaze::Vm::new_arena_backed(
         &prepared.bytecode,
         limits.arena_bytes.max(1024 * 1024),
         limits.fuel,
@@ -1202,6 +1244,35 @@ mod tests {
         assert_eq!(err.code, "E_KAZE_MEMORY", "{}", err.message);
     }
 
+    /// FX-CORE-3: the async JS bridge uses Vm::new_arena_backed, so the same
+    /// runaway string growth must fail through sofuu.kaze.runAsync with the
+    /// typed E_KAZE_MEMORY error instead of growing on the C heap.
+    #[test]
+    fn js_async_runaway_arena_growth_fails_closed_with_e_kaze_memory() {
+        let _guard = crate::rt::test_loop_lock();
+        let rt = sofuu_ffi::SofuuRuntime::init().expect("runtime init");
+        let line = "x".repeat(128);
+        let src = format!(
+            "action main():\n    let s = \"{line}\"\n    let i = 0\n    while i < 5000 bounded 10000:\n        set s to s + \"{line}\"\n        set i to i + 1\n    return 1\n"
+        );
+        let source_literal = serde_json::to_string(&src).expect("quote source");
+        let js = format!(
+            "globalThis.__kazeAsyncArena = null;\n\
+             sofuu.kaze.runAsync({source_literal}, {{}}, {{fuel: 1000000}}).then(\n\
+               function (r) {{ globalThis.__kazeAsyncArena = {{ ok: true, payload: JSON.stringify(r) }}; }},\n\
+               function (e) {{ globalThis.__kazeAsyncArena = {{ code: String(e && e.code), message: String(e && e.message) }}; }});\n"
+        );
+        assert_eq!(rt.eval_string(&js, "<kaze-async-arena>"), 0);
+        rt.run_jobs();
+        let check = rt.eval_string(
+            r#"if (!globalThis.__kazeAsyncArena) throw new Error('runAsync promise did not settle');
+if (globalThis.__kazeAsyncArena.ok) throw new Error('runaway did not fail: ' + globalThis.__kazeAsyncArena.payload);
+if (globalThis.__kazeAsyncArena.code !== 'E_KAZE_MEMORY') throw new Error('wrong code: ' + globalThis.__kazeAsyncArena.code + ': ' + globalThis.__kazeAsyncArena.message);"#,
+            "<kaze-async-arena-check>",
+        );
+        assert_eq!(check, 0, "the async Kaze arena ceiling must report E_KAZE_MEMORY");
+    }
+
     #[test]
     fn js_opts_reject_conflicts_and_ambient_args_stay_disabled_by_default() {
         let quiet = js_bridge::opts_from_json(None).unwrap();
@@ -1227,5 +1298,101 @@ mod tests {
         let h = to_human(&m, "m.kaze").unwrap();
         let report = run_source(&h, "h.kaze", &RunOptions::default()).unwrap();
         assert_eq!(report.value, "42");
+    }
+
+    /// ROB-1 gate: a live drone may no longer take the host down with it. The
+    /// `--cap drone=udp:... --cap memory=ephemeral` pair builds a LiveHost over
+    /// the silent link and the memory wrapper is applied above it, so save and
+    /// recall still work (and are still traced).
+    #[test]
+    fn a_live_drone_host_keeps_an_ephemeral_memory_store() {
+        use crate::domains::robotics::kaze_live::LiveHost;
+
+        let opts = RunOptions {
+            grants: vec!["drone".into(), "memory".into()],
+            backend: vec![
+                ("drone".into(), "udp:127.0.0.1:14550".into()),
+                ("memory".into(), "ephemeral".into()),
+            ],
+            ..RunOptions::default()
+        };
+        let selection = resolve_backends(&opts, "<live-memory-gate>").unwrap();
+        let declared = vec!["drone".to_string(), "memory".to_string()];
+        let live = LiveHost::with_link(SimState::default(), LiveHost::silent_link());
+        assert!(live.is_live(), "the gate must exercise the live host branch");
+        let mut host = wrap_memory_host(Box::new(live), &selection, &declared).unwrap();
+
+        host.call("memory", "save", &[json!("label"), json!("value-1")])
+            .expect("memory.save must survive the live host wrapper");
+        assert_eq!(
+            host.call("memory", "recall", &[json!("label")]).unwrap(),
+            json!(["value-1"])
+        );
+        let memory_actions = host.actions().iter().filter(|a| a.family == "memory").count();
+        assert!(memory_actions >= 2, "memory calls must stay in the shared trace");
+    }
+
+    /// ROB-1 gate: the same composition through the public host builder for a
+    /// pinned (`--cap device=gpio --pin fan=17`) script, plus the alert sink
+    /// that used to be dropped by the LiveHost early return.
+    #[test]
+    fn a_gpio_pin_keeps_its_memory_and_alert_backends() {
+        let mut alert_path = std::env::temp_dir();
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        alert_path.push(format!("sofuu-gpio-alert-{}-{}.log", std::process::id(), n));
+        let opts = RunOptions {
+            grants: vec!["device".into(), "memory".into(), "alert".into()],
+            backend: vec![
+                ("device".into(), "gpio".into()),
+                ("memory".into(), "ephemeral".into()),
+                ("alert".into(), format!("file:{}", alert_path.display())),
+            ],
+            pins: vec![("fan".into(), 17)],
+            ..RunOptions::default()
+        };
+        let selection = resolve_backends(&opts, "<gpio-gate>").unwrap();
+        let declared = vec!["device".to_string(), "memory".to_string(), "alert".to_string()];
+        let mut host = build_cap_host(&opts, &selection, &declared).unwrap();
+
+        host.call("memory", "save", &[json!("label"), json!("value-2")]).unwrap();
+        assert_eq!(
+            host.call("memory", "recall", &[json!("label")]).unwrap(),
+            json!(["value-2"])
+        );
+        host.call("alert", "send", &[json!("gpio gate alert")])
+            .expect("the alert sink must reach the live host's inner runtime host");
+        let written = std::fs::read_to_string(&alert_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&alert_path);
+        assert!(written.contains("gpio gate alert"), "alert went to: {written:?}");
+    }
+
+    #[test]
+    fn a_gpio_pin_needs_an_explicit_device_grant_and_a_named_line() {
+        let grant = vec![("device".to_string(), "gpio".to_string())];
+        let pin = vec![("fan".to_string(), 17u16)];
+        assert!(check_gpio_grant(&grant, &pin).is_ok());
+
+        let no_grant = check_gpio_grant(&[], &pin).unwrap_err();
+        assert!(no_grant.contains("--cap device=gpio"), "{no_grant}");
+        let no_pin = check_gpio_grant(&grant, &[]).unwrap_err();
+        assert!(no_pin.contains("--pin"), "{no_pin}");
+        assert!(check_gpio_grant(&[("device".into(), "real".into())], &pin).is_err());
+
+        let pin_only = RunOptions { pins: pin.clone(), ..RunOptions::default() };
+        let err = build_cap_host(&pin_only, &[], &[]).err().expect("a pin without a gpio grant must fail");
+        assert_eq!(err.code, "E_CAP_INVALID", "{}", err.message);
+        let gpio_only = RunOptions {
+            grants: vec!["device".into()],
+            backend: vec![("device".into(), "gpio".into())],
+            ..RunOptions::default()
+        };
+        let selection = resolve_backends(&gpio_only, "<gpio-no-pin>").unwrap();
+        let err = build_cap_host(&gpio_only, &selection, &[])
+            .err()
+            .expect("a gpio grant without a pin must fail");
+        assert_eq!(err.code, "E_CAP_INVALID", "{}", err.message);
     }
 }

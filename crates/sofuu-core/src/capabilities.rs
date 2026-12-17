@@ -253,6 +253,9 @@ pub fn manifest() -> Value {
         },
         "model": { "loaded": false },
         "surfaces": surfaces(),
+        // PQC LAN tunnel routes (/v1/pqc/*) are compiled in only with the
+        // opt-in `pqc-lan` feature; JS probes this flag before enabling them.
+        "pqcLan": cfg!(feature = "pqc-lan"),
         "notes": [
             "max_ctx is model-dependent; null until a model is loaded",
             "ram_mb is null when the platform probe is unavailable",
@@ -707,6 +710,10 @@ mod tests {
         assert!(m["runtime"]["version"].as_str().is_some());
         assert!(m["runtime"]["threads"].as_u64().unwrap_or(0) > 0);
         assert!(m["build"]["features"].as_array().is_some());
+        // The PQC LAN tunnel is opt-in: the manifest flag must equal the
+        // compiled feature exactly (default lean builds report false).
+        assert_eq!(m["pqcLan"], cfg!(feature = "pqc-lan"));
+        assert!(m["pqcLan"].is_boolean());
         // PC-07: every build carries its source revision ("unknown" only when
         // built outside a git checkout without SOFUU_BUILD).
         assert!(m["build"]["revision"]

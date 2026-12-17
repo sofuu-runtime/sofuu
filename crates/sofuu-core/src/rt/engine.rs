@@ -1629,6 +1629,7 @@ pub unsafe extern "C" fn sofuu_module_loader(
     let builtin_code: Option<&'static [u8]> = match norm_name {
         "async_hooks" => Some(b"export const AsyncLocalStorage = (globalThis.sofuu && globalThis.sofuu.context && globalThis.sofuu.context.AsyncLocalStorage) || globalThis.AsyncLocalStorage; export default { AsyncLocalStorage };\0"),
         "sofuu" => Some(b"const p=globalThis.sofuu?.plugins||{};export const defineTool=p.defineTool,defineProvider=p.defineProvider,defineService=p.defineService,defineVectorStore=p.defineVectorStore,defineStorage=p.defineStorage,z=p.z,mcp=globalThis.sofuu?.mcp,agent=globalThis.sofuu?.agent,ai=globalThis.sofuu?.ai,sofuu=globalThis.sofuu,sfs=globalThis.sofuu?.sfs,kaze=globalThis.sofuu?.kaze;export default globalThis.sofuu;\0"),
+        "sofuu/ui" | "sofuu/ai" | "sofuu/router" | "sofuu/store" => Some(b"const u=(globalThis.sofuu&&globalThis.sofuu.ui)||{};const h=u.h||globalThis.h||function(t,p){var c=[];for(var i=2;i<arguments.length;i++)c.push(arguments[i]);return{type:t,props:p||{},children:c};};const Fragment=u.Fragment||globalThis.Fragment||'Fragment';const noop=()=>{};const useState=(v)=>u.useState?u.useState(v):[v,noop];const useEffect=u.useEffect||noop;const useMemo=(f)=>f();const useRef=(v)=>({current:v});const useContext=u.useContext||(()=>null);export {h,Fragment,useState,useEffect,useMemo,useRef,useContext};export default Object.assign({h,Fragment},u);\0"),
         "zod" => Some(b"export const z=globalThis.sofuu?.plugins?.z;export default{z};\0"),
         "path" => Some(b"const m=globalThis.__sofuu_node_modules.path;export const join=m.join,resolve=m.resolve,normalize=m.normalize,isAbsolute=m.isAbsolute,relative=m.relative,dirname=m.dirname,basename=m.basename,extname=m.extname,parse=m.parse,format=m.format,sep=m.sep,delimiter=m.delimiter,posix=m.posix,win32=m.win32;export default m;\0"),
         "events" => Some(b"const m=globalThis.__sofuu_node_modules.events;export const EventEmitter=m.EventEmitter,defaultMaxListeners=m.defaultMaxListeners,getEventListeners=m.getEventListeners,once=m.once;export default m;\0"),
@@ -1753,8 +1754,38 @@ pub unsafe extern "C" fn sofuu_module_loader(
         }
     };
 
-    let mut src_ptr: *const c_char = source.as_ptr() as *const c_char;
     let mut need_free: *mut c_char = ptr::null_mut();
+
+    /* JSX/TSX modules: lower JSX to h() calls and strip TypeScript before the
+     * ESM compiler sees them. The helper import resolves through the virtual
+     * sofuu/ui builtin below, so `sofuu run app.tsx` works with no bundler. */
+    let mut jsx_owned: Option<String> = None;
+    if path.ends_with(".jsx") || path.ends_with(".tsx") {
+        let source_str = String::from_utf8_lossy(&source);
+        let input = crate::frontend::transpile::ensure_jsx_helpers(&source_str, "sofuu/ui");
+        match crate::frontend::transpile::transpile_code(&input, path.ends_with(".tsx")) {
+            Ok(code) => {
+                len = code.len();
+                jsx_owned = Some(code);
+            }
+            Err(e) => {
+                let msg = format!("{}: {}", path, e);
+                unsafe {
+                    crate::rt::diagnostics::throw_with_code(
+                        ctx,
+                        c"SyntaxError",
+                        &msg,
+                        "ERR_SOFUU_SYNTAX",
+                    );
+                }
+                return ptr::null_mut();
+            }
+        }
+    }
+    let mut src_ptr: *const c_char = jsx_owned
+        .as_ref()
+        .map(|s| s.as_ptr() as *const c_char)
+        .unwrap_or(source.as_ptr() as *const c_char);
 
     // P3 (AUDIT-2026-09-07): ends_with, matching the loader below —
     // contains(".ts") also fired on names like "foo.types.js" and ran the
@@ -1790,6 +1821,8 @@ pub unsafe extern "C" fn sofuu_module_loader(
             qjs::JS_EVAL_TYPE_MODULE | qjs::JS_EVAL_FLAG_COMPILE_ONLY,
         )
     };
+    // The JSX buffer only has to outlive JS_Eval's source copy.
+    drop(jsx_owned);
     if !need_free.is_null() {
         // SAFETY: need_free was malloc'd by the stripper/cjs wrapper.
         unsafe { libc::free(need_free as *mut c_void) };
@@ -1816,40 +1849,6 @@ pub unsafe extern "C" fn sofuu_module_loader(
     // SAFETY: func is a live module value; the module def outlives it.
     unsafe { qjs::sofuu_js_free_value(ctx, func) };
     mod_def
-}
-
-/// dump_error — print an exception + stack to stderr (the eval-file path).
-/// The eval-file path now surfaces the exception as a thrown JS error instead,
-/// so this has no caller; kept because it is the only place that renders a
-/// qjs stack trace, which is what a future --verbose needs.
-#[allow(dead_code)]
-unsafe fn dump_error(ctx: *mut qjs::JSContext) {
-    // SAFETY: ctx is live; every value below is freed exactly once.
-    let exception = unsafe { qjs::JS_GetException(ctx) };
-    let str_v = unsafe { qjs::JS_ToString(ctx, exception) };
-    let msg = unsafe { qjs::sofuu_js_to_cstring(ctx, str_v) };
-    let msg_s: std::borrow::Cow<str> = if msg.is_null() {
-        "(unknown error)".into()
-    } else {
-        unsafe { CStr::from_ptr(msg) }.to_string_lossy()
-    };
-    eprintln!("{}", paint("31", &format!("Error: {}", msg_s)));
-    let stack = unsafe { qjs::sofuu_js_get_property_str(ctx, exception, c"stack".as_ptr()) };
-    if !unsafe { qjs::is_undefined(stack) } && !unsafe { qjs::is_null(stack) } {
-        let s = unsafe { qjs::sofuu_js_to_cstring(ctx, stack) };
-        if !s.is_null() {
-            eprintln!("{}", unsafe { CStr::from_ptr(s) }.to_string_lossy());
-            // SAFETY: s from to_cstring on this ctx.
-            unsafe { qjs::sofuu_js_free_cstring(ctx, s) };
-        }
-    }
-    unsafe { qjs::sofuu_js_free_value(ctx, stack) };
-    if !msg.is_null() {
-        // SAFETY: msg from to_cstring on this ctx.
-        unsafe { qjs::sofuu_js_free_cstring(ctx, msg) };
-    }
-    unsafe { qjs::sofuu_js_free_value(ctx, str_v) };
-    unsafe { qjs::sofuu_js_free_value(ctx, exception) };
 }
 
 /// Print ONE uncaught error and remember it for the process exit code.
@@ -1955,11 +1954,28 @@ unsafe fn engine_eval_file(eng: *mut SofuuEngine, path_c: *const c_char) -> c_in
         }
     };
 
-    // TypeScript: strip types before evaluating (.ts suffix check).
+    // TypeScript / JSX: JSX lowers to h() calls (with the helper import
+    // supplied by the sofuu/ui builtin), .ts/.mts strip types. The direct
+    // entry path mirrors the module loader so `sofuu run app.tsx` works.
     let mut eval_src: *const c_char = source.as_ptr() as *const c_char;
     let mut eval_len = len;
     let mut stripped: *mut c_char = ptr::null_mut();
-    if path.ends_with(".ts") && path.len() >= 3 {
+    let mut jsx_owned: Option<String> = None;
+    if path.ends_with(".jsx") || path.ends_with(".tsx") {
+        let source_str = String::from_utf8_lossy(&source[..len]);
+        let input = crate::frontend::transpile::ensure_jsx_helpers(&source_str, "sofuu/ui");
+        match crate::frontend::transpile::transpile_code(&input, path.ends_with(".tsx")) {
+            Ok(code) => {
+                eval_len = code.len();
+                eval_src = code.as_ptr() as *const c_char;
+                jsx_owned = Some(code);
+            }
+            Err(e) => {
+                eprintln!("Error: {}: {}", path, e);
+                return 1;
+            }
+        }
+    } else if path.ends_with(".ts") || path.ends_with(".mts") {
         stripped = unsafe { sofuu_ts_strip_rs(eval_src, eval_len, &mut eval_len) };
         if !stripped.is_null() {
             eval_src = stripped;
@@ -1994,6 +2010,7 @@ unsafe fn engine_eval_file(eng: *mut SofuuEngine, path_c: *const c_char) -> c_in
             qjs::JS_EVAL_TYPE_MODULE,
         )
     };
+    drop(jsx_owned);
     drop(source);
     if !stripped.is_null() {
         // SAFETY: stripped was malloc'd by the stripper.

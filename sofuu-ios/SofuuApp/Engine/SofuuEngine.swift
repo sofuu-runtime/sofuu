@@ -28,6 +28,10 @@ final class SofuuEngine: @unchecked Sendable {
     /// The active workspace. Mutated by `setProject` so session-file cleanup
     /// always targets the folder the engine is actually working in.
     private(set) var projectDir: String
+    /// v2.1 execution isolation for the next boot: "embedded" (default, in
+    /// process) or "isolated" (desktop out-of-process workers; iOS refuses it
+    /// with E_CAPABILITY). Set before `start()`; lands in the runtime config.
+    var executionMode: String = "embedded"
 
     // ── Event fan-out ────────────────────────────────────────────────
 
@@ -149,6 +153,7 @@ final class SofuuEngine: @unchecked Sendable {
 
             var cfg: JSONObject = [:]
             cfg["embedded"] = true
+            cfg["executionMode"] = executionMode
             cfg["config_root"] = (homeDir as NSString).appendingPathComponent(".sofuu")
             cfg["provider"] = ""
             cfg["model"] = ""

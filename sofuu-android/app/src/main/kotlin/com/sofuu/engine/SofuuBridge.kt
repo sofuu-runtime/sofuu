@@ -2,6 +2,102 @@ package com.sofuu.engine
 
 import com.sofuu.render.SofuuUiNative
 
+// Intentional v2 app-surface differences from bindings/android/…/SofuuBridge.kt
+// (kept in sync by scripts/check_mobile_sdk_sync.sh):
+//   * embeddings are stateless companion calls over sofuu_embed_* (no runtime
+//     argument); the canonical class methods pass rtPtr explicitly.
+//   * callStream(method, args, listener) installs a process-global listener and
+//     returns the cancel id (Long); canonical takes a per-call listener that
+//     returns Boolean and exposes cancel(id) separately.
+//   * evalNb / nativeRtEvalNb exist only here (one-tick non-blocking eval for
+//     the chat pump). callResult/sha256/verifyJWT match the canonical helpers.
+
+/// S2 (mirrored from bindings/android/…/SofuuBridge.kt): strongly typed
+/// execution ceilings for `"strict": true`.
+data class ExecutionBudget(
+    val heapLimitMb: Int,
+    val maxWallMs: Int,
+    val fetchTimeoutMs: Int,
+    val maxReqBodyMb: Int,
+) {
+    init {
+        require(heapLimitMb > 0) { "heapLimitMb must be > 0" }
+        require(maxWallMs > 0) { "maxWallMs must be > 0" }
+        require(fetchTimeoutMs > 0) { "fetchTimeoutMs must be > 0" }
+        require(maxReqBodyMb > 0) { "maxReqBodyMb must be > 0" }
+    }
+}
+
+/// S2 (mirrored from bindings/android/…/SofuuBridge.kt): strongly typed
+/// strict runtime contract matching C ABI `"strict": true`.
+data class StrictConfig(
+    val configRoot: String,
+    val budget: ExecutionBudget,
+    val policyJson: String,
+    val brainPath: String? = null,
+    val brainDim: Int? = null,
+    val brainSpace: String? = null,
+    val apiKeys: Map<String, String> = emptyMap(),
+    val embedded: Boolean = true,
+) {
+    fun toJson(): String {
+        val obj = org.json.JSONObject()
+        obj.put("strict", true)
+        obj.put("embedded", embedded)
+        obj.put("config_root", configRoot)
+        obj.put("heapLimitMb", budget.heapLimitMb)
+        obj.put("maxWallMs", budget.maxWallMs)
+        obj.put("fetchTimeoutMs", budget.fetchTimeoutMs)
+        obj.put("maxReqBodyMb", budget.maxReqBodyMb)
+        obj.put("policy", org.json.JSONObject(policyJson))
+        if (brainPath != null) obj.put("brain_path", brainPath)
+        if (brainDim != null || brainSpace != null) {
+            val b = org.json.JSONObject()
+            if (brainDim != null) b.put("dim", brainDim)
+            if (brainSpace != null) b.put("space", brainSpace)
+            obj.put("brain", b)
+        }
+        if (apiKeys.isNotEmpty()) obj.put("api_keys", org.json.JSONObject(apiKeys))
+        return obj.toString()
+    }
+}
+
+/// S2 (mirrored from bindings/android/…/SofuuBridge.kt): a dedicated
+/// single-thread executor confining a SofuuBridge to one OS thread.
+class SofuuSingleThreadExecutor private constructor(
+    factory: () -> SofuuBridge,
+) : AutoCloseable {
+    constructor(configJson: String? = null) : this({ SofuuBridge.create(configJson) })
+    constructor(strictConfig: StrictConfig) : this({ SofuuBridge.openStrict(strictConfig) })
+
+    private val executor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "sofuu-runtime").apply { isDaemon = true }
+    }
+    private val bridge: SofuuBridge = submitRaw(factory)
+
+    fun <T> submit(block: (SofuuBridge) -> T): T = submitRaw { block(bridge) }
+
+    fun eval(source: String): String? = submit { it.eval(source) }
+
+    fun call(method: String, argsJson: String? = null): String? = submit { it.call(method, argsJson) }
+
+    override fun close() {
+        try {
+            submitRaw { bridge.close() }
+        } finally {
+            executor.shutdown()
+        }
+    }
+
+    private fun <T> submitRaw(task: java.util.concurrent.Callable<T>): T {
+        return try {
+            executor.submit(task).get()
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw (e.cause ?: e)
+        }
+    }
+}
+
 /**
  * Kotlin/JNI wrapper around the libsofuu C ABI (v2).
  *
@@ -14,11 +110,26 @@ import com.sofuu.render.SofuuUiNative
  * wrapper), extended for the chat app's needs: HOME pinning, streaming
  * with a host listener, and cancel.
  */
-class SofuuBridge private constructor(private val rtPtr: Long) {
+class SofuuBridge private constructor(rtPtr: Long) : AutoCloseable {
+
+    /// Flipped to 0 by close(); every native entry point treats 0 as "gone".
+    @Volatile
+    private var rtPtr: Long = rtPtr
+
+    /// true once close() has run.
+    val isClosed: Boolean
+        get() = rtPtr == 0L
 
     /** The ABI version this library implements. */
     val abiVersion: Int
         get() = nativeAbiVersion()
+
+    /**
+     * Raw `SofuuRuntime *` for the embedded UI session bridge
+     * (`SofuuUiNative.nativeAttachRuntime`). Engine thread only — the UI
+     * session remembers which context it is attached to.
+     */
+    internal fun handle(): Long = rtPtr
 
     /** Evaluate arbitrary JS — the eval escape hatch. Returns the
      *  JSON-stringified completion value, or null on failure.
@@ -37,6 +148,59 @@ class SofuuBridge private constructor(private val rtPtr: Long) {
      *  Returns the JSON envelope, or null on failure. */
     fun call(method: String, argsJson: String? = null): String? =
         nativeRtCall(rtPtr, method, argsJson)
+
+    /** Call a funnel method and return only its `result` value as JSON text.
+     *  `call` keeps the raw envelope for when error details matter. */
+    fun callResult(method: String, argsJson: String? = null): String? =
+        funnelResult(method, validatedArgs(argsJson))
+
+    /** Lowercase SHA-256 hex digest through `sofuu.crypto`. */
+    fun sha256(text: String): String? =
+        callResult("crypto.sha256", "[${org.json.JSONObject.quote(text)}]")
+
+    /** Unpadded base64url encoding through `sofuu.crypto`. */
+    fun base64urlEncode(text: String): String? =
+        callResult("crypto.base64urlEncode", "[${org.json.JSONObject.quote(text)}]")
+
+    /** Decode unpadded base64url to a UTF-8 string through `sofuu.crypto`. */
+    fun base64urlDecode(text: String): String? =
+        callResult("crypto.base64urlDecode", "[${org.json.JSONObject.quote(text)}]")
+
+    /** Verify an RS256 JWT against a JWKS object and optional claims options.
+     *  Returns `{"ok":true,"payload":{...},"kid":...}` on success or a
+     *  structured error object. Synchronous: the host fetches the JWKS. */
+    fun verifyJWT(token: String, jwksJson: String, optionsJson: String? = null): String? {
+        val options = if (optionsJson.isNullOrBlank()) "{}" else optionsJson
+        val args = "[${org.json.JSONObject.quote(token)}, $jwksJson, $options]"
+        return callResult("crypto.verifyJWT", args)
+    }
+
+    private fun funnelResult(method: String, argsJson: String): String? {
+        val envelope = nativeRtCall(rtPtr, method, argsJson) ?: return null
+        return try {
+            val obj = org.json.JSONObject(envelope)
+            if (!obj.optBoolean("ok", false)) return null
+            val value = obj.opt("result")
+            if (value == null || value === org.json.JSONObject.NULL) null
+            else value.toString()
+        } catch (_: org.json.JSONException) {
+            null
+        }
+    }
+
+    /** JSON text the ABI accepts (object or array), or "{}" for null/blank. */
+    private fun validatedArgs(argsJson: String?): String {
+        if (argsJson.isNullOrBlank()) return "{}"
+        return try {
+            when (org.json.JSONTokener(argsJson).nextValue()) {
+                is org.json.JSONObject, is org.json.JSONArray -> argsJson
+                else -> throw IllegalArgumentException(
+                    "argsJson must be a JSON object or array, got: $argsJson")
+            }
+        } catch (e: org.json.JSONException) {
+            throw IllegalArgumentException("argsJson is not valid JSON: $argsJson", e)
+        }
+    }
 
     /**
      * Run a streamable funnel call (agent.run / ai.stream).
@@ -101,8 +265,19 @@ class SofuuBridge private constructor(private val rtPtr: Long) {
     fun resolveHostTool(callId: Long, resultJson: String? = null, error: String? = null): Boolean =
             nativeHostToolResolve(rtPtr, callId, resultJson, error)
 
-    /** Called once from [close]; never call native methods after. */
-    fun close() = nativeRtFree(rtPtr)
+    /** Free the runtime. Idempotent; never call native methods after. */
+    override fun close() {
+        val ptr = synchronized(this) {
+            val p = rtPtr
+            rtPtr = 0L
+            p
+        }
+        if (ptr != 0L) nativeRtFree(ptr)
+    }
+
+    protected fun finalize() {
+        close()
+    }
 
     // ── Embedded GPU UI (PLAN-EMBEDDED-NATIVE-HOST-C-ABI) ──────────────
     //
@@ -169,6 +344,17 @@ class SofuuBridge private constructor(private val rtPtr: Long) {
             return SofuuBridge(ptr)
         }
 
+        /** S2 (mirrored from bindings/android): create a strict-contract
+         *  runtime and surface the structured `invalid_config` refusal. */
+        fun openStrict(config: StrictConfig): SofuuBridge {
+            val env = arrayOfNulls<String>(1)
+            val ptr = nativeRtNewEx(config.toJson(), env)
+            if (ptr == 0L) {
+                throw IllegalArgumentException("strict config refused: ${env[0] ?: "invalid_config"}")
+            }
+            return SofuuBridge(ptr)
+        }
+
         /** Route the engine's console output to logcat (tag `sofuu-js`).
          * Process-global per the ABI — call once, before any runtime is
          * created, so boot warnings are captured too. Pass false to send
@@ -222,6 +408,7 @@ class SofuuBridge private constructor(private val rtPtr: Long) {
 
         @JvmStatic private external fun nativeAbiVersion(): Int
         @JvmStatic private external fun nativeRtNew(config: String?): Long
+        @JvmStatic private external fun nativeRtNewEx(config: String?, outEnvelope: Array<String?>): Long
         @JvmStatic private external fun nativeRtFree(rt: Long)
         @JvmStatic private external fun nativeRtEval(rt: Long, source: String): String?
         @JvmStatic private external fun nativeRtEvalNb(rt: Long, source: String): String?

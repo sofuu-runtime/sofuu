@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/macos_metal.m");
     println!("cargo:rerun-if-changed=native/linux_wayland_egl.c");
     println!("cargo:rerun-if-changed=native/egl_offscreen.c");
+    println!("cargo:rerun-if-changed=native/egl_surface.c");
     println!("cargo:rerun-if-changed=native/windows_win32_gl.c");
     println!("cargo:rerun-if-changed=native/windows_uia.c");
     println!("cargo:rerun-if-changed=native/windows_uia.h");
@@ -39,6 +40,7 @@ fn main() {
 
     match target_os.as_str() {
         "macos" => build_macos(),
+        "ios" => build_ios(),
         "linux" | "freebsd" | "openbsd" | "netbsd" | "dragonfly" => build_linux(&target_os),
         "windows" => build_windows(),
         "android" => build_android(),
@@ -72,10 +74,27 @@ fn build_macos() {
     println!("cargo:rustc-link-lib=framework=QuartzCore");
 }
 
+/// iOS host surface: the same Metal compositor (`macos_metal.m`) is compiled for
+/// the iPhone SDK with its AppKit-only window/strip blocks guarded out; the host
+/// owns the `MTLDevice` + `CAMetalLayer` and drives `sofuu_macos_surface_*`.
+fn build_ios() {
+    let mut build = base_build();
+    build
+        .file("native/macos_metal.m")
+        .flag("-fobjc-arc")
+        .flag_if_supported("-Wno-deprecated-declarations")
+        .compile("sofuu_gpu_macos");
+
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=Metal");
+    println!("cargo:rustc-link-lib=framework=QuartzCore");
+}
+
 fn build_linux(target_os: &str) {
     base_build()
         .file("native/linux_wayland_egl.c")
         .file("native/egl_offscreen.c")
+        .file("native/egl_surface.c")
         .compile("sofuu_gpu_linux");
 
     // `dlopen` lives in libc on the BSDs.
@@ -120,6 +139,7 @@ fn build_android() {
 
     base_build()
         .file("native/android_egl.c")
+        .file("native/egl_surface.c")
         .compile("sofuu_gpu_android");
 
     println!("cargo:rustc-link-lib=dl");

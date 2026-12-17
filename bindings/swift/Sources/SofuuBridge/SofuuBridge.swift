@@ -109,6 +109,10 @@ public final class Sofuu {
         /// Whether `process.exit` throws a catchable `ExitError` (true) or
         /// terminates the process (false). Always true when embedded.
         public var embedded: Bool = true
+        /// v2.1 execution isolation: "embedded" (default, in-process) or
+        /// "isolated" (desktop out-of-process brain/agent workers). Mobile
+        /// targets refuse "isolated" at init with `E_CAPABILITY`.
+        public var executionMode: String = "embedded"
 
         // Request defaults. Set these once here instead of repeating
         // provider/model on every call — an app has no interactive `/model`
@@ -161,6 +165,7 @@ public final class Sofuu {
 
         var json: String {
             var obj: [String: Any] = ["embedded": embedded]
+            obj["executionMode"] = executionMode
             if strict { obj["strict"] = true }
             if !apiKeys.isEmpty { obj["api_keys"] = apiKeys }
             if let configRoot { obj["config_root"] = configRoot }
@@ -311,6 +316,29 @@ public final class Sofuu {
         }
         defer { sofuu_free(out) }
         return try Sofuu.decodeEnvelope(String(cString: out))
+    }
+
+    /// Non-blocking eval: identical JS semantics to `eval`, but the runtime
+    /// loop ticks ONCE (UV_RUN_NOWAIT) instead of draining until idle. Use
+    /// for a UI pump while async work (a chat turn) is in flight.
+    public func evalNb(_ source: String) throws -> Any {
+        var out: UnsafeMutablePointer<CChar>?
+        let rc = source.withCString { sofuu_rt_eval_nb(rt, $0, &out) }
+        guard let out else {
+            throw SofuuError(code: "internal",
+                             message: "sofuu_rt_eval_nb produced no output (rc=\(rc))")
+        }
+        defer { sofuu_free(out) }
+        return try Sofuu.decodeEnvelope(String(cString: out))
+    }
+
+    /// Trim allocator caches to a pressure level (sofuu_rt_trim_memory).
+    /// level 0 = normal (8 MiB warm slack), 1 = warn (2 MiB), 2 = critical (0).
+    /// Process-global; call on the runtime's owning thread. Returns SOFUU_OK (0),
+    /// SOFUU_ERR_INVALID_ARG (-2) or SOFUU_ERR_THREAD (-7).
+    @discardableResult
+    public func trimMemory(level: UInt32 = 0) -> Int32 {
+        sofuu_rt_trim_memory(rt, level)
     }
 
     // MARK: Streaming

@@ -45,6 +45,8 @@ use sofuu_ui::draw::{
     ClipRect, DrawCmd, DrawList, GlyphInstance, QuadInstance, RibbonInstance, SpriteInstance,
     StrokeInstance,
 };
+#[cfg(feature = "ui-surface")]
+use sofuu_ui::draw::FrameUniforms;
 use sofuu_ui::hit_test::{InputEvent, UIEvent};
 use sofuu_ui::ir::ScenePatch;
 use sofuu_ui::theme::ThemeMode;
@@ -227,6 +229,13 @@ struct RenderCore {
     bottom_inset: f32,
 }
 
+/// Attached Mode B host-owned GPU surface (feature `ui-surface`). Dropped by
+/// `sofuu_ui_surface_detach` or when the session is freed.
+#[cfg(feature = "ui-surface")]
+struct SurfaceState {
+    renderer: sofuu_gpu::surface::SurfaceRenderer,
+}
+
 struct UiInner {
     wake: Mutex<Option<WakeSlot>>,
     inbound: Mutex<VecDeque<Inbound>>,
@@ -234,6 +243,9 @@ struct UiInner {
     events: Mutex<VecDeque<String>>,
     render: Mutex<RenderCore>,
     attached: AtomicBool,
+    /// Mode B direct GPU surface; `None` until the host attaches one.
+    #[cfg(feature = "ui-surface")]
+    surface: Mutex<Option<SurfaceState>>,
 }
 
 impl UiInner {
@@ -256,6 +268,8 @@ impl UiInner {
                 bottom_inset: 0.0,
             }),
             attached: AtomicBool::new(false),
+            #[cfg(feature = "ui-surface")]
+            surface: Mutex::new(None),
         }
     }
 
@@ -1700,6 +1714,105 @@ fn fill_draw_list(
     }
 }
 
+/// Outcome of one shared Mode A / Mode B frame evaluation step.
+struct FrameTick {
+    active: usize,
+    compiled: bool,
+    needs_next_frame: bool,
+}
+
+/// Shared Mode A / Mode B frame step: normalise the viewport, apply queued
+/// inbound patches and inputs, advance the clock and tick + compile once.
+///
+/// Both `sofuu_ui_poll_draw_list` (Mode A) and `sofuu_ui_surface_render` (Mode
+/// B) call this so scene transitions, animations and input behave identically
+/// whichever delivery path the host chose. The caller holds `inner.render`
+/// (via `core`); queue locks are taken only to drain.
+fn tick_frame(
+    core: &mut RenderCore,
+    inner: &UiInner,
+    dt_sec: f32,
+    width_px: f32,
+    height_px: f32,
+    scale_factor: f32,
+) -> FrameTick {
+    // Viewport: fall back to the last good size on a zero/NaN resize.
+    let mut width = width_px;
+    let mut height = height_px;
+    if !width.is_finite() || width <= 0.0 {
+        width = core.engine.viewport()[0].max(1.0);
+    }
+    if !height.is_finite() || height <= 0.0 {
+        height = core.engine.viewport()[1].max(1.0);
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    core.scale_factor = scale;
+
+    let viewport = core.engine.viewport();
+    if (viewport[0] - width).abs() > 0.25 || (viewport[1] - height).abs() > 0.25 {
+        let events = core.engine.handle_input(InputEvent::Resize {
+            width,
+            height,
+            scale_factor: scale,
+        });
+        push_events(inner, events);
+    }
+
+    // Move the queue payload out under the queue lock, then apply it under
+    // the render lock only: producers never wait on a compiling frame.
+    let inbound: Vec<Inbound> = {
+        let mut q = lock(&inner.inbound);
+        q.drain(..).collect()
+    };
+    if !inbound.is_empty() {
+        apply_inbound(core, inbound);
+    }
+
+    let inputs: Vec<InputEvent> = {
+        let mut q = lock(&inner.inputs);
+        q.drain(..).collect()
+    };
+    for input in inputs {
+        let events = core.engine.handle_input(input);
+        push_events(inner, events);
+    }
+
+    let dt = if dt_sec.is_finite() {
+        dt_sec.clamp(0.0, 0.25)
+    } else {
+        0.0
+    };
+    core.time_sec += dt;
+
+    // Alternate buffers only when this tick actually compiled. An idle
+    // tick must keep returning the last compiled geometry, not the other
+    // (stale) buffer.
+    let ticked = core.active ^ 1;
+    core.active = ticked;
+    let status = core
+        .engine
+        .tick_and_compile(dt, &mut core.draw_lists[ticked]);
+    if !status.compiled {
+        core.active ^= 1;
+    }
+
+    // Read the schedule from the buffer that was just ticked: on an idle
+    // tick that is not the active geometry buffer, but it is the one that
+    // carries the fresh caret-blink deadline. Without this, a C host sees
+    // `needs_next_frame == 0` between caret toggles and the caret freezes.
+    let pending = !lock(&inner.inbound).is_empty() || !lock(&inner.inputs).is_empty();
+    let needs_next_frame = core.draw_lists[ticked].needs_next_frame || pending;
+    FrameTick {
+        active: core.active,
+        compiled: status.compiled,
+        needs_next_frame,
+    }
+}
+
 /// Mode A: render-thread frame evaluation.
 ///
 /// # Safety
@@ -1721,79 +1834,9 @@ pub unsafe extern "C" fn sofuu_ui_poll_draw_list(
         let inner = &(*ui).inner;
         let mut render = lock(&inner.render);
         let core = &mut *render;
-
-        // Viewport: fall back to the last good size on a zero/NaN resize.
-        let mut width = width_px;
-        let mut height = height_px;
-        if !width.is_finite() || width <= 0.0 {
-            width = core.engine.viewport()[0].max(1.0);
-        }
-        if !height.is_finite() || height <= 0.0 {
-            height = core.engine.viewport()[1].max(1.0);
-        }
-        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-            scale_factor
-        } else {
-            1.0
-        };
-        core.scale_factor = scale;
-
-        let viewport = core.engine.viewport();
-        if (viewport[0] - width).abs() > 0.25 || (viewport[1] - height).abs() > 0.25 {
-            let events = core.engine.handle_input(InputEvent::Resize {
-                width,
-                height,
-                scale_factor: scale,
-            });
-            push_events(inner, events);
-        }
-
-        // Move the queue payload out under the queue lock, then apply it under
-        // the render lock only: producers never wait on a compiling frame.
-        let inbound: Vec<Inbound> = {
-            let mut q = lock(&inner.inbound);
-            q.drain(..).collect()
-        };
-        if !inbound.is_empty() {
-            apply_inbound(core, inbound);
-        }
-
-        let inputs: Vec<InputEvent> = {
-            let mut q = lock(&inner.inputs);
-            q.drain(..).collect()
-        };
-        for input in inputs {
-            let events = core.engine.handle_input(input);
-            push_events(inner, events);
-        }
-
-        let dt = if dt_sec.is_finite() {
-            dt_sec.clamp(0.0, 0.25)
-        } else {
-            0.0
-        };
-        core.time_sec += dt;
-
-        // Alternate buffers only when this tick actually compiled. An idle
-        // tick must keep returning the last compiled geometry, not the other
-        // (stale) buffer.
-        let ticked = core.active ^ 1;
-        core.active = ticked;
-        let status = core
-            .engine
-            .tick_and_compile(dt, &mut core.draw_lists[ticked]);
-        if !status.compiled {
-            core.active ^= 1;
-        }
-
-        // Read the schedule from the buffer that was just ticked: on an idle
-        // tick that is not the active geometry buffer, but it is the one that
-        // carries the fresh caret-blink deadline. Without this, a C host sees
-        // `needs_next_frame == 0` between caret toggles and the caret freezes.
-        let pending = !lock(&inner.inbound).is_empty() || !lock(&inner.inputs).is_empty();
-        let needs_next_frame = core.draw_lists[ticked].needs_next_frame || pending;
-        let dl = &core.draw_lists[core.active];
-        fill_draw_list(core, dl, status.compiled, needs_next_frame, out_list);
+        let tick = tick_frame(core, inner, dt_sec, width_px, height_px, scale_factor);
+        let dl = &core.draw_lists[tick.active];
+        fill_draw_list(core, dl, tick.compiled, tick.needs_next_frame, out_list);
         OK
     })
 }
@@ -1801,77 +1844,270 @@ pub unsafe extern "C" fn sofuu_ui_poll_draw_list(
 // ── Mode B: direct surface (optional backend) ─────────────────────
 
 // The Direct Surface renderer is specified by
-// PLAN-CROSS-PLATFORM-GPU-WINDOW-BACKENDS. Keeping the symbols present in
-// every build (returning -2 until the backend lands) means a host can link
-// against one stable ABI and feature-detect at runtime, while Mode A — the
-// mandatory first path — never depends on OS windowing or sofuu-gpu.
+// PLAN-CROSS-PLATFORM-GPU-WINDOW-BACKENDS. All four symbols exist in every
+// build: without the optional ~ui-surface~ feature (or on a mismatched OS or
+// backend) they return -2 (ERR_NOT_IMPL), so a host can link one stable ABI
+// and feature-detect at runtime while Mode A never depends on sofuu-gpu.
+//
+// With ~ui-surface~ enabled the host creates its own MTLDevice+CAMetalLayer
+// (macOS/iOS) or EGLDisplay+EGLSurface+EGLContext (Linux/Android), attaches them
+// once, and then calls ~sofuu_ui_surface_render~ from its own display link.
+// Rendering updates the same UiEngine/DrawList state Mode A uses; never mix
+// the two delivery paths on the same session.
 
+#[cfg(feature = "ui-surface")]
+unsafe fn surface_attach_metal(
+    ui: *mut SofuuUiSession,
+    mtl_device: *mut c_void,
+    ca_metal_layer: *mut c_void,
+) -> c_int {
+    if ui.is_null() {
+        return ERR_INVALID_ARG;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        if mtl_device.is_null() || ca_metal_layer.is_null() {
+            return ERR_INVALID_ARG;
+        }
+        let inner = &(*ui).inner;
+        let mut surface = lock(&inner.surface);
+        let render = lock(&inner.render);
+        // Re-attaching replaces the previous surface: release its GPU
+        // resources before creating the new renderer.
+        *surface = None;
+        match sofuu_gpu::surface::SurfaceRenderer::attach_metal(
+            mtl_device,
+            ca_metal_layer,
+            &render.engine.atlas,
+        ) {
+            Ok(renderer) => {
+                *surface = Some(SurfaceState { renderer });
+                OK
+            }
+            Err(_) => ERR_INTERNAL,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (mtl_device, ca_metal_layer);
+        ERR_NOT_IMPL
+    }
+}
+
+#[cfg(feature = "ui-surface")]
+unsafe fn surface_attach_egl(
+    ui: *mut SofuuUiSession,
+    egl_display: *mut c_void,
+    egl_surface: *mut c_void,
+    egl_context: *mut c_void,
+) -> c_int {
+    if ui.is_null() {
+        return ERR_INVALID_ARG;
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        if egl_display.is_null() || egl_surface.is_null() || egl_context.is_null() {
+            return ERR_INVALID_ARG;
+        }
+        let inner = &(*ui).inner;
+        let mut surface = lock(&inner.surface);
+        let render = lock(&inner.render);
+        *surface = None;
+        match sofuu_gpu::surface::SurfaceRenderer::attach_egl(
+            egl_display,
+            egl_surface,
+            egl_context,
+            &render.engine.atlas,
+        ) {
+            Ok(renderer) => {
+                *surface = Some(SurfaceState { renderer });
+                OK
+            }
+            Err(_) => ERR_INTERNAL,
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = (egl_display, egl_surface, egl_context);
+        ERR_NOT_IMPL
+    }
+}
+
+#[cfg(feature = "ui-surface")]
+unsafe fn surface_render(
+    ui: *mut SofuuUiSession,
+    dt_sec: f32,
+    width_px: u32,
+    height_px: u32,
+    scale_factor: f32,
+) -> c_int {
+    let inner = &(*ui).inner;
+    let mut surface = lock(&inner.surface);
+    let Some(state) = surface.as_mut() else {
+        return ERR_INVALID_ARG; // no surface attached yet
+    };
+    let mut render = lock(&inner.render);
+    let core = &mut *render;
+    let tick = tick_frame(
+        core,
+        inner,
+        dt_sec,
+        width_px as f32,
+        height_px as f32,
+        scale_factor,
+    );
+    let dl = &core.draw_lists[tick.active];
+    let uniforms = FrameUniforms {
+        viewport_size: core.engine.viewport(),
+        atlas_size: [core.engine.atlas.width as f32, core.engine.atlas.height as f32],
+        scale_factor: core.scale_factor,
+        time_sec: core.time_sec,
+        _pad: [0.0; 2],
+    };
+    match state.renderer.render(&uniforms, dl, &core.engine.atlas) {
+        Ok(()) => OK,
+        Err(_) => ERR_INTERNAL,
+    }
+}
+
+#[cfg(feature = "ui-surface")]
+unsafe fn surface_detach(ui: *mut SofuuUiSession) -> c_int {
+    let inner = &(*ui).inner;
+    let mut surface = lock(&inner.surface);
+    // Dropping the renderer releases its GPU resources but never the host's
+    // MTLDevice/CAMetalLayer or EGL handles. Idempotent when nothing is
+    // attached.
+    *surface = None;
+    OK
+}
+
+/// Attach a host-owned Metal device + layer (macOS / iOS, feature ~ui-surface~).
+///
 /// # Safety
-/// `ui`/`mtl_device`/`ca_metal_layer` must be valid for the host's backend.
+/// ~ui~ must be a live session; ~mtl_device~ (an ~id<MTLDevice>~) and
+/// ~ca_metal_layer~ (a ~CAMetalLayer*~) must be valid for the host's backend.
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_ui_surface_attach_metal(
     ui: *mut SofuuUiSession,
-    _mtl_device: *mut c_void,
-    _ca_metal_layer: *mut c_void,
+    mtl_device: *mut c_void,
+    ca_metal_layer: *mut c_void,
 ) -> c_int {
     guarded(|| {
         if ui.is_null() {
-            ERR_INVALID_ARG
-        } else {
+            return ERR_INVALID_ARG;
+        }
+        #[cfg(feature = "ui-surface")]
+        {
+            surface_attach_metal(ui, mtl_device, ca_metal_layer)
+        }
+        #[cfg(not(feature = "ui-surface"))]
+        {
+            let _ = (mtl_device, ca_metal_layer);
             ERR_NOT_IMPL
         }
     })
 }
 
+/// Attach a host-owned EGL display/surface/context (Linux/Android, feature
+/// ~ui-surface~). The context must be current on the calling (UI) thread or
+/// make-current-able from it.
+///
 /// # Safety
-/// `ui`/`egl_display`/`egl_surface`/`egl_context` must be valid for EGL.
+/// ~ui~ must be a live session; the three EGL handles must be valid for the
+/// host's backend.
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_ui_surface_attach_egl(
     ui: *mut SofuuUiSession,
-    _egl_display: *mut c_void,
-    _egl_surface: *mut c_void,
-    _egl_context: *mut c_void,
+    egl_display: *mut c_void,
+    egl_surface: *mut c_void,
+    egl_context: *mut c_void,
 ) -> c_int {
     guarded(|| {
         if ui.is_null() {
-            ERR_INVALID_ARG
-        } else {
+            return ERR_INVALID_ARG;
+        }
+        #[cfg(feature = "ui-surface")]
+        {
+            surface_attach_egl(ui, egl_display, egl_surface, egl_context)
+        }
+        #[cfg(not(feature = "ui-surface"))]
+        {
+            let _ = (egl_display, egl_surface, egl_context);
             ERR_NOT_IMPL
         }
     })
 }
 
+/// Render and present one frame onto the attached host surface.
+///
+/// ~width_px~ / ~height_px~ are the physical drawable size in pixels and
+/// ~scale_factor~ is the DPR (used for the ~SofuuUiFrameUniforms~ block).
+/// Returns 0 on success, -1 for invalid arguments or when no surface is
+/// attached, -2 when ~ui-surface~ is compiled out, -6 when GPU submission
+/// failed.
+///
 /// # Safety
-/// `ui` must be a live session with an attached surface.
+/// ~ui~ must be a live session with an attached surface.
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_ui_surface_render(
     ui: *mut SofuuUiSession,
-    _dt_sec: f32,
-    _width_px: u32,
-    _height_px: u32,
-    _scale_factor: f32,
+    dt_sec: f32,
+    width_px: u32,
+    height_px: u32,
+    scale_factor: f32,
 ) -> c_int {
     guarded(|| {
         if ui.is_null() {
-            ERR_INVALID_ARG
-        } else {
+            return ERR_INVALID_ARG;
+        }
+        #[cfg(feature = "ui-surface")]
+        {
+            surface_render(ui, dt_sec, width_px, height_px, scale_factor)
+        }
+        #[cfg(not(feature = "ui-surface"))]
+        {
+            let _ = (dt_sec, width_px, height_px, scale_factor);
             ERR_NOT_IMPL
         }
     })
 }
 
+/// Detach the current surface and release Sofuu's GPU resources. The host's
+/// device/layer/EGL handles remain owned by the host. Idempotent.
+///
 /// # Safety
-/// `ui` must be a live session.
+/// ~ui~ must be a live session.
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_ui_surface_detach(ui: *mut SofuuUiSession) -> c_int {
     guarded(|| {
         if ui.is_null() {
-            ERR_INVALID_ARG
-        } else {
+            return ERR_INVALID_ARG;
+        }
+        #[cfg(feature = "ui-surface")]
+        {
+            surface_detach(ui)
+        }
+        #[cfg(not(feature = "ui-surface"))]
+        {
             ERR_NOT_IMPL
         }
     })
 }
+
 
 // ── Tests ─────────────────────────────────────────────────────────
 

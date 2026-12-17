@@ -1,7 +1,11 @@
 // Direct macOS AppKit + CAMetalLayer + Metal 2D GPU compositor host.
 // Zero wgpu, zero winit, zero WebView, zero third-party Objective-C wrappers.
 
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
+#endif
+#import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <stdint.h>
@@ -35,6 +39,8 @@ typedef struct {
     float time_sec;
     float _pad[2];
 } SofuuFrameUniforms;
+
+#if TARGET_OS_OSX
 
 @class SofuuStripController;
 @protocol SofuuStripActions <NSObject>
@@ -1377,6 +1383,8 @@ static const CGFloat kSofuuStripGap = 2.0;
 
 @end
 
+#endif /* TARGET_OS_OSX */
+
 typedef struct {
     uint32_t kind;
     uint32_t start;
@@ -1413,9 +1421,11 @@ typedef struct {
 @interface SofuuMacWindow : NSObject {
     NSUInteger uploadQuiet[9];
 }
+#if TARGET_OS_OSX
 @property (nonatomic, strong) NSWindow* window;
 @property (nonatomic, strong) SofuuMetalView* view;
 @property (nonatomic, strong) SofuuWindowDelegate* delegate;
+#endif
 @property (nonatomic, strong) CAMetalLayer* metalLayer;
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
@@ -1737,7 +1747,8 @@ static id<MTLBuffer> ensure_upload_buffer(
     return buf;
 }
 
-static SofuuMacWindow* create_renderer(
+static SofuuMacWindow* create_renderer_on_device(
+    id<MTLDevice> device,
     const char* msl_source_utf8,
     const uint8_t* msl_lib_bytes,
     size_t msl_lib_len,
@@ -1749,7 +1760,6 @@ static SofuuMacWindow* create_renderer(
     uint32_t icon_h
 ) {
     @autoreleasepool {
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return NULL;
 
         NSError* err = nil;
@@ -1860,6 +1870,26 @@ static SofuuMacWindow* create_renderer(
         return r;
     }
 }
+
+static SofuuMacWindow* create_renderer(
+    const char* msl_source_utf8,
+    const uint8_t* msl_lib_bytes,
+    size_t msl_lib_len,
+    const uint8_t* atlas_pixels,
+    uint32_t atlas_w,
+    uint32_t atlas_h,
+    const uint8_t* icon_pixels,
+    uint32_t icon_w,
+    uint32_t icon_h
+) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) return NULL;
+    return create_renderer_on_device(device, msl_source_utf8, msl_lib_bytes, msl_lib_len,
+                                     atlas_pixels, atlas_w, atlas_h,
+                                     icon_pixels, icon_w, icon_h);
+}
+
+#if TARGET_OS_OSX
 
 void* sofuu_macos_create_window_ex(
     const char* title_utf8,
@@ -2160,6 +2190,8 @@ void sofuu_macos_get_metrics(void* winPtr, float* out_w, float* out_h, float* ou
     *out_h = (float)sz.height;
     *out_scale = (float)scale;
 }
+
+#endif /* TARGET_OS_OSX */
 
 /* Re-upload the dynamic glyph atlas after runtime fallback packing grew it.
  * The texture is recreated only when the dimensions changed: UVs are stored
@@ -2538,6 +2570,8 @@ static int render_drawlist(
     }
 }
 
+#if TARGET_OS_OSX
+
 void sofuu_macos_render(
     void* winPtr,
     const SofuuFrameUniforms* uniforms,
@@ -2655,6 +2689,8 @@ void sofuu_macos_strip_render_panel(
     }
 }
 
+#endif /* TARGET_OS_OSX */
+
 void* sofuu_macos_create_offscreen(
     const char* msl_source_utf8,
     const uint8_t* msl_lib_bytes,
@@ -2740,6 +2776,8 @@ int sofuu_macos_render_offscreen(
     }
 }
 
+#if TARGET_OS_OSX
+
 int sofuu_macos_window_focused(void* winPtr) {
     if (!winPtr) return 1;
     SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
@@ -2803,4 +2841,92 @@ void sofuu_macos_strip_set_design(const char* json_utf8) {
     if (!g_stripController || !json_utf8) return;
     NSString* json = [NSString stringWithUTF8String:json_utf8];
     [(id)g_stripController setDesignJSON:json];
+}
+
+#endif /* TARGET_OS_OSX */
+
+/* ── Mode B: host-owned MTLDevice + CAMetalLayer ─────────────────────
+ *
+ * A host that already owns its layer (a plugin host view, an iOS
+ * CAMetalLayer, a snapshot harness) can drive the same Metal compositor
+ * without sofuu-gpu creating an NSWindow or an AppKit run loop. The
+ * returned handle is opaque; the device and layer stay owned by the host.
+ * We retain the layer while attached so the host cannot free it under us.
+ * sofuu_macos_surface_render is the only entry that calls nextDrawable and
+ * presents; the host controls its own display link / pacing.
+ */
+void* sofuu_macos_surface_create(
+    void* mtl_device,
+    void* ca_metal_layer,
+    const char* msl_source_utf8,
+    const uint8_t* msl_lib_bytes,
+    size_t msl_lib_len,
+    const uint8_t* atlas_pixels,
+    uint32_t atlas_w,
+    uint32_t atlas_h,
+    const uint8_t* icon_pixels,
+    uint32_t icon_w,
+    uint32_t icon_h
+) {
+    if (!mtl_device || !ca_metal_layer || !msl_source_utf8) return NULL;
+    @autoreleasepool {
+        id<MTLDevice> device = (__bridge id<MTLDevice>)mtl_device;
+        CAMetalLayer* layer = (__bridge CAMetalLayer*)ca_metal_layer;
+        if (![layer isKindOfClass:[CAMetalLayer class]]) return NULL;
+        SofuuMacWindow* r = create_renderer_on_device(
+            device, msl_source_utf8, msl_lib_bytes, msl_lib_len,
+            atlas_pixels, atlas_w, atlas_h, icon_pixels, icon_w, icon_h);
+        if (!r) return NULL;
+        r.metalLayer = layer;
+        return (__bridge_retained void*)r;
+    }
+}
+
+void sofuu_macos_surface_destroy(void* surface) {
+    if (!surface) return;
+    @autoreleasepool {
+        SofuuMacWindow* r = (__bridge_transfer SofuuMacWindow*)surface;
+        r.metalLayer = nil;
+    }
+}
+
+int sofuu_macos_surface_render(
+    void* surface,
+    const SofuuFrameUniforms* uniforms,
+    const void* clips,
+    uint32_t clips_count,
+    const void* quads,
+    uint32_t quads_count,
+    const void* ribbons,
+    uint32_t ribbons_count,
+    const void* strokes,
+    uint32_t strokes_count,
+    const void* glyphs,
+    uint32_t glyphs_count,
+    const void* icons,
+    uint32_t icons_count,
+    const void* effects,
+    uint32_t effects_count,
+    const void* particles,
+    uint32_t particles_count,
+    const void* backdrops,
+    uint32_t backdrops_count,
+    const SofuuDrawCmd* cmds,
+    uint32_t cmds_count
+) {
+    if (!surface || !uniforms) return -1;
+    SofuuMacWindow* win = (__bridge SofuuMacWindow*)surface;
+    if (!win.metalLayer) return -2;
+    @autoreleasepool {
+        id<CAMetalDrawable> drawable = [win.metalLayer nextDrawable];
+        if (!drawable) return -3;
+        int rc = render_drawlist(
+            win, drawable.texture, drawable, 0, nil, uniforms,
+            clips, clips_count, quads, quads_count,
+            ribbons, ribbons_count, strokes, strokes_count,
+            glyphs, glyphs_count, icons, icons_count, effects, effects_count,
+            particles, particles_count, backdrops, backdrops_count,
+            cmds, cmds_count);
+        return rc == 0 ? 0 : -6;
+    }
 }

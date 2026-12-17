@@ -101,6 +101,12 @@ typedef void (*sofuu_event_cb)(const char *event_json, void *opaque);
  * terminal {"kind":"done","error":{...}} so the one-terminal contract holds
  * even through a panic. The runtime stays usable for the next call. */
 #define SOFUU_ERR_PANIC         -10  /* Rust panic contained at the ABI    */
+/* v2.1 (additive): a funnel/eval/stream call was made from a thread that does
+ * not own the runtime. sofuu_embed.h has always required one runtime per
+ * thread; this makes a violation loud instead of undefined. The call does not
+ * touch the engine, so the owning thread's runtime stays healthy and the
+ * caller can retry on the correct thread. */
+#define SOFUU_ERR_THREAD        -11  /* wrong thread (one runtime per thread) */
 
 /* ── Versioning ────────────────────────────────────────────────── */
 /* Returns the ABI version this library implements (v2 = 2). v2 is FROZEN
@@ -124,6 +130,7 @@ void sofuu_embed_set_log_cb(sofuu_log_cb cb, void *opaque);
 /* Create a runtime. config_json is a NUL-terminated JSON object or NULL
  * for defaults (NULL-safe). Recognized keys (all optional):
  *   { "embedded": true,            // hosted-library mode (default true)
+ *     "executionMode": "embedded", // "embedded" (default) | "isolated"
  *     "config_root": "/path",      // replaces $HOME/.sofuu derivations
  *     "enable_signals": false,     // install signal handlers (default off)
  *     "brain_path": "/path.qtsq",  // explicit brain file
@@ -145,11 +152,72 @@ void sofuu_embed_set_log_cb(sofuu_log_cb cb, void *opaque);
  * In embedded mode process.exit(N) throws a catchable ExitError with an
  * `exitCode` property instead of terminating the host process, and the
  * config is visible to JS as globalThis.__sofuu_embed_config.
+ *
+ * STRICT CONTRACT (v2.1, additive — absent/false keeps every host's current
+ * behaviour). A production host sets "strict": true and must then declare,
+ * or the boot is REFUSED with {"ok":false,"error":{"code":"invalid_config"}}
+ * (use sofuu_rt_new_ex to read the reason):
+ *   "config_root": absolute path       ("/data/app/sofuu", never $HOME)
+ *   "heapLimitMb": N                   (JSRuntime memory cap, enforced)
+ *   "maxWallMs": N                     (per sofuu_rt_call/eval budget: a
+ *                                       runaway call returns E_TIMEOUT)
+ *   "fetchTimeoutMs": N                (default AND ceiling for fetch)
+ *   "maxReqBodyMb": N                  (fetch bodies above it are refused
+ *                                       with E_REQ_BODY before any I/O)
+ *   "policy": { … }                    (capability profile; never ambient)
+ * Optional: "brain_path" is verified at boot (damaged/missing stores are
+ * refused), and "brain": {"dim": N, "space": "…"} must match the store's
+ * embedding space. "chaos": {"code":"E_LOCKED","methods":["net.fetch"],
+ * "times":1} (or SOFUU_SDK_CHAOS=CODE[@method,…]) answers the named code
+ * instead of running — the documented way for a host to test its own error
+ * paths. Validation failures never run user JS.
+ *
+ * ISOLATED MODE (v2.1 additive). "executionMode":"isolated" runs the brain
+ * and agent workers out of process on Unix desktop/server through the
+ * coordinator supervisor, with an orphan guard and strict teardown.
+ * Missing or null executionMode is "embedded". On iOS/Android and any
+ * unsupported target an isolated request is REFUSED: NULL handle plus
+ * {"ok":false,"error":{"code":"E_CAPABILITY","message":"isolated executionMode is not available on this target"}}.
+ * It never falls back to embedded. The same E_CAPABILITY envelope is
+ * returned when no usable worker executable can be resolved: set
+ * SOFUU_AGENT_WORKER_BIN and SOFUU_BRAIN_WORKER_BIN to the sofuu executable,
+ * or have sofuu on PATH. Isolated arming sets process-global worker and
+ * coordinator switches (SOFUU_COORDINATOR, SOFUU_AGENT_WORKER*,
+ * SOFUU_BRAIN_WORKER*, SOFUU_SDK_STRICT_TEARDOWN), so at most one isolated
+ * runtime may exist per process. A second concurrent isolated request is
+ * REFUSED with NULL and
+ * {"ok":false,"error":{"code":"E_CONFIG","message":"isolated executionMode is already active in this process; free the active isolated runtime first"}};
+ * free the active isolated runtime before creating another.
+ * sofuu_rt_free drains and retires its workers and closes the orphan guard
+ * before releasing the engine; an unclean host exit closes the guard's
+ * stdin and the guard kills workers that had been registered with it. The
+ * coordinator's own maintenance state is process-lifetime and is not removed
+ * by sofuu_rt_free.
+ *
  * Returns NULL on failure. The returned handle is owned by ONE thread. */
 SofuuRuntime *sofuu_rt_new(const char *config_json);
 
-/* Destroy a runtime and release its engine. NULL-tolerant. */
+/* v2.1 additive: identical to sofuu_rt_new, plus the structured reason when
+ * creation fails. *out_json receives a malloc'd envelope freed with
+ * sofuu_free(): {"ok":true,"result":{"strict":bool,"executionMode":"embedded"|"isolated"}}
+ * on success, or {"ok":false,"error":{"code":"invalid_config"|"bad_config"|
+ * "E_CAPABILITY"|"E_CONFIG"|"panic",…}}. NULL-safe for out_json. */
+SofuuRuntime *sofuu_rt_new_ex(const char *config_json, char **out_json);
+
+/* Destroy a runtime and release its engine. NULL-tolerant.
+ * Must be called from the creating thread: the funnel refuses foreign
+ * threads with SOFUU_ERR_THREAD, and freeing there would race the owner. */
 void sofuu_rt_free(SofuuRuntime *rt);
+
+/* v2.1 additive: trim allocator caches to a pressure level.
+ * level 0 = normal (8 MiB warm slack), 1 = warn (2 MiB), 2 = critical (0).
+ * Process-global: one call trims every account (QuickJS, libuv, brain, UI,
+ * emu). `rt` may be NULL — the allocator is process-wide, so a host without
+ * a live runtime can still trim. Level >= 1 also requests a QuickJS GC at
+ * the loop's next safe point.
+ * Returns SOFUU_OK, SOFUU_ERR_INVALID_ARG (level > 2) or SOFUU_ERR_THREAD
+ * (non-NULL runtime called from a thread that does not own it). */
+int sofuu_rt_trim_memory(SofuuRuntime *rt, uint32_t level);
 
 /* ── The generic funnel ────────────────────────────────────────── */
 /* Call a feature by name without a new exported symbol per feature.
@@ -169,6 +237,21 @@ void sofuu_rt_free(SofuuRuntime *rt);
  * SOFUU_OK or a SOFUU_ERR_*. */
 int sofuu_rt_call(SofuuRuntime *rt, const char *method,
                   const char *args_json, char **out_json);
+
+/* v2.1 additive funnel method — the leak/thread audit (no new symbol):
+ *
+ *   sofuu_rt_call(rt, "diag.leakReport", NULL, &out);
+ *
+ * answers {"ok":true,"result":{"runtimeOnThisThread":1,"buffers":0,
+ * "streams":0,"hostTools":0,"executionMode":"embedded","workerPids":[],
+ * "strict":false,"heapLimitMb":null,"maxWallMs":null,"clean":true}} WITHOUT
+ * running JS or draining the loop, so a teardown check cannot start work.
+ * Counts are thread-scoped, like the runtime: "buffers" are the malloc'd
+ * envelope strings this thread still owns (each must reach sofuu_free),
+ * "streams" are in-flight cancellable calls, "hostTools" the registered
+ * callbacks. "executionMode" is the mode chosen at sofuu_rt_new and
+ * "workerPids" are the supervisor's live worker PIDs (empty in embedded).
+ * A host whose teardown ends with clean:true has no leak on that thread. */
 
 /* Streaming / cancellable variant (agent.run, ai.stream, ai.streamLocal).
  *
@@ -212,7 +295,8 @@ int sofuu_rt_call_stream(SofuuRuntime *rt, const char *method,
 /* Request cancellation of a streaming call. Works for both shapes: a
  * stream in flight on this thread is flagged (the ai.stream pump checks
  * it once per chunk), and agent.cancel(id) is nudged when present.
- * Returns SOFUU_OK if the cancel ID was recognized, -1 if not found. */
+ * Returns SOFUU_OK if the cancel ID was recognized, -1 if not found.
+ * The owning thread only: a foreign call returns SOFUU_ERR_THREAD. */
 int sofuu_rt_cancel(SofuuRuntime *rt, uint64_t cancel_id);
 
 /* ── Local-first modules through the funnel ────────────────────── */
@@ -272,6 +356,20 @@ int sofuu_rt_cancel(SofuuRuntime *rt, uint64_t cancel_id);
  * default, `toolTimeoutMs` per agent), which is also what keeps the event
  * loop alive while a call is outstanding: a host that never answers gets a
  * tool-timeout error rather than a hung turn.
+ *
+ * Host-tool deadline (SDK-C1, additive): an optional top-level "timeoutMs"
+ * on parameters_json (positive integer) is a bridge setting, stripped before
+ * the model sees the schema. Default 60 000 ms, hard ceiling 600 000 ms, and
+ * capped by the runtime's maxWallMs when strict. A fired deadline rejects the
+ * tool call with code E_TIMEOUT; the pending call id is discarded.
+ *
+ * Argument validation (additive): before cb runs, the arguments are checked
+ * against the JSON Schema subset `type` (string/integer/number/boolean/
+ * array/object/null), `enum`, `required`, `properties`,
+ * `additionalProperties` and `items`, to depth 32. Invalid arguments reject
+ * the tool call with E_SCHEMA, and a non-JSON argument payload rejects with
+ * E_INVALID_ARG; in both cases the host callback is NOT invoked. A non-object
+ * parameters_json or a bad timeoutMs is refused at registration (SOFUU_ERR_INVALID_ARG).
  *
  * The tool is visible to every agent of this runtime, including agents
  * supplied through the `agents` config key — those are defined during
@@ -373,10 +471,13 @@ int sofuu_voice_speak(SofuuRuntime *rt, const char *text,
  * vectors and stay valid until the next `sofuu_ui_poll_draw_list()` (or
  * `sofuu_ui_session_free()`) on the SAME session.
  *
- * Mode B (build with Cargo feature `ui-surface`): `sofuu_ui_surface_*` draws
- * directly onto a host `MTLDevice`/`CAMetalLayer`/`EGLSurface`. On builds
- * without the backend those calls return SOFUU_ERR_NOT_IMPL (-2); Mode A is
- * never affected.
+ * Mode B (build with Cargo feature `ui-surface`, opt-in — not in default
+ * features): `sofuu_ui_surface_*` draws directly onto a host
+ * `MTLDevice`+`CAMetalLayer` (macOS/iOS) or `EGLDisplay`+`EGLSurface`+
+ * `EGLContext` (Linux/Android). Example: `cargo rustc --release -p sofuu-capi
+ * --features ui-surface --crate-type staticlib` (add `--target <triple>` to
+ * cross-compile). On builds without the backend those calls return
+ * SOFUU_ERR_NOT_IMPL (-2); Mode A is never affected.
  *
  * Threading (SofuuRuntime is still owned by ONE thread, Thread R):
  *   sofuu_ui_session_new/free,
@@ -687,8 +788,9 @@ int sofuu_ui_poll_draw_list(SofuuUiSession *ui,
                             float scale_factor,
                             SofuuUiDrawList *out_list);
 
-/* Mode B (Cargo feature `ui-surface`): Sofuu-managed GPU rendering onto a
- * host layer/surface. Without the backend these return SOFUU_ERR_NOT_IMPL. */
+/* Mode B (Cargo feature `ui-surface`, opt-in): Sofuu-managed GPU rendering
+ * onto a host layer/surface. Metal is macOS/iOS; EGL is Linux/Android.
+ * Without the backend these return SOFUU_ERR_NOT_IMPL. */
 int sofuu_ui_surface_attach_metal(SofuuUiSession *ui, void *mtl_device,
                                   void *ca_metal_layer);
 int sofuu_ui_surface_attach_egl(SofuuUiSession *ui, void *egl_display,

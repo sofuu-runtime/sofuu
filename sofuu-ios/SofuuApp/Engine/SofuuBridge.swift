@@ -53,7 +53,10 @@ final class SofuuBridge {
     func eval(_ source: String) -> String? {
         var out: UnsafeMutablePointer<CChar>?
         let rc = source.withCString { sofuu_rt_eval(rtPtr, $0, &out) }
-        guard rc == 0, let out else { return nil }
+        // Preserve structured failure envelopes (wrong_thread, E_COMPILE_STRICT,
+        // E_TIMEOUT) when out is non-nil so callers can inspect error.code.
+        _ = rc
+        guard let out else { return nil }
         let result = String(cString: out)
         sofuu_free(out)
         return result
@@ -65,10 +68,20 @@ final class SofuuBridge {
     func evalNb(_ source: String) -> String? {
         var out: UnsafeMutablePointer<CChar>?
         let rc = source.withCString { sofuu_rt_eval_nb(rtPtr, $0, &out) }
-        guard rc == 0, let out else { return nil }
+        _ = rc
+        guard let out else { return nil }
         let result = String(cString: out)
         sofuu_free(out)
         return result
+    }
+
+    /// Trim allocator caches to a pressure level (sofuu_rt_trim_memory).
+    /// level 0 = normal (8 MiB warm slack), 1 = warn (2 MiB), 2 = critical (0).
+    /// Process-global; call on the runtime's owning thread (engine thread).
+    /// Returns SOFUU_OK (0), SOFUU_ERR_INVALID_ARG (-2) or SOFUU_ERR_THREAD (-7).
+    @discardableResult
+    func trimMemory(level: UInt32 = 0) -> Int32 {
+        sofuu_rt_trim_memory(rtPtr, level)
     }
 
     /// Call a funnel method (e.g. "ai.complete", "agent.run"). Returns the
@@ -83,7 +96,8 @@ final class SofuuBridge {
         } else {
             rc = method.withCString { m in sofuu_rt_call(rtPtr, m, nil, &out) }
         }
-        guard rc == 0, let out else { return nil }
+        _ = rc
+        guard let out else { return nil }
         let result = String(cString: out)
         sofuu_free(out)
         return result
@@ -422,13 +436,96 @@ final class SofuuBridge {
     /// `sofuu_rt_new` config; the app passes its container dir as
     /// `config_root` so `~/.sofuu` lands in private storage.
     static func create(_ configJson: String? = nil) throws -> SofuuBridge {
-        let ptr: OpaquePointer? = configJson == nil
-            ? sofuu_rt_new(nil)
-            : configJson!.withCString { sofuu_rt_new($0) }
-        guard let ptr else {
-            throw SofuuError(code: "internal", message: "sofuu_rt_new failed")
+        try newRuntime(configJson)
+    }
+
+    // ── S1/S2: strict contract + thread-confined actor ──────────────
+    // Mirrors bindings/swift/Sources/SofuuBridge/SofuuBridge.swift so the
+    // app-vendored wrapper carries the same strict-contract surface.
+
+    /// Strongly typed strict runtime contract (parity with the public
+    /// Swift package's `Config.strictContract`).
+    struct StrictConfig {
+        var configRoot: String
+        var heapLimitMb: Int
+        var maxWallMs: Int
+        var fetchTimeoutMs: Int
+        var maxReqBodyMb: Int
+        var policy: [String: Any]
+        /// v2.1 execution isolation: "embedded" (default) or "isolated".
+        var executionMode: String = "embedded"
+
+        /// Refuses boot at init unless every guardrail is explicit and valid.
+        static func strictContract(
+            configRoot: String,
+            heapLimitMb: Int,
+            maxWallMs: Int,
+            fetchTimeoutMs: Int,
+            maxReqBodyMb: Int,
+            policy: [String: Any]
+        ) -> StrictConfig {
+            StrictConfig(
+                configRoot: configRoot,
+                heapLimitMb: heapLimitMb,
+                maxWallMs: maxWallMs,
+                fetchTimeoutMs: fetchTimeoutMs,
+                maxReqBodyMb: maxReqBodyMb,
+                policy: policy
+            )
         }
-        return SofuuBridge(rtPtr: ptr)
+
+        var json: String {
+            let obj: [String: Any] = [
+                "strict": true,
+                "embedded": true,
+                "config_root": configRoot,
+                "heapLimitMb": heapLimitMb,
+                "maxWallMs": maxWallMs,
+                "fetchTimeoutMs": fetchTimeoutMs,
+                "maxReqBodyMb": maxReqBodyMb,
+                "policy": policy,
+                "executionMode": executionMode,
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+               let text = String(data: data, encoding: .utf8) {
+                return text
+            }
+            return "{\"strict\":true}"
+        }
+    }
+
+    /// Create a runtime through `sofuu_rt_new_ex`, parsing a structured
+    /// `invalid_config` refusal envelope into a typed `SofuuError`.
+    private static func newRuntime(_ configJson: String?) throws -> SofuuBridge {
+        var out: UnsafeMutablePointer<CChar>?
+        let created: OpaquePointer?
+        if let configJson {
+            created = configJson.withCString { sofuu_rt_new_ex($0, &out) }
+        } else {
+            created = sofuu_rt_new_ex(nil, &out)
+        }
+        let outText: String? = out.map { ptr in
+            defer { sofuu_free(ptr) }
+            return String(cString: ptr)
+        }
+        guard let created else {
+            if let outText,
+               let data = outText.data(using: .utf8),
+               let env = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let err = env["error"] as? [String: Any] {
+                throw SofuuError(
+                    code: err["code"] as? String ?? "invalid_config",
+                    message: err["message"] as? String ?? outText
+                )
+            }
+            throw SofuuError(code: "internal", message: "sofuu_rt_new_ex returned NULL (bad config?)")
+        }
+        return SofuuBridge(rtPtr: created)
+    }
+
+    /// Create a strict-contract runtime, throwing the structured refusal.
+    static func openStrict(_ config: StrictConfig) throws -> SofuuBridge {
+        try newRuntime(config.json)
     }
 }
 
@@ -437,4 +534,117 @@ struct SofuuError: Error, CustomStringConvertible {
     let code: String
     let message: String
     var description: String { "SofuuError(\(code)): \(message)" }
+}
+
+// MARK: - Thread-confined actor facade (S2, mirrored from bindings/swift)
+
+/// Dedicated OS-thread owner for `SofuuBridge`, paired with Swift `actor`
+/// isolation. Every creation, eval, funnel call and teardown runs on the same
+/// OS thread, so `SOFUU_ERR_THREAD` cannot occur in actor callers.
+private final class DedicatedBridgeWorker {
+    private let cond = NSCondition()
+    private var queue: [() -> Void] = []
+    private var stopped = false
+    private var runtime: SofuuBridge?
+    private var thread: Thread?
+
+    init(_ factory: @escaping () throws -> SofuuBridge) throws {
+        var initResult: Result<Void, Error>?
+        let ready = NSCondition()
+        let t = Thread { [weak self] in
+            do {
+                let instance = try factory()
+                ready.lock()
+                self?.runtime = instance
+                initResult = .success(())
+                ready.signal()
+                ready.unlock()
+                self?.runLoop()
+            } catch {
+                ready.lock()
+                initResult = .failure(error)
+                ready.signal()
+                ready.unlock()
+            }
+        }
+        t.name = "com.sofuu.runtime"
+        self.thread = t
+        t.start()
+
+        ready.lock()
+        while initResult == nil { ready.wait() }
+        let outcome = initResult!
+        ready.unlock()
+        if case .failure(let err) = outcome { throw err }
+    }
+
+    private func runLoop() {
+        while true {
+            cond.lock()
+            while queue.isEmpty && !stopped { cond.wait() }
+            if queue.isEmpty && stopped {
+                runtime = nil
+                cond.unlock()
+                return
+            }
+            let work = queue.removeFirst()
+            cond.unlock()
+            work()
+        }
+    }
+
+    func perform<T>(_ body: @escaping (SofuuBridge) throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { cont in
+            cond.lock()
+            guard !stopped else {
+                cond.unlock()
+                cont.resume(throwing: SofuuError(code: "closed", message: "SofuuActor runtime has been closed"))
+                return
+            }
+            queue.append { [weak self] in
+                guard let rt = self?.runtime else {
+                    cont.resume(throwing: SofuuError(code: "closed", message: "SofuuActor runtime is unavailable"))
+                    return
+                }
+                do { cont.resume(returning: try body(rt)) }
+                catch { cont.resume(throwing: error) }
+            }
+            cond.signal()
+            cond.unlock()
+        }
+    }
+
+    func shutdown() {
+        cond.lock()
+        stopped = true
+        cond.signal()
+        cond.unlock()
+    }
+
+    deinit { shutdown() }
+}
+
+/// Thread-confined Swift `actor` facade over `SofuuBridge` (S2).
+actor SofuuActor {
+    private let worker: DedicatedBridgeWorker
+
+    init(_ configJson: String? = nil) throws {
+        worker = try DedicatedBridgeWorker { try SofuuBridge.create(configJson) }
+    }
+
+    init(strict config: SofuuBridge.StrictConfig) throws {
+        worker = try DedicatedBridgeWorker { try SofuuBridge.openStrict(config) }
+    }
+
+    func eval(_ source: String) async -> String? {
+        (try? await worker.perform { $0.eval(source) }) ?? nil
+    }
+
+    func call(_ method: String, _ argsJson: String? = nil) async -> String? {
+        (try? await worker.perform { $0.call(method, argsJson) }) ?? nil
+    }
+
+    func close() {
+        worker.shutdown()
+    }
 }

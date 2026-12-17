@@ -150,13 +150,13 @@ extern "C" {
     );
     fn sofuu_macos_reduce_motion() -> libc::c_int;
     fn sofuu_macos_update_atlas(
-        win: *mut SofuuMacWindow,
+        win: *mut c_void,
         pixels: *const u8,
         width: u32,
         height: u32,
     );
     fn sofuu_macos_update_emoji(
-        win: *mut SofuuMacWindow,
+        win: *mut c_void,
         pixels: *const u8,
         width: u32,
         height: u32,
@@ -487,7 +487,7 @@ impl NativeWindowBackend for MacosMetalBackend {
             return;
         }
         unsafe {
-            sofuu_macos_update_atlas(self.win, atlas.pixels.as_ptr(), atlas.width, atlas.height);
+            sofuu_macos_update_atlas(self.win.cast(), atlas.pixels.as_ptr(), atlas.width, atlas.height);
         }
     }
 
@@ -498,7 +498,7 @@ impl NativeWindowBackend for MacosMetalBackend {
         }
         unsafe {
             sofuu_macos_update_emoji(
-                self.win,
+                self.win.cast(),
                 atlas.emoji_pixels().as_ptr(),
                 sofuu_ui::text::EMOJI_PAGE_SIZE,
                 sofuu_ui::text::EMOJI_PAGE_SIZE,

@@ -23,6 +23,7 @@ pub mod a11y;
 pub mod backend;
 pub mod ffi;
 pub mod offscreen;
+pub mod surface;
 pub mod strip;
 mod loop_core;
 

@@ -22,11 +22,15 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsString};
+use std::io::Write as _;
 use std::os::raw::{c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::Value as JsonValue;
 use sofuu_ffi::qjs;
@@ -59,6 +63,432 @@ pub struct CapiRuntime {
     strict_policy: Option<JsonValue>,
     /// S4: deterministic chaos injection (see `ChaosPlan`).
     chaos: Option<ChaosPlan>,
+    /// SDK-C2: resolved `executionMode` (always "embedded" unless the caller
+    /// asked for isolated workers on a supported desktop/server target).
+    execution_mode: &'static str,
+    /// SDK-C2: env wiring + orphan guard owned by an isolated runtime. `None`
+    /// for embedded runtimes (the default, and the only mode on mobile).
+    isolated: Option<IsolatedIsolation>,
+}
+
+// ── SDK-C2: "executionMode": "isolated" ───────────────────────────
+//
+// The host still calls the same C ABI, but the brain and agent work happens in
+// the real `sofuu __worker brain|agent` processes. This module wires the core
+// switches that select those already-built worker paths (`SOFUU_BRAIN_WORKER`,
+// `SOFUU_AGENT_WORKER`, their `_BIN` overrides), installs the process-wide
+// coordinator that owns their supervisor, and arms a parent-death orphan
+// guard. `sofuu_rt_free` drains and reaps every worker before restoring the
+// caller's environment. Mobile targets refuse this mode outright.
+
+const ISOLATED_UNAVAILABLE_MSG: &str =
+    "isolated executionMode is not available on this target";
+
+/// SDK-C2: one isolated runtime per process. A second request would overwrite
+/// the process-global worker switches and tear down the first runtime's
+/// workers, so `IsolatedIsolation::begin` claims this slot atomically.
+const ISOLATED_ALREADY_ACTIVE_MSG: &str =
+    "isolated executionMode is already active in this process; free the active isolated runtime first";
+
+static ISOLATED_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// RAII claim on the single process-wide isolated slot. Dropping it (normal
+/// teardown, or a boot that failed after the claim) frees the slot again.
+struct IsolatedSlot;
+
+impl Drop for IsolatedSlot {
+    fn drop(&mut self) {
+        ISOLATED_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+fn claim_isolated_slot() -> Result<IsolatedSlot, ()> {
+    ISOLATED_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| IsolatedSlot)
+        .map_err(|_| ())
+}
+
+const ISOLATED_ENV_KEYS: [&str; 6] = [
+    "SOFUU_BRAIN_WORKER",
+    "SOFUU_BRAIN_WORKER_BIN",
+    "SOFUU_AGENT_WORKER",
+    "SOFUU_AGENT_WORKER_BIN",
+    "SOFUU_COORDINATOR",
+    "SOFUU_SDK_STRICT_TEARDOWN",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecutionMode {
+    Embedded,
+    Isolated,
+}
+
+impl ExecutionMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            ExecutionMode::Embedded => "embedded",
+            ExecutionMode::Isolated => "isolated",
+        }
+    }
+}
+
+/// SDK-C2: parse the additive, optional `executionMode` config key. Missing
+/// (or JSON null) preserves the historical embedded behaviour; anything other
+/// than the two documented strings is refused, never guessed.
+fn parse_execution_mode(config: &JsonValue) -> Result<ExecutionMode, String> {
+    match config.get("executionMode") {
+        None | Some(JsonValue::Null) => Ok(ExecutionMode::Embedded),
+        Some(JsonValue::String(s)) if s == "embedded" => Ok(ExecutionMode::Embedded),
+        Some(JsonValue::String(s)) if s == "isolated" => Ok(ExecutionMode::Isolated),
+        _ => Err("executionMode must be \"embedded\" or \"isolated\"".to_string()),
+    }
+}
+
+/// The target gate is a pure function so both branches are testable on a
+/// desktop host: supported means a Unix desktop/server target. iOS and
+/// Android (and non-Unix hosts) must get the exact E_CAPABILITY envelope,
+/// never a silent embedded fallback.
+fn isolated_target_gate(supported: bool) -> Result<(), (&'static str, &'static str)> {
+    if supported {
+        Ok(())
+    } else {
+        Err(("E_CAPABILITY", ISOLATED_UNAVAILABLE_MSG))
+    }
+}
+
+fn isolated_target_is_supported() -> bool {
+    cfg!(all(unix, not(any(target_os = "ios", target_os = "android"))))
+}
+
+/// SDK-C2: fail-closed preflight before any global env/coordinator mutation.
+/// A `_BIN` override that the caller set to something that is not a file is
+/// refused rather than silently replaced by an unrelated `sofuu` on PATH.
+fn resolve_isolated_worker() -> Result<PathBuf, String> {
+    for key in ["SOFUU_BRAIN_WORKER_BIN", "SOFUU_AGENT_WORKER_BIN"] {
+        if let Some(val) = std::env::var_os(key) {
+            let path = PathBuf::from(&val);
+            if !path.is_file() {
+                return Err(format!(
+                    "isolated executionMode: {key}={} is not a file",
+                    path.display()
+                ));
+            }
+        }
+    }
+    sofuu_core::rt::agent_worker::worker_exe().ok_or_else(|| {
+        "isolated executionMode requires a worker binary: set SOFUU_AGENT_WORKER_BIN to a \
+         sofuu executable, or put sofuu on PATH"
+            .to_string()
+    })
+}
+
+fn env_snapshot() -> Vec<(&'static str, Option<OsString>)> {
+    ISOLATED_ENV_KEYS
+        .iter()
+        .map(|k| (*k, std::env::var_os(k)))
+        .collect()
+}
+
+fn env_restore(saved: &mut Vec<(&'static str, Option<OsString>)>) {
+    for (k, v) in saved.drain(..) {
+        match v {
+            Some(val) => std::env::set_var(k, val),
+            None => std::env::remove_var(k),
+        }
+    }
+}
+
+/// A child `sofuu __orphan-guard` whose stdin is our tracking pipe. `+pid`
+/// records a worker; `-pid` forgets it after exit; EOF (host killed, or our
+/// normal teardown) SIGKILLs every PID still tracked. The guard is a session
+/// leader so killing the host's process group does not take it down first.
+struct OrphanGuard {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+    tracked: HashSet<u32>,
+}
+
+impl OrphanGuard {
+    fn spawn(program: &Path) -> Result<Self, String> {
+        let mut cmd = std::process::Command::new(program);
+        cmd.arg("__orphan-guard")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setsid is async-signal-safe and has no Rust-side state
+            // to corrupt between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "isolated executionMode failed to start the orphan guard via {}: {e}",
+                program.display()
+            )
+        })?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            "isolated executionMode: orphan guard has no stdin pipe".to_string()
+        })?;
+        // An unrelated file that happens to be named `sofuu` exits at once
+        // instead of blocking on our pipe. Catch that here so a bad worker
+        // binary fails the boot closed instead of leaving isolation inert.
+        std::thread::sleep(Duration::from_millis(5));
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "isolated executionMode: worker binary {} does not support __orphan-guard ({status})",
+                program.display()
+            ));
+        }
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            tracked: HashSet::new(),
+        })
+    }
+
+    fn write_line(&mut self, op: char, pid: u32) -> bool {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return false;
+        };
+        if stdin.write_all(format!("{op}{pid}\n").as_bytes()).is_err() {
+            return false;
+        }
+        let _ = stdin.flush();
+        true
+    }
+
+    /// Reconcile the guard's PID set with the supervisor's live workers. A
+    /// worker that left the supervisor is only untracked after it is really
+    /// gone (a drained worker can briefly outlive its supervisor slot).
+    fn sync(&mut self, worker_pids: &[u32]) {
+        let live: HashSet<u32> = worker_pids.iter().copied().filter(|p| *p > 1).collect();
+        for pid in live.difference(&self.tracked).copied().collect::<Vec<_>>() {
+            if self.write_line('+', pid) {
+                self.tracked.insert(pid);
+            }
+        }
+        let gone: Vec<u32> = self
+            .tracked
+            .difference(&live)
+            .copied()
+            .filter(|pid| !sofuu_core::rt::runtime_control::pid_alive(*pid))
+            .collect();
+        for pid in gone {
+            let _ = self.write_line('-', pid);
+            self.tracked.remove(&pid);
+        }
+    }
+
+    fn close(&mut self) {
+        // Dropping the write end is EOF for the guard: it kills anything left
+        // in its tracked list, then exits. Give it a short deadline, then make
+        // sure the guard itself cannot linger either.
+        self.stdin.take();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct OrphanWatcher {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OrphanWatcher {
+    fn start(
+        supervisor: Arc<sofuu_core::rt::supervisor::Supervisor>,
+        guard: Arc<Mutex<OrphanGuard>>,
+    ) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("sofuu-capi-orphan-watch".to_string())
+            .spawn(move || {
+                while !stop_thread.load(Ordering::Relaxed) {
+                    let pids = supervisor.worker_pids();
+                    if let Ok(mut g) = guard.lock() {
+                        g.sync(&pids);
+                    }
+                    for _ in 0..3 {
+                        if stop_thread.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            })
+            .map_err(|e| format!("isolated executionMode failed to start orphan watch thread: {e}"))?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Owns the SDK-C2 process environment for one isolated runtime. `teardown`
+/// runs at `sofuu_rt_free` (and also from Drop on a boot failure after the
+/// environment was changed), so a failed start never leaks env or workers.
+struct IsolatedIsolation {
+    saved_env: Vec<(&'static str, Option<OsString>)>,
+    guard: Option<Arc<Mutex<OrphanGuard>>>,
+    watcher: Option<OrphanWatcher>,
+    finished: bool,
+    /// The single process-wide isolated slot. Dropped after teardown has
+    /// restored the env so the next isolated boot starts clean.
+    slot: Option<IsolatedSlot>,
+}
+
+impl IsolatedIsolation {
+    fn begin(worker: &Path) -> Result<Self, String> {
+        // Claim the one process-wide isolated slot BEFORE touching env or
+        // installing the coordinator. A boot that fails after the claim drops
+        // `st`, whose teardown drops the slot again.
+        let slot = claim_isolated_slot().map_err(|_| ISOLATED_ALREADY_ACTIVE_MSG.to_string())?;
+        let mut st = Self {
+            saved_env: env_snapshot(),
+            guard: None,
+            watcher: None,
+            finished: false,
+            slot: Some(slot),
+        };
+        let worker_str = worker.to_string_lossy().to_string();
+        std::env::set_var("SOFUU_BRAIN_WORKER", "1");
+        std::env::set_var("SOFUU_BRAIN_WORKER_BIN", &worker_str);
+        std::env::set_var("SOFUU_AGENT_WORKER", "1");
+        std::env::set_var("SOFUU_AGENT_WORKER_BIN", &worker_str);
+        std::env::set_var("SOFUU_COORDINATOR", "1");
+        std::env::set_var("SOFUU_SDK_STRICT_TEARDOWN", "1");
+        let Some(coord) = sofuu_core::rt::runtime_control::install() else {
+            return Err(
+                "isolated executionMode could not install the process coordinator".to_string(),
+            );
+        };
+        let guard = Arc::new(Mutex::new(OrphanGuard::spawn(worker)?));
+        let watcher = OrphanWatcher::start(coord.supervisor.clone(), guard.clone())?;
+        st.guard = Some(guard);
+        st.watcher = Some(watcher);
+        Ok(st)
+    }
+
+    /// Synchronously fold the supervisor's current workers into the guard. The
+    /// background watcher polls every ~15 ms; this closes the gap at the end of
+    /// an ABI call, before the host can kill itself with a tracked worker still
+    /// unknown to the guard.
+    fn sync_now(&self) {
+        let Some(guard) = &self.guard else { return };
+        let Some(coord) = sofuu_core::rt::runtime_control::installed() else { return };
+        let pids = coord.supervisor.worker_pids();
+        if let Ok(mut g) = guard.lock() {
+            g.sync(&pids);
+        }
+    }
+
+    fn teardown(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some(mut w) = self.watcher.take() {
+            w.shutdown();
+        }
+        let coord = sofuu_core::rt::runtime_control::installed();
+        let mut expected: Vec<u32> = Vec::new();
+        if let Some(coord) = &coord {
+            let sup = &coord.supervisor;
+            expected.extend(sup.worker_pids());
+            // Normal drain path: brain workers get the prepare-shutdown
+            // handshake and a bounded wait. Ephemeral agent workers are
+            // skipped by drain_idle by design, so retire them below.
+            let _ = sup.drain_idle(sofuu_core::rt::runtime_control::now_ms());
+            let now = sofuu_core::rt::runtime_control::now_ms();
+            let rows = sup.status(now);
+            for row in &rows {
+                if let Some(pid) = row.pid {
+                    expected.push(pid);
+                }
+            }
+            // retire() identity-checks the PID before SIGKILL and removes any
+            // remaining supervisor slot (including stopped brain slots and
+            // caller-owned ephemeral agent workers drain_idle skips).
+            for row in &rows {
+                sup.retire(&row.key);
+            }
+            expected.extend(sup.worker_pids());
+        }
+        expected.sort_unstable();
+        expected.dedup();
+        expected.retain(|p| *p > 1);
+        // Reap/wait: drain_idle's try_wait already handled brain workers; for
+        // ephemeral retirements give the loop a moment, then escalate. `kill`
+        // here is only a last resort after identity-checked retire/drain.
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        loop {
+            let alive: Vec<u32> = expected
+                .iter()
+                .copied()
+                .filter(|p| sofuu_core::rt::runtime_control::pid_alive(*p))
+                .collect();
+            if alive.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                for p in &alive {
+                    // SAFETY: signal 0 proved this PID exists and it belonged
+                    // to the supervisor seconds ago.
+                    unsafe {
+                        libc::kill(*p as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(guard) = self.guard.take() {
+            if let Ok(mut g) = guard.lock() {
+                let live = coord
+                    .as_ref()
+                    .map(|c| c.supervisor.worker_pids())
+                    .unwrap_or_default();
+                g.sync(&live);
+                g.close();
+            }
+        }
+        env_restore(&mut self.saved_env);
+        // Drop the process-wide isolated slot LAST: the env is restored and
+        // the workers are gone, so the next isolated boot starts clean.
+        self.slot = None;
+    }
+}
+
+impl Drop for IsolatedIsolation {
+    fn drop(&mut self) {
+        self.teardown();
+    }
 }
 
 /// S4: make the host's own error paths testable. A matching funnel call
@@ -632,15 +1062,21 @@ fn leak_report_json(rt: &CapiRuntime) -> String {
     let streams = ACTIVE_STREAMS.with(|c| c.borrow().len());
     let tools = HOST_TOOLS.with(|m| m.borrow().len());
     let live = LIVE_RUNTIME.with(|c| c.get());
+    let worker_pids = sofuu_core::rt::runtime_control::installed()
+        .map(|c| c.supervisor.worker_pids())
+        .unwrap_or_default();
+    let worker_pids_json = serde_json::to_string(&worker_pids).unwrap_or_else(|_| "[]".to_string());
     format!(
         concat!(
             r#"{{"ok":true,"result":{{"runtimeOnThisThread":{},"buffers":{},"streams":{},"hostTools":{},"#,
-            r#""strict":{},"heapLimitMb":{},"maxWallMs":{},"clean":{}}}}}"#
+            r#""executionMode":"{}","workerPids":{},"strict":{},"heapLimitMb":{},"maxWallMs":{},"clean":{}}}}}"#
         ),
         live as u8,
         buffers,
         streams,
         tools,
+        rt.execution_mode,
+        worker_pids_json,
         if rt.max_wall_ms.is_some() { "true" } else { "false" },
         rt.heap_limit_mb
             .map(|v| v.to_string())
@@ -874,14 +1310,15 @@ unsafe fn sofuu_rt_new_ex_impl(
     config_json: *const c_char,
     out_json: *mut *mut c_char,
 ) -> *mut CapiRuntime {
-    let handle = sofuu_rt_new_impl(config_json, out_json);
+    let handle = sofuu_rt_new_impl(config_json, out_json, isolated_target_is_supported());
     if !handle.is_null() && !out_json.is_null() {
         let strict = (*handle).max_wall_ms.is_some();
-        *out_json = malloc_cstr(if strict {
-            r#"{"ok":true,"result":{"strict":true}}"#
-        } else {
-            r#"{"ok":true,"result":{"strict":false}}"#
-        });
+        let mode = (*handle).execution_mode;
+        let env = format!(
+            r#"{{"ok":true,"result":{{"strict":{},"executionMode":"{mode}"}}}}"#,
+            strict
+        );
+        *out_json = malloc_cstr(&env);
     }
     handle
 }
@@ -889,6 +1326,7 @@ unsafe fn sofuu_rt_new_ex_impl(
 unsafe fn sofuu_rt_new_impl(
     config_json: *const c_char,
     out_json: *mut *mut c_char,
+    target_supported: bool,
 ) -> *mut CapiRuntime {
     #[cfg(target_os = "android")]
     if !ANDROID_PANIC_HOOK.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -905,6 +1343,38 @@ unsafe fn sofuu_rt_new_impl(
             }
             return ptr::null_mut(); // bad JSON → NULL (caller sees SOFUU_ERR_BAD_CONFIG)
         }
+    };
+
+    // SDK-C2: parse `executionMode` before strict validation so a bad mode, or
+    // an isolated request on a mobile/sandboxed target, is the error the caller
+    // sees. Missing/null stays embedded (the historical default).
+    let execution_mode = match parse_execution_mode(&config_val) {
+        Ok(m) => m,
+        Err(msg) => {
+            if !out_json.is_null() {
+                *out_json = error_envelope("invalid_config", &msg);
+            }
+            return ptr::null_mut();
+        }
+    };
+    let isolated_worker = if execution_mode == ExecutionMode::Isolated {
+        if let Err((code, msg)) = isolated_target_gate(target_supported) {
+            if !out_json.is_null() {
+                *out_json = error_envelope(code, msg);
+            }
+            return ptr::null_mut();
+        }
+        match resolve_isolated_worker() {
+            Ok(worker) => Some(worker),
+            Err(msg) => {
+                if !out_json.is_null() {
+                    *out_json = error_envelope("E_CAPABILITY", &msg);
+                }
+                return ptr::null_mut();
+            }
+        }
+    } else {
+        None
     };
 
     // S1: strict contract validation runs BEFORE any process-global config is
@@ -969,6 +1439,31 @@ unsafe fn sofuu_rt_new_impl(
         .get("base_url")
         .and_then(|v| v.as_str())
         .map(String::from);
+
+    // SDK-C2: arm the isolated worker environment + coordinator BEFORE
+    // `SofuuRuntime::init()`, because the brain/agent bindings read these
+    // switches while the engine initialises. `isolated` owns the teardown on
+    // every error path below (Drop) and is moved into the CapiRuntime on
+    // success; `sofuu_rt_free` then tears it down explicitly.
+    let mut isolated: Option<IsolatedIsolation> = None;
+    if let Some(worker) = isolated_worker.as_deref() {
+        match IsolatedIsolation::begin(worker) {
+            Ok(state) => isolated = Some(state),
+            Err(msg) => {
+                if !out_json.is_null() {
+                    // Only a refused concurrent isolated boot is E_CONFIG;
+                    // every other preflight failure keeps E_CAPABILITY.
+                    let code = if msg == ISOLATED_ALREADY_ACTIVE_MSG {
+                        "E_CONFIG"
+                    } else {
+                        "E_CAPABILITY"
+                    };
+                    *out_json = error_envelope(code, &msg);
+                }
+                return ptr::null_mut();
+            }
+        }
+    }
 
     sofuu_core::embed_config::install_runtime_settings(
         embedded,
@@ -1207,6 +1702,8 @@ unsafe fn sofuu_rt_new_impl(
         heap_limit_mb,
         strict_policy,
         chaos,
+        execution_mode: execution_mode.as_str(),
+        isolated,
     });
 
     // E2: the host-tool registry is thread-scoped, so a runtime created on
@@ -1237,6 +1734,13 @@ unsafe fn sofuu_rt_free_impl(rt: *mut CapiRuntime) {
             let ctx = (*rt).ffi_rt.engine_ctx() as *mut qjs::JSContext;
             crate::ui::detach_ctx_for_runtime_free(ctx);
         }
+        // SDK-C2: strict teardown before the engine goes away. Brain workers
+        // get the supervisor's drain handshake; any remaining worker (notably
+        // drain_idle-skipped ephemeral agent workers) is identity-checked and
+        // killed via retire(), then the orphan guard is closed (EOF).
+        if let Some(mut iso) = (*rt).isolated.take() {
+            iso.teardown();
+        }
         drop(Box::from_raw(rt));
         LIVE_RUNTIME.with(|c| c.set(false));
     }
@@ -1252,6 +1756,19 @@ pub unsafe extern "C" fn sofuu_free(ptr: *mut c_void) {
             m.borrow_mut().remove(&(ptr as usize));
         });
         libc::free(ptr);
+    }
+}
+
+/// After a funnel call that may have spawned a worker, fold the supervisor's
+/// live PIDs into the orphan guard synchronously. The watcher already polls;
+/// this closes the gap immediately after the call returns, before a host can
+/// SIGKILL itself.
+unsafe fn isolated_sync_after_call(rt: *mut CapiRuntime) {
+    if rt.is_null() {
+        return;
+    }
+    if let Some(iso) = (*rt).isolated.as_ref() {
+        iso.sync_now();
     }
 }
 
@@ -1276,7 +1793,7 @@ pub unsafe extern "C" fn sofuu_rt_call(
     args_json: *const c_char,
     out_json: *mut *mut c_char,
 ) -> c_int {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sofuu_rt_call_impl(rt, method, args_json, out_json))) {
+    let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sofuu_rt_call_impl(rt, method, args_json, out_json))) {
         Ok(rc) => rc,
         Err(p) => {
             let msg = panic_msg(&p);
@@ -1285,7 +1802,9 @@ pub unsafe extern "C" fn sofuu_rt_call(
             }
             -10 // SOFUU_ERR_PANIC
         }
-    }
+    };
+    isolated_sync_after_call(rt);
+    rc
 }
 
 unsafe fn sofuu_rt_call_impl(
@@ -1453,7 +1972,7 @@ pub unsafe extern "C" fn sofuu_rt_eval(
     source: *const c_char,
     out_json: *mut *mut c_char,
 ) -> c_int {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sofuu_rt_eval_impl(rt, source, out_json))) {
+    let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sofuu_rt_eval_impl(rt, source, out_json))) {
         Ok(rc) => rc,
         Err(p) => {
             let msg = panic_msg(&p);
@@ -1462,7 +1981,9 @@ pub unsafe extern "C" fn sofuu_rt_eval(
             }
             -10 // SOFUU_ERR_PANIC
         }
-    }
+    };
+    isolated_sync_after_call(rt);
+    rc
 }
 
 unsafe fn strict_eval_preflight(
@@ -1617,7 +2138,7 @@ pub unsafe extern "C" fn sofuu_rt_eval_nb(
     source: *const c_char,
     out_json: *mut *mut c_char,
 ) -> c_int {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sofuu_rt_eval_nb_impl(rt, source, out_json))) {
+    let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sofuu_rt_eval_nb_impl(rt, source, out_json))) {
         Ok(rc) => rc,
         Err(p) => {
             let msg = panic_msg(&p);
@@ -1626,7 +2147,9 @@ pub unsafe extern "C" fn sofuu_rt_eval_nb(
             }
             -10 // SOFUU_ERR_PANIC
         }
-    }
+    };
+    isolated_sync_after_call(rt);
+    rc
 }
 
 unsafe fn sofuu_rt_eval_nb_impl(
@@ -1837,7 +2360,7 @@ pub unsafe extern "C" fn sofuu_rt_call_stream(
     out_cancel_id: *mut u64,
 ) -> c_int {
     STREAM_TERMINAL_SEEN.with(|f| f.set(false));
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sofuu_rt_call_stream_impl(rt, method, args_json, on_event, opaque, out_cancel_id))) {
+    let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sofuu_rt_call_stream_impl(rt, method, args_json, on_event, opaque, out_cancel_id))) {
         Ok(rc) => rc,
         Err(p) => {
             let msg = panic_msg(&p);
@@ -1856,7 +2379,9 @@ pub unsafe extern "C" fn sofuu_rt_call_stream(
             STREAM_CB.with(|cell| cell.set(None));
             -10 // SOFUU_ERR_PANIC
         }
-    }
+    };
+    isolated_sync_after_call(rt);
+    rc
 }
 
 unsafe fn sofuu_rt_call_stream_impl(
@@ -2177,18 +2702,45 @@ unsafe fn sofuu_rt_cancel_impl(
 // from another thread — and lands on the loop thread, which is the only
 // thread allowed to touch QuickJS.
 //
-// The event loop stays alive while a call is outstanding because the agent's
-// own tool timeout is a real timer handle (agent.js withTimeout), so no
-// extra uv handle is needed — and that same timer is the honest ceiling on
-// "the host may answer later" (30 s per tool by default, toolTimeoutMs).
+// The event loop stays alive while a call is outstanding because the bridge
+// owns a real JS `setTimeout` handle per call. That timer enforces the
+// per-tool `timeoutMs` declared in the registered schema (default 60 s,
+// capped by the runtime's strict maxWallMs and the 600 s hard ceiling), and
+// a fired deadline rejects the promise with a typed `E_TIMEOUT` instead of
+// leaving it dangling until a passive sweep. Schema violations reject with
+// `E_SCHEMA` / `E_INVALID_ARG` before the host callback is ever invoked.
 
 /// Host tool callback signature; matches `sofuu_host_tool_fn` in the header.
 pub type SofuuHostToolFn =
     unsafe extern "C" fn(*const c_char, u64, *mut c_void) -> *const c_char;
 
+/// Contract default for a single tool call (SPEC-RUNTIME-CONTRACT §3.2) when
+/// the tool schema does not declare its own `timeoutMs`.
+const HOST_TOOL_DEFAULT_TIMEOUT_MS: u64 = 60_000;
+/// Hard ceiling for a host-declared timeout so one tool cannot pin a turn for
+/// an unbounded time when the runtime has no strict wall budget.
+const HOST_TOOL_MAX_TIMEOUT_MS: u64 = 600_000;
+
+/// Resolve a tool's effective deadline: explicit `timeoutMs` → the 60 s
+/// contract default, always capped by the runtime's `maxWallMs` when strict
+/// and by the hard ceiling.
+fn host_tool_timeout_ms(max_wall_ms: Option<u64>, explicit: Option<u64>) -> u64 {
+    let cap = max_wall_ms
+        .unwrap_or(HOST_TOOL_MAX_TIMEOUT_MS)
+        .min(HOST_TOOL_MAX_TIMEOUT_MS)
+        .max(1);
+    explicit
+        .unwrap_or(HOST_TOOL_DEFAULT_TIMEOUT_MS)
+        .min(cap)
+        .max(1)
+}
+
 struct HostTool {
     cb: SofuuHostToolFn,
     opaque: *mut c_void,
+    /// Parsed `parameters_json` (with the non-schema `timeoutMs` removed) used
+    /// to validate inbound arguments before the host callback runs.
+    schema: JsonValue,
 }
 
 thread_local! {
@@ -2229,16 +2781,42 @@ const HOST_TOOL_BRIDGE_JS: &str = r#"(function(){
     };
   }
   if (!globalThis.__sofuu_host_tool_exec) {
-    globalThis.__sofuu_host_tool_exec = function(name, args){
+    globalThis.__sofuu_host_tool_exec = function(name, args, timeoutMs){
       var id = ++globalThis.__sofuu_host_seq;
-      var res = null, rej = null;
+      var res, rej;
       var p = new Promise(function(a, b){ res = a; rej = b; });
       var pending = globalThis.__sofuu_host_pending;
       var now = Date.now();
-      for (var k in pending) { if (now - pending[k].ts > 600000) delete pending[k]; }
-      pending[id] = { resolve: res, reject: rej, ts: now };
-      var raw = globalThis.__sofuu_host_tool(name, JSON.stringify(args === undefined ? {} : args), id);
-      if (typeof raw === "string") { delete pending[id]; return globalThis.__sofuu_host_shape(raw); }
+      for (var k in pending) if (now - pending[k].ts > 600000) delete pending[k];
+      var ms = Number(timeoutMs);
+      if (!(ms > 0)) ms = 60000;
+      if (ms > 600000) ms = 600000;
+      var timer = null;
+      if (typeof setTimeout === "function") timer = setTimeout(function(){
+        var cur = pending[id];
+        if (!cur) return;
+        delete pending[id];
+        globalThis.__sofuu_host_tool_expire(id);
+        var err = new Error("E_TIMEOUT: " + name + " timed out after " + ms + " ms");
+        err.code = "E_TIMEOUT";
+        cur.reject(err);
+      }, ms);
+      pending[id] = { resolve: res, reject: rej, ts: now, timer: timer };
+      var raw;
+      try { raw = globalThis.__sofuu_host_tool(name, JSON.stringify(args === undefined ? {} : args), id); }
+      catch (err) { delete pending[id]; if (timer) clearTimeout(timer); rej(err); return p; }
+      if (typeof raw === "string") {
+        delete pending[id];
+        if (timer) clearTimeout(timer);
+        var m = null;
+        try { m = JSON.parse(raw); } catch (e) {}
+        if (m && m.__rej) {
+          var re = new Error(String(m.code || "E_SCHEMA") + ": " + String(m.message || "invalid arguments"));
+          re.code = String(m.code || "E_SCHEMA");
+          return Promise.reject(re);
+        }
+        return globalThis.__sofuu_host_shape(raw);
+      }
       return p;
     };
   }
@@ -2248,7 +2826,15 @@ const HOST_TOOL_BRIDGE_JS: &str = r#"(function(){
       var e = pending[m.call_id];
       if (!e) return;
       delete pending[m.call_id];
-      if (m.error) { e.reject(new Error(String(m.error))); return; }
+      if (e.timer) clearTimeout(e.timer);
+      if (m.error) {
+        var em = String(m.error);
+        var err = new Error(em);
+        var mm = /^([A-Z][A-Z0-9_]+)\s*:/.exec(em);
+        if (mm) err.code = mm[1];
+        e.reject(err);
+        return;
+      }
       try { e.resolve(globalThis.__sofuu_host_shape(String(m.result))); }
       catch (err) { e.reject(err); }
     };
@@ -2290,6 +2876,14 @@ unsafe fn install_host_tool_bridge(ctx: *mut qjs::JSContext) {
         let fn_val = qjs::sofuu_js_new_cfunction(ctx, js_host_tool_call, fname.as_ptr(), 3);
         qjs::sofuu_js_set_property_str(ctx, global, fname.as_ptr(), fn_val);
     }
+    let expire = c"__sofuu_host_tool_expire";
+    let existing_expire = qjs::sofuu_js_get_property_str(ctx, global, expire.as_ptr());
+    let expire_present = qjs::JS_IsFunction(ctx, existing_expire) != 0;
+    qjs::sofuu_js_free_value(ctx, existing_expire);
+    if !expire_present {
+        let fn_val = qjs::sofuu_js_new_cfunction(ctx, js_host_tool_expire, expire.as_ptr(), 1);
+        qjs::sofuu_js_set_property_str(ctx, global, expire.as_ptr(), fn_val);
+    }
     qjs::sofuu_js_free_value(ctx, global);
 
     if let Ok(c) = CString::new(HOST_TOOL_BRIDGE_JS) {
@@ -2297,6 +2891,138 @@ unsafe fn install_host_tool_bridge(ctx: *mut qjs::JSContext) {
         // sticky error on the context for the next call.
         eval_init_snippet(ctx, &c, c"<host-tool-bridge>");
     }
+}
+
+/// JS calls this when a host-tool timeout fires, so a late
+/// sofuu_rt_host_tool_resolve for that id is refused with -1 instead of
+/// settling a promise the agent has already given up on.
+unsafe extern "C" fn js_host_tool_expire(
+    ctx: *mut qjs::JSContext,
+    _this_val: qjs::JSValueConst,
+    argc: c_int,
+    argv: *const qjs::JSValueConst,
+) -> qjs::JSValue {
+    if argc >= 1 {
+        if let Some(id) = js_value_string(ctx, *argv)
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            if let Ok(mut p) = PENDING_HOST_CALLS.lock() {
+                p.retain(|x| *x != id);
+            }
+        }
+    }
+    qjs::sofuu_js_undefined()
+}
+
+/// A schema violation travels to JS as this marker (JSON text) rather than a
+/// thrown exception, so the bridge can reject the tool Promise with a typed
+/// code (E_SCHEMA / E_INVALID_ARG) the agent loop can observe.
+unsafe fn host_tool_reject(ctx: *mut qjs::JSContext, code: &str, message: &str) -> qjs::JSValue {
+    let msg = serde_json::to_string(message).unwrap_or_else(|_| "\"\"".into());
+    let payload = format!(r#"{{"__rej":1,"code":"{code}","message":{msg}}}"#);
+    let c = CString::new(payload).unwrap_or_default();
+    qjs::sofuu_js_new_string(ctx, c.as_ptr())
+}
+
+fn host_tool_type_matches(v: &JsonValue, ty: &str) -> bool {
+    match ty {
+        "string" => v.is_string(),
+        "boolean" => v.is_boolean(),
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "null" => v.is_null(),
+        "number" => v.is_number(),
+        "integer" => v.as_i64().is_some()
+            || v.as_u64().is_some()
+            || v.as_f64().map(|f| f.fract() == 0.0).unwrap_or(false),
+        _ => true,
+    }
+}
+
+/// Validate inbound arguments against the schema subset (`type`, `enum`,
+/// `required`, `properties`, `additionalProperties`, `items`). The first
+/// problem becomes an E_SCHEMA rejection before the host callback runs.
+fn host_tool_schema_error(
+    v: &JsonValue,
+    schema: &JsonValue,
+    path: &str,
+    depth: usize,
+) -> Option<String> {
+    if depth > 32 {
+        return None;
+    }
+    let s = match schema {
+        JsonValue::Bool(false) => return Some(format!("{path}: forbidden")),
+        JsonValue::Bool(true) => return None,
+        JsonValue::Object(s) => s,
+        _ => return None,
+    };
+    if let Some(ty) = s.get("type") {
+        let ok = match ty {
+            JsonValue::String(t) => host_tool_type_matches(v, t),
+            JsonValue::Array(ts) => ts
+                .iter()
+                .filter_map(|t| t.as_str())
+                .any(|t| host_tool_type_matches(v, t)),
+            _ => true,
+        };
+        if !ok {
+            return Some(format!("{path}: expected {ty}, got {v}"));
+        }
+    }
+    if let Some(JsonValue::Array(allowed)) = s.get("enum") {
+        if !allowed.contains(v) {
+            return Some(format!("{path}: not in enum"));
+        }
+    }
+    let props = s.get("properties").and_then(|p| p.as_object());
+    if let JsonValue::Object(obj) = v {
+        if let Some(JsonValue::Array(req)) = s.get("required") {
+            for r in req {
+                if let Some(k) = r.as_str() {
+                    if !obj.contains_key(k) {
+                        return Some(format!("{path}: missing \"{k}\""));
+                    }
+                }
+            }
+        }
+        if let Some(props) = props {
+            for (k, sub) in props {
+                if let Some(child) = obj.get(k) {
+                    let cp = format!("{path}.{k}");
+                    if let Some(e) = host_tool_schema_error(child, sub, &cp, depth + 1) {
+                        return Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(ap) = s.get("additionalProperties") {
+            for (k, child) in obj {
+                if props.map_or(false, |p| p.contains_key(k)) {
+                    continue;
+                }
+                match ap {
+                    JsonValue::Bool(false) => return Some(format!("{path}: unknown \"{k}\"")),
+                    JsonValue::Object(_) => {
+                        let cp = format!("{path}.{k}");
+                        if let Some(e) = host_tool_schema_error(child, ap, &cp, depth + 1) {
+                            return Some(e);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let (JsonValue::Array(arr), Some(items)) = (v, s.get("items")) {
+        for (i, child) in arr.iter().enumerate() {
+            let cp = format!("{path}[{i}]");
+            if let Some(e) = host_tool_schema_error(child, items, &cp, depth + 1) {
+                return Some(e);
+            }
+        }
+    }
+    None
 }
 
 /// The C entry point JS calls for a registered host tool. Returns the
@@ -2322,13 +3048,34 @@ unsafe extern "C" fn js_host_tool_call(
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
 
-    let entry = HOST_TOOLS.with(|m| m.borrow().get(&name).map(|t| (t.cb, t.opaque)));
-    let Some((cb, opaque)) = entry else {
+    let entry = HOST_TOOLS.with(|m| {
+        m.borrow()
+            .get(&name)
+            .map(|t| (t.cb, t.opaque, t.schema.clone()))
+    });
+    let Some((cb, opaque, schema)) = entry else {
         // A tool spec outliving its registration (e.g. re-created runtime on
         // this thread). Throw rather than hang on a promise nobody owns.
         let msg = CString::new(format!("no such host tool: {name}")).unwrap_or_default();
         return qjs::JS_ThrowTypeError(ctx, msg.as_ptr());
     };
+
+    // Validate the invocation against the schema the host registered BEFORE
+    // the callback can see it: bad arguments must fail closed as a typed
+    // rejection, not reach native code and be discovered by the model later.
+    let args_val: JsonValue = match serde_json::from_str(&args_json) {
+        Ok(v) => v,
+        Err(e) => {
+            return host_tool_reject(
+                ctx,
+                "E_INVALID_ARG",
+                &format!("arguments are not valid JSON: {e}"),
+            );
+        }
+    };
+    if let Some(problem) = host_tool_schema_error(&args_val, &schema, "arguments", 0) {
+        return host_tool_reject(ctx, "E_SCHEMA", &problem);
+    }
 
     let c_args = CString::new(args_json).unwrap_or_default();
     let out = cb(c_args.as_ptr(), call_id, opaque);
@@ -2398,19 +3145,40 @@ unsafe fn sofuu_rt_register_host_tool_impl(
         return -1;
     }
     // The schema reaches the model verbatim; a malformed one would look like
-    // a model failure rather than an input error, so reject it here.
-    let params_json = match cstr_or_null(parameters_json) {
-        None | Some("") => r#"{"type":"object","properties":{}}"#.to_string(),
+    // a model failure rather than an input error, so reject it here. The
+    // optional top-level `timeoutMs` is a bridge setting, not JSON Schema, so
+    // it is parsed out before the model sees the schema.
+    let mut params_val = match cstr_or_null(parameters_json) {
+        None | Some("") => serde_json::json!({"type":"object","properties":{}}),
         Some(s) => match serde_json::from_str::<JsonValue>(s) {
-            Ok(JsonValue::Object(_)) => s.to_string(),
+            Ok(v @ JsonValue::Object(_)) => v,
             _ => return -1,
         },
     };
+    let explicit_timeout = match params_val
+        .as_object_mut()
+        .and_then(|m| m.remove("timeoutMs"))
+    {
+        Some(t) => match t.as_u64() {
+            Some(n) if n > 0 => Some(n),
+            _ => return -1,
+        },
+        None => None,
+    };
+    let timeout_ms = host_tool_timeout_ms(rt_ref.max_wall_ms, explicit_timeout);
+    let params_json = params_val.to_string();
     let desc = cstr_or_null(description).unwrap_or("").to_string();
 
     let cb = cb.unwrap();
     HOST_TOOLS.with(|m| {
-        m.borrow_mut().insert(name.clone(), HostTool { cb, opaque });
+        m.borrow_mut().insert(
+            name.clone(),
+            HostTool {
+                cb,
+                opaque,
+                schema: params_val,
+            },
+        );
     });
 
     install_host_tool_bridge(ctx);
@@ -2418,7 +3186,7 @@ unsafe fn sofuu_rt_register_host_tool_impl(
     let js = format!(
         r#"(function(){{
   var def = {{ name: {name_json}, description: {desc_json}, parameters: {params} }};
-  def.execute = function(args){{ return globalThis.__sofuu_host_tool_exec({name_json}, args); }};
+  def.execute = function(args){{ return globalThis.__sofuu_host_tool_exec({name_json}, args, {timeout_ms}); }};
   globalThis.__sofuu_host_tools[{name_json}] = def;
   if (sofuu.tools && sofuu.tools.TOOLS) sofuu.tools.TOOLS[{name_json}] = def;
 }})()"#,
@@ -4801,6 +5569,214 @@ mod tests {
         assert_eq!(
             unsafe { sofuu_rt_host_tool_resolve(rt, 4242, ptr::null(), msg.as_ptr()) },
             -1
+        );
+
+        unsafe { sofuu_rt_free(rt) };
+    }
+
+    /// SDK-C1: inbound host-tool arguments are validated against the
+    /// registered schema before the C callback is invoked. Invalid calls fail
+    /// closed with a typed E_SCHEMA rejection, and a bad `timeoutMs` is
+    /// refused at registration instead of silently doing nothing.
+    #[test]
+    fn host_tool_schema_validation_rejects_before_the_host_callback() {
+        let _g = lock();
+        let rt = unsafe { sofuu_rt_new(ptr::null()) };
+        assert!(!rt.is_null());
+
+        static CALLS: Mutex<u32> = Mutex::new(0);
+        *CALLS.lock().unwrap() = 0;
+        unsafe extern "C" fn cb(_a: *const c_char, _c: u64, _o: *mut c_void) -> *const c_char {
+            *CALLS.lock().unwrap() += 1;
+            c"{\"ok\":true}".as_ptr()
+        }
+
+        let name = CString::new("write_note").unwrap();
+        let desc = CString::new("writes a note").unwrap();
+        let schema = CString::new(
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "count": {"type": "integer"},
+                    "tags": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["path"],
+                "timeoutMs": 5000
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            unsafe {
+                sofuu_rt_register_host_tool(
+                    rt,
+                    name.as_ptr(),
+                    desc.as_ptr(),
+                    schema.as_ptr(),
+                    Some(cb),
+                    ptr::null_mut(),
+                )
+            },
+            0
+        );
+
+        // timeoutMs is a bridge setting, never part of the model-visible schema.
+        let params = eval_json(rt, "globalThis.__sofuu_host_tools.write_note.parameters");
+        assert!(
+            params.get("timeoutMs").is_none(),
+            "timeoutMs must be stripped from the model schema: {params}"
+        );
+        assert_eq!(params["properties"]["path"]["type"], "string");
+
+        let probe = CString::new(
+            "globalThis.__out = [];
+             globalThis.__sofuu_host_tools.write_note.execute({count: 2})
+               .then(function(){ globalThis.__out.push('resolved') }, function(e){ globalThis.__out.push(e.code + '|' + e.message) });
+             globalThis.__sofuu_host_tools.write_note.execute({path: 'a', count: 'two'})
+               .then(function(){ globalThis.__out.push('resolved') }, function(e){ globalThis.__out.push(e.code + '|' + e.message) });
+             globalThis.__sofuu_host_tools.write_note.execute({path: 'a', tags: [1]})
+               .then(function(){ globalThis.__out.push('resolved') }, function(e){ globalThis.__out.push(e.code + '|' + e.message) });
+             Promise.resolve(globalThis.__sofuu_host_tools.write_note.execute({path: 'a', count: 2, tags: ['x']}))
+               .then(function(r){ globalThis.__out.push('ok:' + String(r)) }, function(e){ globalThis.__out.push(e.code + '|' + e.message) });",
+        )
+        .unwrap();
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(unsafe { sofuu_rt_eval(rt, probe.as_ptr(), &mut out) }, 0);
+        unsafe { sofuu_free(out as *mut c_void) };
+
+        let results = eval_json(rt, "globalThis.__out");
+        let arr = results
+            .as_array()
+            .unwrap_or_else(|| panic!("expected an array, got {results}"));
+        assert_eq!(arr.len(), 4, "outcomes: {results}");
+        let first = arr[0].as_str().unwrap_or("");
+        let second = arr[1].as_str().unwrap_or("");
+        let third = arr[2].as_str().unwrap_or("");
+        assert!(first.starts_with("E_SCHEMA|"), "missing required path: {results}");
+        assert!(first.contains("path"), "the rejection must name the field: {results}");
+        assert!(second.starts_with("E_SCHEMA|"), "wrong type: {results}");
+        assert!(second.contains("count"), "the rejection must name the field: {results}");
+        assert!(third.starts_with("E_SCHEMA|"), "bad array item: {results}");
+        assert!(
+            arr[3].as_str().unwrap_or("").starts_with("ok:"),
+            "the valid call should succeed: {results}"
+        );
+        assert_eq!(*CALLS.lock().unwrap(), 1, "invalid calls must never reach the host callback");
+
+        // An inbound non-JSON argument payload is E_INVALID_ARG, not a crash.
+        let bad = CString::new("globalThis.__sofuu_host_tool('write_note', '{not json', 999999)").unwrap();
+        let mut out2: *mut c_char = ptr::null_mut();
+        assert_eq!(unsafe { sofuu_rt_eval(rt, bad.as_ptr(), &mut out2) }, 0);
+        let json = unsafe { CStr::from_ptr(out2) }.to_string_lossy().into_owned();
+        unsafe { sofuu_free(out2 as *mut c_void) };
+        let env: JsonValue = serde_json::from_str(&json).unwrap();
+        let marker: JsonValue =
+            serde_json::from_str(env["result"].as_str().unwrap_or("")).unwrap_or(JsonValue::Null);
+        assert_eq!(marker["code"], "E_INVALID_ARG", "got {json}");
+
+        // timeoutMs validation: must be a positive integer.
+        for bad_timeout in ["0", "-5", "1.5", "\"soon\""] {
+            let s = CString::new(format!(
+                r#"{{"type":"object","properties":{{}},"timeoutMs":{bad_timeout}}}"#
+            ))
+            .unwrap();
+            let rc = unsafe {
+                sofuu_rt_register_host_tool(
+                    rt,
+                    name.as_ptr(),
+                    desc.as_ptr(),
+                    s.as_ptr(),
+                    Some(cb),
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, -1, "timeoutMs {bad_timeout} must be refused");
+        }
+
+        unsafe { sofuu_rt_free(rt) };
+    }
+
+    /// SDK-C1: a host tool that never answers is rejected at its deadline with
+    /// a typed E_TIMEOUT (not left pending for ten minutes), its id is dropped
+    /// so a late resolve is refused, and the event loop returns promptly.
+    #[test]
+    fn host_tool_deadline_rejects_with_e_timeout_and_drops_pending_id() {
+        let _g = lock();
+        let rt = unsafe { sofuu_rt_new(ptr::null()) };
+        assert!(!rt.is_null());
+
+        static LAST_ID: Mutex<u64> = Mutex::new(0);
+        static CALLS: Mutex<u32> = Mutex::new(0);
+        *LAST_ID.lock().unwrap() = 0;
+        *CALLS.lock().unwrap() = 0;
+        unsafe extern "C" fn slow(_a: *const c_char, call_id: u64, _o: *mut c_void) -> *const c_char {
+            *LAST_ID.lock().unwrap() = call_id;
+            *CALLS.lock().unwrap() += 1;
+            ptr::null() // takes the call; never resolves it
+        }
+
+        let name = CString::new("slow_tool").unwrap();
+        let desc = CString::new("never answers").unwrap();
+        let schema = CString::new(
+            r#"{"type":"object","properties":{"x":{"type":"string"}},"timeoutMs":60}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unsafe {
+                sofuu_rt_register_host_tool(
+                    rt,
+                    name.as_ptr(),
+                    desc.as_ptr(),
+                    schema.as_ptr(),
+                    Some(slow),
+                    ptr::null_mut(),
+                )
+            },
+            0
+        );
+
+        // Unit-level cap logic: explicit → default → runtime maxWallMs → ceiling.
+        assert_eq!(host_tool_timeout_ms(None, None), 60_000);
+        assert_eq!(host_tool_timeout_ms(Some(400), None), 400);
+        assert_eq!(host_tool_timeout_ms(None, Some(5_000_000)), 600_000);
+        assert_eq!(host_tool_timeout_ms(Some(400), Some(5_000)), 400);
+
+        let probe = CString::new(
+            "globalThis.__t = null;
+             globalThis.__sofuu_host_tools.slow_tool.execute({x: 'y'}).then(
+               function(){ globalThis.__t = 'resolved'; },
+               function(e){ globalThis.__t = e.code + '|' + e.message; }
+             );",
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let mut out: *mut c_char = ptr::null_mut();
+        assert_eq!(unsafe { sofuu_rt_eval(rt, probe.as_ptr(), &mut out) }, 0);
+        unsafe { sofuu_free(out as *mut c_void) };
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "deadline must settle promptly, took {elapsed:?}"
+        );
+
+        let t = eval_json(rt, "globalThis.__t");
+        let text = t.as_str().unwrap_or("");
+        assert!(text.starts_with("E_TIMEOUT|"), "got {text:?}");
+        assert!(text.contains("slow_tool"), "should name the tool: {text}");
+
+        assert_eq!(
+            eval_json(rt, "Object.keys(globalThis.__sofuu_host_pending).length"),
+            JsonValue::from(0)
+        );
+        let id = *LAST_ID.lock().unwrap();
+        assert_ne!(id, 0, "the host callback must have been invoked once");
+        assert_eq!(*CALLS.lock().unwrap(), 1);
+        let late = CString::new("{\"late\":true}").unwrap();
+        assert_eq!(
+            unsafe { sofuu_rt_host_tool_resolve(rt, id, late.as_ptr(), ptr::null()) },
+            -1,
+            "a timed-out id must not settle later"
         );
 
         unsafe { sofuu_rt_free(rt) };
@@ -7363,6 +8339,179 @@ mod tests {
         }
 
         unsafe { sofuu_rt_free(rt) };
+    }
+
+    // ── SDK-C2: executionMode contract ────────────────────────────
+
+    #[test]
+    fn execution_mode_parser_and_target_gate_are_exact() {
+        assert_eq!(parse_execution_mode(&serde_json::json!({})).unwrap().as_str(), "embedded");
+        assert_eq!(
+            parse_execution_mode(&serde_json::json!({"executionMode": null})).unwrap().as_str(),
+            "embedded"
+        );
+        assert_eq!(
+            parse_execution_mode(&serde_json::json!({"executionMode": "embedded"})).unwrap().as_str(),
+            "embedded"
+        );
+        assert_eq!(
+            parse_execution_mode(&serde_json::json!({"executionMode": "isolated"})).unwrap().as_str(),
+            "isolated"
+        );
+        for bad in [
+            serde_json::json!({"executionMode": "wat"}),
+            serde_json::json!({"executionMode": 123}),
+            serde_json::json!({"executionMode": true}),
+            serde_json::json!({"executionMode": []}),
+        ] {
+            assert_eq!(
+                parse_execution_mode(&bad).unwrap_err(),
+                "executionMode must be \"embedded\" or \"isolated\"",
+                "bad mode must be refused: {bad}"
+            );
+        }
+        assert!(isolated_target_gate(true).is_ok());
+        assert_eq!(
+            isolated_target_gate(false),
+            Err(("E_CAPABILITY", ISOLATED_UNAVAILABLE_MSG))
+        );
+        assert_eq!(
+            ISOLATED_UNAVAILABLE_MSG,
+            "isolated executionMode is not available on this target"
+        );
+    }
+
+    #[test]
+    fn execution_mode_defaults_to_embedded_and_is_reported() {
+        let _g = lock();
+        let (rt, env) = new_ex("{}");
+        assert!(!rt.is_null(), "empty config must boot: {env}");
+        assert_eq!(
+            env,
+            serde_json::json!({"ok": true, "result": {"strict": false, "executionMode": "embedded"}})
+        );
+        let rep = call(rt, "diag.leakReport", "");
+        assert_eq!(rep["executionMode"], "embedded");
+        assert_eq!(rep["workerPids"], serde_json::json!([]));
+        unsafe { sofuu_rt_free(rt) };
+
+        // Null is the documented "use the default" spelling, not an error.
+        let (rt_null, env_null) = new_ex(r#"{"executionMode":null}"#);
+        assert!(!rt_null.is_null(), "null executionMode must boot: {env_null}");
+        assert_eq!(env_null["result"]["executionMode"], "embedded");
+        unsafe { sofuu_rt_free(rt_null) };
+    }
+
+    #[test]
+    fn invalid_execution_mode_is_refused_as_invalid_config() {
+        let _g = lock();
+        for cfg in [
+            r#"{"executionMode":"wat"}"#,
+            r#"{"executionMode":123}"#,
+            r#"{"executionMode":true}"#,
+            r#"{"executionMode":[]}"#,
+        ] {
+            let (rt, env) = new_ex(cfg);
+            assert!(rt.is_null(), "{cfg}: an invalid mode must never boot embedded");
+            assert_eq!(env["ok"], false, "{cfg}: {env}");
+            assert_eq!(env["error"]["code"], "invalid_config", "{cfg}: {env}");
+            assert!(
+                env["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("executionMode"),
+                "{cfg}: the refusal must name executionMode: {env}"
+            );
+        }
+    }
+
+    /// The unsupported-target branch is exercised through the real
+    /// sofuu_rt_new_impl path with the target gate overridden to false
+    /// (i.e. exactly what iOS/Android see), not just through the pure helper.
+    #[test]
+    fn isolated_mode_refuses_unsupported_target_with_exact_capability_envelope() {
+        let _g = lock();
+        let c = CString::new(r#"{"executionMode":"isolated"}"#).unwrap();
+        let mut out: *mut c_char = ptr::null_mut();
+        let rt = unsafe { sofuu_rt_new_impl(c.as_ptr(), &mut out, false) };
+        assert!(rt.is_null(), "unsupported target must not return a runtime");
+        assert!(!out.is_null(), "the refusal must fill out_json");
+        let json = unsafe { CStr::from_ptr(out) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { sofuu_free(out as *mut c_void) };
+        assert_eq!(
+            json,
+            r#"{"ok":false,"error":{"code":"E_CAPABILITY","message":"isolated executionMode is not available on this target"}}"#,
+            "mobile/unsupported target must get the exact E_CAPABILITY envelope, never a fallback"
+        );
+    }
+
+    #[test]
+    fn isolated_mode_refuses_a_bad_worker_override_before_boot() {
+        let _g = lock();
+        if !isolated_target_is_supported() {
+            return;
+        }
+        let key = "SOFUU_AGENT_WORKER_BIN";
+        let old = std::env::var_os(key);
+        std::env::set_var(key, "/nonexistent/sofuu-capi-isolated-worker");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            new_ex(r#"{"executionMode":"isolated"}"#)
+        }));
+        match old {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+        let (rt, env) = match outcome {
+            Ok(v) => v,
+            Err(p) => std::panic::resume_unwind(p),
+        };
+        assert!(rt.is_null(), "an invalid worker override must fail closed");
+        assert_eq!(env["error"]["code"], "E_CAPABILITY", "{env}");
+        let msg = env["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(key) && msg.contains("not a file"),
+            "refusal must name the bad worker override: {msg}"
+        );
+    }
+
+    /// SDK-C2: only ONE isolated runtime may exist per process. The guard is
+    /// claimed atomically in `begin`; a second request is refused with a clear
+    /// E_CONFIG envelope before it can touch the shared env or coordinator.
+    #[test]
+    fn isolated_mode_refuses_a_second_concurrent_instance_with_e_config() {
+        let _g = lock();
+        if !isolated_target_is_supported() {
+            return;
+        }
+        assert!(!ISOLATED_ACTIVE.load(Ordering::Acquire));
+        // Hold the slot as a live isolated runtime would. The worker preflight
+        // must pass, so point both overrides at this test binary (it exists;
+        // the guard refuses before anything is spawned).
+        let exe = std::env::current_exe().expect("current_exe");
+        let keys = ["SOFUU_AGENT_WORKER_BIN", "SOFUU_BRAIN_WORKER_BIN"];
+        let old: Vec<_> = keys.iter().map(|k| std::env::var_os(k)).collect();
+        for k in keys {
+            std::env::set_var(k, &exe);
+        }
+        let slot = claim_isolated_slot().expect("the process slot starts free");
+        assert!(claim_isolated_slot().is_err(), "the slot is exclusive");
+        let (rt, env) = new_ex(r#"{"executionMode":"isolated"}"#);
+        for (k, v) in keys.iter().zip(old) {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        assert!(rt.is_null(), "the second isolated runtime must never boot: {env}");
+        assert_eq!(env["error"]["code"], "E_CONFIG", "{env}");
+        let msg = env["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("already active"), "the refusal must say why: {msg}");
+        // Dropping the claim frees the slot for the next (non-concurrent) boot.
+        drop(slot);
+        assert!(!ISOLATED_ACTIVE.load(Ordering::Acquire));
+        drop(claim_isolated_slot().expect("the slot is reusable after teardown"));
     }
 }
 

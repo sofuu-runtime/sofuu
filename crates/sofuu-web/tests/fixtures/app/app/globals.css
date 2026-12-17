@@ -1,0 +1,4 @@
+:root { color-scheme: light; }
+body { font-family: system-ui, sans-serif; margin: 0; }
+.shell { padding: 1rem; }
+.site-header { font-weight: 600; }

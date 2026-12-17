@@ -26,12 +26,34 @@ pub fn get_ui_js() -> String {
     s
 }
 
+pub fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Fill the HTML shell with a route and an (escaped) application title.
+pub fn render_html_shell(entry_route: &str, title: &str) -> String {
+    HTML_SHELL
+        .replace("{{TITLE}}", &html_escape(title))
+        .replace("{{ENTRY_ROUTE}}", &html_escape(entry_route))
+}
+
 pub const HTML_SHELL: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ChatGPT</title>
+  <title>{{TITLE}}</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {

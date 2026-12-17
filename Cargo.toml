@@ -7,6 +7,7 @@ members = [
     "crates/sofuu-capi",
     "crates/sofuu-gpu",
     "crates/sofuu-emu",
+    "crates/sofuu-web",
     "crates/sofuu-raster",
     "crates/sofuu-kernels",
     "crates/sofuu-pqc",
@@ -35,6 +36,7 @@ default-members = [
     # `sofuu ui snapshot|emu` shells out to this companion binary, so a bare
     # `cargo build` must place it next to `sofuu`.
     "crates/sofuu-emu",
+    "crates/sofuu-web",
 ]
 
 # The UI + effects crate lives in the standalone `sofuu-ui` repository

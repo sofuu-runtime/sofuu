@@ -295,6 +295,7 @@ dependencies = [
  "sofuu-alloc",
  "sofuu-core",
  "sofuu-ffi",
+ "sofuu-gpu",
  "sofuu-ui",
 ]
 
@@ -323,6 +324,7 @@ dependencies = [
  "serde_json",
  "sofuu-core",
  "sofuu-ffi",
+ "sofuu-ui",
 ]
 
 [[package]]
@@ -392,6 +394,18 @@ dependencies = [
  "unicode-bidi",
  "unicode-bidi-mirroring",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "sofuu-web"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "serde",
+ "serde_json",
+ "sofuu-core",
+ "sofuu-ffi",
 ]
 
 [[package]]

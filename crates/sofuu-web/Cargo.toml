@@ -1,0 +1,26 @@
+[package]
+name = "sofuu-web"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Sofuu Web companion: Vite/Next-class pure-Rust dev engine, SSR, API routes, build and preview"
+
+[lib]
+name = "sofuu_web"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sofuu-web"
+path = "src/main.rs"
+
+[dependencies]
+sofuu-core = { path = "../sofuu-core" }
+sofuu-ffi = { path = "../sofuu-ffi" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+libc = "0.2"
+
+[dev-dependencies]
+serde_json = { version = "1", default-features = false, features = ["std"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

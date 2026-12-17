@@ -37,10 +37,11 @@
     "sofuu.d.ts",
     "README.md",
     "LICENSE",
-    "NOTICE"
+    "NOTICE",
+    "builtin-plugins"
   ],
   "scripts": {
-    "prepack": "node -e \"const f=require('fs'),p=require('path');for(const n of ['LICENSE','NOTICE','sofuu.d.ts'])f.copyFileSync(p.join(__dirname,'..',n),p.join(__dirname,n))\"",
+    "prepack": "node prepack.js",
     "postinstall": "node install.js",
     "test": "node install.js --verify-only"
   },

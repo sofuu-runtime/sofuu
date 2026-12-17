@@ -103,6 +103,19 @@ record() { # record <name> <PASS|FAIL|SKIP> <detail>
     fi
 }
 
+# ── 2b. the app-vendored mobile SDK copies have not drifted ────────────────
+check_mobile_sync() {
+    local out rc
+    out="$(bash "$REPO_ROOT/scripts/check_mobile_sdk_sync.sh" 2>&1)"; rc=$?
+    if [ $rc -ne 0 ]; then
+        record mobile-sdk-sync FAIL "$(printf '%s' "$out" | grep -F FAIL | head -3 | tr '\n' ' ')"
+        return
+    fi
+    local n
+    n="$(printf '%s' "$out" | grep -c '^  ok ')"
+    record mobile-sdk-sync PASS "$n sync assertions: header byte-identical, JNI export parity, Kotlin/Swift strict surface, error envelopes"
+}
+
 selected() { # selected <name>
     [ -z "$ONLY" ] && return 0
     case ",$ONLY," in *",$1,"*) return 0 ;; esac
@@ -114,7 +127,7 @@ selected() { # selected <name>
 if [ -n "$ONLY" ]; then
     for want in $(printf '%s' "$ONLY" | tr ',' ' '); do
         case "$want" in
-            header-error-codes|abi-baseline|binary-version|binary-doctor|brain-refusal|compile-gate|capi-contract-suite|lifecycle-gate|binary-client) ;;
+            header-error-codes|abi-baseline|mobile-sdk-sync|binary-version|binary-doctor|brain-refusal|compile-gate|capi-contract-suite|isolated-mode|lifecycle-gate|binary-client) ;;
             *) echo "unknown check: $want" >&2; exit 2 ;;
         esac
     done
@@ -414,6 +427,340 @@ check_binary_client() {
     record binary-client PASS "exit 0, no orphan processes"
 }
 
+# ── 10. SDK-C2: executionMode=isolated spawns real workers and reaps them ──
+iso_new_ex_ok() { # <new_ex.json>
+    python3 - "$1" <<'PY' 2>/dev/null
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+sys.exit(0 if d.get("ok") is True and d.get("result", {}).get("executionMode") == "isolated" else 1)
+PY
+}
+
+iso_worker_pids() { # <leak.json>; prints "pid pid ..." only for a clean isolated report
+    python3 - "$1" <<'PY' 2>/dev/null
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(2)
+r = d.get("result") or {}
+if d.get("ok") is not True or r.get("executionMode") != "isolated" or r.get("clean") is not True:
+    sys.exit(3)
+print(" ".join(str(int(p)) for p in r.get("workerPids", [])))
+PY
+}
+
+iso_wait_file() { # <path> <tenths>
+    local path="$1" tries="$2" i=0
+    while [ ! -f "$path" ] && [ "$i" -lt "$tries" ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    [ -f "$path" ]
+}
+
+iso_wait_dead() { # <tenths> <pid>...; empty output on success, survivors otherwise
+    local tries="$1"; shift
+    local i p alive
+    for ((i = 0; i < tries; i++)); do
+        alive=""
+        for p in "$@"; do
+            if kill -0 "$p" 2>/dev/null; then alive="$alive $p"; fi
+        done
+        [ -z "$alive" ] && return 0
+        sleep 0.1
+    done
+    printf '%s\n' "$alive"
+    return 1
+}
+
+iso_kill() {
+    local p
+    for p in "$@"; do kill -KILL "$p" 2>/dev/null; done
+}
+
+iso_abort() { # <helper-pid> — force-clean a failed scenario
+    local hpid="$1" kids
+    kids="$(pgrep -P "$hpid" 2>/dev/null | tr '\n' ' ')"
+    iso_kill $kids "$hpid"
+    wait "$hpid" 2>/dev/null
+}
+
+# A real C host: sofuu_rt_new_ex({"executionMode":"isolated"}) -> memory.open
+# (spawns the real brain worker through the coordinator supervisor) -> leak
+# report. It blocks after the report so the shell can prove a guard child and
+# real worker PIDs exist before releasing it or SIGKILLing it like a host crash.
+check_isolated() {
+    local lib
+    case "$(uname -s)" in
+        Darwin) lib="$REPO_ROOT/dist/libsofuu.dylib" ;;
+        *) lib="$REPO_ROOT/dist/libsofuu.so" ;;
+    esac
+    if [ ! -f "$lib" ]; then
+        record isolated-mode SKIP "dist libsofuu is not built (run: make libsofuu)"
+        return
+    fi
+    if ! command -v cc >/dev/null 2>&1; then
+        record isolated-mode SKIP "no C compiler (cc) on PATH to build the isolated host helper"
+        return
+    fi
+    if ! need_binary isolated-mode; then return; fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        record isolated-mode SKIP "python3 is not on PATH (needed to read the JSON envelope)"
+        return
+    fi
+
+    local iso="$SCRATCH/isolated"
+    mkdir -p "$iso/home" "$iso/dumps" "$iso/run-normal" "$iso/run-crash"
+    cat > "$iso/c_isolated.c" <<'ISO_C'
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "sofuu_embed.h"
+
+static int put_file(const char *dir, const char *name, const char *text) {
+    char path[4096];
+    if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)) return -1;
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    if (text && fputs(text, f) == EOF) { fclose(f); return -1; }
+    if (fclose(f) != 0) return -1;
+    return 0;
+}
+
+static int have_file(const char *dir, const char *name) {
+    char path[4096];
+    if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)) return 0;
+    return access(path, F_OK) == 0;
+}
+
+static void sleep_ms(long ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 4) {
+        fprintf(stderr, "usage: c_isolated <brain-path> <state-dir> <normal|crash>\n");
+        return 2;
+    }
+    const char *brain = argv[1];
+    const char *state = argv[2];
+    int crash = strcmp(argv[3], "crash") == 0;
+    if (!crash && strcmp(argv[3], "normal") != 0) return 2;
+
+    char args[4096];
+    int n = snprintf(args, sizeof(args),
+                     "{\"path\":\"%s\",\"dim\":8,\"embed_id\":\"hash-v1\"}", brain);
+    if (n < 0 || n >= (int)sizeof(args)) { fprintf(stderr, "brain path too long\n"); return 2; }
+
+    char *new_env = NULL;
+    SofuuRuntime *rt = sofuu_rt_new_ex("{\"executionMode\":\"isolated\"}", &new_env);
+    if (put_file(state, "new_ex.json", new_env ? new_env : "null") != 0) return 3;
+    printf("new_ex: %s\n", new_env ? new_env : "(null)");
+    fflush(stdout);
+    if (new_env) sofuu_free(new_env);
+    if (!rt) return 10;
+
+    char *probe = NULL;
+    sofuu_rt_eval(rt, "typeof sofuu.memory", &probe);
+    if (put_file(state, "probe_memory.txt", probe ? probe : "null") != 0) return 3;
+    if (probe) sofuu_free(probe);
+
+    char *out = NULL;
+    int rc = sofuu_rt_call(rt, "memory.open", args, &out);
+    if (put_file(state, "memory_open.json", out ? out : "null") != 0) return 3;
+    printf("memory.open rc=%d: %s\n", rc, out ? out : "(null)");
+    fflush(stdout);
+    if (out) sofuu_free(out);
+
+    char *leak = NULL;
+    sofuu_rt_call(rt, "diag.leakReport", "", &leak);
+    if (put_file(state, "leak.json", leak ? leak : "null") != 0) return 3;
+    printf("leakReport: %s\n", leak ? leak : "(null)");
+    fflush(stdout);
+    if (leak) sofuu_free(leak);
+
+    if (crash) {
+        for (;;) sleep_ms(1000);
+    }
+    for (int i = 0; i < 1500 && !have_file(state, "release"); i++) sleep_ms(20);
+    sofuu_rt_free(rt);
+
+    int restored = getenv("SOFUU_BRAIN_WORKER") == NULL
+                && getenv("SOFUU_AGENT_WORKER") == NULL
+                && getenv("SOFUU_COORDINATOR") == NULL
+                && getenv("SOFUU_SDK_STRICT_TEARDOWN") == NULL
+                && getenv("SOFUU_BRAIN_WORKER_BIN") != NULL
+                && getenv("SOFUU_AGENT_WORKER_BIN") != NULL;
+    put_file(state, "env_after.txt", restored ? "restored" : "leaked");
+    put_file(state, "freed", "1");
+    return restored ? 0 : 12;
+}
+ISO_C
+
+    if ! cc -std=c99 -D_POSIX_C_SOURCE=200809L -I"$REPO_ROOT/include" \
+            -L"$REPO_ROOT/dist" -o "$iso/c_isolated" "$iso/c_isolated.c" \
+            -lsofuu -Wl,-rpath,"$REPO_ROOT/dist" > "$iso/cc.log" 2>&1; then
+        record isolated-mode FAIL "could not compile the isolated host helper: $(tail -2 "$iso/cc.log" | tr '\n' ' ')"
+        return
+    fi
+
+    local state hpid rc wpids kids guard_id w missing allpids
+    allpids=""
+
+    # ── normal lifecycle: boot isolated -> spawn worker -> rt_free -> zero pids
+    state="$iso/state-normal"
+    mkdir -p "$state"
+    env -u SOFUU_BRAIN_WORKER -u SOFUU_AGENT_WORKER -u SOFUU_COORDINATOR \
+        -u SOFUU_SDK_STRICT_TEARDOWN \
+        HOME="$iso/home" SOFUU_RUNTIME_DIR="$iso/run-normal" SOFUU_CRASH_DIR="$iso/dumps" \
+        SOFUU_AGENT_WORKER_BIN="$BIN" SOFUU_BRAIN_WORKER_BIN="$BIN" \
+        "$iso/c_isolated" "$state/brain.qtsq" "$state" normal > "$iso/normal.log" 2>&1 &
+    hpid=$!
+    if ! iso_wait_file "$state/leak.json" 300; then
+        record isolated-mode FAIL "isolated boot never reached diag.leakReport (log: $(tail -1 "$iso/normal.log" 2>/dev/null))"
+        iso_abort "$hpid"
+        return
+    fi
+    if ! iso_new_ex_ok "$state/new_ex.json"; then
+        record isolated-mode FAIL "sofuu_rt_new_ex did not report executionMode=isolated: $(cat "$state/new_ex.json" 2>/dev/null)"
+        iso_abort "$hpid"
+        return
+    fi
+
+    # A QTSQ-free libsofuu has no sofuu.memory surface at all; no worker can be
+    # spawned through this funnel. Report SKIP rather than claiming isolated
+    # workers were verified (and clean up the booted runtime).
+    if ! grep -q '"object"' "$state/probe_memory.txt" 2>/dev/null; then
+        : > "$state/release"
+        if ! iso_wait_file "$state/freed" 150; then
+            record isolated-mode FAIL "isolated boot without a QTSQ memory surface hung in teardown"
+            iso_abort "$hpid"
+            return
+        fi
+        wait "$hpid"; rc=$?
+        if [ "$rc" -ne 0 ]; then
+            record isolated-mode FAIL "isolated boot without a QTSQ memory surface exited $rc in teardown"
+        else
+            record isolated-mode SKIP "libsofuu has no sofuu.memory surface (QTSQ-free build); no brain worker could be spawned"
+        fi
+        return
+    fi
+
+    wpids="$(iso_worker_pids "$state/leak.json")"; rc=$?
+    if [ "$rc" -ne 0 ]; then
+        record isolated-mode FAIL "leakReport must be clean with executionMode=isolated (rc=$rc): $(cat "$state/leak.json")"
+        iso_abort "$hpid"
+        return
+    fi
+    if [ -z "$wpids" ]; then
+        record isolated-mode FAIL "memory.open spawned no workerPids in isolated mode: $(cat "$state/leak.json")"
+        iso_abort "$hpid"
+        return
+    fi
+
+    kids="$(pgrep -P "$hpid" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')"
+    guard_id=""
+    for w in $kids; do
+        if ps -o command= -p "$w" 2>/dev/null | grep -q -- '__orphan-guard'; then
+            guard_id="$w"
+        fi
+    done
+    if [ -z "$guard_id" ]; then
+        record isolated-mode FAIL "isolated runtime has no __orphan-guard child (children: [$kids])"
+        iso_abort "$hpid"
+        return
+    fi
+    missing=""
+    for w in $wpids; do
+        case " $kids " in *" $w "*) ;; *) missing="$missing $w" ;; esac
+    done
+    if [ -n "$missing" ]; then
+        record isolated-mode FAIL "workerPids [$wpids] not in the host's children [$kids] (missing:$missing)"
+        iso_abort "$hpid"
+        return
+    fi
+    allpids="$kids $wpids"
+
+    : > "$state/release"
+    if ! iso_wait_file "$state/freed" 200; then
+        record isolated-mode FAIL "sofuu_rt_free did not finish within 20s after its workers were live"
+        iso_abort "$hpid"
+        iso_kill $allpids
+        return
+    fi
+    wait "$hpid"; rc=$?
+    if [ "$rc" -ne 0 ]; then
+        record isolated-mode FAIL "isolated host helper exited $rc after sofuu_rt_free (log: $(tail -1 "$iso/normal.log" 2>/dev/null))"
+        iso_kill $allpids
+        return
+    fi
+    if ! iso_wait_dead 100 $allpids > "$iso/normal.leftover"; then
+        record isolated-mode FAIL "orphan PID(s) after sofuu_rt_free: $(cat "$iso/normal.leftover")"
+        iso_kill $allpids
+        return
+    fi
+
+    # ── crash: SIGKILL the host; the orphan guard must reap the real worker
+    state="$iso/state-crash"
+    mkdir -p "$state"
+    env -u SOFUU_BRAIN_WORKER -u SOFUU_AGENT_WORKER -u SOFUU_COORDINATOR \
+        -u SOFUU_SDK_STRICT_TEARDOWN \
+        HOME="$iso/home" SOFUU_RUNTIME_DIR="$iso/run-crash" SOFUU_CRASH_DIR="$iso/dumps" \
+        SOFUU_AGENT_WORKER_BIN="$BIN" SOFUU_BRAIN_WORKER_BIN="$BIN" \
+        "$iso/c_isolated" "$state/brain.qtsq" "$state" crash > "$iso/crash.log" 2>&1 &
+    hpid=$!
+    allpids=""
+    if ! iso_wait_file "$state/leak.json" 300; then
+        record isolated-mode FAIL "crash scenario never reached diag.leakReport (log: $(tail -1 "$iso/crash.log" 2>/dev/null))"
+        iso_abort "$hpid"
+        return
+    fi
+    if ! iso_new_ex_ok "$state/new_ex.json"; then
+        record isolated-mode FAIL "crash scenario did not boot with executionMode=isolated"
+        iso_abort "$hpid"
+        return
+    fi
+    wpids="$(iso_worker_pids "$state/leak.json")"; rc=$?
+    if [ "$rc" -ne 0 ] || [ -z "$wpids" ]; then
+        record isolated-mode FAIL "crash scenario saw no real workerPids: $(cat "$state/leak.json")"
+        iso_abort "$hpid"
+        return
+    fi
+    kids="$(pgrep -P "$hpid" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')"
+    guard_id=""
+    for w in $kids; do
+        if ps -o command= -p "$w" 2>/dev/null | grep -q -- '__orphan-guard'; then
+            guard_id="$w"
+        fi
+    done
+    if [ -z "$guard_id" ]; then
+        record isolated-mode FAIL "crash scenario has no __orphan-guard child (children: [$kids])"
+        iso_abort "$hpid"
+        return
+    fi
+    allpids="$kids $wpids"
+
+    kill -KILL "$hpid" 2>/dev/null
+    wait "$hpid" 2>/dev/null
+    if ! iso_wait_dead 150 $allpids > "$iso/crash.leftover"; then
+        record isolated-mode FAIL "host SIGKILL left orphan PID(s): $(cat "$iso/crash.leftover")"
+        iso_kill $allpids
+        return
+    fi
+
+    record isolated-mode PASS "isolated boot -> memory.open worker, guard child observed; sofuu_rt_free and host SIGKILL left zero orphan PIDs"
+}
+
 # ── run ───────────────────────────────────────────────────────────────────
 if [ "$JSON" = "0" ]; then
     echo "sofuu sdk-verify — third-party integration gate"
@@ -424,11 +771,13 @@ fi
 
 selected header-error-codes && check_header
 selected abi-baseline       && check_abi
+selected mobile-sdk-sync    && check_mobile_sync
 selected binary-version     && check_version
 selected binary-doctor      && check_doctor
 selected brain-refusal      && check_brain_refusal
 selected compile-gate       && check_compile_gate
 selected capi-contract-suite && check_capi
+selected isolated-mode      && check_isolated
 selected lifecycle-gate     && check_lifecycle
 selected binary-client      && check_binary_client
 

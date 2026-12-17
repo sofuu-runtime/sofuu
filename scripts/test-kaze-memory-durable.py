@@ -30,9 +30,9 @@ def main():
         (root / "write.kaze").write_text(
             'needs: memory\naction main(value):\n'
             f'    memory.save("{label}", value)\n'
-            f'    return memory.recall("{label}")\n')
+            f'    return memory.recall("{label}") otherwise []\n')
         (root / "read.kaze").write_text(
-            f'needs: memory\naction main():\n    return memory.recall("{label}")\n')
+            f'needs: memory\naction main():\n    return memory.recall("{label}") otherwise []\n')
         (root / "bad.kaze").write_text(
             'needs: memory\naction main():\n    memory.save(999, "bad")\n')
 

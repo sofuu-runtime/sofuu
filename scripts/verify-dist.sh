@@ -95,6 +95,19 @@ print("no" if "qtsq" in (d.get("build", {}).get("missing") or []) else "yes")' 2
                 fail "$(basename "$tgz") is missing $want — rebuild with scripts/pack/stage_legal.sh"
             fi
         done
+        # The first-party collab plugin is intentionally on disk (not embedded)
+        # and resolved beside the executable; CLI archives must carry it so
+        # `plugin add @builtin/collab` works outside a source checkout.
+        case "$(basename "$tgz")" in
+            sofuu-cuda-*) ;;
+            *)
+                if printf '%s\n' "$listing" | grep -qE '(^|/)builtin-plugins/collab/collab\.ts$'; then
+                    say "OK  $(basename "$tgz") contains builtin-plugins/collab/collab.ts"
+                else
+                    fail "$(basename "$tgz") is missing builtin-plugins/collab/collab.ts — rebuild with scripts/pack/stage_builtin_plugins.sh"
+                fi
+                ;;
+        esac
     done
 
     # ── 4. version parity (Cargo ↔ npm ↔ CLI) ─────────────────────────────

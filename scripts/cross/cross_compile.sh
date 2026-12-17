@@ -76,6 +76,7 @@ for bin in sofuu-linux-*; do
     stage="$(mktemp -d)"
     cp "$bin" "$stage/"
     bash "$REPO_ROOT/scripts/pack/stage_legal.sh" "$stage" "$REPO_ROOT" >/dev/null 2>&1 || true
+    bash "$REPO_ROOT/scripts/pack/stage_builtin_plugins.sh" "$stage" "$REPO_ROOT" >/dev/null || true
     tar -czf "${bin}.tar.gz" -C "$stage" .
     rm -rf "$stage"
     echo "   ✓ ${bin}.tar.gz ($(du -sh "${bin}.tar.gz" | cut -f1))"

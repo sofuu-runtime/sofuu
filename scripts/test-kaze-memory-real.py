@@ -26,19 +26,19 @@ def main():
         (root / "write.kaze").write_text(
             'needs: memory\naction main(value):\n'
             f'    memory.save("{label}", value)\n'
-            f'    return memory.recall("{label}")\n')
+            f'    return memory.recall("{label}") otherwise []\n')
         (root / "read.kaze").write_text(
-            f'needs: memory\naction main():\n    return memory.recall("{label}")\n')
+            f'needs: memory\naction main():\n    return memory.recall("{label}") otherwise []\n')
         (root / "bad.kaze").write_text(
             'needs: memory\naction main():\n    memory.save(123, "value")\n')
         (root / "matching.kaze").write_text(
             'needs: memory\naction main():\n'
             '    memory.save("key", "one")\n    memory.save("key", "two")\n'
             '    memory.save("key", "one")\n    memory.save("other", "secret")\n'
-            '    return memory.recall("key")\n')
+            '    return memory.recall("key") otherwise []\n')
         (root / "mixed.kaze").write_text(
             'needs: drone, memory\naction main():\n    arm drone\n'
-            '    memory.save("key", "real memory")\n    return memory.recall("key")\n')
+            '    memory.save("key", "real memory")\n    return memory.recall("key") otherwise []\n')
         (root / "limit.kaze").write_text(
             'needs: memory\naction main():\n' +
             ''.join(f'    memory.save("limit", {n})\n' for n in range(257)))

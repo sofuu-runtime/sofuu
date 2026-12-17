@@ -39,7 +39,7 @@ QTSQ_LIB_GUARD = $(firstword $(wildcard $(SOFUU_QTSQ_DIR)/libqtsq.a $(SOFUU_QTSQ
 # Targets
 # ──────────────────────────────────────────────────────────────────
 
-.PHONY: real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check sdk-verify real-world-gates docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
+.PHONY: real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check release-pqc sdk-verify real-world-gates docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
 	kaze-drift-check kaze-drift-strict kaze-embed embedded-kaze-gates clippy-ratchet panic-ratchet agent-size-report agent-overhead-check \
 	observability-stress asan fuzz-simd policy-dx modern-npm sbom sign-dist \
         deps scoreboard scoreboard-check cuda-check \
@@ -106,9 +106,17 @@ $(TARGET): cargo-build
 	@rm -f $(TARGET) && cp target/release/$(TARGET) $(TARGET)
 	@# Ad-hoc SHA-1 digest saves ~18 KB of Mach-O signature padding vs SHA-256
 	@# (the signature is local-only; binaries run identically) and keeps ./sofuu
-	@# under the 6.0 MiB cap.
-	@if [ "$$(uname -s)" = "Darwin" ]; then strip $(TARGET) 2>/dev/null || true; codesign --force --sign - --digest-algorithm=sha1 $(TARGET) 2>/dev/null || true; fi
+	@# under the 6.0 MiB cap. 16 KiB CodeDirectory pages match arm64's native
+	@# page size and shrink the SHA-1 hash table from 30,675 to 7,815 B (~23 KB).
+	@if [ "$$(uname -s)" = "Darwin" ]; then strip $(TARGET) 2>/dev/null || true; codesign --force --sign - --digest-algorithm=sha1 --pagesize 16384 $(TARGET) 2>/dev/null || true; fi
 	@echo "  \033[32mBuilt:\033[0m ./$(TARGET) ($(shell du -sh $(TARGET) | cut -f1))"
+	@if [ -f target/release/sofuu-web ]; then \
+		rm -f sofuu-web && cp target/release/sofuu-web sofuu-web; \
+		if [ "$$(uname -s)" = "Darwin" ]; then strip sofuu-web 2>/dev/null || true; codesign --force --sign - sofuu-web 2>/dev/null || true; fi; \
+		echo "  \033[32mBuilt:\033[0m ./sofuu-web ($$(du -sh sofuu-web | cut -f1))"; \
+	else \
+		echo "  \033[31m✗ target/release/sofuu-web missing — workspace default-members must build it\033[0m"; exit 1; \
+	fi
 	@if [ -f target/release/sofuu-agent ]; then \
 		rm -f sofuu-agent && cp target/release/sofuu-agent sofuu-agent; \
 		if [ "$$(uname -s)" = "Darwin" ]; then strip sofuu-agent 2>/dev/null || true; codesign --force --sign - sofuu-agent 2>/dev/null || true; fi; \
@@ -299,6 +307,22 @@ size-check: size-cap-sync $(TARGET)
 		echo "  \033[32m✓ Size $$SIZE bytes ≤ $(SIZE_LIMIT) bytes\033[0m"; \
 	fi
 
+
+# ── Opt-in PQC LAN release (PLAN-HARDEN-WASM-PQC-AND-PLUGINS EXT-2) ───
+# pqc-lan pulls in the ML-KEM/ML-DSA stack (~345 KB) the default 6.0 MiB
+# artifact cannot carry. This target is OFF the default path: it builds with
+# --features pqc-lan and writes dist/sofuu-pqc without touching ./sofuu or
+# our size-checked default binary. It exceeds SIZE_LIMIT by design; do not
+# publish it as the default host artifact.
+release-pqc:
+	@echo "  \033[36mCARGO\033[0m  dist/sofuu-pqc  [features=pqc-lan, opt-in]"
+	@mkdir -p dist
+	RUSTFLAGS="$(SOFUU_REMAP_FLAGS) $(SOFUU_LINK_FLAGS) $$RUSTFLAGS" \
+	  cargo build --release -p sofuu-core --features pqc-lan
+	@cp target/release/sofuu dist/sofuu-pqc
+	@SIZE=$$(stat -f%z dist/sofuu-pqc 2>/dev/null || stat -c%s dist/sofuu-pqc); \
+	echo "  \033[32m✓\033[0m dist/sofuu-pqc ($$SIZE bytes; opt-in PQC build, not the default <= $(strip $(SIZE_LIMIT)) B artifact)"
+
 # ── S5: third-party integration gate (PLAN-SDK-AND-BINARY-CONTRACT) ──
 # Runs the checks a host depends on against the shipped binary: the header's
 # error catalogue, the exported symbol baseline, the strict compile refusal,
@@ -481,6 +505,7 @@ install: $(TARGET)
 	cp $(TARGET) /usr/local/bin/$(TARGET)
 	@if [ -f sofuu-emu ]; then cp sofuu-emu /usr/local/bin/sofuu-emu; fi
 	@if [ -f sofuu-library ]; then cp sofuu-library /usr/local/bin/sofuu-library; fi
+	@if [ -f sofuu-web ]; then cp sofuu-web /usr/local/bin/sofuu-web; fi
 	@# E2b: install the offscreen GPU backend where the loader searches.
 	@mkdir -p $$HOME/.sofuu/lib
 	@if [ -f libsofuu_gpu.dylib ]; then cp libsofuu_gpu.dylib $$HOME/.sofuu/lib/; fi
@@ -489,7 +514,7 @@ install: $(TARGET)
 
 clean:
 	@echo "  Cleaning..."
-	rm -f $(TARGET) sofuu-agent sofuu-micro sofuu-emu sofuu-library
+	rm -f $(TARGET) sofuu-agent sofuu-micro sofuu-emu sofuu-library sofuu-web
 	cargo clean 2>/dev/null || true
 
 # Rust tests. SOFUU_ALLOW_LOOPBACK=1 is required, not optional: the crate's own
@@ -727,6 +752,7 @@ dist: all linux
 	@cp $(TARGET) dist/sofuu-darwin-arm64
 	@stage=$$(mktemp -d); cp dist/sofuu-darwin-arm64 $$stage/; \
 	  bash scripts/pack/stage_legal.sh $$stage . >/dev/null 2>&1 || true; \
+	  bash scripts/pack/stage_builtin_plugins.sh $$stage . >/dev/null || true; \
 	  tar -czf dist/sofuu-darwin-arm64.tar.gz -C $$stage .; rm -rf $$stage
 	@echo "  \033[32m✓\033[0m dist/sofuu-darwin-arm64.tar.gz"
 	@bash scripts/pack/checksums.sh

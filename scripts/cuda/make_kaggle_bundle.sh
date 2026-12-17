@@ -31,6 +31,7 @@ fi
 # is a source drop rather than a binary, but it is redistributed the same way,
 # so it gets the same treatment instead of an exemption.
 bash "$ROOT/scripts/pack/stage_legal.sh" "$STAGE" "$ROOT" >/dev/null 2>&1 || true
+bash "$ROOT/scripts/pack/stage_builtin_plugins.sh" "$STAGE" "$ROOT" >/dev/null || true
 
 mkdir -p "$(dirname "$OUT")"
 tar -czf "$OUT" -C "$STAGE" .

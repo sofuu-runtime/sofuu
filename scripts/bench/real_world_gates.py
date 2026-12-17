@@ -17,6 +17,9 @@ surface with a real QTSQ brain, then measure the whole process tree:
                       in a unit test).
   orphan_sweep        spawn a real tool subprocess, SIGKILL the server, and
                       require every descendant to be gone within 2 s.
+  w1_agent_workflow   a compiled lean agent edits a workspace file through a
+                      compiled micro MCP server, recalls QTSQ facts, is
+                      SIGKILLed mid-session and recovers after restart.
   sse_disconnect      (SKIP today) mid-stream client disconnects need
                       in-process inference, and domains/infer is frozen.
 
@@ -105,8 +108,17 @@ def phys_footprint_kb(pid):
         return None
     for line in out.splitlines():
         if "Footprint:" in line:
-            digits = "".join(ch for ch in line.split("Footprint:")[1].split("(")[0] if ch.isdigit())
-            return int(digits) if digits else None
+            # footprint picks its unit per process: sofuu prints KB, python MB.
+            tail = line.split("Footprint:")[1].split("(")[0].strip()
+            digits = "".join(ch for ch in tail if ch.isdigit() or ch == ".")
+            if not digits:
+                return None
+            kb = float(digits)
+            if "MB" in tail:
+                kb *= 1024
+            elif "GB" in tail:
+                kb *= 1024 * 1024
+            return int(kb)
     return None
 
 
@@ -529,6 +541,313 @@ def sse_disconnect(ctx):
     )
 
 
+# ── W1: compiled agent + compiled micro MCP server ────────────────────────
+
+_W1_HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _w1_processes(fragment):
+    """Live PIDs whose command line mentions fragment."""
+    try:
+        out = subprocess.check_output(
+            ["ps", "-axo", "pid=,command="], text=True, stderr=subprocess.DEVNULL
+        )
+    except subprocess.CalledProcessError:
+        return []
+    hits = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or fragment not in parts[1]:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid != os.getpid():
+            hits.append(pid)
+    return hits
+
+
+def _w1_result(stdout):
+    for line in stdout.splitlines():
+        if line.startswith("W1_RESULT "):
+            try:
+                return json.loads(line[len("W1_RESULT "):])
+            except ValueError:
+                return None
+    return None
+
+
+def _w1_fds():
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-p", str(os.getpid()), "-Fn"], text=True,
+            stderr=subprocess.DEVNULL, timeout=20,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+    return sum(1 for line in out.splitlines() if line.startswith("f"))
+
+
+def _w1_brain_verify(binary, base, brain):
+    p = subprocess.run(
+        [binary, "brain", "verify", brain, "--json"],
+        capture_output=True, text=True, timeout=180, env=_clean_env(base),
+    )
+    return p.returncode, (p.stdout or p.stderr)
+
+
+@gate
+def w1_agent_workflow(ctx):
+    """W1: compiled agent + compiled micro MCP server + QTSQ crash/restart.
+
+    Drives the shipped artifacts: sofuu compile --profile micro builds the
+    two-tool MCP server, --profile lean builds the agent that calls it. The
+    agent edits a workspace file through the compiled server, writes five
+    facts and a session event log, then is SIGKILLed and restarted: every
+    pre-crash fact and the crash-durable fact must be recalled from the
+    .qtsq store again. Assertions: child PIDs gone within 2 s of the hard
+    kill, no leftover processes, brain verifies after run/crash/restart, and
+    no fd/footprint growth on the gate process. diag.leakReport is a
+    C-ABI/thread-scoped diagnostic with no CLI surface, so its observable
+    proxies are asserted here (cargo test -p sofuu-capi covers the C API).
+    """
+    binary = ctx["binary"]
+    base = os.path.join(ctx["tmp"], "w1")
+    ws = os.path.join(base, "workspace")
+    proj = os.path.join(base, "project")
+    home = os.path.join(base, "home")
+    for d in (ws, proj, home):
+        os.makedirs(d, exist_ok=True)
+
+    with open(os.path.join(ws, "task.md"), "w") as fh:
+        fh.write("# W1-TASK\nEdit draft.md: change STATUS: TODO to STATUS: DONE.\n")
+    with open(os.path.join(ws, "draft.md"), "w") as fh:
+        fh.write("# Draft\nname: atlas\nSTATUS: TODO\n")
+
+    brain = os.path.join(base, "brain.qtsq")
+    mcp_bin = os.path.join(base, "w1-mcp")
+    agent_bin = os.path.join(base, "w1-agent")
+    env = _clean_env(base)
+    env.update({
+        "W1_WORKSPACE": ws,
+        "W1_BRAIN": brain,
+        "W1_PROJECT": proj,
+        "W1_SID": "w1-workflow",
+    })
+
+    def compile_one(src, profile, out):
+        started = time.time()
+        proc = subprocess.run(
+            [binary, "compile", src, "--profile", profile, "--no-policy", "-o", out],
+            capture_output=True, text=True, timeout=300, env=env,
+        )
+        if proc.returncode != 0 or not os.access(out, os.X_OK):
+            raise GateFailure(
+                "sofuu compile --profile %s %s failed (exit %d): %s"
+                % (profile, os.path.basename(src), proc.returncode,
+                   (proc.stderr or proc.stdout).strip()[-400:]))
+        return round(time.time() - started, 1)
+
+    compile_secs = [
+        compile_one(os.path.join(_W1_HERE, "w1_agent_workflow.js"), "lean", agent_bin),
+        compile_one(os.path.join(_W1_HERE, "w1_mcp_tool_server.js"), "micro", mcp_bin),
+    ]
+
+    def run_phase(phase, sid, timeout=180):
+        e = dict(env)
+        e.update({"W1_PHASE": phase, "W1_SID": sid, "W1_MCP_BIN": mcp_bin})
+        p = subprocess.Popen([agent_bin], env=e, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        peak = [0, 0]
+        stop = threading.Event()
+
+        def sample():
+            while not stop.is_set():
+                if p.poll() is None:
+                    kb, n = tree_footprint_kb(p.pid)
+                    if kb and n:
+                        peak[0] = max(peak[0], kb)
+                        peak[1] += 1
+                stop.wait(0.05)
+
+        th = threading.Thread(target=sample, daemon=True)
+        th.start()
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            raise GateFailure("W1 phase %s did not finish in %ds" % (phase, timeout))
+        finally:
+            stop.set()
+            th.join(timeout=3)
+        return p.returncode, out, err, peak[0], peak[1]
+
+    before_kb = phys_footprint_kb(os.getpid())
+    before_fds = _w1_fds()
+
+    run_rc, out, err, run_peak, run_samples = run_phase("run", "w1-workflow")
+    res = _w1_result(out)
+    if run_rc != 0 or not res or not res.get("ok"):
+        raise GateFailure(
+            "W1 run phase failed (exit %s): %s" % (run_rc, (err or out)[-400:]))
+
+    with open(os.path.join(ws, "draft.md")) as fh:
+        draft_now = fh.read()
+    if "STATUS: DONE" not in draft_now or "STATUS: TODO" in draft_now:
+        raise GateFailure(
+            "the compiled micro MCP server's edit never reached the workspace: %r"
+            % draft_now[:200])
+
+    events_path = os.path.join(proj, ".sofuu", "sessions", "w1-workflow",
+                               "events.ndjson")
+    if not os.path.isfile(events_path):
+        raise GateFailure("W1 wrote no session event log at %s" % events_path)
+    with open(events_path) as fh:
+        evs = [json.loads(line) for line in fh if line.strip()]
+    if [ev.get("seq") for ev in evs] != [1, 2, 3, 4, 5]:
+        raise GateFailure("session event log seq is not 1..5: %r"
+                          % ([ev.get("seq") for ev in evs],))
+    if res.get("precision") != 1.0 or res.get("good") != 5:
+        raise GateFailure("run-phase recall lost facts: %r" % (res,))
+    if res.get("eventsWritten") != 5 or res.get("eventsRead") != 5:
+        raise GateFailure("event log count mismatch: %r" % (res,))
+
+    v_rc, v_body = _w1_brain_verify(binary, base, brain)
+    if v_rc != 0:
+        raise GateFailure("brain verify after run failed (exit %d): %s"
+                          % (v_rc, v_body[-300:]))
+
+    left = _w1_processes(mcp_bin)
+    if left:
+        raise GateFailure("MCP child outlived the agent's clean exit: %r" % left)
+
+    # ── crash/restart: SIGKILL the agent mid-session, expect child sweep ──
+    e = dict(env)
+    e.update({"W1_PHASE": "crash", "W1_SID": "w1-crash", "W1_MCP_BIN": mcp_bin})
+    p = subprocess.Popen([agent_bin], env=e, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    lines = []
+    ready = threading.Event()
+
+    def reader():
+        for line in p.stdout:
+            lines.append(line)
+            if "W1_CRASH_READY" in line:
+                ready.set()
+
+    th = threading.Thread(target=reader, daemon=True)
+    th.start()
+    if not ready.wait(120):
+        p.kill()
+        p.wait()
+        raise GateFailure("compiled agent never reported W1_CRASH_READY (tail: %s)"
+                          % "".join(lines)[-300:])
+
+    crash_kids = [k for k in tree_pids(p.pid) if k != p.pid and _alive(k)]
+    mcp_kids = [k for k in crash_kids if mcp_bin in _command_of(k)]
+    if not mcp_kids:
+        p.kill()
+        p.wait()
+        raise GateFailure(
+            "crash phase has no live micro MCP server child to sweep: %r"
+            % [_command_of(k)[:80] for k in crash_kids])
+
+    killed = time.time()
+    os.kill(p.pid, signal.SIGKILL)
+    try:
+        p.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    th.join(timeout=5)
+
+    survivors = list(crash_kids)
+    while time.time() - killed < 2.0:
+        survivors = [k for k in crash_kids if _alive(k)]
+        if not survivors:
+            break
+        time.sleep(0.05)
+    cleanup_ms = int((time.time() - killed) * 1000)
+    if survivors:
+        raise GateFailure(
+            "%d child pid(s) survived the agent's SIGKILL for >2s: %s"
+            % (len(survivors), [_command_of(k)[:60] for k in survivors]),
+            {"crash_children": len(crash_kids), "survivors": survivors})
+    still = _w1_processes(mcp_bin)
+    if still:
+        raise GateFailure("MCP server still running after crash cleanup: %r" % still)
+
+    v_rc2, v_body2 = _w1_brain_verify(binary, base, brain)
+    if v_rc2 != 0:
+        raise GateFailure("brain verify after SIGKILL failed (exit %d): %s"
+                          % (v_rc2, v_body2[-300:]))
+
+    # ── restart: same brain, fresh process, pre-crash + crash facts ──────
+    v_rcp, v_out, v_err, v_peak, v_samples = run_phase("verify", "w1-verify")
+    vres = _w1_result(v_out)
+    if v_rcp != 0 or not vres or not vres.get("ok"):
+        raise GateFailure("restart verify phase failed (exit %s): %s"
+                          % (v_rcp, (v_err or v_out)[-400:]))
+    if not vres.get("crashFound"):
+        raise GateFailure("restart did not recall the crash-durable fact: %r" % (vres,))
+    if vres.get("precision") != 1.0 or vres.get("good") != 5:
+        raise GateFailure("restart lost pre-crash facts: %r" % (vres,))
+
+    v_rc3, v_body3 = _w1_brain_verify(binary, base, brain)
+    if v_rc3 != 0:
+        raise GateFailure("brain verify after restart failed (exit %d): %s"
+                          % (v_rc3, v_body3[-300:]))
+
+    after_kb = phys_footprint_kb(os.getpid())
+    after_fds = _w1_fds()
+    growth_pct = None
+    if before_kb and after_kb:
+        growth_pct = round((after_kb - before_kb) * 100.0 / before_kb, 1)
+        if after_kb > before_kb * 1.2:
+            raise GateFailure("gate process footprint grew %+.1f%% (%d -> %d KB)"
+                              % (growth_pct, before_kb, after_kb))
+    fd_delta = None
+    if before_fds is not None and after_fds is not None:
+        fd_delta = after_fds - before_fds
+        if fd_delta > 4:
+            raise GateFailure("gate process leaked %d fds (%d -> %d)"
+                              % (fd_delta, before_fds, after_fds))
+
+    leftover = _w1_processes(base)
+    if leftover:
+        raise GateFailure("processes still name the W1 scratch path: %s"
+                          % [_command_of(k)[:80] for k in leftover])
+
+    detail = {
+        "compiled": {"agent": "lean", "mcp_server": "micro"},
+        "compile_secs": compile_secs,
+        "tools": res.get("tools"),
+        "edited": True,
+        "facts_recalled": res.get("good"),
+        "facts_total": res.get("total"),
+        "precision": res.get("precision"),
+        "events": len(evs),
+        "crash_children": len(crash_kids),
+        "crash_cleanup_ms": cleanup_ms,
+        "crash_fact_recovered": bool(vres.get("crashFound")),
+        "restart_precision": vres.get("precision"),
+        "brain_verify_exits": [v_rc, v_rc2, v_rc3],
+        "agent_peak_kb": max(run_peak, v_peak),
+        "agent_peak_samples": run_samples + v_samples,
+        "gate_footprint_before_kb": before_kb,
+        "gate_footprint_after_kb": after_kb,
+        "footprint_growth_pct": growth_pct,
+        "gate_fds_before": before_fds,
+        "gate_fds_after": after_fds,
+        "fd_delta": fd_delta,
+        "orphans_after": 0,
+        "leak_report": "diag.leakReport is C-ABI/thread-scoped only; covered by cargo test -p sofuu-capi",
+    }
+    return detail, None
+
+
 # ── runner ────────────────────────────────────────────────────────────────
 
 def main(argv):
@@ -639,6 +958,12 @@ def _summary(name, detail):
     if name == "orphan_sweep":
         return "%d descendants, all gone in %d ms · brain verify exit %d" % (
             detail["tool_children"], detail["cleanup_ms"], detail["brain_verify_exit"])
+    if name == "w1_agent_workflow":
+        return ("compiled agent + micro MCP · %d/%d facts · %d events · "
+                "crash cleanup %d ms · brain verify %s") % (
+            detail["facts_recalled"], detail["facts_total"], detail["events"],
+            detail["crash_cleanup_ms"],
+            "+".join(str(x) for x in detail["brain_verify_exits"]))
     return json.dumps(detail)[:120]
 
 

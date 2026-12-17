@@ -80,7 +80,8 @@ jobs:
         run: |
           mkdir -p dist
           cp sofuu dist/sofuu-darwin-arm64
-          tar -czf dist/sofuu-darwin-arm64.tar.gz -C dist sofuu-darwin-arm64
+          bash scripts/pack/stage_builtin_plugins.sh dist .
+          tar -czf dist/sofuu-darwin-arm64.tar.gz -C dist sofuu-darwin-arm64 builtin-plugins
           (cd dist && sha256sum sofuu-darwin-arm64.tar.gz > sofuu-darwin-arm64.tar.gz.sha256)
           # libsofuu tarball (header + static lib + dylib)
           mkdir -p dist/libsofuu-darwin-arm64

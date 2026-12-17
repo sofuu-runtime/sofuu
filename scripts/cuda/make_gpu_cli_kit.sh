@@ -157,6 +157,7 @@ EOF
 
 # LICENSE + NOTICE travel with every redistributed archive.
 bash "$ROOT/scripts/pack/stage_legal.sh" "$STAGE" "$ROOT" >/dev/null 2>&1 || true
+bash "$ROOT/scripts/pack/stage_builtin_plugins.sh" "$STAGE" "$ROOT" >/dev/null || true
 # stage_legal copies the repository README; the kit needs its own instructions.
 mv -f "$STAGE/GPU-README.md" "$STAGE/README.md"
 (

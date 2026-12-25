@@ -3518,6 +3518,102 @@
     });
     return out;
   }
+  /* M3.3: signed plugin trust manifests. If <dir>/plugins.trust.json or
+   * ./plugins.trust.json exists, every JS/TS plugin body must match a signed
+   * SHA-512 entry in it. With policy plugins.requireSigned or
+   * SOFUU_REQUIRE_SIGNED_PLUGINS=1 a missing manifest fails closed. */
+  function pluginsRequireSigned() {
+    var need = false;
+    try {
+      if (typeof process !== 'undefined' && process.env &&
+          String(process.env.SOFUU_REQUIRE_SIGNED_PLUGINS || '') === '1') need = true;
+    } catch (eEnv) { /* process.env unavailable: policy below still applies */ }
+    try {
+      var raw = globalThis.__sofuu_policy_json;
+      if (raw) {
+        var pol = JSON.parse(String(raw));
+        if (pol && pol.plugins && pol.plugins.requireSigned) need = true;
+      }
+    } catch (ePol) { need = true; /* malformed policy fails closed */ }
+    return need;
+  }
+  async function findTrustManifest(dir) {
+    var cands = [];
+    if (dir) cands.push(String(dir).replace(/\/+$/, '') + '/plugins.trust.json');
+    cands.push('./plugins.trust.json');
+    if (typeof sofuu === 'undefined' || !sofuu.fs || typeof sofuu.fs.exists !== 'function') return null;
+    for (var i = 0; i < cands.length; i++) {
+      try { if (await sofuu.fs.exists(cands[i])) return cands[i]; } catch (eEx) { /* try next */ }
+    }
+    return null;
+  }
+  async function requirePluginTrust(manifestPath, key, src) {
+    if (!manifestPath) {
+      if (pluginsRequireSigned()) {
+        var eMiss = new Error('E_DENIED: signed plugin trust manifest required (plugins.trust.json) for ' + key);
+        eMiss.code = 'E_DENIED';
+        throw eMiss;
+      }
+      return;
+    }
+    var cryptoObj = sofuu.crypto;
+    if (!cryptoObj || typeof cryptoObj.verifyJWT !== 'function' || typeof cryptoObj.digest !== 'function') {
+      var eUnavail = new Error('E_DENIED: plugin trust verifier unavailable for ' + key);
+      eUnavail.code = 'E_DENIED';
+      throw eUnavail;
+    }
+    var doc = null;
+    try { doc = JSON.parse(String(await fsReadFile(manifestPath))); } catch (eDoc) {
+      var eJson = new Error('E_DENIED: trust manifest unreadable for ' + key);
+      eJson.code = 'E_DENIED';
+      throw eJson;
+    }
+    if (!doc || !doc.token || !doc.jwks) {
+      var eShape = new Error('E_DENIED: trust manifest missing token/jwks for ' + key);
+      eShape.code = 'E_DENIED';
+      throw eShape;
+    }
+    var out = cryptoObj.verifyJWT(String(doc.token), doc.jwks, {
+      algorithms: ['EdDSA', 'ML-DSA-65', 'ML-DSA-87'],
+      clockSkewSeconds: 0
+    });
+    if (!out || !out.ok) {
+      var eSig = new Error('E_DENIED: plugin trust signature refused for ' + key + ': ' + ((out && out.error && out.error.code) || 'invalid'));
+      eSig.code = 'E_DENIED';
+      eSig.rule = 'R7/plugins.trust';
+      throw eSig;
+    }
+    var expected = out.payload && out.payload.plugins && out.payload.plugins[String(key)];
+    if (typeof expected !== 'string' || !expected) {
+      var eList = new Error('E_DENIED: plugin ' + key + ' is not listed in the signed trust manifest');
+      eList.code = 'E_DENIED';
+      throw eList;
+    }
+    /* Encode source as UTF-8 bytes hex for sofuu.crypto.digest(sha512). */
+    var hex = '';
+    for (var si = 0; si < src.length; si++) {
+      var cp = src.charCodeAt(si);
+      if (cp >= 0xD800 && cp <= 0xDBFF && si + 1 < src.length) {
+        var lo = src.charCodeAt(++si);
+        if (lo >= 0xDC00 && lo <= 0xDFFF) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+        else { si--; }
+      }
+      var bytes = cp < 0x80 ? [cp] : cp < 0x800 ? [0xC0 | (cp >> 6), 0x80 | (cp & 63)]
+        : cp < 0x10000 ? [0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)]
+        : [0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)];
+      for (var bi = 0; bi < bytes.length; bi++) {
+        var h = bytes[bi].toString(16);
+        hex += h.length < 2 ? '0' + h : h;
+      }
+    }
+    var got = cryptoObj.digest('sha512', hex);
+    if (typeof got !== 'string' || got.toLowerCase() !== expected.toLowerCase()) {
+      var eHash = new Error('E_DENIED: plugin ' + key + ' sha512 does not match the signed trust manifest');
+      eHash.code = 'E_DENIED';
+      eHash.rule = 'R7/plugins.trust';
+      throw eHash;
+    }
+  }
   P.discover = async function discover(dir) {
     dir = dir || './plugins';
     var out = { loaded: [], broken: [] };
@@ -3539,6 +3635,7 @@
       files.push(e);
     }
     files.sort();
+    var trustPath = await findTrustManifest(dir);
     for (var f = 0; f < files.length; f++) {
       var fname = files[f];
       var fpath = dir.replace(/\/+$/, '') + '/' + fname;
@@ -3570,6 +3667,7 @@
       }
       try {
         var src = String(await fsReadFile(fpath));
+        await requirePluginTrust(trustPath, fname, src);
         var execSrc = pluginExecSource(src, /\.ts$/.test(fname));
         g.__sofuu_last_export = undefined;
         (0, eval)(execSrc);
@@ -3644,28 +3742,61 @@
     var i = s.lastIndexOf('/');
     return i < 0 ? '' : (i ? s.slice(0, i) : '/');
   }
-  async function builtinPluginPath(name) {
+  async function builtinPluginPath(name, opts) {
     var safe = String(name || '').toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]*$/.test(safe) || !sofuu.fs || typeof sofuu.fs.exists !== 'function') return null;
-    var rel = '/builtin-plugins/' + safe + '/' + safe + '.ts';
-    var starts = [envOf().SOFUU_ROOT || ''];
-    try {
-      starts.push(cwdOf());
-      var av = (typeof process !== 'undefined' && process.argv && process.argv[0]) ? String(process.argv[0]) : '';
-      starts.push(av ? pathDir(av) : '');
-    } catch (eArgv) {}
-    var limits = [1, 8, 5];
-    for (var k = 0; k < starts.length; k++) {
-      var d = String(starts[k] || '').replace(/\\/g, '/').replace(/\/+$/, '');
-      for (var i = 0; i < limits[k] && d; i++) {
-        try { if (await sofuu.fs.exists(d + rel)) return d + rel; } catch (eEx) {}
-        var up = pathDir(d);
-        if (!up || up === d) break;
-        d = up === '/' ? '' : up;
+    var onlyPath = !!(opts && opts.pathOnly);
+    var rels = [
+      '/builtin-plugins/' + safe + '/' + safe + '.ts',
+      '/share/sofuu/builtin-plugins/' + safe + '/' + safe + '.ts',
+      '/lib/sofuu/builtin-plugins/' + safe + '/' + safe + '.ts',
+    ];
+    if (!onlyPath) {
+      var starts = [envOf().SOFUU_ROOT || ''];
+      try {
+        starts.push(cwdOf());
+        var av = (typeof process !== 'undefined' && process.argv && process.argv[0]) ? String(process.argv[0]) : '';
+        starts.push(av ? pathDir(av) : '');
+      } catch (eArgv) {}
+      var limits = [1, 8, 5];
+      for (var k = 0; k < starts.length; k++) {
+        var d = String(starts[k] || '').replace(/\\/g, '/').replace(/\/+$/, '');
+        for (var i = 0; i < limits[k] && d; i++) {
+          for (var r = 0; r < rels.length; r++) {
+            try { if (await sofuu.fs.exists(d + rels[r])) return d + rels[r]; } catch (eEx) {}
+          }
+          var up = pathDir(d);
+          if (!up || up === d) break;
+          d = up === '/' ? '' : up;
+        }
       }
     }
+    /* M4.6 (D04): `$PATH` ancestor lookup — a binary installed outside any
+     * checkout (e.g. /usr/local/bin/sofuu, ~/bin/sofuu, homebrew prefix/bin)
+     * finds staged builtin plugins beside its install prefix or a PATH entry. */
+    try {
+      var penv = String(envOf().PATH || envOf().Path || '');
+      if (penv) {
+        var sep = (penv.indexOf(';') >= 0 && penv.indexOf(':') < 0) ? ';' : ':';
+        var pdirs = penv.split(sep);
+        for (var pi = 0; pi < pdirs.length; pi++) {
+          var pd = String(pdirs[pi] || '').replace(/\\/g, '/').replace(/\/+$/, '');
+          if (!pd) continue;
+          var probe = pd;
+          for (var upN = 0; upN < 4 && probe; upN++) {
+            for (var r2 = 0; r2 < rels.length; r2++) {
+              try { if (await sofuu.fs.exists(probe + rels[r2])) return probe + rels[r2]; } catch (eEx2) {}
+            }
+            var pup = pathDir(probe);
+            if (!pup || pup === probe) break;
+            probe = pup === '/' ? '' : pup;
+          }
+        }
+      }
+    } catch (ePath) { /* no PATH: checkout lookup above still applies. */ }
     return null;
   }
+  P._builtinPluginPath = builtinPluginPath;
 
   P.discoverAll = async function discoverAll() {
     var results = { local: null, global: null, manifest: null };
@@ -3845,6 +3976,9 @@
         return;
       }
       var src = String(await fsReadFile(file));
+      var fileDir = file.replace(/\/[^\/]*$/, '') || '.';
+      var trustPathV = await findTrustManifest(fileDir);
+      await requirePluginTrust(trustPathV, file.replace(/^.*\//, ''), src);
       var execSrc = pluginExecSource(src, /\.ts$/.test(file));
       var before = registrySnapshot();
       g.__sofuu_last_export = undefined;

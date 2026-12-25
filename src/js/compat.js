@@ -678,42 +678,199 @@
       entries() {
         return this._map.entries();
       }
+      getSetCookie() {
+        const v = this._map.get("set-cookie");
+        return v ? [v] : [];
+      }
       [Symbol.iterator]() {
         return this.entries();
+      }
+      get [Symbol.toStringTag]() {
+        return "Headers";
       }
     }
     globalThis.Headers = Headers;
   }
 
+  if (typeof globalThis.Blob === "undefined") {
+    class Blob {
+      constructor(parts = [], options = {}) {
+        const chunks = [];
+        for (const part of parts) {
+          if (part instanceof Blob) chunks.push(part._bytes);
+          else if (part instanceof Uint8Array) chunks.push(part);
+          else if (part instanceof ArrayBuffer) chunks.push(new Uint8Array(part));
+          else chunks.push(new TextEncoder().encode(String(part)));
+        }
+        let total = 0;
+        for (const c of chunks) total += c.length;
+        this._bytes = new Uint8Array(total);
+        let at = 0;
+        for (const c of chunks) { this._bytes.set(c, at); at += c.length; }
+        this.type = options.type ? String(options.type).toLowerCase() : "";
+      }
+      get size() { return this._bytes.length; }
+      async text() { return new TextDecoder().decode(this._bytes); }
+      async arrayBuffer() { return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength); }
+      async bytes() { return this._bytes; }
+      slice(start = 0, end = this._bytes.length, type = "") {
+        const b = this._bytes.slice(start, end);
+        const out = new Blob([b], { type });
+        return out;
+      }
+      get [Symbol.toStringTag]() { return "Blob"; }
+    }
+    globalThis.Blob = Blob;
+  }
+  if (typeof globalThis.File === "undefined") {
+    class File extends globalThis.Blob {
+      constructor(parts, name, options = {}) {
+        super(parts, options);
+        this.name = String(name);
+        this.lastModified = options.lastModified !== undefined ? Number(options.lastModified) : Date.now();
+      }
+      get [Symbol.toStringTag]() { return "File"; }
+    }
+    globalThis.File = File;
+  }
+  if (typeof globalThis.FormData === "undefined") {
+    class FormData {
+      constructor() { this._entries = []; }
+      append(name, value, filename) {
+        this._entries.push([String(name), value, filename !== undefined ? String(filename) : undefined]);
+      }
+      set(name, value, filename) {
+        const k = String(name);
+        this._entries = this._entries.filter((e) => e[0] !== k);
+        this.append(k, value, filename);
+      }
+      delete(name) { const k = String(name); this._entries = this._entries.filter((e) => e[0] !== k); }
+      get(name) { const e = this._entries.find((x) => x[0] === String(name)); return e ? e[1] : null; }
+      getAll(name) { const k = String(name); return this._entries.filter((x) => x[0] === k).map((x) => x[1]); }
+      has(name) { return this._entries.some((x) => x[0] === String(name)); }
+      forEach(cb, thisArg) { for (const e of this._entries) cb.call(thisArg, e[1], e[0], this); }
+      entries() { return this._entries.map((e) => [e[0], e[1]])[Symbol.iterator](); }
+      keys() { return this._entries.map((e) => e[0])[Symbol.iterator](); }
+      values() { return this._entries.map((e) => e[1])[Symbol.iterator](); }
+      [Symbol.iterator]() { return this.entries(); }
+    }
+    globalThis.FormData = FormData;
+  }
+
   if (typeof globalThis.Response === "undefined") {
+    const __statusText = (code) => ({
+      200: "OK", 201: "Created", 202: "Accepted", 204: "No Content",
+      301: "Moved Permanently", 302: "Found", 303: "See Other",
+      304: "Not Modified", 307: "Temporary Redirect", 308: "Permanent Redirect",
+      400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+      405: "Method Not Allowed", 409: "Conflict", 410: "Gone", 413: "Payload Too Large",
+      415: "Unsupported Media Type", 422: "Unprocessable Entity",
+      429: "Too Many Requests", 500: "Internal Server Error", 501: "Not Implemented",
+      502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout"
+    }[code] || "");
+    const __bodyBytes = async (body) => {
+      if (body === null || body === undefined) return new Uint8Array(0);
+      if (typeof globalThis.Blob === "function" && body instanceof globalThis.Blob) return body.bytes();
+      if (typeof body === "string") return new TextEncoder().encode(body);
+      if (body instanceof Uint8Array) return body;
+      if (body instanceof ArrayBuffer) return new Uint8Array(body);
+      if (body && typeof body.getReader === "function") {
+        const reader = body.getReader();
+        const chunks = [];
+        let total = 0;
+        for (;;) {
+          const step = await reader.read();
+          if (step.done) break;
+          const v = step.value;
+          const u = v instanceof Uint8Array ? v : new TextEncoder().encode(String(v));
+          chunks.push(u);
+          total += u.length;
+        }
+        const out = new Uint8Array(total);
+        let at = 0;
+        for (const c of chunks) { out.set(c, at); at += c.length; }
+        return out;
+      }
+      return new TextEncoder().encode(String(body));
+    };
     class Response {
       constructor(body = null, init = {}) {
+        init = init || {};
+        if (init.status !== undefined && (typeof init.status !== "number" || init.status < 200 || init.status > 599)) {
+          throw new RangeError("Response status must be an integer in 200..599");
+        }
         this._body = body;
+        this._stream = null;
         this.status = init.status !== undefined ? init.status : 200;
-        this.statusText = init.statusText || "OK";
+        this.statusText = init.statusText !== undefined ? String(init.statusText) : __statusText(this.status);
         this.ok = this.status >= 200 && this.status < 300;
         this.headers = new globalThis.Headers(init.headers);
+        this.url = init.url !== undefined ? String(init.url) : "";
+        this.redirected = false;
+        this.type = "default";
+        this.bodyUsed = false;
+      }
+      get body() {
+        if (this._body === null || this._body === undefined) return null;
+        if (this._stream) return this._stream;
+        if (this._body && typeof this._body.getReader === "function") return this._body;
+        const src = this._body;
+        this._stream = new globalThis.ReadableStream({
+          start(controller) {
+            if (src instanceof Uint8Array) controller.enqueue(src);
+            else if (src instanceof ArrayBuffer) controller.enqueue(new Uint8Array(src));
+            else controller.enqueue(new TextEncoder().encode(String(src)));
+            controller.close();
+          }
+        });
+        return this._stream;
+      }
+      async _consume() {
+        if (this.bodyUsed) throw new TypeError("Response body has already been consumed");
+        this.bodyUsed = true;
+        return __bodyBytes(this._body);
       }
       async text() {
-        if (typeof this._body === "string") return this._body;
-        if (this._body instanceof Uint8Array) return new TextDecoder().decode(this._body);
-        return String(this._body || "");
+        return new TextDecoder().decode(await this._consume());
       }
       async json() {
-        const t = await this.text();
-        return JSON.parse(t);
+        return JSON.parse(await this.text());
       }
       async arrayBuffer() {
-        if (this._body instanceof ArrayBuffer) return this._body;
-        if (this._body instanceof Uint8Array) return this._body.buffer;
-        const u8 = new TextEncoder().encode(await this.text());
-        return u8.buffer;
+        const b = await this._consume();
+        return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+      }
+      async bytes() {
+        return await this._consume();
+      }
+      async blob() {
+        const b = await this._consume();
+        return new globalThis.Blob([b], { type: this.headers.get("content-type") || "" });
+      }
+      async formData() {
+        const ct = (this.headers.get("content-type") || "").toLowerCase();
+        const text = await this.text();
+        if (ct.indexOf("application/x-www-form-urlencoded") >= 0) {
+          const fd = new globalThis.FormData();
+          new globalThis.URLSearchParams(text).forEach((v, k) => fd.append(k, v));
+          return fd;
+        }
+        throw new TypeError("Response.formData: unsupported content-type (only application/x-www-form-urlencoded)");
       }
       clone() {
-        return new Response(this._body, {
+        if (this.bodyUsed) throw new TypeError("Response body has already been consumed");
+        let body = this._body;
+        if (body && typeof body.tee === "function") {
+          const pair = body.tee();
+          body = pair[0];
+          this._body = pair[1];
+          this._stream = null;
+        }
+        return new Response(body, {
           status: this.status,
           statusText: this.statusText,
           headers: this.headers,
+          url: this.url
         });
       }
       static json(data, init = {}) {
@@ -722,6 +879,21 @@
         headers.set("content-type", "application/json");
         return new Response(body, { ...init, headers });
       }
+      static redirect(url, status = 302) {
+        if (![301, 302, 303, 307, 308].includes(status)) {
+          throw new RangeError("Response.redirect status must be 301, 302, 303, 307 or 308");
+        }
+        const headers = new globalThis.Headers();
+        headers.set("location", String(url));
+        return new Response(null, { status, headers, url: String(url) });
+      }
+      static error() {
+        const r = new Response(null, { status: 200 });
+        r.status = 0;
+        r.ok = false;
+        r.type = "error";
+        return r;
+      }
     }
     globalThis.Response = Response;
   }
@@ -729,19 +901,92 @@
   if (typeof globalThis.Request === "undefined") {
     class Request {
       constructor(input, init = {}) {
-        this.url = typeof input === "string" ? input : input.url;
-        this.method = (init.method || "GET").toUpperCase();
-        this.headers = new globalThis.Headers(init.headers || input.headers);
-        this.body = init.body !== undefined ? init.body : null;
+        init = init || {};
+        const base = (input !== null && typeof input === "object" && !(input instanceof String)) ? input : null;
+        this.url = base ? String(base.url) : String(input);
+        this.method = String(
+          init.method !== undefined ? init.method : ((base && base.method) || "GET")
+        ).toUpperCase();
+        const headers = new globalThis.Headers(base && base.headers ? base.headers : undefined);
+        if (init.headers !== undefined) {
+          new globalThis.Headers(init.headers).forEach((value, key) => headers.set(key, value));
+        }
+        this.headers = headers;
+        this.body = init.body !== undefined ? init.body : (base ? (base._body !== undefined ? base._body : base.body) : null);
+        this._body = this.body;
+        this.signal = init.signal !== undefined ? init.signal : (base ? base.signal : undefined);
+        this.redirect = init.redirect !== undefined ? String(init.redirect) : ((base && base.redirect) || "follow");
+        this.credentials = init.credentials !== undefined ? String(init.credentials) : ((base && base.credentials) || "same-origin");
+        this.bodyUsed = false;
+      }
+      async _consume() {
+        if (this.bodyUsed) throw new TypeError("Request body has already been consumed");
+        this.bodyUsed = true;
+        if (this.body === null || this.body === undefined) return new Uint8Array(0);
+        if (typeof this.body === "string") return new TextEncoder().encode(this.body);
+        if (this.body instanceof Uint8Array) return this.body;
+        if (this.body instanceof ArrayBuffer) return new Uint8Array(this.body);
+        return new TextEncoder().encode(String(this.body));
       }
       async text() {
-        return String(this.body || "");
+        return new TextDecoder().decode(await this._consume());
       }
       async json() {
         return JSON.parse(await this.text());
       }
+      async arrayBuffer() {
+        const b = await this._consume();
+        return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+      }
+      async bytes() {
+        return await this._consume();
+      }
+      async blob() {
+        const b = await this._consume();
+        return new globalThis.Blob([b], { type: this.headers.get("content-type") || "" });
+      }
+      async formData() {
+        const ct = (this.headers.get("content-type") || "").toLowerCase();
+        const text = await this.text();
+        if (ct.indexOf("application/x-www-form-urlencoded") >= 0) {
+          const fd = new globalThis.FormData();
+          new globalThis.URLSearchParams(text).forEach((v, k) => fd.append(k, v));
+          return fd;
+        }
+        throw new TypeError("Request.formData: unsupported content-type (only application/x-www-form-urlencoded)");
+      }
+      clone() {
+        if (this.bodyUsed) throw new TypeError("Request body has already been consumed");
+        return new Request(this, { body: this.body });
+      }
     }
     globalThis.Request = Request;
+  }
+
+  // WinterCG: fetch(input, init) accepts a Request object as input.
+  if (typeof globalThis.fetch === "function" && !globalThis.fetch.__sofuu_request_aware) {
+    const __sofuuBaseFetch = globalThis.fetch;
+    const __sofuuFetch = function (input, init) {
+      if (typeof globalThis.Request === "function" && input instanceof globalThis.Request) {
+        const hdrs = {};
+        if (input.headers && typeof input.headers.forEach === "function") {
+          input.headers.forEach((v, k) => { hdrs[k] = v; });
+        }
+        const opts = Object.assign({ method: input.method, headers: hdrs }, init || {});
+        if (opts.body === undefined && input.body !== null && input.body !== undefined &&
+            input.method !== "GET" && input.method !== "HEAD") {
+          opts.body = input.body;
+        }
+        if (opts.signal === undefined && input.signal !== undefined) opts.signal = input.signal;
+        return __sofuuBaseFetch(input.url, opts);
+      }
+      return __sofuuBaseFetch(input, init);
+    };
+    __sofuuFetch.__sofuu_request_aware = true;
+    globalThis.fetch = __sofuuFetch;
+    if (globalThis.sofuu && globalThis.sofuu.fetch === __sofuuBaseFetch) {
+      globalThis.sofuu.fetch = __sofuuFetch;
+    }
   }
 
   // ── 8. Process enhancements ───────────────────────────────────────

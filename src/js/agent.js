@@ -489,6 +489,14 @@
     var transient = isTransientProviderError(msg);
     if (toolFault) return { code: 'E_TOOL', retryable: transient || retryable };
     if (given) return { code: given, retryable: RETRYABLE_CODES[given] === 1 || retryable };
+    /* A provider that names the context window can be answered by a route
+     * with a larger window (AGP-018 ladder), rather than failing the run. */
+    if (isContextOverflowError(msg)) return { code: 'E_CONTEXT_CAP', retryable: false };
+    /* An explicit rate-limit shape keeps its own code so routing.reason is
+     * E_RATE_LIMIT instead of the generic transport timeout. */
+    if (/\b429\b|rate[\s_-]?limit|too many requests/i.test(msg)) {
+      return { code: 'E_RATE_LIMIT', retryable: true };
+    }
     if (transient) return { code: 'E_TIMEOUT', retryable: true };
     return { code: 'E_INTERNAL', retryable: retryable };
   }
@@ -885,6 +893,30 @@
       var hit = MINIFIED_SCHEMA_CACHE.get(spec);
       if (hit !== undefined) { MINIFIED_SCHEMA_HITS++; return hit; }
     }
+    /* M4.6 (D04): the cross-object cache lives in Rust under a bounded
+     * LeaseGuard store (sofuu.schemaCache) — a WeakMap miss for an
+     * identical schema shape is served natively and the lease released. */
+    var natKey = '';
+    if (typeof sofuu !== 'undefined' && sofuu.schemaCache &&
+        typeof sofuu.schemaCache.acquire === 'function') {
+      try {
+        var rawKey = String(spec.name || '') + '|' + String(spec.description || '') + '|' +
+          JSON.stringify((spec.parameters && typeof spec.parameters === 'object') ? spec.parameters : {});
+        natKey = rawKey.length > 420 ? ('h:' + argsDigest(rawKey)) : rawKey;
+        var natRaw = sofuu.schemaCache.acquire(natKey);
+        var nat = (typeof natRaw === 'string') ? JSON.parse(natRaw) : natRaw;
+        if (nat && nat.ok && typeof nat.value === 'string') {
+          var parsedHit = null;
+          try { parsedHit = JSON.parse(nat.value); } catch (eNatParse) { parsedHit = null; }
+          try { sofuu.schemaCache.release(natKey, nat.lease); } catch (eNatRel) { /* lease expires by TTL anyway */ }
+          if (parsedHit && typeof parsedHit === 'object') {
+            MINIFIED_SCHEMA_HITS++;
+            if (MINIFIED_SCHEMA_CACHE) MINIFIED_SCHEMA_CACHE.set(spec, parsedHit);
+            return parsedHit;
+          }
+        }
+      } catch (eNat) { /* native cache is a speed layer; never a failure. */ }
+    }
     var out = {
       name: spec.name,
       description: clip(String(spec.description || ''), 160),
@@ -919,6 +951,10 @@
       }
     }
     if (MINIFIED_SCHEMA_CACHE) MINIFIED_SCHEMA_CACHE.set(spec, out);
+    if (natKey && typeof sofuu !== 'undefined' && sofuu.schemaCache &&
+        typeof sofuu.schemaCache.put === 'function') {
+      try { sofuu.schemaCache.put(natKey, JSON.stringify(out)); } catch (eNatPut) { /* speed layer */ }
+    }
     return out;
   }
   /* Test hook: the wire-schema cache is otherwise invisible. */
@@ -2850,19 +2886,23 @@
         /* L5: the closure captures the SET, not a client. A tool served
          * from the schema cache has no client yet, so the first call is what
          * spawns the server (and the pool keeps it for the 45 s grace). */
-        exec[exposed] = (function (setArg, toolName) {
+        exec[exposed] = (function (setArg, toolName, exposedName) {
           return async function (args) {
             var client = setArg.client;
             if (!client) {
               var live = await mcpConnect(setArg);
               client = live.client;
             }
-            var res = await client.call('tools/call', { name: toolName, arguments: args || {} });
+            /* AGP-004 dev #7: the approval receipt was minted under the
+             * exposed name (`server__tool` on a clash); carry the canonical
+             * identity so the MCP policy gate can match it. */
+            var res = await client.call('tools/call', { name: toolName, arguments: args || {} },
+              { approvalIdentity: { exposedName: exposedName, serverName: String(setArg.name || ''), rawToolName: toolName } });
             /* T2: full-block mapping (text/image/resource/structuredContent)
              * + isError as a typed failure. */
             return sofuu.tools.mcpResult(res, { maxChars: 12000 });
           };
-        })(set, mname);
+        })(set, mname, exposed);
       }
     }
     /* ── P2.2 policy wrappers (2026-10-15, precision-first; 2026-10-16
@@ -3877,6 +3917,13 @@
      * per-run emission state every hook below shares. None of this can
      * throw: obsEmit/obsPostmortem swallow everything by contract. */
     var obsMode = errorMode;
+    /* AGP-005: an explicit run-level backpressure mode ('fail' | 'pause')
+     * upgrades the sink unless a host already configured it directly. */
+    var __bpMode = String((opts && opts.backpressure) || (d && d.backpressure) || '');
+    if (__bpMode === 'fail' || __bpMode === 'pause') {
+      var __bpSink = eventSinkFor(runId);
+      if (__bpSink.mode === 'drop') __bpSink.mode = __bpMode;
+    }
     var obsPath = obsRunPath(opts, runId);
     var obsLastTool = '';
     /* The context snapshot a crash card carries (SPEC §2): what the run was
@@ -4068,6 +4115,13 @@
      * was asked about instead of rebuilding a possibly-different prompt. */
     var resumeBaseMessages = Array.isArray(opts.resumeBaseMessages)
       ? opts.resumeBaseMessages.slice() : null;
+    /* AGP-030: resumed transcripts keep their multimodal parts and are
+     * re-validated against the model being resumed on. */
+    loopMsgs = await normalizeHistoryMultimodal(
+      loopMsgs,
+      String(opts.model || d.model || ''),
+      String(opts.provider || d.provider || '')
+    );
     /* P4: one parked call is replayed before the model gets the turn back.
      * allow -> execute it through the normal policy/tool path (approval is
      * already satisfied); deny -> answer it in-band so the model can react. */
@@ -4315,6 +4369,37 @@
       if (steps >= d.budget.maxSteps) return 'budget_steps';
       return null;
     }
+    /* AGP-005: explicit backpressure gate — awaited at step/tool boundaries.
+     * 'fail' turns an overflow into E_BACKPRESSURE; 'pause' waits for the
+     * consumer to drain (resumeEvents / a draining observer) up to
+     * opts.backpressureTimeoutMs before failing closed. */
+    async function sinkGate() {
+      var s = EVENT_SINKS[String(runId)];
+      if (!s || !s.observers.length) return;
+      if (s.mode === 'fail' && s.backpressure) {
+        throw makeError('E_BACKPRESSURE', 'event sink overflowed in fail mode (' +
+          s.counters.full + ' full, ' + s.counters.dropped + ' dropped)');
+      }
+      if (!s.paused && !(s.mode === 'pause' && s.backpressure)) return;
+      var limitMs = Math.max(1, (typeof opts.backpressureTimeoutMs === 'number' && opts.backpressureTimeoutMs > 0)
+        ? opts.backpressureTimeoutMs : 30000);
+      var deadline = Date.now() + limitMs;
+      while (!state.cancelled && (s.paused || (s.mode === 'pause' && s.backpressure))) {
+        if (Date.now() >= deadline) {
+          throw makeError('E_BACKPRESSURE', 'event sink stayed paused/full past ' + limitMs + ' ms');
+        }
+        if (s.mode === 'fail' && s.backpressure) {
+          throw makeError('E_BACKPRESSURE', 'event sink overflowed in fail mode');
+        }
+        await new Promise(function (res) {
+          var t = setTimeout(res, Math.max(1, Math.min(25, deadline - Date.now())));
+          s.gateWaiters.push(function () { try { clearTimeout(t); } catch (eT) { /* timer already fired */ } res(); });
+        });
+      }
+      if (s.mode === 'fail' && s.backpressure) {
+        throw makeError('E_BACKPRESSURE', 'event sink overflowed in fail mode');
+      }
+    }
 
     async function finish(answer) {
       if (answer && answer.length > ANSWER_CAP_CHARS) answer = answer.slice(0, ANSWER_CAP_CHARS);
@@ -4387,6 +4472,10 @@
          * to persist into history. Empty array on plain turns (falsy length
          * checks keep old callers working). */
         transcript: (depth === 0) ? turnTranscript() : undefined,
+        /* AGP-030: the user task's multimodal parts so drivers can persist
+         * them into conversation history (and resumes replay them). */
+        media: (taskImages.length || taskAudio.length)
+          ? { images: taskImages.slice(), audio: taskAudio.slice() } : undefined,
         /* P3.2: true only when the opt-in verify round ran and adopted its
          * corrected answer (undefined on sub-runs/stops — no false signal). */
         verified: (depth === 0 && !stopped) ? verified : undefined,
@@ -4488,7 +4577,7 @@
       }
       if (durableRun) {
         try {
-          var jr = await effectsRead(String(runId));
+          var jr = await _fx_effectsRead(String(runId));
           var counts = { intent: 0, committed: 0, aborted: 0 };
           for (var jri = 0; jri < jr.records.length; jri++) {
             var jrk = String(jr.records[jri].kind || '');
@@ -4505,13 +4594,13 @@
       /* AGP-034: opt-in OTLP export. The span map is pure; the POST is
        * best-effort under a ceiling, and a collector that is down can only
        * ever add a diagnostic — never change the answer. */
-      if (otelEnabled(opts && opts.otel)) {
+      if (_fx_otelEnabled(opts && opts.otel)) {
         try {
-          var spanSet = otelSpans(trace, {
+          var spanSet = _fx_otelSpans(trace, {
             runId: runId, agent: d.name, model: String(opts.model || d.model || ''),
             startedAt: started, status: stopped ? 'failed' : 'ok',
           });
-          var exp = await otelExport(spanSet, Object.assign({ runId: runId },
+          var exp = await _fx_otelExport(spanSet, Object.assign({ runId: runId },
             (opts && opts.otel && typeof opts.otel === 'object') ? opts.otel : {}));
           res.otel = { traceId: spanSet.traceId, spans: spanSet.spans.length,
                        sampled: spanSet.sampled, exported: !!(exp && exp.ok),
@@ -5300,55 +5389,37 @@
       var rawTaskParts = Array.isArray(task) ? task : (Array.isArray(opts.parts) ? opts.parts : null);
       var partText = null;
       var partImages = [];
+      var partAudio = [];
+      var partsModel = String(opts.model || d.model || '');
+      var partsProvider = String(opts.provider || d.provider || '');
       if (rawTaskParts) {
-        var pv = validateContentParts(rawTaskParts);
-        if (!pv.ok) throw makeError(pv.code || 'E_SCHEMA', pv.error || 'invalid content parts');
-        /* The wire is the limit, not just the model: audio has no content-part
-         * encoding in the native chat layer, so refuse it before a capability
-         * check can imply a model that accepts it. */
-        for (var ai = 0; ai < rawTaskParts.length; ai++) {
-          if (rawTaskParts[ai] && rawTaskParts[ai].type === 'audio') {
-            throw makeError('E_CAP_MISSING',
-              'audio message parts are not supported by this chat wire; transcribe the audio first');
-          }
-        }
-        requirePartsCapability(pv.parts, String(opts.model || d.model || ''));
-        var texts = [];
-        for (var pi = 0; pi < rawTaskParts.length; pi++) {
-          var pr0 = rawTaskParts[pi];
-          if (pr0.type === 'text') { texts.push(String(pr0.text)); continue; }
-          if (pr0.type === 'audio') {
-            throw makeError('E_CAP_MISSING',
-              'audio message parts are not supported by this chat wire; transcribe the audio first');
-          }
-          if (pr0.type === 'image') {
-            if (typeof pr0.data === 'string' && pr0.data.length) {
-              partImages.push(pr0.data.indexOf('data:') === 0
-                ? pr0.data : ('data:' + String(pr0.mime) + ';base64,' + pr0.data));
-            } else if (pr0.path) {
-              var imgBytes = await sofuu.fs.readFileBytes(String(pr0.path));
-              partImages.push('data:' + String(pr0.mime) + ';base64,' + bytesToBase64(imgBytes));
-            }
-          }
-        }
-        partText = texts.join('\n');
+        var wireParts = await partsToWire(rawTaskParts, partsModel, partsProvider);
+        partText = wireParts.text;
+        partImages = wireParts.images;
+        partAudio = wireParts.audio;
       }
       var taskImages = partImages.concat(Array.isArray(opts.images) ? opts.images.filter(function (u) {
         return typeof u === 'string' && u.indexOf('data:image/') === 0;
       }) : []).slice(0, 8);
+      var taskAudio = partAudio.slice(0, 4);
       var taskMsg = { role: 'user',
                       content: (partText !== null ? partText : String(task == null ? '' : task)) +
                                (opts.context ? '\n\n--- context ---\n' + opts.context : '') };
       if (taskImages.length) taskMsg.images = taskImages;
+      if (taskAudio.length) taskMsg.audio = taskAudio;
       /* LONG-HORIZON: fitGuard's drop-oldest rung must be able to find
        * the ORIGINAL TASK even when it is mid-array (history in front,
        * tool rounds behind) — without this marker a context-pressure run
        * could shed the task itself and keep working aimlessly. Non-
        * enumerable so the wire builders' JSON.stringify never sends it. */
       Object.defineProperty(taskMsg, '_sofuu_task', { value: true, enumerable: false });
-      var histClean = foldHistoricalToolResults(Array.isArray(opts.history) ? opts.history : []);
+      var histClean = await normalizeHistoryMultimodal(
+        foldHistoricalToolResults(Array.isArray(opts.history) ? opts.history : []),
+        partsModel,
+        partsProvider
+      );
       var messages = (resumeBaseMessages && resumeBaseMessages.length)
-        ? resumeBaseMessages
+        ? await normalizeHistoryMultimodal(resumeBaseMessages.slice(), partsModel, partsProvider)
         : [{ role: 'system', content: runSystem + identityLine }]
           .concat(ctxParts.length ? [{ role: 'user', content: ctxParts.join('\n\n') }] : [])
           .concat(histClean)
@@ -5989,6 +6060,7 @@
       }
 
       async function execOneTool(name, args, callId) {
+        await sinkGate();
         own.toolCalls++; tree.toolCalls++;
         var toolStartedAt = Date.now();
         /* T1: which adapter owns this name (inline | builtin | host | mcp).
@@ -6172,7 +6244,7 @@
                * bounced as unknown-id and every ask timed out to deny).
                * The await still wraps it with the tool ceiling. */
               pendingPromise = new Promise(function (resA) {
-                AGENT_PENDING_APPROVALS[apId] = { resolve: resA, tool: name };
+                AGENT_PENDING_APPROVALS[apId] = { resolve: resA, tool: name, runId: String(runId || '') };
               });
               apFn = function () { return pendingPromise; };
             }
@@ -6252,7 +6324,7 @@
           if (!state.effectJournalLoaded) {
             state.effectJournalLoaded = true;
             try {
-              state.effectJournal = await effectsRead(String(runId));
+              state.effectJournal = await _fx_effectsRead(String(runId));
             } catch (eJ0) {
               throw makeError('E_EFFECT_IO',
                 'durable run could not read its effect journal: ' + String((eJ0 && eJ0.message) || eJ0));
@@ -6260,7 +6332,7 @@
           }
           own.effectSeq = (own.effectSeq || 0) + 1;
           effectId = String(runId) + ':tool:' + own.effectSeq;
-          var argsHash = effectsHash(name, args);
+          var argsHash = _fx_effectsHash(name, args);
           var priorEff = state.effectJournal && state.effectJournal.byEffect
             ? state.effectJournal.byEffect[effectId] : null;
           if (priorEff && priorEff.commit && priorEff.commit.argsHash &&
@@ -6282,7 +6354,7 @@
             effectId = null;   /* nothing new to journal */
             adoptedFromJournal = true;
           } else {
-            await effectsAppend(String(runId), 'intent', {
+            await _fx_effectsAppend(String(runId), 'intent', {
               effectId: effectId, tool: name, argsHash: argsHash,
               stepId: String(stepsTotal),
             });
@@ -6449,9 +6521,9 @@
         if (effectId) {
           try {
             var effText = String(cappedR.text === undefined || cappedR.text === null ? '' : cappedR.text);
-            await effectsAppend(String(runId), toolOk ? 'committed' : 'aborted', {
-              effectId: effectId, tool: name, argsHash: effectsHash(name, args),
-              resultRef: effectsHash(name, effText),
+            await _fx_effectsAppend(String(runId), toolOk ? 'committed' : 'aborted', {
+              effectId: effectId, tool: name, argsHash: _fx_effectsHash(name, args),
+              resultRef: _fx_effectsHash(name, effText),
               resultInline: toolOk ? clip(effText, 8000) : undefined,
               error: toolOk ? undefined : clip(String(toolErrorCode || 'E_TOOL'), 80),
             });
@@ -6767,7 +6839,7 @@
                                       waitMs, 'onError prompt timed out');
             } else {
               raw = await withTimeout(withCancelGuard(state, new Promise(function (resA) {
-                AGENT_PENDING_APPROVALS[info.id] = { resolve: resA, tool: 'on_error' };
+                AGENT_PENDING_APPROVALS[info.id] = { resolve: resA, tool: 'on_error', runId: String(runId || '') };
               })), waitMs, 'onError prompt timed out');
             }
           } catch (eAsk) {
@@ -7130,6 +7202,7 @@
        * run scope (shared with turnTranscript) since 2026-09-03 e. */
       for (;;) {
         await yieldCooperative();
+        await sinkGate();
         state.emptyRetriesRound = 0; /* LONG-HORIZON: fresh empty-stream allowance per round */
         state.progressiveRetriesRound = 0; /* P1.4: fresh escalation allowance per round */
         var breach0 = budgetBreach();
@@ -7960,6 +8033,7 @@
                   prompt_chars: obsMsgsChars(msgs), plain: true }, false);
         var sres;
         for (;;) {
+          await sinkGate();
           try { sres = await streamWithRetry(o, onThink, onDelta); break; }
           catch (eF) {
             if (state.cancelled || salvageMode) throw eF;
@@ -7975,6 +8049,42 @@
               var fgR = fitGuard(o, o.messages);
               o.messages = fgR.msgs;
               if (fgR.structural) o.cacheAnchorCount = undefined;
+              continue;
+            }
+            /* AGP-018: the declared fallback ladder also applies on the
+             * plain (no-tools) path — a rate limit / context overflow that
+             * outlived the retry ladder walks to the next declared route. */
+            var faRouteErr = classifyError(eF);
+            if (routePlan.length > 1 && ROUTE_FALLBACK_CODES[faRouteErr.code]) {
+              var faNext = routeIndex + 1;
+              if (faNext >= routePlan.length) {
+                throw makeError('E_ROUTE_EXHAUSTED',
+                  'every declared model route failed (' + routePlan.length + ' tried); last error ' +
+                  faRouteErr.code + ': ' + clip(String((eF && eF.message) || eF), 200));
+              }
+              if (routeBustsBudget(d, own, routePlan[faNext])) {
+                throw makeError('E_ROUTE_BUDGET',
+                  'fallback to route ' + faNext + ' would exceed routing.maxCostUsd (' +
+                  d.routing.maxCostUsd + ' USD)');
+              }
+              var faFrom = routePlan[routeIndex];
+              routeIndex = faNext;
+              applyRoute(routeIndex);
+              emit('route', { from: { provider: faFrom.provider, model: faFrom.model },
+                              to: { provider: routePlan[routeIndex].provider, model: routePlan[routeIndex].model },
+                              reason: faRouteErr.code, attempt: routeIndex });
+              obsEmit(runId, obsPath, 'route', stepsTotal,
+                      { attempt: routeIndex, reason: faRouteErr.code,
+                        from: String(faFrom.model || ''), to: String(routePlan[routeIndex].model || '') }, false);
+              refreshPlan();
+              o = aiOpts(d, opts, msgs, null, faAnchor);
+              if (lastPlan && lastPlan.maxOutput > 0) {
+                if (o.max_tokens > 0 && o.max_tokens > lastPlan.maxOutput) o.max_tokens = lastPlan.maxOutput;
+                else if (!(o.max_tokens > 0)) o.max_tokens = lastPlan.maxOutput;
+              }
+              var fgR2 = fitGuard(o, o.messages);
+              o.messages = fgR2.msgs;
+              if (fgR2.structural) o.cacheAnchorCount = undefined;
               continue;
             }
             throw eF;
@@ -9174,7 +9284,7 @@
    * hash-keyed .bc snapshot next to it (sofuu.aotEval) so later loads
    * skip parse+compile. Invalid files are listed, never fatal. */
   async function loadDir(dir) {
-    var out = { loaded: [], broken: [], aotHits: 0, compiled: 0 };
+    var out = { loaded: [], broken: [], aotHits: 0, compiled: 0, declarative: 0 };
     dir = dir || (sofuuDir() + '/agents');
     if (!sofuu.fs || !sofuu.fs.readdir) return out;
     /* The agents folder is sofuu's to provide: create it on load so the user
@@ -9219,6 +9329,29 @@
         }
       } catch (e) {
         out.broken.push({ file: files[i], error: clip(String((e && e.message) || e), 200) });
+      }
+    }
+    /* AGP-011: declarative definitions (<name>.agent.json) load as first-class
+     * agents; an explicit .js source for the same name wins when both exist. */
+    var jfiles = names.filter(function (f) { return /\.agent\.json$/.test(String(f)); }).sort();
+    for (var j = 0; j < jfiles.length; j++) {
+      try {
+        var jraw = await sofuu.fs.readFile(dir + '/' + jfiles[j]);
+        var jdoc = JSON.parse(String(jraw));
+        if (!jdoc || typeof jdoc !== 'object' || jdoc.schema !== 1 || !jdoc.name) {
+          throw makeError('E_AGENT_INVALID', 'declarative agent document needs schema:1 and name');
+        }
+        var jn = String(jdoc.name);
+        if (REGISTRY[jn]) continue;
+        var def0 = {};
+        for (var jk in jdoc) {
+          if (Object.prototype.hasOwnProperty.call(jdoc, jk) && jk !== 'schema') def0[jk] = jdoc[jk];
+        }
+        define(def0, {});
+        out.loaded.push(jn);
+        out.declarative++;
+      } catch (eJson) {
+        out.broken.push({ file: jfiles[j], error: clip(String((eJson && eJson.message) || eJson), 200) });
       }
     }
     return out;
@@ -9746,12 +9879,30 @@
       q: [],
       observers: [],
       closed: false,
-      counters: { emitted: 0, delivered: 0, coalesced: 0, dropped: 0, full: 0, observer_errors: 0 },
+      /* AGP-005 explicit flow control: 'drop' is the interactive default;
+       * 'fail' turns an overflow into a run-ending E_BACKPRESSURE; 'pause'
+       * makes the producer wait for the consumer to drain. */
+      mode: 'drop',
+      paused: false,
+      backpressure: false,
+      gateWaiters: [],
+      counters: { emitted: 0, delivered: 0, coalesced: 0, dropped: 0, full: 0, observer_errors: 0, backpressure: 0 },
       pendingDelta: null,
       pendingTool: {},
     };
     EVENT_SINKS[key] = s;
     return s;
+  }
+  function sinkNoteBackpressure(s) {
+    s.backpressure = true;
+    s.counters.backpressure++;
+  }
+  function sinkReleaseGate(s) {
+    var ws = s.gateWaiters;
+    s.gateWaiters = [];
+    for (var i = 0; i < ws.length; i++) {
+      try { ws[i](); } catch (eG) { /* a gate waiter that threw must not block the rest. */ }
+    }
   }
   function sinkDeliver(s, ev) {
     if (!s.observers.length) return true;
@@ -9787,6 +9938,7 @@
       return true;
     }
     if (s.q.length >= s.cap) {
+      var terminalKind = (kind === 'run_end' || kind === 'run_complete' || kind === 'halted' || kind === 'fatal_error');
       if (priority) {
         /* Make room by evicting the oldest low-priority event; if every
          * queued event is priority, the sink is genuinely stuck and the
@@ -9797,23 +9949,26 @@
         }
         if (!evicted) {
           s.counters.full++;
-          if (kind !== 'run_end' && kind !== 'run_complete' && kind !== 'halted') return false;
+          if (s.mode === 'fail' || s.mode === 'pause') sinkNoteBackpressure(s);
+          if (!terminalKind) return false;
         }
       } else {
         s.counters.full++;
         s.counters.dropped++;
+        if (s.mode === 'fail' || s.mode === 'pause') sinkNoteBackpressure(s);
         return false;
       }
     }
     s.q.push(ev);
-    /* A drained observer gets the queue immediately; a full one keeps it
-     * bounded and reports the drop above. */
-    if (s.observers.length) sinkDrain(s.runId, s.cap);
+    /* A drained observer gets the queue immediately; a paused/full one keeps
+     * it bounded and reports the drop above. */
+    if (s.observers.length && !s.paused) sinkDrain(s.runId, s.cap);
     return true;
   }
   function sinkDrain(runId, max) {
     var s = EVENT_SINKS[String(runId == null ? '' : runId)];
     if (!s) return 0;
+    if (s.paused) return 0;
     var n = 0;
     var cap = (typeof max === 'number' && max > 0) ? max : s.cap;
     while (s.q.length && n < cap) {
@@ -9826,7 +9981,37 @@
       s.pendingDelta = null;
       sinkDeliver(s, d);
     }
+    if (s.q.length < s.cap) {
+      s.backpressure = false;
+      sinkReleaseGate(s);
+    }
     return n;
+  }
+  /* AGP-005 explicit flow-control surface. */
+  function setEventSinkMode(runId, mode) {
+    var m = String(mode || '');
+    if (m !== 'drop' && m !== 'fail' && m !== 'pause') {
+      throw makeError('E_INVALID_ARGS', "setEventSinkMode: expected 'drop', 'fail' or 'pause'");
+    }
+    var s = eventSinkFor(runId);
+    s.mode = m;
+    if (m !== 'fail') s.backpressure = false;
+    if (m === 'drop') s.paused = false;
+    return { ok: true, mode: m };
+  }
+  function pauseEventSink(runId) {
+    var s = eventSinkFor(runId);
+    s.paused = true;
+    return { ok: true, paused: true, queued: s.q.length };
+  }
+  function resumeEventSink(runId) {
+    var s = EVENT_SINKS[String(runId == null ? '' : runId)];
+    if (!s) return { ok: true, drained: 0 };
+    s.paused = false;
+    s.backpressure = false;
+    var drained = sinkDrain(s.runId, s.cap);
+    sinkReleaseGate(s);
+    return { ok: true, drained: drained, queued: s.q.length };
   }
   function eventSinkStats(runId) {
     var s = EVENT_SINKS[String(runId == null ? '' : runId)];
@@ -10134,6 +10319,104 @@
     }
     return true;
   }
+  /* AGP-030: which provider wires can carry audio content parts. OpenAI-
+   * compatible chat completions accepts `input_audio`; Anthropic messages
+   * and the native local Ollama wire have no audio part encoding. */
+  function wireSupportsAudio(provider) {
+    var p = String(provider || '').toLowerCase();
+    if (p === 'anthropic' || p === 'local' || p === 'ollama' || p === 'llamacpp') return false;
+    return true;
+  }
+  /* Validate + encode one content-part array into the wire shape shared by
+   * the current task and every history/resume message:
+   * { text, images:[dataURL], audio:[dataURL] }. Capability and wire checks
+   * run BEFORE anything is encoded, so an unsupported modality fails closed. */
+  async function partsToWire(rawContent, model, provider) {
+    var v = validateContentParts(rawContent);
+    if (!v.ok) throw makeError(v.code || 'E_SCHEMA', v.error || 'invalid content parts');
+    var hasAudio = false;
+    for (var i = 0; i < v.parts.length; i++) {
+      if (v.parts[i].type === 'audio') hasAudio = true;
+    }
+    if (hasAudio && !wireSupportsAudio(provider)) {
+      throw makeError('E_CAP_MISSING', 'audio message parts are not supported by the "' +
+        String(provider || '') + '" chat wire; transcribe the audio first');
+    }
+    requirePartsCapability(v.parts, model);
+    var texts = [], images = [], audio = [];
+    var src = Array.isArray(rawContent) ? rawContent : [{ type: 'text', text: String(rawContent == null ? '' : rawContent) }];
+    for (var j = 0; j < src.length; j++) {
+      var pr = src[j];
+      var type = String((pr && pr.type) || '');
+      if (type === 'text') { texts.push(String(pr.text)); continue; }
+      if (type !== 'image' && type !== 'audio') continue;
+      var b64 = null;
+      if (typeof pr.data === 'string' && pr.data.length) {
+        if (pr.data.indexOf('data:') === 0) {
+          if (type === 'image') images.push(pr.data); else audio.push(pr.data);
+          continue;
+        }
+        b64 = pr.data;
+      } else if (pr.path) {
+        var bytes = await sofuu.fs.readFileBytes(String(pr.path));
+        b64 = bytesToBase64(bytes);
+      } else if (pr.data && typeof pr.data.byteLength === 'number' && pr.data.byteLength > 0) {
+        b64 = bytesToBase64(pr.data);
+      }
+      if (b64 === null) continue;
+      var url = 'data:' + String(pr.mime) + ';base64,' + b64;
+      if (type === 'image') images.push(url); else audio.push(url);
+    }
+    return { text: texts.join('\n'), images: images, audio: audio };
+  }
+  /* AGP-030: history messages survive multi-turn resumes with their media.
+   * Accepts either content-part arrays or already-encoded images/audio
+   * arrays; re-validates capabilities for the CURRENT model on every turn
+   * (switching to a text-only model on resume refuses typed, never drops). */
+  async function normalizeHistoryMultimodal(list, model, provider) {
+    if (!Array.isArray(list)) return list;
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (!m || typeof m !== 'object') { out.push(m); continue; }
+      var isParts = Array.isArray(m.content);
+      var imgs = (Array.isArray(m.images) && m.images.length) ? m.images : null;
+      var auds = (Array.isArray(m.audio) && m.audio.length) ? m.audio : null;
+      if (!isParts && !imgs && !auds) { out.push(m); continue; }
+      var copy = Object.assign({}, m);
+      if (isParts) {
+        var wire = await partsToWire(m.content, model, provider);
+        copy.content = wire.text;
+        if (wire.images.length) copy.images = wire.images; else delete copy.images;
+        if (wire.audio.length) copy.audio = wire.audio; else delete copy.audio;
+      } else {
+        var meta = [];
+        if (imgs) {
+          for (var ii = 0; ii < imgs.length; ii++) {
+            if (typeof imgs[ii] !== 'string' || imgs[ii].indexOf('data:image/') !== 0) {
+              throw makeError('E_SCHEMA', 'history message image must be a data:image/ URL');
+            }
+            meta.push({ type: 'image', mime: 'image/png', data: 'x' });
+          }
+        }
+        if (auds) {
+          for (var aa = 0; aa < auds.length; aa++) {
+            if (typeof auds[aa] !== 'string' || auds[aa].indexOf('data:audio/') !== 0) {
+              throw makeError('E_SCHEMA', 'history message audio must be a data:audio/ URL');
+            }
+            meta.push({ type: 'audio', mime: 'audio/wav', data: 'x' });
+          }
+          if (!wireSupportsAudio(provider)) {
+            throw makeError('E_CAP_MISSING', 'audio message parts in history are not supported by the "' +
+              String(provider || '') + '" chat wire; transcribe the audio first');
+          }
+        }
+        requirePartsCapability(meta, model);
+      }
+      out.push(copy);
+    }
+    return out;
+  }
   /* Small, dependency-free base64 for image bytes read from a path. */
   function bytesToBase64(bytes) {
     var abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -10318,7 +10601,61 @@
      * that resurrects the agent on the next load. */
     return { safe: safe, js: dir + '/' + safe + '.agent.js',
              legacy: dir + '/' + safe + '.js',
+             declarative: dir + '/' + safe + '.agent.json',
              manifest: dir + '/' + safe + '.manifest.json' };
+  }
+  /* AGP-011: a declarative definition is persisted as JSON instead of
+   * requiring raw JS source. Function values (inline tool handlers, hooks)
+   * cannot cross JSON; they are dropped and named in `omitted` so the
+   * limitation is explicit, never silent. */
+  function containsFunctionValue(v, depth) {
+    if ((depth || 0) > 6) return false;
+    if (typeof v === 'function') return true;
+    if (v && typeof v === 'object') {
+      if (Array.isArray(v)) {
+        for (var i = 0; i < v.length; i++) if (containsFunctionValue(v[i], (depth || 0) + 1)) return true;
+        return false;
+      }
+      for (var k in v) {
+        if (Object.prototype.hasOwnProperty.call(v, k) && containsFunctionValue(v[k], (depth || 0) + 1)) return true;
+      }
+    }
+    return false;
+  }
+  function declarativeDoc(d) {
+    var src = (d && d.raw) || {};
+    var doc = { schema: 1, name: String(d.name || '') };
+    var omitted = [];
+    for (var k in src) {
+      if (!Object.prototype.hasOwnProperty.call(src, k)) continue;
+      if (k === 'name' || k === 'schema') continue;
+      var v = src[k];
+      if (typeof v === 'function' || containsFunctionValue(v, 0)) { omitted.push(k); continue; }
+      try {
+        if (v === undefined) continue;
+        var json = JSON.stringify(v);
+        if (json === undefined) { omitted.push(k); continue; }
+        doc[k] = JSON.parse(json);
+      } catch (eJ) { omitted.push(k); }
+    }
+    if (doc.system === undefined && typeof d.system === 'string') doc.system = d.system;
+    if (doc.provider === undefined && d.provider) doc.provider = d.provider;
+    if (doc.model === undefined && d.model) doc.model = d.model;
+    return { doc: doc, omitted: omitted };
+  }
+  async function writeDeclarative(dir, d) {
+    if (!sofuu.fs || typeof sofuu.fs.writeFile !== 'function') {
+      return { ok: false, omitted: [], reason: 'host cannot write agent files' };
+    }
+    var f = agentFiles(dir, d.name);
+    var built = declarativeDoc(d);
+    try {
+      if (sofuu.fs.mkdir) { try { await sofuu.fs.mkdir(dir, { recursive: true }); } catch (eMk) { /* existing dir */ } }
+      await sofuu.fs.writeFile(f.declarative, JSON.stringify(built.doc, null, 2) + '\n');
+      return { ok: true, omitted: built.omitted, path: f.declarative };
+    } catch (eW) {
+      return { ok: false, omitted: built.omitted, reason: String((eW && eW.message) || eW) };
+    }
   }
   function systemHash(d) {
     /* AGP-017: a prompt-backed def is versioned by the prompt BYTES, not by
@@ -10347,6 +10684,9 @@
     var d = handle._def;
     var dir = agentsDir(opts);
     var persisted = false;
+    var declarative = false;
+    var omitted = [];
+    var reason = '';
     if (opts.source) {
       if (!sofuu.fs || typeof sofuu.fs.writeFile !== 'function') {
         throw makeError('E_CAPABILITY', 'agent.register: this host cannot write agent files');
@@ -10358,10 +10698,20 @@
        * is written afterwards, so a half-file never claims to be current. */
       await sofuu.fs.writeFile(f.js, String(opts.source));
       persisted = true;
+    } else {
+      /* AGP-011: declarative persistence — the definition is written as
+       * <name>.agent.json so no raw JS source is required to survive a
+       * restart. Function-valued fields (inline tool handlers) cannot cross
+       * JSON and are reported in `omitted`. */
+      var wd = await writeDeclarative(dir, d);
+      omitted = wd.omitted || [];
+      if (wd.ok) { persisted = true; declarative = true; }
+      else reason = 'registered in memory only: ' + (wd.reason || 'could not persist') +
+        (omitted.length ? '; omitted function fields: ' + omitted.join(', ') : '');
     }
     await writeManifest(dir, d);
-    return { name: d.name, version: systemHash(d), persisted: persisted, dir: dir,
-             reason: persisted ? '' : 'no source supplied: registered in memory only' };
+    return { name: d.name, version: systemHash(d), persisted: persisted, declarative: declarative,
+             omitted: omitted, dir: dir, reason: reason };
   }
   async function updateAgent(name, patch, opts) {
     opts = opts || {};
@@ -10386,15 +10736,24 @@
     var next = normalizeDef(merged, opts);
     REGISTRY[d.name] = next;
     var dir = agentsDir(opts);
+    var persisted = false;
+    var declarative = false;
+    var omitted = [];
     if (opts.source) {
       var f = agentFiles(dir, d.name);
       if (sofuu.fs && typeof sofuu.fs.writeFile === 'function') {
         if (sofuu.fs.mkdir) { try { await sofuu.fs.mkdir(dir, { recursive: true }); } catch (eMk3) { /* existing dir */ } }
         await sofuu.fs.writeFile(f.js, String(opts.source));
+        persisted = true;
       }
+    } else {
+      var wd = await writeDeclarative(dir, next);
+      omitted = wd.omitted || [];
+      if (wd.ok) { persisted = true; declarative = true; }
     }
     await writeManifest(dir, next);
-    return { name: next.name, version: systemHash(next), updated: true };
+    return { name: next.name, version: systemHash(next), updated: true,
+             persisted: persisted, declarative: declarative, omitted: omitted };
   }
   async function removeAgent(name, opts) {
     opts = opts || {};
@@ -10422,6 +10781,8 @@
                    : (sofuu.fs && typeof sofuu.fs.rm === 'function') ? sofuu.fs.rm : null;
     if (rmManifest) {
       try { await rmManifest(f.manifest); } catch (eUn) { /* no manifest */ }
+      /* AGP-011: the declarative sidecar is part of the definition too. */
+      try { await rmManifest(f.declarative); } catch (eJson) { /* none */ }
       /* Derived AOT snapshots are never a source of truth, but a stale one
        * next to a deleted definition is just litter. */
       try { await rmManifest(dir + '/' + f.safe + '.bc'); } catch (eBc1) { /* none */ }
@@ -10870,7 +11231,8 @@
   A.pendingApprovals = function () {
     var out = [];
     for (var k in AGENT_PENDING_APPROVALS) {
-      out.push({ id: k, tool: AGENT_PENDING_APPROVALS[k].tool });
+      out.push({ id: k, tool: AGENT_PENDING_APPROVALS[k].tool,
+                 runId: AGENT_PENDING_APPROVALS[k].runId || '' });
     }
     return out;
   };
@@ -10894,6 +11256,15 @@
   /* Test/host hook: drive the sink directly (the loop reaches it through
    * obsEmit, which is private). */
   A._sinkEmit = sinkEmit;
+  /* AGP-005 explicit flow control: setEventSinkMode(runId,'drop'|'fail'|'pause'),
+   * pauseEvents/resumeEvents (async consumer pause()/resume()), sinkBackpressure. */
+  A.setEventSinkMode = setEventSinkMode;
+  A.pauseEvents = pauseEventSink;
+  A.resumeEvents = resumeEventSink;
+  A.sinkBackpressure = function (runId) {
+    var s = EVENT_SINKS[String(runId == null ? '' : runId)];
+    return !!(s && s.backpressure);
+  };
 
   /* ── AGP-010: deterministic sub-agent synthesis ───────────────────
    * {text, mode, used, dropped, confidence}. No model call unless the caller
@@ -10910,6 +11281,153 @@
    * The same canonicalizer sofuu.events.canonicalUsage exposes, applied to a
    * run-shaped usage object. */
   A.canonicalUsage = canonicalUsage;
+
+  /* ── M4.7: typed SDK inspection surface (session/memory/model/tool) ──
+   * One JSON contract shared by JS callers, the C-ABI funnel
+   * (`agent.inspectSession` …), and the typed Swift/Kotlin wrappers.
+   * Every shape carries a canonical `usage` envelope where usage exists. */
+  A.inspectSession = function (arg, opts) {
+    var isObj = !!(arg && typeof arg === 'object');
+    var o = isObj ? arg : (opts && typeof opts === 'object' ? opts : {});
+    var id = isObj ? String(arg.id || arg.sid || '') : String(arg || '');
+    var project = String(o.project || '.');
+    if (!id) {
+      var rawList = (sofuu.session && typeof sofuu.session.list === 'function')
+        ? sofuu.session.list(JSON.stringify({ project: project })) : '{"ok":true,"sessions":[]}';
+      var listObj = JSON.parse(rawList);
+      var arr = (listObj && Array.isArray(listObj.sessions)) ? listObj.sessions : [];
+      var outList = [];
+      for (var i = 0; i < arr.length; i++) {
+        var s0 = arr[i] || {};
+        outList.push({
+          id: String(s0.id || ''), title: String(s0.title || ''),
+          updated: s0.updated || '', turns: Number(s0.turns) || 0,
+          kind: s0.kind || undefined, status: s0.status || undefined,
+          error: s0.error || undefined,
+        });
+      }
+      return { ok: true, object: 'list', sessions: outList };
+    }
+    if (!sofuu.session || typeof sofuu.session.export !== 'function') {
+      throw makeError('E_CAPABILITY', 'session inspection requires sofuu.session.export');
+    }
+    var docText = sofuu.session.export(JSON.stringify({ project: project, sid: id }));
+    var doc = JSON.parse(docText);
+    if (!doc || doc.ok === false) {
+      throw makeError((doc && doc.code) || 'E_SESSION_NOT_FOUND',
+        String((doc && doc.message) || ('session not found: ' + id)));
+    }
+    var session = (doc && doc.session) || {};
+    var turnsRaw = Array.isArray(doc && doc.turns) ? doc.turns : [];
+    var agg = { promptTokens: 0, completionTokens: 0, llmCalls: 0, toolCalls: 0 };
+    var turns = [];
+    for (var t = 0; t < turnsRaw.length; t++) {
+      var tr = turnsRaw[t] || {};
+      var cu = canonicalUsage(tr.usage || {});
+      agg.promptTokens += cu.promptTokens | 0;
+      agg.completionTokens += cu.completionTokens | 0;
+      agg.llmCalls += cu.llmCalls | 0;
+      agg.toolCalls += Array.isArray(tr.tools) ? tr.tools.length : 0;
+      turns.push({
+        id: String(tr.id || ''), index: Number(tr.index) || t,
+        status: String(tr.status || 'done'),
+        promptChars: String(tr.prompt == null ? '' : tr.prompt).length,
+        answerChars: String(tr.answer == null ? '' : tr.answer).length,
+        toolPairs: Array.isArray(tr.tool_pairs) ? tr.tool_pairs.length : 0,
+        usage: cu,
+      });
+    }
+    agg.model = String(session.model || '');
+    agg.provider = String(session.provider || '');
+    return {
+      ok: true, id: String(session.id || id), title: String(session.title || ''),
+      model: String(session.model || ''), provider: String(session.provider || ''),
+      kind: String(session.kind || 'chat'), status: String(session.status || 'active'),
+      created: String(session.created || ''), updated: String(session.updated || ''),
+      turns: turns, usage: canonicalUsage(agg),
+    };
+  };
+
+  A.inspectMemory = function (opts) {
+    opts = (opts && typeof opts === 'object') ? opts : {};
+    var target = { name: 'inspect', memory: 'on' };
+    if (opts.brainPath) target.brainPath = String(opts.brainPath);
+    if (opts.backend) target.memoryBackend = String(opts.backend);
+    var entry = A.brainFor(target);
+    if (!entry || !entry.cma) {
+      return { ok: true, available: false, count: 0, brainPath: String(opts.brainPath || '') };
+    }
+    var cma = entry.cma;
+    var stats = null;
+    try { stats = (typeof cma.stats === 'function') ? cma.stats() : null; } catch (eSt) { stats = null; }
+    if (typeof stats === 'string') {
+      try { stats = JSON.parse(stats); } catch (eSt2) { /* keep as JSON string */ }
+    }
+    var count = 0;
+    try { count = (typeof cma.count === 'function') ? (cma.count() | 0) : 0; } catch (eCnt) { count = 0; }
+    var items = [];
+    if (opts.limit && typeof cma.list === 'function') {
+      try {
+        var lr = cma.list({ offset: opts.offset || 0, limit: Math.min(200, opts.limit | 0) });
+        var lo = (typeof lr === 'string') ? JSON.parse(lr) : lr;
+        var arrM = (lo && Array.isArray(lo.items)) ? lo.items : [];
+        for (var i = 0; i < arrM.length; i++) {
+          var it = arrM[i] || {};
+          items.push({ id: it.id, text: clip(String(it.text || ''), 200), role: String(it.role || '') });
+        }
+      } catch (eList) { /* optional listing */ }
+    }
+    return {
+      ok: true, available: true, count: count,
+      backend: String(entry.backend || ''),
+      brainPath: String(opts.brainPath || ''),
+      stats: stats || undefined,
+      items: items.length ? items : undefined,
+    };
+  };
+
+  A.inspectModel = function (arg, baseUrl) {
+    var isObj = !!(arg && typeof arg === 'object');
+    var m = String(isObj ? (arg.model || '') : (arg || ''));
+    var bu = String(isObj ? (arg.baseUrl || '') : (baseUrl || ''));
+    if (!m) throw makeError('E_INVALID_ARGS', 'inspectModel: model is required');
+    var capsRaw = null;
+    try {
+      if (sofuu.ai && typeof sofuu.ai.modelCaps === 'function') {
+        capsRaw = sofuu.ai.modelCaps(m, bu || undefined);
+      }
+    } catch (eCaps) { capsRaw = null; }
+    var caps = null;
+    if (typeof capsRaw === 'string') {
+      try { caps = JSON.parse(capsRaw); } catch (eP) { caps = null; }
+    } else if (capsRaw && typeof capsRaw === 'object') {
+      caps = capsRaw;
+    }
+    return {
+      ok: true, model: m, baseUrl: bu,
+      contextWindow: (caps && (caps.contextWindow || caps.context_window || caps.window)) || null,
+      maxOutput: (caps && (caps.maxOutput || caps.max_output)) || null,
+      caps: caps || null,
+    };
+  };
+
+  A.inspectTool = function (arg) {
+    var isObj = !!(arg && typeof arg === 'object');
+    var name = isObj ? String(arg.name || '') : String(arg || '');
+    var inv = [];
+    try { inv = (sofuu.tools && typeof sofuu.tools.list === 'function') ? sofuu.tools.list() : []; }
+    catch (eL) { inv = []; }
+    if (!name) return { ok: true, object: 'list', tools: inv };
+    var found = null;
+    for (var i = 0; i < inv.length; i++) {
+      if (inv[i] && String(inv[i].name || '') === name) { found = inv[i]; break; }
+    }
+    if (!found) throw makeError('E_TOOL_NOT_FOUND', "no tool named '" + name + "'");
+    var verdict = null;
+    try { verdict = JSON.parse(sofuu.policy.evaluate({ op: 'tool.run', tool: name })); }
+    catch (eV) { verdict = null; }
+    return { ok: true, tool: found, policy: verdict || undefined };
+  };
 
   /* ── AGP-018: routing ──────────────────────────────────────────
    * routePlan(def, opts) is the pure planner the run uses; exposing it makes
@@ -10968,12 +11486,12 @@
   }
   /* The run loop calls these names directly; each forwards to the optional
    * half only when the caller opted in (durable effects / OTel export). */
-  function effectsRead(runId, opts2) { return requireExtras().effectsRead(runId, opts2); }
-  function effectsAppend(runId, kind, rec) { return requireExtras().effectsAppend(runId, kind, rec); }
-  function effectsHash(tool, args) { return requireExtras().effectsHash(tool, args); }
-  function otelEnabled(opts2) { return requireExtras().otelEnabled(opts2); }
-  function otelSpans(trace, opts2) { return requireExtras().otelSpans(trace, opts2); }
-  function otelExport(spans, opts2) { return requireExtras().otelExport(spans, opts2); }
+  function _fx_effectsRead(runId, opts2) { return requireExtras().effectsRead(runId, opts2); }
+  function _fx_effectsAppend(runId, kind, rec) { return requireExtras().effectsAppend(runId, kind, rec); }
+  function _fx_effectsHash(tool, args) { return requireExtras().effectsHash(tool, args); }
+  function _fx_otelEnabled(opts2) { return requireExtras().otelEnabled(opts2); }
+  function _fx_otelSpans(trace, opts2) { return requireExtras().otelSpans(trace, opts2); }
+  function _fx_otelExport(spans, opts2) { return requireExtras().otelExport(spans, opts2); }
 
   A.effects = {
     journalPath: function () { return requireExtras().effectsPath.apply(null, arguments); },
@@ -11022,6 +11540,7 @@
         argsDigest: argsDigest,
         clip: clip,
         run: run,
+        VERSION: VERSION,
       };
     },
   });

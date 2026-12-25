@@ -1411,7 +1411,14 @@
         } else if (kind === 'served') {
           payload6 = { by: String(text) === 'cloud' ? 'cloud' : 'local' };
         } else if (kind === 'tools') {
-          payload6 = { name: 'tools' };
+          try { payload6 = { name: 'tools', tools: JSON.parse(String(text) || '[]') }; }
+          catch (eTl) { payload6 = { name: 'tools', tools: [] }; }
+        } else if (kind === 'tool_pairs') {
+          try { payload6 = { name: 'tool_pairs', messages: JSON.parse(String(text) || '[]') }; }
+          catch (ePp) { payload6 = { name: 'tool_pairs', messages: [] }; }
+        } else if (kind === 'media') {
+          try { payload6 = JSON.parse(String(text) || '{}'); }
+          catch (eMd) { payload6 = {}; }
         }
         sofuu.events.append(JSON.stringify({
           project: String(S.project || '.'),
@@ -1648,6 +1655,10 @@
       else if (ev.kind === 'answer' && out.length) out[out.length - 1].answer = String(ev.text || '');
       else if (ev.kind === 'tools' && out.length) {
         try { out[out.length - 1].tools = JSON.parse(ev.text || '[]'); } catch (eT) { /* a malformed tool list is shown as none rather than breaking the replay. */ }
+      } else if (ev.kind === 'tool_pairs' && out.length) {
+        try { out[out.length - 1].toolPairs = JSON.parse(ev.text || '[]'); } catch (eTP) { /* malformed pairs are skipped; the prose answer still replays. */ }
+      } else if (ev.kind === 'media' && out.length) {
+        try { out[out.length - 1].media = JSON.parse(ev.text || '{}'); } catch (eMD) { /* same */ }
       } else if (ev.kind === 'usage' && out.length) {
         try { out[out.length - 1].usage = JSON.parse(ev.text || '{}'); } catch (eU) { /* same for the usage counters. */ }
       } else if (ev.kind === 'served' && out.length) {
@@ -1932,6 +1943,18 @@
       });
       sessionLog('tools', JSON.stringify(compactTools));
     }
+    /* M4.5: lossless tool_use/tool_result pairing. The compact toolLog is a
+     * human summary; the raw transcript (assistant tool_calls + tool results
+     * with their real ids) is persisted so export/import and resume keep the
+     * real pairs instead of fabricating ids. */
+    if (res && Array.isArray(res.transcript) && res.transcript.length) {
+      try { sessionLog('tool_pairs', JSON.stringify(res.transcript)); }
+      catch (eTp) { /* session logging is best effort; the turn is unaffected. */ }
+    }
+    if (res && res.media) {
+      try { sessionLog('media', JSON.stringify(res.media)); }
+      catch (eMd0) { /* same: media persistence never breaks the turn. */ }
+    }
     sessionLog('served', c.model || '');
     /* Usage + cost (pricing table from config; $ per 1M in/out tokens). */
     var u = (res && res.usage) || {};
@@ -1979,7 +2002,12 @@
        * (assistant tool_calls + tool results) persists into history between
        * the prompt and the answer — the model keeps its tool context across
        * turns and compaction sheds it, not a per-turn release. */
-      S.history.push({ role: 'user', content: histText });
+      var userHistoryEntry = { role: 'user', content: histText };
+      if (res && res.media) {
+        if (Array.isArray(res.media.images) && res.media.images.length) userHistoryEntry.images = res.media.images;
+        if (Array.isArray(res.media.audio) && res.media.audio.length) userHistoryEntry.audio = res.media.audio;
+      }
+      S.history.push(userHistoryEntry);
       var turnTranscript = (res && Array.isArray(res.transcript)) ? res.transcript : null;
       if (turnTranscript && turnTranscript.length) {
         for (var ti2 = 0; ti2 < turnTranscript.length; ti2++) {
@@ -2553,16 +2581,31 @@
      * turn then mints a duplicate (the desktop "session-2" bug). */
     S.history = [];
     for (var i = 0; i < turns.length; i++) {
-      S.history.push({ role: 'user', content: turns[i].prompt });
+      var uEntry = { role: 'user', content: turns[i].prompt };
+      if (turns[i].media) {
+        if (Array.isArray(turns[i].media.images) && turns[i].media.images.length) uEntry.images = turns[i].media.images;
+        if (Array.isArray(turns[i].media.audio) && turns[i].media.audio.length) uEntry.audio = turns[i].media.audio;
+      }
+      S.history.push(uEntry);
+      /* M4.5: replay the persisted assistant tool_calls / tool result pairs
+       * with their ORIGINAL ids — a lossless tool_use ↔ tool_result pairing
+       * instead of fabricated ids that make providers 400. */
+      var tps = Array.isArray(turns[i].toolPairs) ? turns[i].toolPairs : null;
+      if (tps && tps.length) {
+        for (var tpI = 0; tpI < tps.length; tpI++) {
+          var tpMsg = tps[tpI];
+          if (!tpMsg || typeof tpMsg !== 'object') continue;
+          if (tpMsg.role !== 'assistant' && tpMsg.role !== 'tool') continue;
+          S.history.push(tpMsg);
+        }
+      }
       S.history.push({ role: 'assistant', content: turns[i].answer });
     }
-    /* Structured resume (P1): the prior turns' tool activity rides along
-     * as one readable context block — the model knows which files were
-     * read, what ran and what came back, instead of inheriting only the
-     * prose. (Full tool_use/tool_result wire pairs are NOT rebuilt: their
-     * call ids are gone, and fabricated ids are how providers 400.) */
+    /* Structured resume (P1): turns from older sessions without persisted
+     * tool pairs fall back to one readable activity context block. */
     var acts = [];
     for (var t2 = 0; t2 < turns.length; t2++) {
+      if (Array.isArray(turns[t2].toolPairs) && turns[t2].toolPairs.length) continue;
       var tls = turns[t2].tools || [];
       for (var t3 = 0; t3 < tls.length; t3++) {
         var row = '- ' + (tls[t3].n || 'tool');

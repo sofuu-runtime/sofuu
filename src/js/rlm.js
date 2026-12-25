@@ -323,7 +323,7 @@
           var answers = await Promise.all(action.prompts.map(function (p) {
             return ask(opts, [{ role: 'user', content: p }], ep);
           }));
-          action = hostValue(__rlm_feed_llm(id, JSON.stringify(answers)), 'action');
+          action = hostValue(__rlm_feed_llm(id, answers), 'action');
         } else if (action.kind === 'resolve_tools') {
           /* A4 full form: run each sandbox tool() call through the
            * caller's executor (the agent's normal tool path — timeout,
@@ -339,7 +339,7 @@
               function (e) { return 'tool error: ' + String((e && e.message) || e); }
             );
           }));
-          action = hostValue(__rlm_feed_tools(id, JSON.stringify(results)), 'action');
+          action = hostValue(__rlm_feed_tools(id, results), 'action');
         } else if (action.kind === 'done') {
           var r = action.result || {};
           var out = {

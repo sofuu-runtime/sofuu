@@ -233,16 +233,31 @@
 
   /* AGP-004: the agent loop owns the receipt table (it mints one after a
    * real human decision). tools.js only asks. A build without the agent
-   * driver has no receipts, so the answer is false — fail closed. */
-  function approvalReceiptAllows(name, args) {
+   * driver has no receipts, so the answer is false — fail closed.
+   *
+   * AGP-004 dev #7: a clashed MCP tool is exposed to the model as
+   * `server__tool` and the receipt is minted under that exposed name, while
+   * the MCP wire call evaluates the server's raw tool name. `identity`
+   * carries { exposedName, serverName, rawToolName }; any of those names
+   * may hold the receipt for the SAME arguments (single-use, exact args). */
+  function approvalReceiptAllows(name, args, identity) {
     try {
       if (typeof sofuu === 'undefined' || !sofuu.agent ||
           typeof sofuu.agent._approvalAllows !== 'function') return false;
-      return sofuu.agent._approvalAllows(name, args) === true;
+      if (sofuu.agent._approvalAllows(name, args) === true) return true;
+      if (identity && typeof identity === 'object') {
+        var names = [identity.exposedName, identity.canonicalName, identity.rawToolName];
+        for (var i = 0; i < names.length; i++) {
+          var n = names[i];
+          if (typeof n === 'string' && n && n !== name &&
+              sofuu.agent._approvalAllows(n, args) === true) return true;
+        }
+      }
+      return false;
     } catch (e) { return false; }
   }
 
-  function checkMcpToolPolicy(method, params) {
+  function checkMcpToolPolicy(method, params, identity) {
     var m = String(method);
     var name = m === 'tools/call' ? params && params.name :
       (m.indexOf('/') < 0 && m !== 'ping' ? m : null);
@@ -261,7 +276,7 @@
       /* AGP-004: the agent loop mints a single-use receipt after a real
        * human decision. Without one this dispatch is refused, exactly as
        * before — an `ask` verdict never degrades to allow. */
-      if (approvalReceiptAllows(name, args)) return;
+      if (approvalReceiptAllows(name, args, identity)) return;
       var err = makeError('E_POLICY_APPROVAL_REQUIRED', 'MCP tool requires approval, but this dispatch has no verifiable approval receipt');
       err.rule = d.rule || 'R7';
       err.decision = 'ask';
@@ -674,6 +689,15 @@
     }
   }
 
+  /* M2.4: compact schema-literal constructors — one shared code path for the
+   * many one-property JSON-Schema fields instead of repeating the literal
+   * object shape in every tool descriptor. Descriptions are preserved
+   * verbatim so tool catalogs and model prompts are unchanged. */
+  function strField(description) { return { type: 'string', description: description }; }
+  function numField(description) { return { type: 'number', description: description }; }
+  function boolField(description) { return { type: 'boolean', description: description }; }
+  function schemaObj(properties, required) { return { type: 'object', properties: properties, required: required || [] }; }
+
   var TOOLS = {};
 
   TOOLS.read_file = {
@@ -682,9 +706,9 @@
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'File path (relative to cwd or absolute)' },
-        start: { type: 'number', description: 'First line to return (1-based, default 1)' },
-        end: { type: 'number', description: 'Last line to return (inclusive)' },
+        path: strField('File path (relative to cwd or absolute)'),
+        start: numField('First line to return (1-based, default 1)'),
+        end: numField('Last line to return (inclusive)'),
       },
       required: ['path'],
     },
@@ -862,8 +886,8 @@
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'File path relative to cwd' },
-        content: { type: 'string', description: 'The complete file content' },
+        path: strField('File path relative to cwd'),
+        content: strField('The complete file content'),
       },
       required: ['path', 'content'],
     },
@@ -1028,10 +1052,10 @@
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'File path relative to cwd' },
-        old_string: { type: 'string', description: 'The exact text to replace (must be unique unless replace_all)' },
-        new_string: { type: 'string', description: 'The replacement text' },
-        replace_all: { type: 'boolean', description: 'Replace every occurrence instead of requiring a unique match' },
+        path: strField('File path relative to cwd'),
+        old_string: strField('The exact text to replace (must be unique unless replace_all)'),
+        new_string: strField('The replacement text'),
+        replace_all: boolField('Replace every occurrence instead of requiring a unique match'),
       },
       required: ['path', 'old_string', 'new_string'],
     },
@@ -1125,9 +1149,9 @@
     parameters: {
       type: 'object',
       properties: {
-        pattern: { type: 'string', description: 'JavaScript regular expression source (e.g. "TODO|FIXME")' },
-        path: { type: 'string', description: 'Directory or file to search (default: cwd)' },
-        glob: { type: 'string', description: 'Only search files whose name matches this glob (e.g. "*.js")' },
+        pattern: strField('JavaScript regular expression source (e.g. "TODO|FIXME")'),
+        path: strField('Directory or file to search (default: cwd)'),
+        glob: strField('Only search files whose name matches this glob (e.g. "*.js")'),
       },
       required: ['pattern'],
     },
@@ -1164,8 +1188,8 @@
     parameters: {
       type: 'object',
       properties: {
-        pattern: { type: 'string', description: 'Glob pattern, e.g. "src/**/*.rs" or "*.md"' },
-        path: { type: 'string', description: 'Directory to search (default: cwd)' },
+        pattern: strField('Glob pattern, e.g. "src/**/*.rs" or "*.md"'),
+        path: strField('Directory to search (default: cwd)'),
       },
       required: ['pattern'],
     },
@@ -1190,7 +1214,7 @@
     description: 'List one directory (non-recursive), directories marked with a trailing "/".',
     parameters: {
       type: 'object',
-      properties: { path: { type: 'string', description: 'Directory path (default: cwd)' } },
+      properties: { path: strField('Directory path (default: cwd)') },
       required: [],
     },
     execute: async function (a) {
@@ -1217,10 +1241,10 @@
     parameters: {
       type: 'object',
       properties: {
-        command: { type: 'string', description: 'The shell command to run' },
-        timeout_ms: { type: 'number', description: 'Kill after this many ms (10-600000, default 60000)' },
-        timeoutMs: { type: 'number', description: 'Kill after this many ms (alias)' },
-        timeout: { type: 'number', description: 'Kill after this many ms (alias)' },
+        command: strField('The shell command to run'),
+        timeout_ms: numField('Kill after this many ms (10-600000, default 60000)'),
+        timeoutMs: numField('Kill after this many ms (alias)'),
+        timeout: numField('Kill after this many ms (alias)'),
       },
       required: ['command'],
     },
@@ -1416,7 +1440,7 @@
     parameters: {
       type: 'object',
       properties: {
-        patch: { type: 'string', description: 'The complete *** Begin Patch … *** End Patch text' },
+        patch: strField('The complete *** Begin Patch … *** End Patch text'),
       },
       required: ['patch'],
     },
@@ -1670,7 +1694,7 @@
           items: {
             type: 'object',
             properties: {
-              content: { type: 'string', description: 'The step, imperative' },
+              content: strField('The step, imperative'),
               status: { type: 'string', enum: ['todo', 'doing', 'done'], description: 'todo = not started, doing = in progress (exactly one), done = finished' },
             },
             required: ['content', 'status'],
@@ -1752,8 +1776,8 @@
     parameters: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'The search query to match in semantic memory' },
-        count: { type: 'number', description: 'Maximum number of memories to return (1-20, default 5)' },
+        query: strField('The search query to match in semantic memory'),
+        count: numField('Maximum number of memories to return (1-20, default 5)'),
       },
       required: ['query'],
     },
@@ -1783,7 +1807,7 @@
     parameters: {
       type: 'object',
       properties: {
-        fact: { type: 'string', description: 'The durable fact, preference, or information to remember' },
+        fact: strField('The durable fact, preference, or information to remember'),
       },
       required: ['fact'],
     },
@@ -1971,6 +1995,86 @@
           return serverObj;
         };
 
+        /* AGP-035: server-initiated requests over the native stdio transport.
+         * The native server exposes _sendLine; responses arrive through
+         * __onServerResponse. The HTTP transport defines its own request()
+         * below (SSE-push based). Direct-server connect() installs its own. */
+        if (transport !== 'http') {
+          serverObj._srvPending = {};
+          serverObj._srvReqSeq = 0;
+          serverObj._srvReqTimeoutMs = (typeof opts.requestTimeoutMs === 'number' && opts.requestTimeoutMs > 0)
+            ? opts.requestTimeoutMs : 30000;
+          serverObj.__onServerResponse = function (idJson, resultJson, errorJson) {
+            var idVal = idJson;
+            try { idVal = JSON.parse(idJson); } catch (eId) { /* raw id */ }
+            var key = String(idVal);
+            var p = serverObj._srvPending[key];
+            if (!p) return;
+            delete serverObj._srvPending[key];
+            if (p.timer) { try { clearTimeout(p.timer); } catch (eT) { /* already fired */ } }
+            if (errorJson && errorJson !== 'null') {
+              var err = null;
+              try { err = JSON.parse(errorJson); } catch (eE) { err = { message: String(errorJson) }; }
+              var re = makeError('E_MCP_SERVER_REQUEST', 'server request failed: ' + String((err && err.message) || err));
+              if (err && typeof err.code === 'number') re.rpcCode = err.code;
+              p.reject(re);
+            } else {
+              var out = null;
+              try { out = JSON.parse(resultJson); } catch (eR) { out = resultJson; }
+              p.resolve(out);
+            }
+          };
+          serverObj.request = function (method, params) {
+            return new Promise(function (resolve, reject) {
+              if (!serverObj._started) {
+                reject(makeError('E_MCP_NO_SESSION', 'mcp server is not started'));
+                return;
+              }
+              if (typeof serverObj._sendLine !== 'function') {
+                reject(makeError('E_MCP_NO_SESSION', 'this transport cannot initiate server requests'));
+                return;
+              }
+              serverObj._srvReqSeq++;
+              /* Numeric ids: the native MCP client parses server request ids
+               * as int32 (RFC 8259 permits numbers; strings are dropped). */
+              var id = 700000000 + serverObj._srvReqSeq;
+              var timer = setTimeout(function () {
+                if (serverObj._srvPending[id]) {
+                  delete serverObj._srvPending[id];
+                  reject(makeError('E_MCP_TIMEOUT', 'server request "' + String(method) + '" timed out'));
+                }
+              }, serverObj._srvReqTimeoutMs);
+              serverObj._srvPending[id] = { timer: timer, resolve: resolve, reject: reject };
+              try {
+                var line = JSON.stringify({ jsonrpc: '2.0', id: id, method: String(method || ''), params: params || {} });
+                if (serverObj._sendLine(line) === false) throw new Error('send failed');
+              } catch (eSend) {
+                delete serverObj._srvPending[id];
+                clearTimeout(timer);
+                reject(makeError('E_MCP_TRANSPORT', 'could not send server request: ' + String((eSend && eSend.message) || eSend)));
+              }
+            });
+          };
+          serverObj.requestSampling = function (params) { return serverObj.request('sampling/createMessage', params); };
+          serverObj.requestElicitation = function (params) { return serverObj.request('elicitation/create', params); };
+          serverObj.listRoots = function () { return serverObj.request('roots/list', {}); };
+          var realStdioStart = serverObj.start;
+          var realStdioStop = serverObj.stop;
+          if (typeof realStdioStart === 'function') {
+            serverObj.start = function (cb) {
+              var r = realStdioStart.call(serverObj, cb);
+              serverObj._started = true;
+              return r;
+            };
+          }
+          if (typeof realStdioStop === 'function') {
+            serverObj.stop = function () {
+              serverObj._started = false;
+              return realStdioStop.call(serverObj);
+            };
+          }
+        }
+
         if (transport === 'http') {
           var port = parseInt(opts.port || 8080, 10);
           var httpServer = null;
@@ -1998,6 +2102,14 @@
           }
           /* MC-066: server push over the GET SSE stream (streamable HTTP).
            * A registration after start() is announced to every open stream. */
+          function writeSubscriber(sub, frame) {
+            var res2 = sub && sub.res ? sub.res : sub;
+            try {
+              if (typeof res2.closed === 'function' && res2.closed()) return false;
+              res2.write(frame);
+              return true;
+            } catch (eSub) { return false; }
+          }
           function notifyListeners(method, params) {
             var frame = 'data: ' + JSON.stringify({
               jsonrpc: '2.0',
@@ -2005,24 +2117,118 @@
               params: (params === undefined ? null : params)
             }) + '\n\n';
             for (var i = subscribers.length - 1; i >= 0; i--) {
-              var sub = subscribers[i];
-              try {
-                if (typeof sub.closed === 'function' && sub.closed()) { subscribers.splice(i, 1); continue; }
-                sub.write(frame);
-              } catch (eSub) { subscribers.splice(i, 1); }
+              if (!writeSubscriber(subscribers[i], frame)) subscribers.splice(i, 1);
             }
           }
           serverObj._notify = notifyListeners;
+
+          /* AGP-035: server→client requests over the streamable HTTP/SSE
+           * channel. A request is pushed on the session's SSE stream; the
+           * client answers with a JSON-RPC response POSTed to the endpoint. */
+          var srvReqSeq = 0;
+          var srvPending = {};
+          var srvReqTimeoutMs = (typeof opts.requestTimeoutMs === 'number' && opts.requestTimeoutMs > 0)
+            ? opts.requestTimeoutMs : 30000;
+          function sessionStreamPref(sidWanted) {
+            var order = [];
+            for (var i = subscribers.length - 1; i >= 0; i--) {
+              var sub = subscribers[i];
+              var s = sub && sub.sid ? sub.sid : '';
+              if (sidWanted && s !== sidWanted) continue;
+              if (s && Object.prototype.hasOwnProperty.call(sessions, s)) order.push(sub);
+            }
+            if (sidWanted && !order.length) return null;
+            return order.length ? order[0] : null;
+          }
+          function sessionCaps(sid) {
+            var rec = (sid && sessions[sid]) || null;
+            return (rec && rec.caps && typeof rec.caps === 'object') ? rec.caps : {};
+          }
+          serverObj.request = function (method, params) {
+            return new Promise(function (resolve, reject) {
+              if (!serverObj._started) {
+                reject(makeError('E_MCP_NO_SESSION', 'mcp server is not started'));
+                return;
+              }
+              var m = String(method || '');
+              var need = m === 'sampling/createMessage' ? 'sampling'
+                : m === 'elicitation/create' ? 'elicitation'
+                : m === 'roots/list' ? 'roots' : null;
+              if (!need) {
+                var me = makeError('E_MCP_METHOD_NOT_SUPPORTED', 'server request method not supported: ' + m);
+                me.code = -32601;
+                reject(me);
+                return;
+              }
+              /* Target the most recent client session that still has an
+               * open event stream. Capabilities are checked strictly for
+               * THAT session: an unadvertised capability gets -32601, never
+               * a silent fall-through to some other connected client. */
+              var latestSub = sessionStreamPref('');
+              if (!latestSub) {
+                reject(makeError('E_MCP_NO_SESSION', 'no connected client session has an open event stream'));
+                return;
+              }
+              var chosenSid = latestSub && latestSub.sid ? latestSub.sid : '';
+              var chosenSub = latestSub;
+              if (!chosenSid || !sessionCaps(chosenSid)[need]) {
+                var ce = makeError('E_MCP_METHOD_NOT_SUPPORTED',
+                  'client did not advertise the "' + need + '" capability');
+                ce.code = -32601;
+                reject(ce);
+                return;
+              }
+              srvReqSeq++;
+              var id = 800000000 + srvReqSeq;
+              var frame = 'data: ' + JSON.stringify({
+                jsonrpc: '2.0', id: id, method: m, params: params || {}
+              }) + '\n\n';
+              srvPending[String(id)] = {
+                timer: setTimeout(function () {
+                  if (srvPending[String(id)]) {
+                    delete srvPending[String(id)];
+                    reject(makeError('E_MCP_TIMEOUT', 'server request "' + m + '" timed out after ' + srvReqTimeoutMs + ' ms'));
+                  }
+                }, srvReqTimeoutMs),
+                resolve: resolve,
+                reject: reject,
+              };
+              if (!writeSubscriber(chosenSub, frame)) {
+                clearTimeout(srvPending[String(id)].timer);
+                delete srvPending[String(id)];
+                reject(makeError('E_MCP_NO_SESSION', 'the client event stream closed before the request was sent'));
+              }
+            });
+          };
+          serverObj.requestSampling = function (params) { return serverObj.request('sampling/createMessage', params); };
+          serverObj.requestElicitation = function (params) { return serverObj.request('elicitation/create', params); };
+          serverObj.listRoots = function () { return serverObj.request('roots/list', {}); };
 
           /* One JSON-RPC message -> { body, session }. body === null means
            * "no response element" (a notification). */
           async function dispatch(msg) {
             var id = msg.id;
             var method = msg.method;
+            /* AGP-035: a JSON-RPC response from the client settles a pending
+             * server→client request; no reply element is produced. */
+            if (method === undefined && id !== undefined && (msg.result !== undefined || msg.error !== undefined)) {
+              var pk = String(id);
+              var pend = srvPending[pk];
+              if (pend) {
+                delete srvPending[pk];
+                if (pend.timer) { try { clearTimeout(pend.timer); } catch (ePT) { /* already fired */ } }
+                if (msg.error) pend.reject(new Error(String((msg.error && msg.error.message) || ('MCP error ' + (msg.error && msg.error.code)))));
+                else pend.resolve(msg.result === undefined ? null : msg.result);
+              }
+              return { body: null };
+            }
             if (method === 'initialize') {
               sessionSeq++;
               var newSid = 'sofuu-sess-' + sessionSeq;
-              sessions[newSid] = true;
+              sessions[newSid] = {
+                caps: (msg.params && msg.params.capabilities && typeof msg.params.capabilities === 'object')
+                  ? msg.params.capabilities : {},
+              };
               return {
                 session: newSid,
                 body: {
@@ -2160,7 +2366,7 @@
                   'Cache-Control': 'no-cache'
                 });
                 res.write(': connected\n\n');
-                subscribers.push(res);
+                subscribers.push({ res: res, sid: sid });
                 return;
               }
               if (req.method === 'DELETE') {
@@ -2229,7 +2435,8 @@
           serverObj.stop = function () {
             serverObj._started = false;
             for (var si = 0; si < subscribers.length; si++) {
-              try { subscribers[si].end(); } catch (eSubEnd) { /* subscriber already gone */ }
+              var subEnd = subscribers[si] && subscribers[si].res ? subscribers[si].res : subscribers[si];
+              try { subEnd.end(); } catch (eSubEnd) { /* subscriber already gone */ }
             }
             subscribers.length = 0;
             sessions = {};
@@ -2287,6 +2494,102 @@
        * handler (not the native policy answer) owns roots/list. */
       caps.rootsHandler = !!c.rootsHandler;
       return caps;
+    }
+
+    /* AGP-035: wire capabilities a client advertises on HTTP/SSE. Sampling
+     * and elicitation are promised only when the caller supplied the
+     * corresponding capability flag (the handler may be installed right
+     * after connect, before the first call); roots default on. */
+    function mcpWireCaps(cfg) {
+      var c = (cfg && typeof cfg.capabilities === 'object') ? cfg.capabilities : {};
+      var caps = {};
+      if (c.sampling) caps.sampling = {};
+      if (c.elicitation) caps.elicitation = {};
+      if (c.roots !== false) caps.roots = { listChanged: false };
+      return caps;
+    }
+    /* AGP-035 shared server→client request kit used by the HTTP and SSE
+     * transports: capability-gated dispatch, per-request deadlines, and
+     * respond()/respondError() replies mirrored to the transport. */
+    function mcpMakeServerRequestKit(cfg, postReply) {
+      var c = (cfg && typeof cfg.capabilities === 'object') ? cfg.capabilities : {};
+      var advertised = {
+        sampling: !!c.sampling,
+        elicitation: !!c.elicitation,
+        roots: c.roots !== false,
+      };
+      var handlerFn = null;
+      var pending = {};
+      var timeoutMs = (cfg && typeof cfg.serverRequestTimeoutMs === 'number' && cfg.serverRequestTimeoutMs > 0)
+        ? cfg.serverRequestTimeoutMs : 30000;
+      function sendReply(id, result, error) {
+        var key = String(id);
+        var p = pending[key];
+        if (p && p.timer) { try { clearTimeout(p.timer); } catch (eT) { /* already fired */ } }
+        delete pending[key];
+        var reply = { jsonrpc: '2.0', id: id };
+        if (error) reply.error = error;
+        else reply.result = result === undefined ? null : result;
+        try {
+          var pr = postReply(reply);
+          if (pr && typeof pr.catch === 'function') pr.catch(function () {});
+        } catch (eR) { /* the transport is gone; nothing to reply to */ }
+      }
+      function respond(id, result) {
+        var val = result;
+        if (typeof result === 'string') {
+          try { val = JSON.parse(result); } catch (eJson) { val = result; }
+        }
+        sendReply(id, val, null);
+        return true;
+      }
+      function respondError(id, code, message) {
+        sendReply(id, null, {
+          code: (typeof code === 'number' ? code : -32603),
+          message: String(message || 'error'),
+        });
+        return true;
+      }
+      function handleServerRequest(msg) {
+        var id = msg.id;
+        var method = String(msg.method || '');
+        if (method === 'ping') { sendReply(id, {}, null); return; }
+        var need = method === 'sampling/createMessage' ? 'sampling'
+          : method === 'elicitation/create' ? 'elicitation'
+          : method === 'roots/list' ? 'roots' : null;
+        if (!need || !advertised[need]) {
+          sendReply(id, null, { code: -32601, message: 'Method not found: ' + method });
+          return;
+        }
+        if (typeof handlerFn === 'function') {
+          var key = String(id);
+          pending[key] = { timer: setTimeout(function () {
+            if (pending[key]) sendReply(id, null, { code: -32001, message: 'client request handler timed out' });
+          }, timeoutMs) };
+          try {
+            handlerFn(id, method, JSON.stringify(msg.params === undefined ? null : msg.params));
+          } catch (eH) {
+            sendReply(id, null, { code: -32603, message: String((eH && eH.message) || eH) });
+          }
+          return;
+        }
+        if (method === 'roots/list') {
+          var roots = [];
+          try {
+            var pol = JSON.parse(sofuu.policy.get());
+            if (pol && pol.fs && Array.isArray(pol.fs.roots)) roots = pol.fs.roots;
+          } catch (eR) { /* unreadable policy: empty roots is the safe answer */ }
+          sendReply(id, { roots: roots.map(function (p) { return { uri: 'file://' + p }; }) }, null);
+          return;
+        }
+        sendReply(id, null, { code: -32601, message: 'Method not found: ' + method });
+      }
+      return {
+        handleServerRequest: handleServerRequest,
+        respond: respond,
+        respondError: respondError,
+        setHandler: function (fn) { handlerFn = (typeof fn === 'function') ? fn : null; },
+      };
     }
 
     /* In-Memory Direct MCP Transport client constructor */
@@ -2804,6 +3107,9 @@
       var noteCb = null;
       var protocol = '2025-06-18';
       var closed = false;
+      var serverKit = mcpMakeServerRequestKit(cfg, function (reply) {
+        return postMessage(reply).then(consumeResponse, function () {});
+      });
 
       function wireHeaders() {
         var h = {};
@@ -2831,17 +3137,7 @@
           return;
         }
         if (msg.method && msg.id !== undefined) {
-          var reply = { jsonrpc: '2.0', id: msg.id };
-          if (msg.method === 'ping') reply.result = {};
-          else if (msg.method === 'roots/list') {
-            var roots = [];
-            try {
-              var pol = JSON.parse(sofuu.policy.get());
-              if (pol && pol.fs && Array.isArray(pol.fs.roots)) roots = pol.fs.roots;
-            } catch (eR) { /* unreadable policy: default roots are used instead. */ }
-            reply.result = { roots: roots.map(function (p) { return { uri: 'file://' + p }; }) };
-          } else reply.error = { code: -32601, message: 'Method not found' };
-          postMessage(reply).then(consumeResponse, function () {});
+          serverKit.handleServerRequest(msg);
           return;
         }
         if (msg.method && noteCb) {
@@ -2925,6 +3221,11 @@
         protocolVersion: function () { return protocol; },
         set onNotification(fn) { noteCb = (typeof fn === 'function') ? fn : null; },
         get onNotification() { return noteCb; },
+        set onServerRequest(fn) { serverKit.setHandler(fn); },
+        get onServerRequest() { return null; },
+        respond: serverKit.respond,
+        respondError: serverKit.respondError,
+        capabilities: function () { return mcpWireCaps(cfg); },
         call: function (method, params, opts) {
           if (closed) return Promise.reject(new Error('mcp: disconnected'));
           var timeout = 0;
@@ -2949,7 +3250,7 @@
       };
       return (async function () {
         var init = await rpc('initialize', {
-          protocolVersion: '2025-06-18', capabilities: {},
+          protocolVersion: '2025-06-18', capabilities: mcpWireCaps(cfg),
           clientInfo: { name: 'sofuu', version: '0.1.0' },
         }, 30000);
         if (init && typeof init.protocolVersion === 'string' && init.protocolVersion) protocol = init.protocolVersion;
@@ -2957,6 +3258,21 @@
           var ack = await postMessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
           await consumeResponse(ack);
         } catch (eAck) { /* the server may not implement the initialized notification; the session still works. */ }
+        /* AGP-035: open the server→client GET SSE stream (streamable HTTP).
+         * A server that does not serve GET (404/405) is still usable; server-
+         * initiated requests then simply have no open channel. */
+        try {
+          var gh = wireHeaders();
+          gh['accept'] = 'text/event-stream';
+          gh['cache-control'] = 'no-cache';
+          Promise.resolve(mcpFetch(url, { method: 'GET', headers: gh })).then(function (getRes) {
+            if (!getRes || getRes.status !== 200) return;
+            var gct = '';
+            try { gct = String((getRes.headers && getRes.headers.get && getRes.headers.get('content-type')) || ''); } catch (eG) {}
+            if (gct.indexOf('text/event-stream') < 0) return;
+            return readSseStream(getRes).catch(function () {});
+          }, function () {});
+        } catch (eGet) { /* the optional GET stream failing never breaks the session */ }
         return client;
       })();
     };
@@ -2989,6 +3305,9 @@
       var endpoint = '';
       var epTimer = null, epSettled = false, epResolve = null, epReject = null;
       var epWait = new Promise(function (res, rej) { epResolve = res; epReject = rej; });
+      var serverKit = mcpMakeServerRequestKit(cfg, function (reply) {
+        return postMessage(reply);
+      });
       function finishEndpoint(err) {
         if (epSettled) return;
         epSettled = true;
@@ -3016,17 +3335,7 @@
           return;
         }
         if (msg.method && msg.id !== undefined) {
-          var reply = { jsonrpc: '2.0', id: msg.id };
-          if (msg.method === 'ping') reply.result = {};
-          else if (msg.method === 'roots/list') {
-            var roots = [];
-            try {
-              var pol = JSON.parse(sofuu.policy.get());
-              if (pol && pol.fs && Array.isArray(pol.fs.roots)) roots = pol.fs.roots;
-            } catch (eR) { /* unreadable policy: default roots are used instead. */ }
-            reply.result = { roots: roots.map(function (p) { return { uri: 'file://' + p }; }) };
-          } else reply.error = { code: -32601, message: 'Method not found' };
-          postMessage(reply).catch(function () { /* the client may be gone; a reply nobody reads is not an error. */ });
+          serverKit.handleServerRequest(msg);
           return;
         }
         if (msg.method && noteCb) {
@@ -3133,6 +3442,11 @@
         protocolVersion: function () { return protocol; },
         set onNotification(fn) { noteCb = (typeof fn === 'function') ? fn : null; },
         get onNotification() { return noteCb; },
+        set onServerRequest(fn) { serverKit.setHandler(fn); },
+        get onServerRequest() { return null; },
+        respond: serverKit.respond,
+        respondError: serverKit.respondError,
+        capabilities: function () { return mcpWireCaps(cfg); },
         call: function (method, params, opts) {
           if (closed) return Promise.reject(new Error('mcp: disconnected'));
           var timeout = 0;
@@ -3187,7 +3501,7 @@
         try {
           await epWait;
           var init = await rpc('initialize', {
-            protocolVersion: '2025-06-18', capabilities: {},
+            protocolVersion: '2025-06-18', capabilities: mcpWireCaps(cfg),
             clientInfo: { name: 'sofuu', version: '0.1.0' },
           }, 30000);
           if (init && typeof init.protocolVersion === 'string' && init.protocolVersion) protocol = init.protocolVersion;
@@ -3241,13 +3555,13 @@
         return Promise.reject(new Error("mcp.connect: transport 'sse' needs a url"));
       }
       var useHttp = !isDirect && ((transport === 'http') || (!useSse && transport !== 'stdio' && !!cfg.url));
-      /* The HTTP/SSE clients do not forward server→client requests yet, so
-       * advertising sampling/elicitation there would promise a handler that
-       * cannot answer. Stdio (native) and direct do forward. */
-      if (cfg.capabilities && (useHttp || useSse)) delete cfg.capabilities;
       var server = (opts && opts.server) ? String(opts.server)
         : ((useHttp || useSse) ? (cfg.name || cfg.url) : ((arg && typeof arg === 'object' && arg.server)
           ? String(arg.server) : cfg.command));
+      /* M3.3: the native client re-checks mcp.servers.allow (string and
+       * path/hash pinned entries) before spawning; it reads `server` from
+       * the config object, so carry the resolved id through. */
+      if (server) cfg.server = server;
       /* S6/S4: the MCP allowlist is a policy decision on the server id (or
        * the raw command for a plain-script caller). */
       try { requireMcpPolicy('mcp.connect', { server: server, command: cfg.command || '' }); }
@@ -3625,7 +3939,7 @@
             }
 
             function execCall(m, p, co) {
-              try { checkMcpToolPolicy(m, p); }
+              try { checkMcpToolPolicy(m, p, co && co.approvalIdentity); }
               catch (ePolicy) { return Promise.reject(ePolicy); }
               /* Remote Circuit Breaker evaluation */
               if (useHttp || useSse) {
@@ -3773,7 +4087,9 @@
    * returned shape matches the T1 tool contract. */
   sofuu.tools.mcpResult = function (res, opts) {
     opts = opts || {};
-    var cap = (opts.maxChars | 0) || 12000;
+    /* M4.6 (D04): maxChars: 0 explicitly requests the full result with no
+     * cap; an absent maxChars keeps the historical 12000-char context cap. */
+    var cap = (opts.maxChars === 0) ? 0 : ((opts.maxChars | 0) || 12000);
     var blocks = (res && res.content) || [];
     var parts = [];
     var images = 0;
@@ -3806,17 +4122,78 @@
     }
     if (!text) text = '(empty tool result)';
     var truncated = false;
+    var streamed = false;
+    var spillPath = '';
+    var fullChars = text.length;
     if (cap > 0 && text.length > cap) {
-      text = text.slice(0, cap) + '\n…[MCP result truncated at ' + cap + ' chars]';
-      truncated = true;
+      /* M4.6 (D04): multi-MB results are streamed to a spill file instead of
+       * silently truncated — the context gets a head + the file path, never
+       * a dead end. Opt-in via opts.stream / opts.spillPath for smaller
+       * over-cap results; automatic past 1 MiB. */
+      var shouldSpill = opts.stream === true || typeof opts.spillPath === 'string' ||
+        text.length > 1024 * 1024;
+      if (shouldSpill) {
+        var sink = (typeof opts.spillPath === 'string' && opts.spillPath) ? opts.spillPath : '';
+        if (!sink) {
+          try { if (sofuu.fs && typeof sofuu.fs.mkdirSync === 'function') sofuu.fs.mkdirSync('.sofuu/tmp', { recursive: true }); }
+          catch (eMk) { /* the write below reports a real failure */ }
+          sink = '.sofuu/tmp/mcp-result-' + Date.now() + '-' +
+            Math.floor(Math.random() * 1000000) + '.txt';
+        }
+        var wrote = false;
+        try {
+          if (sofuu.fs && typeof sofuu.fs.writeFileSync === 'function') {
+            sofuu.fs.writeFileSync(sink, text);
+            wrote = true;
+          }
+        } catch (eSpill) { wrote = false; }
+        if (wrote) {
+          streamed = true;
+          spillPath = sink;
+          text = text.slice(0, Math.min(cap, 1024)) +
+            '\n…[MCP result ' + fullChars + ' chars streamed to ' + sink + ']';
+          truncated = true;
+        }
+      }
+      if (!streamed) {
+        text = text.slice(0, cap) + '\n…[MCP result truncated at ' + cap + ' chars]';
+        truncated = true;
+      }
     }
     var ok = !(res && res.isError === true);
+    var metaOut = {
+      contentBlocks: blocks.length,
+      images: images,
+      truncated: truncated,
+      streamed: streamed ? true : undefined,
+      spillPath: spillPath || undefined,
+      fullChars: truncated ? fullChars : undefined,
+    };
     return {
       ok: ok,
       text: text,
       data: res ? res.structuredContent : undefined,
       error: ok ? undefined : { code: 'E_TOOL', message: 'MCP tool reported isError' },
-      meta: { contentBlocks: blocks.length, images: images, truncated: truncated },
+      meta: metaOut,
+    };
+  };
+
+  /* Streaming MCP response pipe: materialize a raw MCP result's full text to
+   * a sink file (chunk-friendly for multi-MB payloads) without a context cap. */
+  sofuu.mcp.streamResult = function (res, opts) {
+    opts = opts || {};
+    var sink = String(opts.sinkPath || opts.path || '');
+    if (!sink) throw makeError('E_INVALID_ARGS', 'streamResult: sinkPath is required');
+    if (!sofuu.fs || typeof sofuu.fs.writeFileSync !== 'function') {
+      throw makeError('E_CAPABILITY', 'streamResult: this host cannot write files');
+    }
+    var mapped = sofuu.tools.mcpResult(res, { maxChars: 0 });
+    sofuu.fs.writeFileSync(sink, mapped.text);
+    return {
+      ok: mapped.ok,
+      path: sink,
+      chars: mapped.text.length,
+      contentBlocks: mapped.meta.contentBlocks,
     };
   };
 
@@ -4114,8 +4491,8 @@
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Document path (relative to cwd or absolute, inside the project)' },
-        maxBytes: { type: 'number', description: 'Override the 8 MB cap (bytes)' },
+        path: strField('Document path (relative to cwd or absolute, inside the project)'),
+        maxBytes: numField('Override the 8 MB cap (bytes)'),
       },
       required: ['path'],
     },
@@ -4137,9 +4514,9 @@
     parameters: {
       type: 'object',
       properties: {
-        text: { type: 'string', description: 'Text to split' },
-        size: { type: 'number', description: 'Target chunk size in characters (default 1200, max 8000)' },
-        overlap: { type: 'number', description: 'Overlap in characters (default 200, must be < size)' },
+        text: strField('Text to split'),
+        size: numField('Target chunk size in characters (default 1200, max 8000)'),
+        overlap: numField('Overlap in characters (default 200, must be < size)'),
       },
       required: ['text'],
     },
@@ -4194,7 +4571,7 @@
     description: 'Embed a local image with the offline IMG1 model. Returns a JSON object with the embedding dimension and the vector. Use it to compare or index images; no network call is made.',
     parameters: {
       type: 'object',
-      properties: { path: { type: 'string', description: 'Image path (jailed to the project directory)' } },
+      properties: { path: strField('Image path (jailed to the project directory)') },
       required: ['path'],
     },
     execute: async function (a) {
@@ -4218,11 +4595,11 @@
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Audio path (jailed to the project directory)' },
-        language: { type: 'string', description: 'Optional ISO-639-1 language hint' },
-        model: { type: 'string', description: 'Transcription model (provider default when omitted)' },
-        provider: { type: 'string', description: 'Provider id (openai, local, …)' },
-        base_url: { type: 'string', description: 'Override the provider endpoint' },
+        path: strField('Audio path (jailed to the project directory)'),
+        language: strField('Optional ISO-639-1 language hint'),
+        model: strField('Transcription model (provider default when omitted)'),
+        provider: strField('Provider id (openai, local, …)'),
+        base_url: strField('Override the provider endpoint'),
       },
       required: ['path'],
     },
@@ -4251,12 +4628,12 @@
     parameters: {
       type: 'object',
       properties: {
-        text: { type: 'string', description: 'Text to speak' },
-        out: { type: 'string', description: 'Output path (default .sofuu/audio/speech-<n>.<format>)' },
-        voice: { type: 'string', description: 'Provider voice (e.g. alloy)' },
-        format: { type: 'string', description: 'mp3|opus|aac|flac|wav|pcm (default mp3)' },
-        model: { type: 'string', description: 'Speech model' },
-        provider: { type: 'string', description: 'Provider id' },
+        text: strField('Text to speak'),
+        out: strField('Output path (default .sofuu/audio/speech-<n>.<format>)'),
+        voice: strField('Provider voice (e.g. alloy)'),
+        format: strField('mp3|opus|aac|flac|wav|pcm (default mp3)'),
+        model: strField('Speech model'),
+        provider: strField('Provider id'),
       },
       required: ['text'],
     },
@@ -4683,7 +5060,7 @@
           parameters: {
             type: 'object',
             properties: {
-              query: { type: 'string', description: 'The tool capability or domain keyword to discover' }
+              query: strField('The tool capability or domain keyword to discover')
             },
             required: ['query']
           },

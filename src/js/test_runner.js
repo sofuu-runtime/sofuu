@@ -253,21 +253,45 @@
         e.code = 'E_LOCKED';
         return Promise.reject(e);
       }
+      function lockedThrow() {
+        var e = new Error('E_LOCKED: injected by ctx.withChaos');
+        e.code = 'E_LOCKED';
+        throw e;
+      }
       function stalled() {
         return new Promise(function () {});
       }
+      var S = globalThis.sofuu || {};
+      function injectRead() { return patch(S.fs, 'readFile', function () { return locked; }); }
+      function injectWrite() { return patch(S.fs, 'writeFile', function () { return locked; }); }
+      function injectFetch() { return patch(globalThis, 'fetch', function () { return locked; }); }
+      function injectSpawn() { return patch(S, 'spawn', function () { return lockedThrow; }); }
+      function injectTool() { return patch(S.tools, 'execute', function () { return locked; }); }
+      function injectMcp() { return patch(S.mcp, 'connect', function () { return locked; }); }
       var applied = [];
       try {
         for (var i = 0; i < list.length; i++) {
           var kind = list[i];
+          var did = false;
           if (kind === 'E_LOCKED') {
-            if (patch(globalThis, 'fetch', function () { return locked; })) applied.push(kind);
-            else if (patch(globalThis.sofuu && sofuu.fs, 'readFile', function () { return locked; })) applied.push(kind);
+            did = injectFetch() || injectRead() || injectWrite() || injectSpawn() || injectTool();
           } else if (kind === 'timeout') {
-            if (patch(globalThis, 'fetch', function () { return stalled; })) applied.push(kind);
+            did = patch(globalThis, 'fetch', function () { return stalled; }) ||
+                  patch(S.fs, 'readFile', function () { return stalled; });
+          } else if (kind === 'fetch' || kind === 'fs.read') {
+            did = injectFetch() || injectRead();
+          } else if (kind === 'fs.write') {
+            did = injectWrite();
+          } else if (kind === 'spawn') {
+            did = injectSpawn();
+          } else if (kind === 'tool') {
+            did = injectTool();
+          } else if (kind === 'mcp') {
+            did = injectMcp();
           } else {
             throw unavailable('withChaos', 'chaos kind "' + kind + '" needs native support that is not wired in this runtime');
           }
+          if (did) applied.push(kind);
         }
         if (!applied.length) throw unavailable('withChaos', 'none of the requested chaos kinds could be injected');
         return await fn();

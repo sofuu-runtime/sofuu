@@ -56,6 +56,8 @@
     brain: null,
     server: null,
     sessions: Object.create(null),
+    tenantBrains: Object.create(null),
+    runTenants: Object.create(null),
   };
 
   /* Host mode (`sofuu host`): a chat-backed session service for remote
@@ -179,7 +181,186 @@
       stateRoot: str(opts.stateRoot),
       pairPin: str(opts.pairPin),
       approvalTimeoutMs: num(opts.approvalTimeoutMs, 15 * 60 * 1000),
+      /* M4.5 multi-tenant / scoped-token configuration. */
+      tenants: normalizeTenants(opts.tenants),
+      tokenKeys: normalizeTokenKeys(opts.tokenKeys || envValue('SOFUU_SERVE_JWKS')),
+      scopedTokenMaxTtlSec: num(opts.scopedTokenMaxTtlSec, 3600),
     };
+  }
+  function envValue(name) {
+    try {
+      if (typeof process !== 'undefined' && process.env && process.env[name]) return process.env[name];
+      if (typeof __sofuu_env_get === 'function') return __sofuu_env_get(name) || '';
+    } catch (e) { /* no environment */ }
+    return '';
+  }
+  function normalizeTenantQuotas(q) {
+    q = (q && typeof q === 'object') ? q : {};
+    var out = {};
+    if (typeof q.maxRequestsPerMin === 'number' && q.maxRequestsPerMin > 0) out.maxRequestsPerMin = q.maxRequestsPerMin;
+    if (typeof q.maxConcurrent === 'number' && q.maxConcurrent > 0) out.maxConcurrent = q.maxConcurrent;
+    if (typeof q.maxTokens === 'number' && q.maxTokens > 0) out.maxTokens = q.maxTokens;
+    if (typeof q.maxMemories === 'number' && q.maxMemories > 0) out.maxMemories = q.maxMemories;
+    return out;
+  }
+  function normalizeTenants(raw) {
+    var out = [];
+    if (!Array.isArray(raw)) return out;
+    for (var i = 0; i < raw.length; i++) {
+      var t = raw[i];
+      if (!t || typeof t !== 'object' || !t.id || !t.token) continue;
+      out.push({
+        id: String(t.id),
+        token: String(t.token),
+        policy: (t.policy && typeof t.policy === 'object') ? t.policy : null,
+        quotas: normalizeTenantQuotas(t.quotas),
+      });
+    }
+    return out;
+  }
+  function normalizeTokenKeys(raw) {
+    if (!raw) return null;
+    var o = raw;
+    if (typeof raw === 'string') {
+      try { o = JSON.parse(raw); } catch (e) { return null; }
+    }
+    if (!o || typeof o !== 'object') return null;
+    var keys = Array.isArray(o) ? o : (Array.isArray(o.keys) ? o.keys : null);
+    if (!keys || !keys.length) return null;
+    var algs = (!Array.isArray(o) && Array.isArray(o.algorithms) && o.algorithms.length)
+      ? o.algorithms.map(String) : ['EdDSA', 'ML-DSA-65', 'ML-DSA-87'];
+    return {
+      jwks: { keys: keys },
+      algorithms: algs,
+      issuer: (!Array.isArray(o) && typeof o.issuer === 'string' && o.issuer) ? o.issuer : null,
+      audience: (!Array.isArray(o) && typeof o.audience === 'string' && o.audience) ? o.audience : null,
+    };
+  }
+  function bearerOf(req) {
+    return (req.headers && (req.headers.authorization || req.headers.Authorization)) || '';
+  }
+  function verifyScopedBearer(cfg, req) {
+    if (!cfg.tokenKeys) return null;
+    var auth = bearerOf(req);
+    if (auth.indexOf('Bearer ') !== 0) return null;
+    var tok = auth.slice(7).trim();
+    if (!tok || tok.split('.').length !== 3) return null;
+    if (!sofuu.crypto || typeof sofuu.crypto.verifyJWT !== 'function') {
+      return { invalid: true, error: 'scoped token verification is unavailable in this build' };
+    }
+    var opts = { algorithms: cfg.tokenKeys.algorithms, nowMs: Date.now() };
+    if (cfg.tokenKeys.issuer) opts.issuer = cfg.tokenKeys.issuer;
+    if (cfg.tokenKeys.audience) opts.audience = cfg.tokenKeys.audience;
+    var res = null;
+    try {
+      var vr = sofuu.crypto.verifyJWT(tok, cfg.tokenKeys.jwks, opts);
+      res = (typeof vr === 'string') ? JSON.parse(vr) : vr;
+    } catch (e) { res = { ok: false, error: { message: 'token verification failed' } }; }
+    if (!res || res.ok !== true) {
+      return { invalid: true, error: (res && res.error && res.error.message) || 'invalid or expired token' };
+    }
+    var claims = res.claims || res.payload || {};
+    var nowSec = Math.floor(Date.now() / 1000);
+    if (typeof claims.exp === 'number' && (claims.exp - nowSec) > cfg.scopedTokenMaxTtlSec) {
+      return { invalid: true, error: 'token lifetime exceeds the short-lived maximum (' + cfg.scopedTokenMaxTtlSec + 's)' };
+    }
+    var scopes = [];
+    if (Array.isArray(claims.scopes)) scopes = claims.scopes.map(String);
+    else if (typeof claims.scope === 'string') scopes = claims.scope.split(/\s+/).filter(Boolean);
+    if (!scopes.length) return { invalid: true, error: 'scoped token carries no scopes claim' };
+    return {
+      id: 'jwt:' + String(claims.sub || claims.tenant || 'principal'),
+      tenant: String(claims.tenant || 'default'),
+      scopes: scopes,
+      policy: (claims.policy && typeof claims.policy === 'object') ? claims.policy : null,
+      quotas: (claims.quotas && typeof claims.quotas === 'object') ? claims.quotas : null,
+    };
+  }
+  function routeScope(path) {
+    if (path.indexOf('/v1/sessions') === 0) return 'sessions';
+    if (path.indexOf('/v1/tools') === 0) return 'tools';
+    if (path.indexOf('/v1/approvals') === 0 || /^\/v1\/agent\/runs\/[^/]+\/approve$/.test(path)) return 'approvals';
+    if (path.indexOf('/v1/agent/runs') === 0 || path.indexOf('/v1/runs') === 0) return 'agent';
+    if (path.indexOf('/v1/chat/') === 0 || path.indexOf('/v1/completions') === 0 || path.indexOf('/v1/embeddings') === 0) return 'chat';
+    if (path === '/remember' || path === '/recall' || path === '/memories' || path === '/forget' || path === '/share') return 'memory';
+    return null;
+  }
+  function principalAllows(principal, path) {
+    if (!principal || !principal.scopes) return true;
+    if (principal.scopes.indexOf('*') >= 0 || principal.scopes.indexOf('full') >= 0) return true;
+    var need = routeScope(path);
+    if (!need) return true;
+    return principal.scopes.indexOf(need) >= 0 || principal.scopes.indexOf('http.' + need) >= 0;
+  }
+  function tenantForRequest(cfg, req) {
+    var list = Array.isArray(cfg.tenants) ? cfg.tenants : [];
+    var auth = bearerOf(req);
+    if (authMode() === 'none') return { id: 'default', token: '', policy: null, quotas: {} };
+    for (var i = 0; i < list.length; i++) {
+      if (ctEq(auth, 'Bearer ' + list[i].token)) return list[i];
+    }
+    return { id: 'default', token: cfg.token, policy: null, quotas: {} };
+  }
+  function safeTenantId(id) { return String(id || 'default').replace(/[^A-Za-z0-9_.-]/g, '_'); }
+  function tenantLogDir(cfg, tenant) {
+    if (!tenant || !tenant.id || tenant.id === 'default') return '';
+    var base = (cfg.project || '.').replace(/\/+$/, '');
+    return base + '/.sofuu/tenants/' + safeTenantId(tenant.id) + '/logs';
+  }
+  function tenantBrainPath(cfg, tenant, basePath) {
+    if (!tenant || !tenant.id || tenant.id === 'default') return basePath || cfg.brainPath;
+    var base = (cfg.project || '.').replace(/\/+$/, '');
+    return base + '/.sofuu/tenants/' + safeTenantId(tenant.id) + '/brain.qtsq';
+  }
+  function brainForTenant(cfg, tenant, res) {
+    if (!tenant || !tenant.id || tenant.id === 'default') {
+      if (S.brain) return S.brain;
+      fail(res, 503, 'brain not available', 'server_error', 'brain_unavailable');
+      return null;
+    }
+    var p = tenantBrainPath(cfg, tenant);
+    if (S.tenantBrains[p]) return S.tenantBrains[p];
+    var br = null;
+    try { br = brainOpen({ brainPath: p }); } catch (eB) { br = null; }
+    if (!br) {
+      fail(res, 503, 'tenant brain unavailable', 'server_error', 'brain_unavailable');
+      return null;
+    }
+    S.tenantBrains[p] = br;
+    return br;
+  }
+  function httpPolicyKeyIsAllow(pol, scopeOp) {
+    try {
+      var key = scopeOp.split('.')[1];
+      return !!(pol && pol.http && pol.http[key] === 'allow');
+    } catch (e) { return false; }
+  }
+  function httpScopeGate(scopeOp, tenantPolicy, defaultDeny) {
+    try {
+      if (!sofuu.policy || typeof sofuu.policy.evaluate !== 'function') {
+        return defaultDeny
+          ? { decision: 'deny', rule: 'R7/http.scope', reason: 'policy evaluator unavailable' }
+          : { decision: 'allow' };
+      }
+      var g = JSON.parse(sofuu.policy.evaluate({ op: scopeOp }));
+      if (g && g.decision === 'deny') return g;
+      if (tenantPolicy) {
+        var t = JSON.parse(sofuu.policy.evaluate({ op: scopeOp }, tenantPolicy));
+        if (t && t.decision === 'deny') return t;
+      }
+      if (defaultDeny) {
+        var allowed = httpPolicyKeyIsAllow(policy(), scopeOp) ||
+          (tenantPolicy ? httpPolicyKeyIsAllow(tenantPolicy, scopeOp) : false);
+        if (!allowed) {
+          var key2 = scopeOp.split('.')[1];
+          return { decision: 'deny', rule: 'R7/http.scope',
+                   reason: scopeOp + ' is fail-closed (set http.' + key2 + ': "allow")' };
+        }
+      }
+      return { decision: 'allow', rule: '' };
+    } catch (e) {
+      return { decision: 'deny', rule: 'R7/http.scope', reason: 'policy evaluation failed' };
+    }
   }
 
   function baseName(p) {
@@ -205,10 +386,16 @@
     return (a === 'none') ? 'none' : 'bearer';
   }
 
-  function policyVerdict(path, method) {
+  function policyVerdict(path, method, tenantPolicy) {
     try {
       if (sofuu.policy && typeof sofuu.policy.evaluate === 'function') {
-        return JSON.parse(sofuu.policy.evaluate({ op: 'http.request', path: path, method: method }));
+        var g = JSON.parse(sofuu.policy.evaluate({ op: 'http.request', path: path, method: method }));
+        if (g && g.decision === 'deny') return g;
+        if (tenantPolicy) {
+          var t = JSON.parse(sofuu.policy.evaluate({ op: 'http.request', path: path, method: method }, tenantPolicy));
+          if (t && t.decision === 'deny') return t;
+        }
+        return g || { decision: 'allow', rule: '', reason: '' };
       }
     } catch (e) { /* an unreadable verdict is treated as no verdict below; the caller decides, not this parse. */ }
     return { decision: 'allow', rule: '', reason: '' };
@@ -378,12 +565,17 @@
     return (authMode() === 'none') || ctEq(auth, 'Bearer ' + cfg.token);
   }
 
-  /* Master token OR a paired device token. */
+  /* Master token, a tenant token, or a paired device token. */
   function hostAuthorized(req, cfg) {
     if (!cfg.hostMode) {
       if (authMode() === 'none') return true;
       var a0 = (req.headers && (req.headers.authorization || req.headers.Authorization)) || '';
-      return ctEq(a0, 'Bearer ' + cfg.token);
+      if (ctEq(a0, 'Bearer ' + cfg.token)) return true;
+      var tlist = Array.isArray(cfg.tenants) ? cfg.tenants : [];
+      for (var ti = 0; ti < tlist.length; ti++) {
+        if (ctEq(a0, 'Bearer ' + tlist[ti].token)) return true;
+      }
+      return false;
     }
     if (hostMaster(req, cfg)) return true;
     var auth = (req.headers && (req.headers.authorization || req.headers.Authorization)) || '';
@@ -1223,8 +1415,10 @@
 
   /* ── agent runs ─────────────────────────────────────────────── */
 
-  async function agentRun(cfg, req, res, data, modelPath) {
+  async function agentRun(cfg, req, res, data, modelPath, tenant) {
     var task = str(data.task) || str(data.input);
+    var tlogDir = tenantLogDir(cfg, tenant);
+    var tid = (tenant && tenant.id) ? tenant.id : 'default';
     if (!task) {
       fail(res, 400, 'task is required', 'invalid_request_error', 'invalid_task', 'task');
       return;
@@ -1252,6 +1446,7 @@
       approvalMode: str(data.approvalMode) || cfg.approvalMode || 'deny',
       onApprovalRequest: function (req) {
         approval = req;
+        if (req && req.runId) S.runTenants[req.runId] = tid;
         if (wantStream) {
           try {
             sseData(res, {
@@ -1271,10 +1466,12 @@
         }
       },
     };
+    if (tlogDir) opts.logDir = tlogDir;
     if (wantStream) sseHead(res);
     try {
       var result = await sofuu.agent.run(def, task, opts);
       var realId = (result && result.runId) || id;
+      S.runTenants[realId] = tid;
       var awaiting = null;
       if (result && result.stopped === 'awaiting_approval' && approval) {
         awaiting = {
@@ -1332,19 +1529,28 @@
     return null;
   }
 
-  async function toolCall(res, name, data) {
+  async function toolCall(res, name, data, tenant) {
     var entry = toolEntry(name);
     if (!entry) {
       fail(res, 404, "no tool named '" + name + "'", 'invalid_request_error', 'tool_not_found', 'name');
       return;
     }
-    var verdict = policyVerdict('/v1/tools/' + name + '/call', 'POST');
+    var verdict = policyVerdict('/v1/tools/' + name + '/call', 'POST', tenant && tenant.policy);
     if (verdict.decision === 'deny') { failPolicy(res, verdict); return; }
     var v = {};
     try {
       v = sofuu.policy ? JSON.parse(sofuu.policy.evaluate({ op: 'tool.run', tool: String(name) })) : {};
     } catch (eP) { v = {}; }
     if (v.decision === 'deny') { failPolicy(res, v); return; }
+    if (tenant && tenant.policy) {
+      try {
+        var tv = JSON.parse(sofuu.policy.evaluate({ op: 'tool.run', tool: String(name) }, tenant.policy));
+        if (tv.decision === 'deny') { failPolicy(res, tv); return; }
+      } catch (eTp) {
+        failPolicy(res, { reason: 'tenant policy evaluation failed', rule: 'R7.6/http.tenant' });
+        return;
+      }
+    }
     var args = (data && (data.arguments || data.args)) || {};
     try {
       var started = Date.now();
@@ -1727,6 +1933,7 @@
         object: 'session',
         title: sess.title,
         created_at: sess.created_at,
+        tenant: sess.tenant || 'default',
         turns: sess.turns || [],
       }));
     } catch (eWrite) {
@@ -1745,6 +1952,7 @@
         object: 'session',
         title: str(o.title),
         created_at: Number(o.created_at) || Math.floor(Date.now() / 1000),
+        tenant: String(o.tenant || 'default'),
         turns: o.turns,
         __last_used: Date.now(),
       };
@@ -1818,6 +2026,7 @@
 
   function createHandler(opts) {
     var cfg = normalize(opts);
+    var TENANT_STATE = Object.create(null);
 
     /* An idle server sees no requests, so the per-request sweep never runs;
      * a light timer still applies the pressure/TTL rules. unref() keeps a
@@ -1836,6 +2045,7 @@
       /* Pass 2.4: only routes that can allocate turn-sized state reclaim at
        * their boundary. Health probes must stay allocation-free and fast. */
       var heavy = false;
+      var tnState = null;
       try {
         var path = String(req.url || '/').split('?')[0];
         var method = String(req.method || 'GET').toUpperCase();
@@ -1982,10 +2192,67 @@
           return;
         }
 
-        if (!hostAuthorized(req, cfg)) {
+        /* M4.5: short-lived scoped bearer tokens (EdDSA / ML-DSA / etc. JWT
+         * verified against the configured JWKS with an explicit algorithm
+         * allowlist) authenticate as a scoped principal before the static
+         * token check. */
+        var scopedPrincipal = verifyScopedBearer(cfg, req);
+        if (scopedPrincipal && scopedPrincipal.invalid) {
+          fail(res, 401, scopedPrincipal.error || 'missing or invalid bearer token',
+            'authentication_error', 'invalid_token');
+          return;
+        }
+        if (!scopedPrincipal && !hostAuthorized(req, cfg)) {
           fail(res, 401, 'missing or invalid bearer token', 'authentication_error', 'invalid_api_key');
           return;
         }
+        if (scopedPrincipal && !principalAllows(scopedPrincipal, path)) {
+          fail(res, 403, 'this token is not scoped for ' + (routeScope(path) || 'this route'),
+            'permission_error', 'E_SCOPE_DENIED');
+          return;
+        }
+
+        /* M4.5: resolve the tenant/principal and enforce its rate,
+         * concurrency and token quotas. */
+        var tenant = null;
+        if (scopedPrincipal) {
+          tenant = {
+            id: scopedPrincipal.tenant,
+            token: '',
+            policy: scopedPrincipal.policy || null,
+            quotas: normalizeTenantQuotas(scopedPrincipal.quotas || {}),
+          };
+          var confT = null;
+          for (var cti = 0; cti < (cfg.tenants || []).length; cti++) {
+            if (cfg.tenants[cti].id === tenant.id) { confT = cfg.tenants[cti]; break; }
+          }
+          if (confT) {
+            tenant.policy = tenant.policy || confT.policy;
+            tenant.quotas = Object.assign({}, confT.quotas, tenant.quotas);
+          }
+        } else {
+          tenant = tenantForRequest(cfg, req) || { id: 'default', token: cfg.token, policy: null, quotas: {} };
+        }
+        var tq = tenant.quotas || {};
+        tnState = TENANT_STATE[tenant.id] || (TENANT_STATE[tenant.id] = { win: Date.now(), reqs: 0, active: 0, tokens: 0 });
+        var nowQuotaMs = Date.now();
+        if (nowQuotaMs - tnState.win >= 60000) { tnState.win = nowQuotaMs; tnState.reqs = 0; }
+        var quotaErr = '';
+        if (tq.maxRequestsPerMin && tnState.reqs >= tq.maxRequestsPerMin) quotaErr = 'request rate quota exceeded';
+        else if (tq.maxConcurrent && tnState.active >= tq.maxConcurrent) quotaErr = 'concurrent request quota exceeded';
+        else if (tq.maxTokens && tnState.tokens >= tq.maxTokens) quotaErr = 'token quota exceeded';
+        if (quotaErr) {
+          send(res, 429, {
+            error: {
+              message: quotaErr + ' for tenant ' + tenant.id,
+              type: 'rate_limit_error', param: null, code: 'E_TENANT_QUOTA',
+            },
+          });
+          tnState = null;
+          return;
+        }
+        tnState.reqs++;
+        tnState.active++;
 
         /* Paired-device tokens are scoped to the chat surface. Without
          * this, a phone token could drive /v1/agent/runs or the OpenAI
@@ -1996,9 +2263,39 @@
           return;
         }
 
-        /* Policy sees every authenticated request; denies win (R7.6). */
-        var verdict = policyVerdict(path, method);
+        /* Policy sees every authenticated request (global + tenant policy);
+         * denies win (R7.6). */
+        var verdict = policyVerdict(path, method, tenant.policy);
         if (verdict.decision === 'deny') { failPolicy(res, verdict); return; }
+        /* M4.5: R7 gates for management routes. Explicit http.<scope>
+         * "allow"/"deny"; absent keys fail closed when http.strictScopes is
+         * set, and the approvals surface is always fail-closed unless
+         * explicitly allowed. */
+        var mgmtScope = path.indexOf('/v1/sessions') === 0 ? 'http.sessions'
+          : path.indexOf('/v1/tools') === 0 ? 'http.tools'
+          : (path.indexOf('/v1/approvals') === 0 || /^\/v1\/agent\/runs\/[^/]+\/approve$/.test(path)) ? 'http.approvals'
+          : '';
+        if (mgmtScope) {
+          var sg = httpScopeGate(mgmtScope, tenant.policy, mgmtScope === 'http.approvals');
+          if (sg.decision === 'deny') { failPolicy(res, sg); return; }
+        }
+        /* Per-request token quota accounting (estimated before dispatch). */
+        if (tq.maxTokens && (path.indexOf('/v1/chat/') === 0 || path === '/chat/completions' ||
+            path.indexOf('/v1/completions') === 0 || path === '/completions' || path === '/infer' ||
+            path.indexOf('/v1/embeddings') === 0 || path === '/v1/agent/runs')) {
+          var bodyEst = 0;
+          try {
+            if (typeof req.body === 'string' && req.body) bodyEst = sofuu.ai.estimateTokens(req.body);
+          } catch (eEst) { bodyEst = 0; }
+          if (tnState.tokens + bodyEst > tq.maxTokens) {
+            send(res, 429, {
+              error: { message: 'token quota exceeded for tenant ' + tenant.id, type: 'rate_limit_error',
+                       param: null, code: 'E_TENANT_QUOTA' },
+            });
+            return;
+          }
+          tnState.tokens += bodyEst;
+        }
 
         /* ── host mode (sofuu host) ──────────────────────────────── */
         if (cfg.hostMode) {
@@ -2105,6 +2402,7 @@
             object: 'session',
             title: str(sdata.title),
             created_at: Math.floor(Date.now() / 1000),
+            tenant: tenant.id,
             turns: [],
             __last_used: Date.now(),
           };
@@ -2120,6 +2418,7 @@
           var list = [];
           for (var sk in S.sessions) {
             if (!S.sessions[sk]) continue;
+            if ((S.sessions[sk].tenant || 'default') !== tenant.id) continue;
             list.push({
               id: S.sessions[sk].id,
               object: 'session',
@@ -2141,7 +2440,7 @@
         if (!cfg.hostMode && method === 'DELETE' && delSessMatch) {
           var delId = '';
           try { delId = decodeURIComponent(delSessMatch[1]); } catch (eDelDec) { delId = delSessMatch[1]; }
-          if (!S.sessions[delId]) {
+          if (!S.sessions[delId] || (S.sessions[delId].tenant || 'default') !== tenant.id) {
             fail(res, 404, "no session '" + delId + "'", 'invalid_request_error', 'session_not_found');
             return;
           }
@@ -2155,7 +2454,7 @@
           var wantId = '';
           try { wantId = decodeURIComponent(turnsMatch[1]); } catch (eDec) { wantId = turnsMatch[1]; }
           var sess = h3Get(wantId);
-          if (!sess) {
+          if (!sess || (sess.tenant || 'default') !== tenant.id) {
             fail(res, 404, "no session '" + wantId + "'", 'invalid_request_error', 'session_not_found');
             return;
           }
@@ -2174,7 +2473,55 @@
               'invalid_request_error', 'model_not_found', 'model');
             return;
           }
-          await agentRun(cfg, req, res, adata, amp);
+          await agentRun(cfg, req, res, adata, amp, tenant);
+          return;
+        }
+
+        /* M4.5: tenant-scoped approval management surface. Fail-closed
+         * unless http.approvals: "allow" (checked by the scope gate above). */
+        if (method === 'GET' && path === '/v1/approvals') {
+          var pendList = (sofuu.agent && typeof sofuu.agent.pendingApprovals === 'function')
+            ? sofuu.agent.pendingApprovals() : [];
+          var mine = [];
+          for (var pi0 = 0; pi0 < pendList.length; pi0++) {
+            var pEnt = pendList[pi0];
+            var owner = (pEnt.runId && S.runTenants[pEnt.runId]) ? S.runTenants[pEnt.runId] : 'default';
+            if (owner !== tenant.id) continue;
+            mine.push({ id: pEnt.id, tool: pEnt.tool, run_id: pEnt.runId || '' });
+          }
+          send(res, 200, { object: 'list', data: mine });
+          return;
+        }
+        var approvalResolveMatch = /^\/v1\/approvals\/([^/]+)$/.exec(path);
+        if (method === 'POST' && approvalResolveMatch) {
+          var arBody = readJson(req);
+          if (!arBody.ok) { fail(res, 400, arBody.error, 'invalid_request_error', 'invalid_json'); return; }
+          var arId = '';
+          try { arId = decodeURIComponent(approvalResolveMatch[1]); } catch (eArDec) { arId = approvalResolveMatch[1]; }
+          var arList = (sofuu.agent && typeof sofuu.agent.pendingApprovals === 'function')
+            ? sofuu.agent.pendingApprovals() : [];
+          var arEntry = null;
+          for (var pi1 = 0; pi1 < arList.length; pi1++) {
+            if (arList[pi1].id === arId) { arEntry = arList[pi1]; break; }
+          }
+          if (!arEntry) {
+            fail(res, 404, "no pending approval '" + arId + "'", 'invalid_request_error', 'approval_not_found');
+            return;
+          }
+          var arOwner = (arEntry.runId && S.runTenants[arEntry.runId]) ? S.runTenants[arEntry.runId] : 'default';
+          if (arOwner !== tenant.id) {
+            fail(res, 404, "no pending approval '" + arId + "'", 'invalid_request_error', 'approval_not_found');
+            return;
+          }
+          var arAllow = arBody.data.allow === true || arBody.data.decision === 'allow';
+          var arAlways = arBody.data.always === true;
+          var arRes = sofuu.agent.resolveApproval(arId, arAllow, arAlways);
+          if (!arRes || arRes.ok !== true) {
+            fail(res, 409, (arRes && arRes.error) || 'approval could not be resolved',
+              'invalid_request_error', 'approval_resolve_failed');
+            return;
+          }
+          send(res, 200, { ok: true, id: arId, allowed: arAllow, always: arAlways });
           return;
         }
 
@@ -2189,6 +2536,10 @@
           var prun = '';
           try { prun = decodeURIComponent(approveMatch[1]); }
           catch (eDec) { prun = approveMatch[1]; }
+          if (S.runTenants[prun] && S.runTenants[prun] !== tenant.id) {
+            fail(res, 404, "no run '" + prun + "'", 'invalid_request_error', 'run_not_found');
+            return;
+          }
           try {
             var pr = await sofuu.agent.resume(prun, {
               approvalId: str(pdata.approvalId || pdata.approval_id),
@@ -2217,10 +2568,12 @@
         if (method === 'GET' && (path === '/v1/agent/runs' || path === '/v1/runs')) {
           try {
             var rq = parseQuery(req.url);
+            var tlogRuns = tenantLogDir(cfg, tenant);
             var rlist = await sofuu.agent.runs({
               status: rq.status ? str(rq.status) : undefined,
               agent: rq.agent ? str(rq.agent) : undefined,
               limit: rq.limit ? parseInt(rq.limit, 10) : 50,
+              logDir: tlogRuns || undefined,
             });
             send(res, 200, { object: 'list', data: rlist });
           } catch (eRl) {
@@ -2236,10 +2589,15 @@
           var evId = runEventsMatch[1];
           try { evId = decodeURIComponent(evId); } catch (eEvId) { /* keep the raw id */ }
           try {
+            if (S.runTenants[evId] && S.runTenants[evId] !== tenant.id) {
+              fail(res, 404, "no run '" + evId + "'", 'invalid_request_error', 'run_not_found');
+              return;
+            }
             var eq = parseQuery(req.url);
             var ePage = await sofuu.agent.runEvents(evId, {
               offset: eq.offset ? parseInt(eq.offset, 10) : 0,
               limit: eq.limit ? parseInt(eq.limit, 10) : 100,
+              logDir: tenantLogDir(cfg, tenant) || undefined,
             });
             send(res, 200, Object.assign({ object: 'list' }, ePage));
           } catch (eEv) {
@@ -2255,7 +2613,11 @@
           var gid = runGetMatch[1];
           try { gid = decodeURIComponent(gid); } catch (eGd) { /* keep the raw id */ }
           try {
-            var rinfo = await sofuu.agent.runInfo(gid);
+            if (S.runTenants[gid] && S.runTenants[gid] !== tenant.id) {
+              fail(res, 404, "no run '" + gid + "'", 'invalid_request_error', 'run_not_found');
+              return;
+            }
+            var rinfo = await sofuu.agent.runInfo(gid, { logDir: tenantLogDir(cfg, tenant) || undefined });
             send(res, 200, rinfo);
           } catch (eRi) {
             var riCode = String((eRi && eRi.code) || '');
@@ -2288,7 +2650,7 @@
           if (!tbody.ok) { fail(res, 400, tbody.error, 'invalid_request_error', 'invalid_json'); return; }
           var tname = '';
           try { tname = decodeURIComponent(callMatch[1]); } catch (eTd) { tname = callMatch[1]; }
-          await toolCall(res, tname, tbody.data);
+          await toolCall(res, tname, tbody.data, tenant);
           return;
         }
 
@@ -2298,13 +2660,21 @@
           if (!mbody.ok) { fail(res, 400, mbody.error, 'invalid_request_error', 'invalid_json'); return; }
           var mdata = mbody.data;
           if (!mdata.text) { fail(res, 400, 'text required', 'invalid_request_error', 'invalid_text', 'text'); return; }
-          if (!brainOr503(res)) return;
+          var brR = brainForTenant(cfg, tenant, res);
+          if (!brR) return;
+          if (tq.maxMemories && brR.count() >= tq.maxMemories) {
+            send(res, 429, {
+              error: { message: 'memory quota exceeded for tenant ' + tenant.id, type: 'rate_limit_error',
+                       param: null, code: 'E_TENANT_QUOTA' },
+            });
+            return;
+          }
           try {
             var vec = brainEmbed()(String(mdata.text));
             var role = str(mdata.role) || 'user';
-            S.brain.remember(new Float32Array(vec), String(mdata.text), role, 0, str(mdata.source) || 'server');
-            S.brain.flush();
-            send(res, 200, { ok: true, memories: S.brain.count() });
+            brR.remember(new Float32Array(vec), String(mdata.text), role, 0, str(mdata.source) || 'server');
+            brR.flush();
+            send(res, 200, { ok: true, memories: brR.count() });
           } catch (eRm) {
             fail(res, 500, String(eRm && eRm.message || eRm), 'server_error', 'remember_failed');
           }
@@ -2313,18 +2683,20 @@
         if (method === 'GET' && path === '/recall') {
           var qs = parseQuery(req.url);
           if (!qs.q) { fail(res, 400, 'q parameter required', 'invalid_request_error', 'invalid_query', 'q'); return; }
-          if (!brainOr503(res)) return;
+          var brC = brainForTenant(cfg, tenant, res);
+          if (!brC) return;
           try {
             var rvec = brainEmbed()(qs.q);
             var k = parseInt(qs.k || '5', 10);
-            send(res, 200, { ok: true, results: S.brain.recall(new Float32Array(rvec), k) });
+            send(res, 200, { ok: true, results: brC.recall(new Float32Array(rvec), k) });
           } catch (eRc) {
             fail(res, 500, String(eRc && eRc.message || eRc), 'server_error', 'recall_failed');
           }
           return;
         }
         if (method === 'GET' && path === '/memories') {
-          if (!brainOr503(res)) return;
+          var brM = brainForTenant(cfg, tenant, res);
+          if (!brM) return;
           var mqs = parseQuery(req.url);
           var lopts = {};
           if (mqs.tier !== undefined) lopts.tier = parseInt(mqs.tier, 10) || 0;
@@ -2335,7 +2707,7 @@
           lopts.limit = mqs.limit ? (parseInt(mqs.limit, 10) || 20) : 20;
           try {
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(S.brain.list(lopts));
+            res.end(brM.list(lopts));
           } catch (eL) {
             fail(res, 500, String(eL && eL.message || eL), 'server_error', 'list_failed');
           }
@@ -2344,12 +2716,13 @@
         if (method === 'POST' && path === '/forget') {
           var fbody = readJson(req);
           if (!fbody.ok) { fail(res, 400, fbody.error, 'invalid_request_error', 'invalid_json'); return; }
-          if (!brainOr503(res)) return;
+          var brF = brainForTenant(cfg, tenant, res);
+          if (!brF) return;
           try {
             var fid = parseInt(fbody.data.id, 10);
             if (!(fid >= 0)) { fail(res, 400, 'id required', 'invalid_request_error', 'invalid_id', 'id'); return; }
-            var forgot = S.brain.forget(fid);
-            S.brain.flush();
+            var forgot = brF.forget(fid);
+            brF.flush();
             send(res, 200, { ok: true, forgot: forgot, id: fid });
           } catch (eF) {
             fail(res, 500, String(eF && eF.message || eF), 'server_error', 'forget_failed');
@@ -2357,10 +2730,11 @@
           return;
         }
         if (method === 'POST' && path === '/share') {
-          if (!brainOr503(res)) return;
+          var brS = brainForTenant(cfg, tenant, res);
+          if (!brS) return;
           try {
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(S.brain.export());
+            res.end(brS.export());
           } catch (eS) {
             fail(res, 500, String(eS && eS.message || eS), 'server_error', 'share_failed');
           }
@@ -2373,6 +2747,7 @@
           fail(res, 500, String(e && e.message || e), 'server_error', 'internal_error');
         } catch (e2) { /* headers already sent mid-stream — nothing to add */ }
       } finally {
+        if (tnState && tnState.active > 0) tnState.active--;
         if (heavy) reclaimRequestMemory();
         /* Rule B: a pressure tier spills idle sessions at request exit, not
          * on the old 30-minute timer. Normal keeps the documented grace. */
@@ -2407,6 +2782,7 @@
     S.cfg = cfg;
     S.startedAt = Math.floor(Date.now() / 1000);
     S.startedAtMs = Date.now();
+    S.tenantBrains = Object.create(null);
     S.brain = brainOpen(cfg);
     if (cfg.hostMode) {
       /* Pairing PIN lives for ten minutes from boot (or the last rotation).
@@ -2443,6 +2819,18 @@
 
   sofuu.serve.start = start;
   sofuu.serve.createHandler = createHandler;
+  /* M4.5: clean shutdown for in-process hosts/tests (server + cached tenant
+   * brains are released; a subsequent start() reopens fresh handles). */
+  sofuu.serve.stop = function () {
+    if (S.server && typeof S.server.close === 'function') {
+      try { S.server.close(); } catch (e) { /* already closed */ }
+    }
+    S.server = null;
+    S.started = false;
+    S.brain = null;
+    S.tenantBrains = Object.create(null);
+    return { ok: true };
+  };
   sofuu.serve.state = function () {
     return {
       started: S.started,

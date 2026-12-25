@@ -4079,7 +4079,12 @@
       try { __chat_log('answer', String(answer)); } catch (e) { /* the transcript log is a convenience; the turn is unaffected */ }
       /* F3: history stores the manifest only (not full file text). */
       const histText = manifest ? text + ' [' + manifest + ']' : text;
-      history.push({ role: 'user', content: histText });
+      const userHistoryEntry = { role: 'user', content: histText };
+      if (res && res.media) {
+        if (Array.isArray(res.media.images) && res.media.images.length) userHistoryEntry.images = res.media.images;
+        if (Array.isArray(res.media.audio) && res.media.audio.length) userHistoryEntry.audio = res.media.audio;
+      }
+      history.push(userHistoryEntry);
       /* Turn-block retention (2026-09-03 e): the turn's tool transcript
        * (assistant tool_calls + tool results) persists into history between
        * the prompt and the answer — the model keeps its tool context across

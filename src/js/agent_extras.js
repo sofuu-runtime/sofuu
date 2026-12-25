@@ -27,6 +27,7 @@
   var argsDigest = bridge.argsDigest;
   var clip = bridge.clip;
   var run = bridge.run;
+  var VERSION = bridge.VERSION || '0.1.0';
 
   /* ── AGP-033: durable execution ────────────────────────────────────
    * Checkpoints already survive a restart; tool EFFECTS did not. The

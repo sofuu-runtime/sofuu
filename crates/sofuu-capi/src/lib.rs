@@ -1097,11 +1097,14 @@ unsafe fn with_wall_budget<F: FnOnce() -> c_int>(
     out_json: *mut *mut c_char,
     f: F,
 ) -> c_int {
-    let armed = rt.max_wall_ms.map(sofuu_core::rt::deadline::arm_ms);
+    let ctx = rt.ffi_rt.engine_ctx() as *mut qjs::JSContext;
+    let armed = rt
+        .max_wall_ms
+        .map(|ms| sofuu_core::rt::deadline::arm_ms_for_ctx(ctx, ms));
     let rc = f();
     if let Some(ms) = armed {
-        let fired = sofuu_core::rt::deadline::fired_ms();
-        sofuu_core::rt::deadline::disarm();
+        let fired = sofuu_core::rt::deadline::fired_ms_for_ctx(ctx);
+        sofuu_core::rt::deadline::disarm_for_ctx(ctx);
         if fired == Some(ms) {
             if !out_json.is_null() {
                 let old = *out_json;

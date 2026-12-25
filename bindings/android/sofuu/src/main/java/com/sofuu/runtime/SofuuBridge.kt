@@ -191,6 +191,148 @@ class SofuuBridge : AutoCloseable {
         return funnelResult(method, validatedArgs(argsJson))
     }
 
+    // MARK: - M4.7 typed inspection APIs (session / memory / model / tool)
+
+    data class UsageEnvelope(
+        val promptTokens: Int = 0,
+        val completionTokens: Int = 0,
+        val totalTokens: Int = 0,
+        val costUsd: Double = 0.0,
+        val model: String = "",
+        val provider: String = "",
+        val llmCalls: Int = 0,
+        val toolCalls: Int = 0,
+    )
+    data class SessionTurnInspection(
+        val id: String = "",
+        val index: Int = 0,
+        val status: String = "",
+        val promptChars: Int = 0,
+        val answerChars: Int = 0,
+        val toolPairs: Int = 0,
+        val usage: UsageEnvelope? = null,
+    )
+    data class SessionInspection(
+        val ok: Boolean = true,
+        val id: String = "",
+        val title: String = "",
+        val model: String = "",
+        val provider: String = "",
+        val kind: String = "",
+        val status: String = "",
+        val turns: List<SessionTurnInspection> = emptyList(),
+        val usage: UsageEnvelope? = null,
+    )
+    data class SessionSummary(
+        val id: String,
+        val title: String = "",
+        val updated: String = "",
+        val turns: Int = 0,
+    )
+    data class MemoryInspection(
+        val ok: Boolean = true,
+        val available: Boolean = false,
+        val count: Int = 0,
+        val backend: String = "",
+        val brainPath: String = "",
+    )
+    data class ModelInspection(
+        val ok: Boolean = true,
+        val model: String,
+        val baseUrl: String = "",
+        val contextWindow: Double? = null,
+        val maxOutput: Double? = null,
+    )
+    private fun parseUsage(o: org.json.JSONObject): UsageEnvelope = UsageEnvelope(
+        promptTokens = o.optInt("promptTokens", 0),
+        completionTokens = o.optInt("completionTokens", 0),
+        totalTokens = o.optInt("totalTokens", 0),
+        costUsd = o.optDouble("costUsd", 0.0),
+        model = o.optString("model", ""),
+        provider = o.optString("provider", ""),
+        llmCalls = o.optInt("llmCalls", 0),
+        toolCalls = o.optInt("toolCalls", 0),
+    )
+    private fun parseUsage(raw: String?): UsageEnvelope? {
+        if (raw.isNullOrEmpty()) return null
+        return try { parseUsage(org.json.JSONObject(raw)) } catch (e: Throwable) { null }
+    }
+    fun canonicalUsage(usageJson: String): UsageEnvelope? =
+        parseUsage(callResult("agent.canonicalUsage", usageJson))
+    fun inspectSession(id: String? = null, project: String = "."): SessionInspection? {
+        val args = org.json.JSONObject().put("project", project)
+        if (!id.isNullOrEmpty()) args.put("id", id)
+        val raw = callResult("agent.inspectSession", args.toString()) ?: return null
+        val o = org.json.JSONObject(raw)
+        val turns = ArrayList<SessionTurnInspection>()
+        val arr = o.optJSONArray("turns")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val t = arr.optJSONObject(i) ?: continue
+                turns.add(SessionTurnInspection(
+                    id = t.optString("id", ""), index = t.optInt("index", i),
+                    status = t.optString("status", ""),
+                    promptChars = t.optInt("promptChars", 0),
+                    answerChars = t.optInt("answerChars", 0),
+                    toolPairs = t.optInt("toolPairs", 0),
+                    usage = t.optJSONObject("usage")?.let { parseUsage(it) },
+                ))
+            }
+        }
+        return SessionInspection(
+            ok = o.optBoolean("ok", true),
+            id = o.optString("id", ""), title = o.optString("title", ""),
+            model = o.optString("model", ""), provider = o.optString("provider", ""),
+            kind = o.optString("kind", ""), status = o.optString("status", ""),
+            turns = turns,
+            usage = o.optJSONObject("usage")?.let { parseUsage(it) },
+        )
+    }
+    fun inspectSessions(project: String = "."): List<SessionSummary> {
+        val raw = callResult("agent.inspectSession",
+            org.json.JSONObject().put("project", project).toString()) ?: return emptyList()
+        val arr = org.json.JSONObject(raw).optJSONArray("sessions") ?: return emptyList()
+        val out = ArrayList<SessionSummary>(arr.length())
+        for (i in 0 until arr.length()) {
+            val s = arr.optJSONObject(i) ?: continue
+            out.add(SessionSummary(
+                id = s.optString("id", ""), title = s.optString("title", ""),
+                updated = s.optString("updated", ""), turns = s.optInt("turns", 0),
+            ))
+        }
+        return out
+    }
+    fun inspectMemory(brainPath: String? = null): MemoryInspection? {
+        val args = org.json.JSONObject()
+        if (!brainPath.isNullOrEmpty()) args.put("brainPath", brainPath)
+        val raw = callResult("agent.inspectMemory", args.toString()) ?: return null
+        val o = org.json.JSONObject(raw)
+        return MemoryInspection(
+            ok = o.optBoolean("ok", true),
+            available = o.optBoolean("available", false),
+            count = o.optInt("count", 0),
+            backend = o.optString("backend", ""),
+            brainPath = o.optString("brainPath", ""),
+        )
+    }
+    fun inspectModel(model: String, baseUrl: String? = null): ModelInspection? {
+        val args = org.json.JSONObject().put("model", model)
+        if (!baseUrl.isNullOrEmpty()) args.put("baseUrl", baseUrl)
+        val raw = callResult("agent.inspectModel", args.toString()) ?: return null
+        val o = org.json.JSONObject(raw)
+        return ModelInspection(
+            ok = o.optBoolean("ok", true),
+            model = o.optString("model", model),
+            baseUrl = o.optString("baseUrl", ""),
+            contextWindow = if (o.isNull("contextWindow")) null else o.optDouble("contextWindow"),
+            maxOutput = if (o.isNull("maxOutput")) null else o.optDouble("maxOutput"),
+        )
+    }
+    fun inspectTool(name: String): String? =
+        callResult("agent.inspectTool", org.json.JSONObject().put("name", name).toString())
+    fun inspectTools(): String? = callResult("agent.inspectTool", "{}")
+
+
     /// Lowercase SHA-256 hex digest through `sofuu.crypto`.
     fun sha256(text: String): String? =
         callResult("crypto.sha256", "[${org.json.JSONObject.quote(text)}]")
@@ -512,4 +654,13 @@ class SofuuBridge : AutoCloseable {
         @JvmStatic private external fun nativeVoiceSpeak(rt: Long, text: String, optsJson: String?): String?
         @JvmStatic private external fun nativeEmbedInfo(rt: Long): String?
     }
+}
+
+// M3.4: PQC LAN tunnel convenience over the opt-in pqc-lan feature globals.
+fun SofuuBridge.pqcLanServerHello(): String? =
+    eval("(typeof __sofuu_pqc_server_hello === 'function') ? __sofuu_pqc_server_hello() : JSON.stringify({error:'E_CAP_MISSING: pqc-lan feature not enabled in this binary'})")
+
+fun SofuuBridge.pqcLanClientHello(serverHybridPublicKeyHex: String): String? {
+    val escaped = serverHybridPublicKeyHex.replace("\\", "\\\\").replace("\"", "\\\"")
+    return eval("(typeof __sofuu_pqc_client_hello === 'function') ? __sofuu_pqc_client_hello(\"$escaped\") : JSON.stringify({error:'E_CAP_MISSING: pqc-lan feature not enabled in this binary'})")
 }

@@ -1106,7 +1106,61 @@ fn models_select_profile(action: &str, args: &Value) -> Value {
     let Some(path) = settings_path() else {
         return error(action, "E_SETTINGS", "no settings directory on this host");
     };
-    models_select_profile_at(action, args, &path)
+    let out = models_select_profile_at(action, args, &path);
+    if out.get("ok").and_then(Value::as_bool) != Some(true) {
+        return out;
+    }
+    let Some(config) = sofuu_config_path() else {
+        return error(action, "E_SETTINGS", "no ~/.sofuu config directory on this host");
+    };
+    let profile = out.get("profile").and_then(Value::as_str).unwrap_or("");
+    let model = out.get("model").and_then(Value::as_str);
+    if let Err(e) = persist_models_profile_config_at(profile, model, &config) {
+        return error(action, "E_SETTINGS", &e);
+    }
+    out
+}
+
+/// The shared CLI/desktop config file: ~/.sofuu/config.json.
+fn sofuu_config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".sofuu").join("config.json"))
+}
+
+/// Persist the selected profile/model into ~/.sofuu/config.json (M7.2) in
+/// addition to the desktop UI settings file. Preserves unrelated keys and
+/// writes atomically via a temp file in the same directory.
+fn persist_models_profile_config_at(
+    profile: &str,
+    model: Option<&str>,
+    path: &Path,
+) -> Result<(), String> {
+    let mut doc = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let mut models = doc
+        .get("models")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    models.insert("profile".to_string(), json!(profile));
+    if let Some(m) = model {
+        models.insert("model".to_string(), json!(m));
+    }
+    doc.insert("models".to_string(), Value::Object(models));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(&Value::Object(doc))
+        .map_err(|e| format!("cannot serialize {}: {e}", path.display()))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
 }
 
 fn models_select_profile_at(action: &str, args: &Value, path: &Path) -> Value {
@@ -2234,6 +2288,33 @@ globalThis.sofuu.chat = {{
         assert_eq!(saved["models.profile"], "local:Llama-3.2-1B");
         assert_eq!(saved["models.model"], "Llama-3.2-1B");
         assert_eq!(saved["theme"], "dark", "unrelated settings must survive");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn models_select_profile_also_persists_to_sofuu_config_json_shape() {
+        let dir = std::env::temp_dir().join(format!(
+            "sofuu-desktop-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, r#"{"provider":"local","theme":"dark"}"#).unwrap();
+        persist_models_profile_config_at(
+            "local:Llama-3.2-1B",
+            Some("Llama-3.2-1B"),
+            &cfg_path,
+        )
+        .unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(saved["models"]["profile"], "local:Llama-3.2-1B");
+        assert_eq!(saved["models"]["model"], "Llama-3.2-1B");
+        assert_eq!(saved["provider"], "local");
+        assert_eq!(saved["theme"], "dark");
         let _ = std::fs::remove_dir_all(dir);
     }
 

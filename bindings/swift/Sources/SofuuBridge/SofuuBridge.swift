@@ -287,6 +287,99 @@ public final class Sofuu {
         return info
     }
 
+    // MARK: - M4.7 typed inspection APIs (session / memory / model / tool)
+
+    /// Canonical usage envelope shared across JS/HTTP/C-ABI/Swift.
+    public struct UsageEnvelope: Codable {
+        public let promptTokens: Int
+        public let completionTokens: Int
+        public let totalTokens: Int
+        public let costUsd: Double?
+        public let model: String?
+        public let provider: String?
+        public let llmCalls: Int?
+        public let toolCalls: Int?
+    }
+    public struct SessionTurnInspection: Codable {
+        public let id: String?
+        public let index: Int?
+        public let status: String?
+        public let promptChars: Int?
+        public let answerChars: Int?
+        public let toolPairs: Int?
+        public let usage: UsageEnvelope?
+    }
+    public struct SessionInspection: Codable {
+        public let ok: Bool
+        public let id: String?
+        public let title: String?
+        public let model: String?
+        public let provider: String?
+        public let kind: String?
+        public let status: String?
+        public let turns: [SessionTurnInspection]?
+        public let usage: UsageEnvelope?
+    }
+    public struct SessionSummary: Codable {
+        public let id: String
+        public let title: String?
+        public let updated: String?
+        public let turns: Int?
+    }
+    public struct SessionListResult: Codable {
+        public let ok: Bool
+        public let sessions: [SessionSummary]
+    }
+    public struct MemoryInspection: Codable {
+        public let ok: Bool
+        public let available: Bool?
+        public let count: Int?
+        public let backend: String?
+        public let brainPath: String?
+    }
+    public struct ModelInspection: Codable {
+        public let ok: Bool
+        public let model: String
+        public let baseUrl: String?
+        public let contextWindow: Double?
+        public let maxOutput: Double?
+    }
+    private func decodeInspection<T: Decodable>(_ type: T.Type, _ raw: Any) throws -> T {
+        let data = try JSONSerialization.data(withJSONObject: raw)
+        return try JSONDecoder().decode(type, from: data)
+    }
+    private func inspectCall<T: Decodable>(_ type: T.Type, _ method: String, _ args: [String: Any]) throws -> T {
+        let raw = try call(method, args)
+        return try decodeInspection(type, raw)
+    }
+    public func canonicalUsage(_ usage: [String: Any]) throws -> UsageEnvelope {
+        return try inspectCall(UsageEnvelope.self, "agent.canonicalUsage", usage)
+    }
+    public func inspectSession(id: String? = nil, project: String = ".") throws -> SessionInspection {
+        var args: [String: Any] = ["project": project]
+        if let id = id, !id.isEmpty { args["id"] = id }
+        return try inspectCall(SessionInspection.self, "agent.inspectSession", args)
+    }
+    public func inspectSessions(project: String = ".") throws -> SessionListResult {
+        return try inspectCall(SessionListResult.self, "agent.inspectSession", ["project": project])
+    }
+    public func inspectMemory(brainPath: String? = nil) throws -> MemoryInspection {
+        var args: [String: Any] = [:]
+        if let brainPath = brainPath, !brainPath.isEmpty { args["brainPath"] = brainPath }
+        return try inspectCall(MemoryInspection.self, "agent.inspectMemory", args)
+    }
+    public func inspectModel(_ model: String, baseUrl: String? = nil) throws -> ModelInspection {
+        var args: [String: Any] = ["model": model]
+        if let baseUrl = baseUrl, !baseUrl.isEmpty { args["baseUrl"] = baseUrl }
+        return try inspectCall(ModelInspection.self, "agent.inspectModel", args)
+    }
+    public func inspectTools() throws -> Any {
+        return try call("agent.inspectTool", [:])
+    }
+    public func inspectTool(_ name: String) throws -> Any {
+        return try call("agent.inspectTool", ["name": name])
+    }
+
     // MARK: The JSON funnel (escape hatch for anything not wrapped below)
 
     /// Call any runtime method by name with a JSON-ish object, and get the
@@ -856,5 +949,21 @@ public actor SofuuActor {
 
     public func close() {
         worker.shutdown()
+    }
+}
+
+// M3.4: PQC LAN tunnel convenience over the opt-in pqc-lan feature globals.
+// Calls return the same JSON shapes as /v1/pqc/{hello,handshake} and fail
+// closed with E_CAP_MISSING when this binary was built without the feature.
+extension SofuuBridge {
+    func pqcLanServerHello() -> String? {
+        eval("(typeof __sofuu_pqc_server_hello === 'function') ? __sofuu_pqc_server_hello() : JSON.stringify({error:'E_CAP_MISSING: pqc-lan feature not enabled in this binary'})")
+    }
+
+    func pqcLanClientHello(_ serverHybridPublicKeyHex: String) -> String? {
+        let escaped = serverHybridPublicKeyHex
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return eval("(typeof __sofuu_pqc_client_hello === 'function') ? __sofuu_pqc_client_hello(\"\(escaped)\") : JSON.stringify({error:'E_CAP_MISSING: pqc-lan feature not enabled in this binary'})")
     }
 }

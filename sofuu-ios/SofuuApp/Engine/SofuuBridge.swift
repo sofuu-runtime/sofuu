@@ -130,6 +130,107 @@ final class SofuuBridge {
         sofuu_rt_cancel(rtPtr, cancelId) == 0
     }
 
+    // MARK: - M4.7 typed inspection APIs (session / memory / model / tool)
+
+    /// Canonical usage envelope shared across JS/HTTP/C-ABI/Swift.
+    struct UsageEnvelope: Codable {
+        let promptTokens: Int
+        let completionTokens: Int
+        let totalTokens: Int
+        let costUsd: Double?
+        let model: String?
+        let provider: String?
+        let llmCalls: Int?
+        let toolCalls: Int?
+    }
+    struct SessionTurnInspection: Codable {
+        let id: String?
+        let index: Int?
+        let status: String?
+        let promptChars: Int?
+        let answerChars: Int?
+        let toolPairs: Int?
+        let usage: UsageEnvelope?
+    }
+    struct SessionInspection: Codable {
+        let ok: Bool
+        let id: String?
+        let title: String?
+        let model: String?
+        let provider: String?
+        let kind: String?
+        let status: String?
+        let turns: [SessionTurnInspection]?
+        let usage: UsageEnvelope?
+    }
+    struct SessionSummary: Codable {
+        let id: String
+        let title: String?
+        let updated: String?
+        let turns: Int?
+    }
+    struct SessionListResult: Codable {
+        let ok: Bool
+        let sessions: [SessionSummary]
+    }
+    struct MemoryInspection: Codable {
+        let ok: Bool
+        let available: Bool?
+        let count: Int?
+        let backend: String?
+        let brainPath: String?
+    }
+    struct ModelInspection: Codable {
+        let ok: Bool
+        let model: String
+        let baseUrl: String?
+        let contextWindow: Double?
+        let maxOutput: Double?
+    }
+    private func inspectResult<T: Decodable>(_ type: T.Type, _ method: String, _ args: [String: Any] = [:]) -> T? {
+        guard let argsData = try? JSONSerialization.data(withJSONObject: args),
+              let argsJson = String(data: argsData, encoding: .utf8),
+              let env = call(method, argsJson),
+              let envData = env.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: envData) as? [String: Any],
+              obj["ok"] as? Bool == true,
+              let result = obj["result"],
+              let rData = try? JSONSerialization.data(withJSONObject: result),
+              let decoded = try? JSONDecoder().decode(T.self, from: rData) else { return nil }
+        return decoded
+    }
+    func canonicalUsage(_ usageJson: String) -> UsageEnvelope? {
+        guard let data = usageJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return inspectResult(UsageEnvelope.self, "agent.canonicalUsage", obj)
+    }
+    func inspectSession(id: String? = nil, project: String = ".") -> SessionInspection? {
+        var args: [String: Any] = ["project": project]
+        if let id = id, !id.isEmpty { args["id"] = id }
+        return inspectResult(SessionInspection.self, "agent.inspectSession", args)
+    }
+    func inspectSessions(project: String = ".") -> SessionListResult? {
+        return inspectResult(SessionListResult.self, "agent.inspectSession", ["project": project])
+    }
+    func inspectMemory(brainPath: String? = nil) -> MemoryInspection? {
+        var args: [String: Any] = [:]
+        if let brainPath = brainPath, !brainPath.isEmpty { args["brainPath"] = brainPath }
+        return inspectResult(MemoryInspection.self, "agent.inspectMemory", args)
+    }
+    func inspectModel(_ model: String, baseUrl: String? = nil) -> ModelInspection? {
+        var args: [String: Any] = ["model": model]
+        if let baseUrl = baseUrl, !baseUrl.isEmpty { args["baseUrl"] = baseUrl }
+        return inspectResult(ModelInspection.self, "agent.inspectModel", args)
+    }
+    func inspectTool(_ name: String) -> String? {
+        guard let argsData = try? JSONSerialization.data(withJSONObject: ["name": name]),
+              let argsJson = String(data: argsData, encoding: .utf8) else { return nil }
+        return call("agent.inspectTool", argsJson)
+    }
+    func inspectTools() -> String? {
+        return call("agent.inspectTool", "{}")
+    }
+
     /// Space manifest JSON (default space, model ids, dims, hashes).
     func embedInfo() -> String? {
         var out: UnsafeMutablePointer<CChar>?
@@ -646,5 +747,21 @@ actor SofuuActor {
 
     func close() {
         worker.shutdown()
+    }
+}
+
+// M3.4: PQC LAN tunnel convenience over the opt-in pqc-lan feature globals.
+// Calls return the same JSON shapes as /v1/pqc/{hello,handshake} and fail
+// closed with E_CAP_MISSING when this binary was built without the feature.
+extension SofuuBridge {
+    func pqcLanServerHello() -> String? {
+        eval("(typeof __sofuu_pqc_server_hello === 'function') ? __sofuu_pqc_server_hello() : JSON.stringify({error:'E_CAP_MISSING: pqc-lan feature not enabled in this binary'})")
+    }
+
+    func pqcLanClientHello(_ serverHybridPublicKeyHex: String) -> String? {
+        let escaped = serverHybridPublicKeyHex
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return eval("(typeof __sofuu_pqc_client_hello === 'function') ? __sofuu_pqc_client_hello(\"\(escaped)\") : JSON.stringify({error:'E_CAP_MISSING: pqc-lan feature not enabled in this binary'})")
     }
 }

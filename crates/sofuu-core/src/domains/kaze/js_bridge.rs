@@ -297,6 +297,7 @@ fn create_async_run(
         policy: opts.policy.clone(),
         runtime_policy: opts.runtime_policy.clone(),
         async_mode: true,
+        js_ctx: opts.js_ctx,
     });
 
     let cbs = sofuu_ffi::kaze::HostCbs {
@@ -661,8 +662,10 @@ unsafe fn async_step_value(ctx: *mut JSContext, run_id: Option<u64>, step: Async
 }
 
 pub(crate) fn opts_from_json(j: Option<serde_json::Value>) -> Result<RunOptions, KazeError> {
-    let mut opts = RunOptions::default();
-    opts.timeout_ms = ASYNC_TIMEOUT_DEFAULT_MS;
+    let mut opts = RunOptions {
+        timeout_ms: ASYNC_TIMEOUT_DEFAULT_MS,
+        ..RunOptions::default()
+    };
     let Some(v) = j else {
         return Ok(opts);
     };
@@ -872,11 +875,14 @@ pub(crate) fn opts_from_json(j: Option<serde_json::Value>) -> Result<RunOptions,
         if !opts
             .backend
             .iter()
-            .any(|(family, backend)| backend == "sim" && matches!(caps::family_of(family), "drone" | "rover"))
+            .any(|(family, backend)| backend == "sim" && caps::is_physical_test_family(family))
         {
             return Err(KazeError::new(
                 "E_CAP_INVALID",
-                "sim requires an explicit drone=sim or rover=sim testing backend",
+                format!(
+                    "sim requires an explicit {} testing backend",
+                    caps::physical_test_hint()
+                ),
             ));
         }
         let mut spec = String::new();
@@ -952,6 +958,7 @@ unsafe extern "C" fn js_sfs_run(
         };
         opts.args = args;
         opts.runtime_policy = Some(crate::rt::policy::policy_json(ctx));
+        opts.js_ctx = ctx as usize;
         let (src, name) = match js_source_of(ctx, *argv, &text) {
             Ok(value) => value,
             Err(err) => return error_to_js(ctx, &err),
@@ -1003,6 +1010,7 @@ unsafe fn js_async_prepare(
     let mut opts = opts_from_json(opts_json)?;
     opts.args = args;
     opts.runtime_policy = Some(crate::rt::policy::policy_json(ctx));
+    opts.js_ctx = ctx as usize;
     let prepared = unsafe { js_async_prepared_of(ctx, *argv, &input, opts.source_name.as_deref()) }?;
     Ok((prepared, opts))
 }
@@ -1313,6 +1321,9 @@ unsafe extern "C" fn js_sfs_compile(
 }
 
 /// Register `sofuu.sfs` and `sofuu.kaze` once at engine boot.
+///
+/// # Safety
+/// `ctx` must be a live `JSContext` on this thread.
 pub unsafe fn mod_sfs_register(ctx: *mut JSContext) {
     unsafe {
         let global = qjs::sofuu_js_get_global_object(ctx);

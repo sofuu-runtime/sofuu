@@ -242,7 +242,7 @@ fn compiler_error(
 
 fn decode_hex(hex: &str) -> Result<Vec<u8>, KazeError> {
     let clean = hex.trim();
-    if clean.len() % 2 != 0 || clean.is_empty() {
+    if !clean.len().is_multiple_of(2) || clean.is_empty() {
         return Err(KazeError::new(
             "E_KAZE_BADCODE",
             "embedded compiler emitted malformed bytecode",
@@ -409,6 +409,12 @@ pub struct RunOptions {
     pub backend: Vec<(String, String)>,
     pub pins: Vec<(String, u16)>,
     pub source_name: Option<String>,
+    /// Engine JSContext pointer (0 for CLI/non-JS callers) so the native
+    /// poll callback checks THIS runtime's wall-clock deadline (M0.4).
+    pub js_ctx: usize,
+    /// M6.2: stop before the first instruction and read debugger commands
+    /// (s/step, c/continue, i/info, q/quit) from stdin.
+    pub inspect_brk: bool,
 }
 
 impl Default for RunOptions {
@@ -431,6 +437,8 @@ impl Default for RunOptions {
             backend: Vec::new(),
             pins: Vec::new(),
             source_name: None,
+            js_ctx: 0,
+            inspect_brk: false,
         }
     }
 }
@@ -496,7 +504,7 @@ pub fn blocked_live_families(selection: &[BackendSelection], pins: bool) -> Vec<
         .filter(|s| {
             !s.backend.is_empty()
                 && !s.simulated
-                && matches!(s.family.as_str(), "drone" | "rover" | "sensor" | "device")
+                && caps::is_hardware_family(&s.family)
         })
         .map(|s| s.family.clone())
         .collect();
@@ -576,43 +584,38 @@ pub(crate) fn build_cap_host(
     declared: &[String],
 ) -> Result<Box<dyn CapHost>, KazeError> {
     check_gpio_grant(&opts.backend, &opts.pins).map_err(|e| KazeError::new("E_CAP_INVALID", e))?;
-    let has_live_drone = selection
-        .iter()
-        .any(|s| s.family == "drone" && !s.backend.is_empty() && !s.simulated);
     let alert_sink = selection
         .iter()
         .find(|s| s.family == "alert" && !s.backend.is_empty())
         .map(|s| s.backend.clone());
     let simulated = simulated_families(selection);
     let blocked_live = blocked_live_families(selection, !opts.pins.is_empty());
-    let base_host: Box<dyn CapHost> = if has_live_drone || !opts.pins.is_empty() {
-        let backends: Vec<(String, String)> = selection
-            .iter()
-            .map(|s| (s.family.clone(), s.backend.clone()))
-            .collect();
-        let live = crate::domains::robotics::kaze_live::LiveHost::new(
-            opts.sim.clone(),
-            &backends,
-            &opts.pins,
-            simulated,
-            blocked_live,
-            alert_sink,
-        )
-        .map_err(|msg| {
-            if let Some((code, rest)) = msg.split_once(": ") {
-                KazeError::new(code, rest)
-            } else {
-                KazeError::new("E_KAZE_LINK", msg)
-            }
-        })?;
-        Box::new(live)
-    } else {
-        Box::new(RuntimeHost::with_alert(
+    let backends: Vec<(String, String)> = selection
+        .iter()
+        .map(|s| (s.family.clone(), s.backend.clone()))
+        .collect();
+    let build = caps::HostBuild {
+        backends: &backends,
+        pins: &opts.pins,
+        simulated: simulated.clone(),
+        blocked_live: blocked_live.clone(),
+        alert_sink: alert_sink.clone(),
+        sim: &opts.sim,
+    };
+    let base_host: Box<dyn CapHost> = match caps::build_domain_host(&build).map_err(|msg| {
+        if let Some((code, rest)) = msg.split_once(": ") {
+            KazeError::new(code, rest)
+        } else {
+            KazeError::new("E_KAZE_LINK", msg)
+        }
+    })? {
+        Some(host) => host,
+        None => Box::new(RuntimeHost::with_alert(
             opts.sim.clone(),
             simulated,
             blocked_live,
             alert_sink,
-        ))
+        )),
     };
     wrap_memory_host(base_host, selection, declared)
 }
@@ -625,20 +628,11 @@ pub fn check_gpio_grant(
     backend: &[(String, String)],
     pins: &[(String, u16)],
 ) -> Result<(), String> {
-    let gpio = backend
-        .iter()
-        .any(|(family, backend)| caps::family_of(family) == "device" && backend.trim() == "gpio");
-    if !pins.is_empty() && !gpio {
-        return Err(format!("--pin needs --cap device=gpio ({} pin(s))", pins.len()));
-    }
-    if gpio && pins.is_empty() {
-        return Err("--cap device=gpio needs a --pin <name>=<line>".to_string());
-    }
-    Ok(())
+    caps::validate_pins(backend, pins)
 }
 
 /// Wrap the base host (live or runtime) in the selected memory store. Both
-/// host shapes take this one path, so a live drone or GPIO script keeps the
+/// host shapes take this one path, so a live hardware or GPIO script keeps the
 /// same `memory=...` backend as a simulated one.
 fn wrap_memory_host(
     base_host: Box<dyn CapHost>,
@@ -689,6 +683,8 @@ pub(crate) struct CShadow {
     pub(crate) policy: Option<serde_json::Value>,
     pub(crate) runtime_policy: Option<serde_json::Value>,
     pub(crate) async_mode: bool,
+    /// Engine JSContext pointer when invoked from JS (0 = no JS runtime).
+    pub(crate) js_ctx: usize,
 }
 
 fn c_text(p: *const c_char) -> String {
@@ -836,11 +832,18 @@ pub(crate) extern "C" fn c_dispatch(
     }
 }
 
-pub(crate) extern "C" fn c_poll_deadline(_ctx: *mut c_void) -> c_int {
-    if crate::rt::deadline::poll_expired() != 0 {
-        1
-    } else {
-        0
+pub(crate) extern "C" fn c_poll_deadline(ctx: *mut c_void) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    let shadow = unsafe { &*(ctx as *const CShadow) };
+    if shadow.js_ctx == 0 {
+        return 0;
+    }
+    unsafe {
+        crate::rt::deadline::poll_expired_for_ctx(
+            shadow.js_ctx as *mut sofuu_ffi::qjs::JSContext,
+        )
     }
 }
 
@@ -961,6 +964,7 @@ fn run_prepared(prepared: Prepared, opts: &RunOptions) -> Result<RunReport, Kaze
         policy: opts.policy.clone(),
         runtime_policy: opts.runtime_policy.clone(),
         async_mode: false,
+        js_ctx: opts.js_ctx,
     };
     let cbs = sofuu_ffi::kaze::HostCbs {
         ctx: (&mut shadow as *mut CShadow).cast::<c_void>(),
@@ -997,8 +1001,59 @@ fn run_prepared(prepared: Prepared, opts: &RunOptions) -> Result<RunReport, Kaze
                 line_map_empty,
             ));
         }
+        let mut stepping = opts.inspect_brk;
+        if stepping {
+            eprintln!(
+                "[kaze-dbg] break at entry {} — commands: s/step, c/continue, i/info, q/quit",
+                prepared.name
+            );
+        }
         loop {
-            let (status, _) = vm.step(256);
+            if stepping {
+                use std::io::{BufRead, Write};
+                eprint!(
+                    "[kaze-dbg] line={} pc={} instr={} fuel={} > ",
+                    vm.current_line(),
+                    vm.current_pc(),
+                    vm.instructions(),
+                    vm.fuel_used()
+                );
+                let _ = std::io::stderr().flush();
+                let mut cmd = String::new();
+                match std::io::stdin().lock().read_line(&mut cmd) {
+                    Ok(0) | Err(_) => stepping = false,
+                    Ok(_) => match cmd.trim() {
+                        "" | "s" | "step" | "n" | "next" => {}
+                        "c" | "continue" => stepping = false,
+                        "i" | "info" => {
+                            eprintln!(
+                                "[kaze-dbg] item={} line={} pc={} instr={} fuel={}",
+                                prepared.name,
+                                vm.current_line(),
+                                vm.current_pc(),
+                                vm.instructions(),
+                                vm.fuel_used()
+                            );
+                            continue;
+                        }
+                        "h" | "help" | "?" => {
+                            eprintln!("[kaze-dbg] s|step|n|next: step one instruction; c|continue: run to completion; i|info: print state; q|quit: stop");
+                            continue;
+                        }
+                        "q" | "quit" => {
+                            return Err(KazeError::new(
+                                "E_CANCELLED",
+                                "debugger quit before the script finished",
+                            ))
+                        }
+                        other => {
+                            eprintln!("[kaze-dbg] unknown command '{other}' (try h)");
+                            continue;
+                        }
+                    },
+                }
+            }
+            let (status, _) = vm.step(if stepping { 1 } else { 256 });
             match status {
                 sofuu_ffi::kaze::SLICE_YIELD => continue,
                 sofuu_ffi::kaze::SLICE_DONE => return Ok(()),
@@ -1395,4 +1450,51 @@ if (globalThis.__kazeAsyncArena.code !== 'E_KAZE_MEMORY') throw new Error('wrong
             .expect("a gpio grant without a pin must fail");
         assert_eq!(err.code, "E_CAP_INVALID", "{}", err.message);
     }
+    fn minimal_kazebc_v5(code_words: &[u32]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"KAZEBC1 ");
+        b.extend_from_slice(&5u16.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // root text
+        b.extend_from_slice(&0u32.to_le_bytes()); // needs
+        b.extend_from_slice(&0u32.to_le_bytes()); // consts
+        b.extend_from_slice(&0u32.to_le_bytes()); // caps
+        b.extend_from_slice(&1u32.to_le_bytes()); // items
+        b.push(0); // tag
+        b.extend_from_slice(&0f64.to_le_bytes()); // period_ms
+        b.extend_from_slice(&1u32.to_le_bytes()); // line
+        b.push(1); // slots
+        b.extend_from_slice(&0u16.to_le_bytes()); // recursion_bound
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(b"main");
+        b.extend_from_slice(&0u32.to_le_bytes()); // origin
+        b.extend_from_slice(&0u32.to_le_bytes()); // params
+        b.extend_from_slice(&(code_words.len() as u32).to_le_bytes());
+        for w in code_words {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn vm_rejects_structurally_invalid_bytecode_at_create_time() {
+        let ok_bc = minimal_kazebc_v5(&[25]); // RetUnit
+        assert!(sofuu_ffi::kaze::Vm::new(&ok_bc, 1 << 20, 1000).is_some());
+        let bad_op = minimal_kazebc_v5(&[99]);
+        assert!(sofuu_ffi::kaze::Vm::new(&bad_op, 1 << 20, 1000).is_none());
+        assert!(
+            sofuu_ffi::kaze::Vm::last_error().contains("unknown instruction"),
+            "{}",
+            sofuu_ffi::kaze::Vm::last_error()
+        );
+        let trunc = minimal_kazebc_v5(&[20]); // Jmp with no immediate
+        assert!(sofuu_ffi::kaze::Vm::new(&trunc, 1 << 20, 1000).is_none());
+        assert!(
+            sofuu_ffi::kaze::Vm::last_error().to_lowercase().contains("truncated"),
+            "{}",
+            sofuu_ffi::kaze::Vm::last_error()
+        );
+        let bad_const = minimal_kazebc_v5(&[0, 0]); // Const[0] with nconsts = 0
+        assert!(sofuu_ffi::kaze::Vm::new(&bad_const, 1 << 20, 1000).is_none());
+    }
+
 }

@@ -42,6 +42,34 @@ fuzz_target!(|data: &[u8]| {
     }
     let _ = parser.stats();
 
+    /* ── 1b. signed frame encode/verify + EMI corruption never panics ── */
+    {
+        let mut key = [0u8; 32];
+        for (i, slot) in key.iter_mut().enumerate() {
+            *slot = data.get(i).copied().unwrap_or((i as u8).wrapping_mul(37));
+        }
+        let mut signer = mavlink::Signer::new(key, data.first().copied().unwrap_or(0), 1);
+        let ids = [0u32, 75, 76, 84, 86, 73, 44, 77];
+        let msgid = ids[(data.first().copied().unwrap_or(0) as usize) % ids.len()];
+        if let Ok(frame) = Frame::new(msgid, 0, 255, 191) {
+            if let Ok(signed) = mavlink::encode_signed(&frame, &mut signer) {
+                let _ = mavlink::decode(&signed);
+                let _ = mavlink::verify_signed(&signed, &key);
+                // Random byte-flip simulates UART EMI on a signed frame.
+                if let Some(byte) = data.get(2) {
+                    let mut corrupted = signed.clone();
+                    let pos = (*byte as usize) % corrupted.len();
+                    corrupted[pos] ^= (*byte as u8) | 1;
+                    let _ = mavlink::decode(&corrupted);
+                    let _ = mavlink::verify_signed(&corrupted, &key);
+                    let mut p2 = mavlink::Parser::new();
+                    p2.push(&corrupted);
+                    let _ = p2.next();
+                }
+            }
+        }
+    }
+
     /* ── 2. the gate refuses rather than letting anything through ──── */
     let policy = HardwarePolicy::from_policy(&serde_json::json!({
         "hardware": {

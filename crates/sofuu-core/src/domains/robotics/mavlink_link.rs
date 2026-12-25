@@ -105,6 +105,9 @@ pub struct LinkCore {
     /// link does not decode does not emit one Resync per pump (a real
     /// autopilot streams ~40 of them a second).
     pub reported_discards: u64,
+    /// Optional outbound MAVLink v2 signing state (enabled by
+    /// SOFUU_MAVLINK_SIGNING_KEY / SOFUU_MAVLINK_LINK_ID or set explicitly).
+    pub signer: Option<mavlink::Signer>,
 }
 
 impl LinkCore {
@@ -123,6 +126,16 @@ impl LinkCore {
             statustexts: VecDeque::new(),
             audit: Vec::new(),
             reported_discards: 0,
+            signer: mavlink::Signer::from_env(),
+        }
+    }
+
+    /// Encode one outgoing frame using the configured MAVLink v2 signer, if any.
+    fn encode_outgoing(&mut self, frame: &Frame) -> Result<Vec<u8>, mavlink::MavError> {
+        if let Some(signer) = self.signer.as_mut() {
+            mavlink::encode_signed(frame, signer)
+        } else {
+            mavlink::encode(frame)
         }
     }
 
@@ -241,7 +254,7 @@ impl LinkCore {
         ) {
             v if v.allowed => {
                 self.audit.push(v.audit_record(&self.device, "HEARTBEAT", now_ms));
-                mavlink::encode(&hb).ok()
+                self.encode_outgoing(&hb).ok()
             }
             v => {
                 self.audit.push(v.audit_record(&self.device, "HEARTBEAT", now_ms));
@@ -270,7 +283,7 @@ impl LinkCore {
         }
         let mut out = frame.clone();
         out.seq = self.next_seq();
-        mavlink::encode(&out).map_err(|e| {
+        self.encode_outgoing(&out).map_err(|e| {
             Verdict::deny(gate::E_SAFETY_VIOLATION, "R-HW/encode", format!("frame encode failed: {e}"))
         })
     }

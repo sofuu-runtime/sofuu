@@ -97,6 +97,8 @@ extern "C" {
     fn kz_vm_error_line(vm: *const VmRaw) -> c_int;
     fn kz_vm_instructions(vm: *const VmRaw) -> u64;
     fn kz_vm_fuel_used(vm: *const VmRaw) -> u64;
+    fn kz_vm_current_line(vm: *const VmRaw) -> c_int;
+    fn kz_vm_current_pc(vm: *const VmRaw) -> usize;
     fn kz_vm_verdict_kind(vm: *const VmRaw) -> *const c_char;
     fn kz_vm_verdict_text(vm: *const VmRaw) -> *const c_char;
     fn kz_vm_value_text(vm: *const VmRaw) -> *const c_char;
@@ -111,6 +113,23 @@ pub const SLICE_DONE: c_int = 0;
 pub const SLICE_YIELD: c_int = 1;
 pub const SLICE_CAP_REQ: c_int = 2;
 pub const SLICE_ERR: c_int = 3;
+
+/// FFI-boundary ceilings (M6.3): refuse absurd sizes before reaching C.
+pub const COMPILER_MAX_ARENA_BYTES: usize = 4 * 1024 * 1024 * 1024;
+pub const COMPILER_MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+pub const VM_MAX_BYTECODE_BYTES: usize = 64 * 1024 * 1024;
+pub const VM_MAX_ARENA_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+fn source_cap_error() -> EmbedOutcome {
+    EmbedOutcome {
+        ok: false,
+        text: format!(
+            "E_KAZE_MEMORY: source exceeds the {COMPILER_MAX_SOURCE_BYTES} byte compiler cap"
+        ),
+        err_code: Some("E_KAZE_MEMORY".to_string()),
+        err_line: 0,
+    }
+}
 
 pub const CAP_OK: c_int = 0;
 pub const CAP_ASYNC: c_int = 1;
@@ -167,6 +186,9 @@ static COMPILER_LOCK: Mutex<()> = Mutex::new(());
 impl Compiler {
     /// `arena_bytes == 0` selects the engine's 256 MiB default.
     pub fn new(arena_bytes: usize) -> Option<Self> {
+        if arena_bytes > COMPILER_MAX_ARENA_BYTES {
+            return None;
+        }
         let raw = unsafe { kz_embed_compiler_new(arena_bytes) };
         if raw.is_null() {
             None
@@ -181,24 +203,29 @@ impl Compiler {
     }
 
     pub fn check(&mut self, src: &str) -> EmbedOutcome {
+        if src.len() > COMPILER_MAX_SOURCE_BYTES { return source_cap_error(); }
         self.call(|c| unsafe { kz_embed_check(c, src.as_ptr() as *const c_char, src.len()) })
     }
 
     pub fn compile(&mut self, src: &str) -> EmbedOutcome {
+        if src.len() > COMPILER_MAX_SOURCE_BYTES { return source_cap_error(); }
         self.call(|c| unsafe { kz_embed_compile(c, src.as_ptr() as *const c_char, src.len()) })
     }
 
     pub fn emit_c(&mut self, src: &str, standalone: bool) -> EmbedOutcome {
+        if src.len() > COMPILER_MAX_SOURCE_BYTES { return source_cap_error(); }
         self.call(|c| unsafe {
             kz_embed_emit_c(c, src.as_ptr() as *const c_char, src.len(), standalone)
         })
     }
 
     pub fn to_machine(&mut self, src: &str) -> EmbedOutcome {
+        if src.len() > COMPILER_MAX_SOURCE_BYTES { return source_cap_error(); }
         self.call(|c| unsafe { kz_embed_to_machine(c, src.as_ptr() as *const c_char, src.len()) })
     }
 
     pub fn to_human(&mut self, src: &str) -> EmbedOutcome {
+        if src.len() > COMPILER_MAX_SOURCE_BYTES { return source_cap_error(); }
         self.call(|c| unsafe { kz_embed_to_human(c, src.as_ptr() as *const c_char, src.len()) })
     }
 
@@ -286,6 +313,9 @@ pub struct Vm {
 
 impl Vm {
     pub fn new(bc: &[u8], arena_bytes: usize, fuel_limit: u64) -> Option<Self> {
+        if bc.len() > VM_MAX_BYTECODE_BYTES || arena_bytes > VM_MAX_ARENA_BYTES {
+            return None;
+        }
         let raw = unsafe { kz_vm_create(bc.as_ptr(), bc.len(), arena_bytes, fuel_limit) };
         if raw.is_null() {
             None
@@ -298,6 +328,9 @@ impl Vm {
     /// account instead of C heap blocks. Sizing and the E_KAZE_MEMORY ceiling
     /// match `new`; the chunk is handed straight to C and never grows.
     pub fn new_arena_backed(bc: &[u8], arena_bytes: usize, fuel_limit: u64) -> Option<Self> {
+        if bc.len() > VM_MAX_BYTECODE_BYTES || arena_bytes > VM_MAX_ARENA_BYTES {
+            return None;
+        }
         let need = unsafe { kz_vm_arena_need(bc.len(), arena_bytes) };
         let capacity = need.checked_add(16)?;
         let arena = sofuu_alloc::SofuuArena::new(
@@ -491,6 +524,16 @@ impl Vm {
 
     pub fn fuel_used(&self) -> u64 {
         unsafe { kz_vm_fuel_used(self.raw) }
+    }
+
+    /// Current source line of the top frame (0 before start).
+    pub fn current_line(&self) -> u32 {
+        unsafe { kz_vm_current_line(self.raw) as u32 }
+    }
+
+    /// Current instruction pointer of the top frame (0 before start).
+    pub fn current_pc(&self) -> usize {
+        unsafe { kz_vm_current_pc(self.raw) }
     }
 
     pub fn verdict_kind(&self) -> Option<String> {
@@ -693,4 +736,14 @@ mod tests {
         drop(vm);
         assert_eq!(kaze_account_live(), before, "the arena charge is returned on drop");
     }
+
+    #[test]
+    fn ffi_boundary_rejects_oversized_compiler_and_vm_inputs() {
+        assert!(Compiler::new(COMPILER_MAX_ARENA_BYTES + 1).is_none());
+        assert!(Compiler::new(0).is_some());
+        let huge_bc = vec![0u8; VM_MAX_BYTECODE_BYTES + 1];
+        assert!(Vm::new(&huge_bc, 1 << 20, 1000).is_none());
+        assert!(Vm::new(&[0u8; 16], VM_MAX_ARENA_BYTES + 1, 1000).is_none());
+    }
+
 }

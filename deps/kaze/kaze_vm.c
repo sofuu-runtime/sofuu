@@ -73,6 +73,10 @@ struct kz_map {
     size_t len;
     size_t cap;
     kz_pair *items;
+    /* M6.4: open-addressed string-key index used once a map has >=16 keys.
+     * Slots hold item index + 1 (0 = empty), preserving first-key semantics. */
+    size_t *index;
+    size_t index_cap;
 };
 
 typedef struct kz_const {
@@ -663,6 +667,72 @@ static bool kz_arr_push(kz_vm_t *vm, kz_arr *a, kz_value v)
     return true;
 }
 
+static uint64_t kz_map_hash_str(const kz_str *s)
+{
+    uint64_t h = 1469598103934665603ULL;
+    size_t i;
+    for (i = 0; i < s->len; i++) {
+        h ^= (unsigned char)s->p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int kz_map_key_str_eq(const kz_value *a, const kz_value *b)
+{
+    return a->kind == KZV_STR && b->kind == KZV_STR &&
+           a->u.s.len == b->u.s.len &&
+           (a->u.s.len == 0 || memcmp(a->u.s.p, b->u.s.p, a->u.s.len) == 0);
+}
+
+static bool kz_map_index_rebuild(kz_vm_t *vm, kz_map *m, size_t cap)
+{
+    size_t *idx;
+    size_t i;
+    if (cap < 64) cap = 64;
+    idx = (size_t *)kz_vm_alloc(vm, cap * sizeof *idx);
+    if (idx == NULL) return false;
+    memset(idx, 0, cap * sizeof *idx);
+    m->index = idx;
+    m->index_cap = cap;
+    for (i = 0; i < m->len; i++) {
+        const kz_value *k = &m->items[i].key;
+        size_t slot, probes = 0;
+        int duplicate = 0;
+        if (k->kind != KZV_STR) continue;
+        slot = (size_t)kz_map_hash_str(&k->u.s) & (cap - 1);
+        while (idx[slot] != 0) {
+            if (kz_map_key_str_eq(&m->items[idx[slot] - 1].key, k)) { duplicate = 1; break; }
+            slot = (slot + 1) & (cap - 1);
+            if (++probes >= cap) { duplicate = 1; break; }
+        }
+        if (!duplicate) idx[slot] = i + 1;
+    }
+    return true;
+}
+
+static bool kz_map_index_add(kz_vm_t *vm, kz_map *m, size_t idx)
+{
+    const kz_value *k;
+    size_t slot, probes = 0;
+    if (m->len < 16) return true;
+    if (m->index == NULL || m->index_cap == 0 || (m->len + 1) * 10 >= m->index_cap * 7) {
+        size_t want = 64;
+        while (want < (m->len + 1) * 2) want *= 2;
+        if (!kz_map_index_rebuild(vm, m, want)) return false;
+    }
+    k = &m->items[idx].key;
+    if (k->kind != KZV_STR) return true;
+    slot = (size_t)kz_map_hash_str(&k->u.s) & (m->index_cap - 1);
+    while (m->index[slot] != 0) {
+        if (kz_map_key_str_eq(&m->items[m->index[slot] - 1].key, k)) return true;
+        slot = (slot + 1) & (m->index_cap - 1);
+        if (++probes >= m->index_cap) return true;
+    }
+    m->index[slot] = idx + 1;
+    return true;
+}
+
 static bool kz_map_push(kz_vm_t *vm, kz_map *m, kz_value key, kz_value value)
 {
     if (!kz_heap_charge(vm, 32u, 0)) return false;
@@ -677,6 +747,7 @@ static bool kz_map_push(kz_vm_t *vm, kz_map *m, kz_value key, kz_value value)
     m->items[m->len].key = key;
     m->items[m->len].value = value;
     m->len++;
+    if (!kz_map_index_add(vm, m, m->len - 1)) return false;
     return true;
 }
 
@@ -844,6 +915,94 @@ static kz_str rd_text(kz_reader *r)
     return s;
 }
 
+/* M6.3: structural verification of a decoded item's instruction stream. */
+static bool kz_verify_item_code(kz_vm_t *vm, const kz_item *it)
+{
+    size_t pc = 0;
+    while (pc < it->ncode) {
+        uint32_t w = it->code[pc];
+        int op = (int)(w & 0xffu);
+        if (op < 0 || op > 48) {
+            kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "this module has an unknown instruction");
+            return false;
+        }
+        pc++;
+        switch (op) {
+        case 0: /* Const */
+            if (pc >= it->ncode) {
+                kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "truncated Const instruction");
+                return false;
+            }
+            if (it->code[pc++] >= vm->nconsts) {
+                kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "constant index out of range");
+                return false;
+            }
+            break;
+        case 20: case 21: case 29: case 31: case 32: case 44: {
+            int64_t target;
+            if (pc >= it->ncode) {
+                kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "truncated jump instruction");
+                return false;
+            }
+            target = (int64_t)pc + 1 + (int64_t)(int32_t)it->code[pc];
+            if (target < 0 || (uint64_t)target > (uint64_t)it->ncode) {
+                kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "a jump left the code");
+                return false;
+            }
+            pc++;
+            break;
+        }
+        case 22: /* CallCap */ {
+            size_t argc = (w >> 8) & 0xffu;
+            if (pc >= it->ncode) {
+                kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "truncated CallCap instruction");
+                return false;
+            }
+            if (it->code[pc] >= vm->ncaps) {
+                kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "capability index out of range");
+                return false;
+            }
+            if (argc != vm->caps[it->code[pc]].argc) {
+                kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "CALL_CAP argument count does not match the capability table");
+                return false;
+            }
+            pc++;
+            break;
+        }
+        case 26: case 27:
+            if (pc >= it->ncode) {
+                kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "truncated immediate instruction");
+                return false;
+            }
+            pc++;
+            break;
+        case 46: /* LinkLost */
+            if (pc >= it->ncode) {
+                kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "truncated LinkLost instruction");
+                return false;
+            }
+            if (it->code[pc++] == 0) {
+                kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "LINK_LOST with a zero window would always be true");
+                return false;
+            }
+            break;
+        case 47: /* CallRoutine */
+            if (pc >= it->ncode) {
+                kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "truncated CallRoutine instruction");
+                return false;
+            }
+            if (it->code[pc++] >= vm->nitems) {
+                kz_vm_set_error(vm, "E_KAZE_BADCODE", 0, "routine item out of range");
+                return false;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return true;
+}
+
 static bool kz_parse_module(kz_vm_t *vm)
 {
     kz_reader r;
@@ -972,6 +1131,9 @@ static bool kz_parse_module(kz_vm_t *vm)
                 }
             }
         }
+    }
+    for (i = 0; i < vm->nitems; i++) {
+        if (!kz_verify_item_code(vm, &vm->items[i])) return false;
     }
     return true;
 
@@ -1504,10 +1666,26 @@ static bool kz_field(kz_vm_t *vm, kz_value base, kz_value field, kz_value *out, 
         return false;
     }
     if (base.u.map != NULL) {
-        for (i = 0; i < base.u.map->len; i++) {
-            if (base.u.map->items[i].key.kind == KZV_STR &&
-                kz_values_equal(base.u.map->items[i].key, field, 0)) {
-                *out = base.u.map->items[i].value;
+        kz_map *m = base.u.map;
+        if (m->index != NULL && m->index_cap > 0) {
+            size_t slot = (size_t)kz_map_hash_str(&field.u.s) & (m->index_cap - 1);
+            size_t probes = 0;
+            while (m->index[slot] != 0) {
+                kz_pair *pair = &m->items[m->index[slot] - 1];
+                if (kz_map_key_str_eq(&pair->key, &field)) {
+                    *out = pair->value;
+                    return true;
+                }
+                slot = (slot + 1) & (m->index_cap - 1);
+                if (++probes >= m->index_cap) break;
+            }
+            *out = kz_unit();
+            return true;
+        }
+        for (i = 0; i < m->len; i++) {
+            if (m->items[i].key.kind == KZV_STR &&
+                kz_values_equal(m->items[i].key, field, 0)) {
+                *out = m->items[i].value;
                 return true;
             }
         }
@@ -2273,6 +2451,11 @@ static bool kz_step(kz_vm_t *vm, kz_slice_status_t *status)
                 m->items[i - 1].value = vm->stack[--vm->sp];
                 m->items[i - 1].key = vm->stack[--vm->sp];
             }
+            if (n >= 16) {
+                size_t want = 64;
+                while (want < n * 2) want *= 2;
+                if (!kz_map_index_rebuild(vm, m, want)) { vm->state = KZ_STATE_ERR; *status = KZ_SLICE_ERR; return false; }
+            }
         }
         out = kz_unit(); out.kind = KZV_MAP; out.u.map = m;
         return kz_push(vm, out, line);
@@ -2384,6 +2567,14 @@ const char *kz_vm_error_message(const kz_vm_t *vm) { return vm ? vm->err_msg : "
 int kz_vm_error_line(const kz_vm_t *vm) { return vm ? vm->err_line : 0; }
 uint64_t kz_vm_instructions(const kz_vm_t *vm) { return vm ? vm->instructions : 0; }
 uint64_t kz_vm_fuel_used(const kz_vm_t *vm) { return vm ? vm->fuel_used : 0; }
+int kz_vm_current_line(const kz_vm_t *vm) {
+    if (vm == NULL || vm->fp == 0) return 0;
+    return kz_current_line(&vm->frames[vm->fp - 1]);
+}
+size_t kz_vm_current_pc(const kz_vm_t *vm) {
+    if (vm == NULL || vm->fp == 0) return 0;
+    return vm->frames[vm->fp - 1].pc;
+}
 const char *kz_vm_verdict_kind(const kz_vm_t *vm) { return vm ? vm->verdict_kind : NULL; }
 const char *kz_vm_verdict_text(const kz_vm_t *vm) { return vm ? (vm->verdict_text ? vm->verdict_text : "") : ""; }
 uint32_t kz_vm_pending_line(const kz_vm_t *vm) { return vm ? vm->pending_line : 0; }

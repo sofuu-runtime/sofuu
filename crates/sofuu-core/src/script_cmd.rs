@@ -214,6 +214,8 @@ pub fn print_help() {
          \x20                       results: those come from their real backend.\n\
          \x20 --no-policy            Deny every capability call: no effect\n\
          \x20                       reaches a backend.\n\
+         \x20 --inspect-brk          Stop before the first instruction and read\n\
+         \x20                       debugger commands (s, c, i, q) from stdin\n\
          \x20 --json                 Machine-readable report\n\n\
          Live: drone=mavlink|real|udp:HOST:PORT|uart:PATH@BAUD; device=gpio (--pin);\n\
          memory=ephemeral|durable|file:…; alert=stdout|stderr|file:…. Others fail closed.\n\n\
@@ -252,6 +254,8 @@ fn print_subcommand_help(sub: &str) {
              \x20                            tools.deny must be present\n\
              \x20 --no-policy                Deny every capability call: no effect\n\
              \x20                            reaches a backend\n\
+             \x20 --inspect-brk              Stop before the first instruction and read\n\
+             \x20                            debugger commands (s, c, i, q) from stdin\n\
              \x20 --json                     Machine-readable report\n\n\
              Live: drone=mavlink|real|udp:HOST:PORT|uart:PATH@BAUD; device=gpio (--pin);\n\
              memory=ephemeral|durable|file:…; alert=stdout|stderr|file:….\n\
@@ -298,6 +302,7 @@ struct Flags {
     ticks: Option<u32>,
     tick_ms: Option<u64>,
     sim: String,
+    inspect_brk: bool,
     out: Option<String>,
     disasm: bool,
     json: bool,
@@ -325,6 +330,7 @@ fn parse_flags(argv: &[String]) -> Result<Flags, String> {
         ticks: None,
         tick_ms: None,
         sim: String::new(),
+        inspect_brk: false,
         out: None,
         disasm: false,
         json: false,
@@ -404,6 +410,7 @@ fn parse_flags(argv: &[String]) -> Result<Flags, String> {
             "--sim" => f.sim = next("--sim")?,
             "--out" | "-o" => f.out = Some(next("--out")?),
             "--disasm" => f.disasm = true,
+            "--inspect-brk" => f.inspect_brk = true,
             "--json" => f.json = true,
             "--plain" => f.plain = true,
             "--no-policy" => f.no_policy = true,
@@ -549,10 +556,11 @@ fn sim_state(f: &Flags) -> Result<SimState, OptErr> {
     /* A simulator is a physical test backend and must have been selected
      * explicitly. A bare or empty grant never selects one. */
     if !f.backend.iter().any(|(family, backend)| backend == "sim"
-        && matches!(sfs::caps::family_of(family), "drone" | "rover")) {
-        return Err(OptErr::Usage(
-            "--sim requires an explicit drone=sim or rover=sim testing backend".into(),
-        ));
+        && sfs::caps::is_physical_test_family(family)) {
+        return Err(OptErr::Usage(format!(
+            "--sim requires an explicit {} testing backend",
+            sfs::caps::physical_test_hint()
+        )));
     }
     /* The simulator owns the list of keys it models: an unknown key is
      * refused by the simulator itself, with the key list it actually
@@ -614,6 +622,8 @@ fn options_from(f: &Flags) -> Result<RunOptions, OptErr> {
         backend: f.backend.clone(),
         pins: f.pins.clone(),
         source_name: None,
+        js_ctx: 0,
+        inspect_brk: f.inspect_brk,
     })
 }
 
@@ -1698,7 +1708,7 @@ mod tests {
             Ok(opts) => opts,
             Err(e) => panic!("options: {}", e.message()),
         };
-        assert_eq!(opts.sim.battery, 15.0);
+        assert_eq!(opts.sim.spec(), "battery=15");
     }
 
     /// A simulator test may not carry a response for a non-physical

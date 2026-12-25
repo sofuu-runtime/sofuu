@@ -163,6 +163,8 @@ int         kz_vm_error_line(const kz_vm_t *vm);
 
 uint64_t    kz_vm_instructions(const kz_vm_t *vm);
 uint64_t    kz_vm_fuel_used(const kz_vm_t *vm);
+int         kz_vm_current_line(const kz_vm_t *vm);
+size_t      kz_vm_current_pc(const kz_vm_t *vm);
 const char *kz_vm_verdict_kind(const kz_vm_t *vm);   /* "allow", "reject" or NULL */
 const char *kz_vm_verdict_text(const kz_vm_t *vm);
 /* The capability that paused the last KZ_SLICE_CAP_REQ. */

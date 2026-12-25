@@ -29,6 +29,10 @@ pub const TRAILER_LEN: usize = 2;
 pub const INCOMPAT_SIGNED: u8 = 0x01;
 /// Length of the signature block at the end of a signed frame.
 pub const SIGNATURE_LEN: usize = 13;
+/// MAVLink signing epoch: 2015-01-01T00:00:00Z (the spec's timestamp base).
+pub const SIGNING_EPOCH_UNIX_SECS: u64 = 1_420_070_400;
+/// Timestamp units: one tick is 10 microseconds.
+pub const SIGNING_TICK_MICROS: u64 = 10;
 
 /// Wire class. The gate's whole pipeline is keyed on it: telemetry flows,
 /// actuator-bearing frames get the full veto chain.
@@ -332,11 +336,11 @@ pub fn crc_accumulate(crc: u16, byte: u8) -> u16 {
 
 /// CRC over the header (from `len`, not including `STX`), the payload as it
 /// appears on the wire, and the message's CRC_EXTRA byte.
-fn frame_crc(spec: &MsgSpec, seq: u8, sysid: u8, compid: u8, payload: &[u8]) -> u16 {
+fn frame_crc(spec: &MsgSpec, seq: u8, sysid: u8, compid: u8, payload: &[u8], incompat: u8) -> u16 {
     let mut crc: u16 = 0xFFFF;
     for b in [
         payload.len() as u8,
-        0u8, // incompat
+        incompat,
         0u8, // compat
         seq,
         sysid,
@@ -353,9 +357,85 @@ fn frame_crc(spec: &MsgSpec, seq: u8, sysid: u8, compid: u8, payload: &[u8]) -> 
     crc_accumulate(crc, spec.crc_extra)
 }
 
-/// Encode a frame. Trailing zero payload bytes are trimmed per the v2 spec and
-/// `len` reflects the trimmed payload. Never signs (§4.1: v1 does not sign).
-pub fn encode(frame: &Frame) -> Result<Vec<u8>, MavError> {
+/// MAVLink v2 signing state (secret key, link id, 48-bit timestamp in 10 µs
+/// ticks since 2015-01-01). `encode_signed` computes the specification's
+/// 13-byte signature block: link id (1) ‖ timestamp (6, LE) ‖ SHA-256 prefix
+/// (6), where the hash covers secret_key (32) ‖ packet through CRC (with the
+/// signed incompat flag set) ‖ link id ‖ timestamp.
+#[derive(Clone, Debug)]
+pub struct Signer {
+    pub secret_key: [u8; 32],
+    pub link_id: u8,
+    pub timestamp: u64,
+}
+
+impl Signer {
+    pub fn new(secret_key: [u8; 32], link_id: u8, timestamp: u64) -> Self {
+        Signer { secret_key, link_id, timestamp }
+    }
+
+    /// Ticks for a Unix time in seconds, clamped at the epoch.
+    pub fn ticks_at(unix_secs: u64) -> u64 {
+        unix_secs
+            .saturating_sub(SIGNING_EPOCH_UNIX_SECS)
+            .saturating_mul(1_000_000 / SIGNING_TICK_MICROS)
+    }
+
+    /// Signer from the operator environment:
+    /// SOFUU_MAVLINK_SIGNING_KEY = 64 hex chars (32-byte secret key),
+    /// SOFUU_MAVLINK_LINK_ID = 0..255 (default 0),
+    /// SOFUU_MAVLINK_SIGNING_TIMESTAMP = optional explicit 48-bit ticks.
+    /// Absent key -> None (unsigned frames, unchanged default).
+    pub fn from_env() -> Option<Signer> {
+        let hex = std::env::var("SOFUU_MAVLINK_SIGNING_KEY")
+            .ok()
+            .or_else(|| std::env::var("SOFUU_MAVLINK_SECRET_KEY").ok())?;
+        let trimmed = hex.trim();
+        if trimmed.len() != 64 {
+            return None;
+        }
+        let mut key = [0u8; 32];
+        let bytes = trimmed.as_bytes();
+        for i in 0..32 {
+            let hi = (bytes[i * 2] as char).to_digit(16)?;
+            let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+            key[i] = ((hi << 4) | lo) as u8;
+        }
+        let link_id = std::env::var("SOFUU_MAVLINK_LINK_ID")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .map(|v| (v & 0xff) as u8)
+            .unwrap_or(0);
+        let timestamp = std::env::var("SOFUU_MAVLINK_SIGNING_TIMESTAMP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                Signer::ticks_at(now)
+            });
+        Some(Signer { secret_key: key, link_id, timestamp: timestamp & 0xFFFF_FFFF_FFFF })
+    }
+
+    fn signature_for(&self, packet: &[u8]) -> [u8; SIGNATURE_LEN] {
+        let mut input = Vec::with_capacity(32 + packet.len() + 7);
+        input.extend_from_slice(&self.secret_key);
+        input.extend_from_slice(packet);
+        input.push(self.link_id);
+        let ts = self.timestamp & 0xFFFF_FFFF_FFFF;
+        input.extend_from_slice(&ts.to_le_bytes()[..6]);
+        let digest = crate::rt::digest::digest(crate::rt::digest::Alg::Sha256, &input);
+        let mut out = [0u8; SIGNATURE_LEN];
+        out[0] = self.link_id;
+        out[1..7].copy_from_slice(&ts.to_le_bytes()[..6]);
+        out[7..13].copy_from_slice(&digest[..6]);
+        out
+    }
+}
+
+fn encode_packet(frame: &Frame, incompat: u8) -> Result<Vec<u8>, MavError> {
     let spec = spec_by_id(frame.msgid).ok_or(MavError::UnknownMessage)?;
     if frame.payload.len() > MAX_PAYLOAD {
         return Err(MavError::PayloadTooLong);
@@ -372,16 +452,56 @@ pub fn encode(frame: &Frame) -> Result<Vec<u8>, MavError> {
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len() + TRAILER_LEN);
     out.push(STX);
     out.push(payload.len() as u8);
-    out.push(0); // incompat
+    out.push(incompat);
     out.push(0); // compat
     out.push(frame.seq);
     out.push(frame.sysid);
     out.push(frame.compid);
     out.extend_from_slice(&(spec.id & 0xFF_FFFF).to_le_bytes()[..3]);
     out.extend_from_slice(&payload);
-    let crc = frame_crc(spec, frame.seq, frame.sysid, frame.compid, &payload);
+    let crc = frame_crc(spec, frame.seq, frame.sysid, frame.compid, &payload, incompat);
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(out)
+}
+
+/// Encode and sign a MAVLink v2 frame. Advances `signer.timestamp` by one
+/// tick after signing so consecutive frames carry distinct timestamps.
+pub fn encode_signed(frame: &Frame, signer: &mut Signer) -> Result<Vec<u8>, MavError> {
+    let mut out = encode_packet(frame, INCOMPAT_SIGNED)?;
+    let sig = signer.signature_for(&out);
+    out.extend_from_slice(&sig);
+    signer.timestamp = signer.timestamp.wrapping_add(1) & 0xFFFF_FFFF_FFFF;
+    Ok(out)
+}
+
+/// Verify the 13-byte signature on a complete, CRC-valid signed frame.
+/// Returns the link id and timestamp on success.
+pub fn verify_signed(buf: &[u8], secret_key: &[u8; 32]) -> Option<(u8, u64)> {
+    if buf.len() < HEADER_LEN + TRAILER_LEN + SIGNATURE_LEN || buf[2] & INCOMPAT_SIGNED == 0 {
+        return None;
+    }
+    let len = buf[1] as usize;
+    let packet_len = HEADER_LEN + len + TRAILER_LEN;
+    if buf.len() < packet_len + SIGNATURE_LEN {
+        return None;
+    }
+    let sig = &buf[packet_len..packet_len + SIGNATURE_LEN];
+    let link_id = sig[0];
+    let ts = u64::from_le_bytes([sig[1], sig[2], sig[3], sig[4], sig[5], sig[6], 0, 0]);
+    let signer = Signer { secret_key: *secret_key, link_id, timestamp: ts };
+    let want = signer.signature_for(&buf[..packet_len]);
+    if want[..] == sig[..] {
+        Some((link_id, ts))
+    } else {
+        None
+    }
+}
+
+/// Encode a frame. Trailing zero payload bytes are trimmed per the v2 spec and
+/// `len` reflects the trimmed payload. Never signs (§4.1: v1 does not sign);
+/// use [`encode_signed`] when signing is configured.
+pub fn encode(frame: &Frame) -> Result<Vec<u8>, MavError> {
+    encode_packet(frame, 0)
 }
 
 /// Decode exactly one frame from the front of `buf`. `buf` may be longer than
@@ -967,4 +1087,42 @@ mod tests {
             assert_eq!(spec.class, expected, "{} class", spec.name);
         }
     }
+
+    #[test]
+    fn signed_v2_frame_roundtrips_and_signature_verifies() {
+        let key = [0x42u8; 32];
+        let mut signer = Signer::new(key, 7, 123_456_789);
+        let hb = msg_heartbeat(3, 1, 1);
+        let wire = encode_signed(&hb, &mut signer).expect("signed encode");
+        assert_eq!(wire[2] & INCOMPAT_SIGNED, INCOMPAT_SIGNED);
+        let plain = encode(&hb).expect("plain encode");
+        assert_eq!(wire.len(), plain.len() + SIGNATURE_LEN);
+        assert_eq!(wire[1], plain[1]);
+        assert_eq!(plain[2], 0);
+        assert_eq!(wire[2], INCOMPAT_SIGNED);
+        let back = decode(&wire).expect("signed frame decodes");
+        assert_eq!(back.msgid, hb.msgid);
+        assert_eq!(back.payload, hb.payload);
+        let (lid, ts) = verify_signed(&wire, &key).expect("signature verifies");
+        assert_eq!(lid, 7);
+        assert_eq!(ts, 123_456_789);
+        // Wrong key and tampered byte both fail.
+        assert!(verify_signed(&wire, &[0x41u8; 32]).is_none());
+        let mut bad = wire.clone();
+        let n = bad.len();
+        bad[n - 1] ^= 0x01;
+        assert!(verify_signed(&bad, &key).is_none());
+        // Unsigned frames are not accepted as signed.
+        assert!(verify_signed(&plain, &key).is_none());
+        // Timestamp advances by one tick after signing.
+        assert_eq!(signer.timestamp, 123_456_790);
+    }
+
+    #[test]
+    fn signing_timestamp_tracks_unix_epoch() {
+        assert_eq!(Signer::ticks_at(SIGNING_EPOCH_UNIX_SECS), 0);
+        assert_eq!(Signer::ticks_at(SIGNING_EPOCH_UNIX_SECS + 1), 100_000);
+        assert_eq!(Signer::ticks_at(0), 0);
+    }
+
 }

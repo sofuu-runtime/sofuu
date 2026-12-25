@@ -451,6 +451,46 @@ void *kmalloc(kaze_arena_t *arena, size_t size)
     return kaze_arena_oom(arena, size);
 }
 
+
+kaze_arena_mark_t kaze_arena_mark(const kaze_arena_t *arena)
+{
+    kaze_arena_mark_t mark;
+    mark.cur = arena ? arena->cur : NULL;
+    mark.offset = arena ? arena->offset : 0;
+    return mark;
+}
+
+bool kaze_arena_rewind(kaze_arena_t *arena, kaze_arena_mark_t mark)
+{
+    kaze_arena_block_t *block;
+    if (arena == NULL || mark.cur == NULL) return false;
+    /* Verify the mark's block still belongs to this arena. */
+    for (block = arena->first; block != NULL; block = block->next) {
+        if (block == mark.cur) break;
+    }
+    if (block == NULL) return false;
+    /* Free blocks newer than the marked block. */
+    block = mark.cur->next;
+    while (block != NULL) {
+        kaze_arena_block_t *next = block->next;
+#ifndef KAZE_NO_HEAP
+        free(block->raw);
+#else
+        (void)next;
+        return false;
+#endif
+        block = next;
+    }
+    mark.cur->next = NULL;
+    mark.cur->used = mark.offset;
+    arena->cur = mark.cur;
+    arena->base = mark.cur->data;
+    arena->cap = mark.cur->cap;
+    arena->offset = mark.offset;
+    arena->failed = false;
+    return true;
+}
+
 void kaze_arena_reset(kaze_arena_t *arena)
 {
     if (arena == NULL) {

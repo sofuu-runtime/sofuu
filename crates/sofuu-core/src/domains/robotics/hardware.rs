@@ -35,10 +35,12 @@ use serde_json::json;
 pub use super::safety::{gate_physical_command, is_physical_family, VehicleState};
 
 /// Every registered family requires an explicit host grant.
-pub const EFFECTOR_FAMILIES: &[&str] = crate::sfs::caps::FAMILIES;
+pub fn effector_families() -> Vec<&'static str> {
+    crate::sfs::caps::families()
+}
 
 pub fn needs_backend_grant(family: &str) -> bool {
-    EFFECTOR_FAMILIES.contains(&family)
+    crate::sfs::caps::is_registered_family(family)
 }
 
 #[derive(Debug, Clone)]
@@ -89,7 +91,7 @@ fn is_link_device(device: &str) -> bool {
         Some((p, b)) => (p, Some(b)),
         None => (rest, None),
     };
-    !path.trim().is_empty() && baud.map_or(true, |b| b.trim().parse::<u32>().is_ok())
+    !path.trim().is_empty() && baud.is_none_or(|b| b.trim().parse::<u32>().is_ok())
 }
 
 /// H-2 at GRANT time (RB-08): one `--cap <family>=<backend>` from the host,
@@ -119,7 +121,7 @@ pub fn validate_grant(family: &str, backend: &str) -> Result<(), Denial> {
         // A physical test simulator is a deliberate choice for a drone or
         // rover test, and nothing else: there is no general-purpose simulator
         // a workload can fall back to.
-        return if crate::sfs::caps::PHYSICAL_TEST_FAMILIES.contains(&fam) {
+        return if crate::sfs::caps::is_physical_test_family(fam) {
             Ok(())
         } else {
             Err(Denial::new("E_CAP_INVALID", "H-2/backend", format!(

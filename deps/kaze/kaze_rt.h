@@ -254,7 +254,20 @@ void kaze_arena_reset(kaze_arena_t *arena);
  * smaller plan before allocating anything. */
 bool kaze_arena_require(kaze_arena_t *arena, size_t size);
 
-size_t kaze_arena_used(const kaze_arena_t *arena);      /* bytes consumed across the chain */
+size_t kaze_arena_used(const kaze_arena_t *arena);
+
+/* M6.4: save/restore the arena cursor. Rewind frees blocks allocated after
+ * the mark and restores the recorded block/offset so loop-scoped temporaries
+ * can be reclaimed without a full kaze_arena_reset. Returns false when the
+ * arena or mark is invalid (e.g. the marked block is no longer in the chain). */
+typedef struct kaze_arena_mark_t {
+    kaze_arena_block_t *cur;
+    size_t offset;
+} kaze_arena_mark_t;
+
+kaze_arena_mark_t kaze_arena_mark(const kaze_arena_t *arena);
+bool kaze_arena_rewind(kaze_arena_t *arena, kaze_arena_mark_t mark);
+      /* bytes consumed across the chain */
 size_t kaze_arena_capacity(const kaze_arena_t *arena);  /* bytes usable across the chain */
 bool kaze_arena_failed(const kaze_arena_t *arena);      /* sticky OOM flag */
 

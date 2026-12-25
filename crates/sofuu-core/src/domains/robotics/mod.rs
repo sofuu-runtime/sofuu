@@ -3,6 +3,7 @@
 //! Encapsulates MAVLink v2 streaming, R7 hardware safety veto gates,
 //! Linux GPIO/Raspberry Pi 5 line ABI, and drone agent operations.
 
+pub mod capability_manifest;
 pub mod mavlink;
 pub mod mavlink_gate;
 pub mod mavlink_link;

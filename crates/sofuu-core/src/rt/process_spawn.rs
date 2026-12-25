@@ -535,11 +535,45 @@ struct WriteReq {
     data: *mut c_char,
 }
 
+thread_local! {
+    static WRITE_REQ_POOL: std::cell::RefCell<Vec<*mut UvWriteReq>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+const WRITE_REQ_POOL_MAX: usize = 64;
+
+unsafe fn write_req_alloc() -> *mut UvWriteReq {
+    let req = WRITE_REQ_POOL.with(|p| p.borrow_mut().pop());
+    match req {
+        Some(r) => {
+            std::ptr::write_bytes(r as *mut u8, 0, uv::sofuu_uv_write_size());
+            r
+        }
+        None => libc::malloc(uv::sofuu_uv_write_size()) as *mut UvWriteReq,
+    }
+}
+
+unsafe fn write_req_free(req: *mut UvWriteReq) {
+    if req.is_null() {
+        return;
+    }
+    let pooled = WRITE_REQ_POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() < WRITE_REQ_POOL_MAX {
+            p.push(req);
+            true
+        } else {
+            false
+        }
+    });
+    if !pooled {
+        libc::free(req as *mut c_void);
+    }
+}
+
 unsafe extern "C" fn on_write_done(req: *mut UvWriteReq, _status: c_int) {
     // SAFETY: req->data (first field of uv_req_t) was set at write time.
     let wr = *(req as *mut *mut WriteReq);
     libc::free((*wr).data as *mut c_void);
-    libc::free(req as *mut c_void);
+    write_req_free(req);
     drop(Box::from_raw(wr));
 }
 
@@ -578,7 +612,7 @@ unsafe extern "C" fn js_subprocess_write(
      * touches it); the payload itself is a separate malloc freed in
      * on_write_done. */
     let wr = Box::into_raw(Box::new(WriteReq { data }));
-    let wreq = libc::malloc(uv::sofuu_uv_write_size()) as *mut UvWriteReq;
+    let wreq = write_req_alloc();
     if wreq.is_null() {
         libc::free(data as *mut c_void);
         drop(Box::from_raw(wr));
@@ -598,7 +632,7 @@ unsafe extern "C" fn js_subprocess_write(
         /* Synchronous failure: libuv will NOT call on_write_done — free the
          * req and its payload here or they leak. */
         libc::free(data as *mut c_void);
-        libc::free(wreq as *mut c_void);
+        write_req_free(wreq);
         drop(Box::from_raw(wr));
         return qjs::JS_ThrowTypeError(ctx, c"write failed: %s".as_ptr(), uv::uv_strerror(rc));
     }
@@ -747,6 +781,11 @@ unsafe extern "C" fn js_sofuu_spawn(
      * answers with its own document. Refuse before any libuv resource is
      * allocated: nothing is spawned and nothing leaks. */
     let cmdlines = policy_command_lines(&req.args);
+    if let Some(code) = crate::rt::fault_inject::take("spawn") {
+        drop(req);
+        let msg = CString::new(format!("{code}: injected fault at spawn")).unwrap_or_default();
+        return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), msg.as_ptr());
+    }
     if let Err(denied) = crate::rt::policy::gate_process_spawn(ctx, &cmdlines) {
         drop(req);
         /* typed refusal with .code / .rule (R7.3) */

@@ -705,7 +705,7 @@ pub fn resolve_openai_effort(caps: &ModelCaps, effort: Option<&str>) -> Option<&
         Thinking::None => None,
         Thinking::Effort(levels) => {
             if levels.contains(&e) {
-                Some(levels.iter().find(|l| **l == e).unwrap())
+                levels.iter().find(|l| **l == e).copied().or_else(|| levels.last().copied())
             } else {
                 levels.last().copied()
             }

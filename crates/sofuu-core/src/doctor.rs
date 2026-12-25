@@ -15,6 +15,7 @@
 // not opening with the key it had just invented.
 
 use std::cell::{Cell, RefCell};
+use sofuu_core::rt::diag_contract::strip_ansi;
 use std::path::{Path, PathBuf};
 
 use crate::chat::ChatConfig;
@@ -99,27 +100,6 @@ fn section(title: &str) {
         println!("\n\x1b[1m{title}\x1b[0m");
     }
     CURRENT_SECTION.with(|s| *s.borrow_mut() = title.to_string());
-}
-
-/// Strip ANSI SGR sequences (eval_repl's display colors every value).
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::new();
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\u{1b}' {
-            if it.peek() == Some(&'[') {
-                it.next();
-                while let Some(n) = it.next() {
-                    if n.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Byte size of a file, or None when it does not exist.
@@ -1033,6 +1013,30 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
         info(&format!("installed posture: {posture}"));
     }
 
+    // ── 6b. Transport TLS / PQC posture (M3.4) ─────────────────────
+    section("transport-tls");
+    let tls = sofuu_core::rt::http_client::tls_posture();
+    let tls_ssl = tls.get("ssl").and_then(|v| v.as_str()).unwrap_or("");
+    let tls_ver = tls.get("libcurl").and_then(|v| v.as_str()).unwrap_or("");
+    let tls_pqc = tls.get("x25519mlkem768").and_then(|v| v.as_bool()).unwrap_or(false);
+    if tls_pqc {
+        ok(&format!(
+            "fetch TLS backend: libcurl {} / {} — supports X25519MLKEM768 hybrid key exchange",
+            tls_ver, tls_ssl
+        ));
+    } else {
+        unavailable(&format!(
+            "fetch TLS backend: libcurl {} / {} — no verified X25519MLKEM768 support; SOFUU_REQUIRE_PQC_TLS=1 refuses https until an OpenSSL>=3.5 libcurl is pinned",
+            tls_ver, tls_ssl
+        ));
+    }
+    let pqc_lan_built = tls.get("pqc_lan_built").and_then(|v| v.as_bool()).unwrap_or(false);
+    if pqc_lan_built {
+        ok("PQC LAN tunnel: built (sofuu serve /v1/pqc/{hello,handshake,echo})");
+    } else {
+        unavailable("PQC LAN tunnel: not built in this binary (feature pqc-lan; routes return pqc_disabled)");
+    }
+
     // ── 7. Capability manifest (R1, T1.4) ──────────────────────────
     // Doctor asserts the build's own claims: a declared feature that fails
     // its probe, or a build compiled without a core feature, is a failure —
@@ -1158,7 +1162,7 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     // `--cap family=backend` — so this table cannot drift from the code
     // that enforces it.
     section("kaze backends");
-    for family in sofuu_core::sfs::caps::FAMILIES {
+    for family in sofuu_core::sfs::caps::families() {
         let accepted = accepted_backends(family);
         if !accepted.is_empty() {
             let shown: Vec<String> = accepted
@@ -1174,7 +1178,7 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
             info(&format!("{family} → {}", shown.join(" · ")));
             continue;
         }
-        match *family {
+        match family {
             "ai" => {
                 if cfg.model.is_empty() {
                     unavailable("ai → the configured model backend: no model is configured — every ai.* call is refused with E_CAP_MISSING");
@@ -1203,33 +1207,34 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     // unmeasured score is ABSENT — not 0 and not 100 — so doctor prints
     // "not measured" instead of a number nobody computed.
     section("scouter");
-    let sc = sofuu_core::rt::scouter::global_scouter_state();
-    let ctx_measured = sc
-        .context_measured
-        .load(std::sync::atomic::Ordering::Relaxed);
-    let brain_measured = sc.brain_measured.load(std::sync::atomic::Ordering::Relaxed);
-    if ctx_measured {
-        info(&format!(
-            "context health: {}% (measured in this process)",
-            sc.context_score.load(std::sync::atomic::Ordering::Relaxed)
-        ));
-    } else {
-        unverified("context health: not measured in this process — there is no score yet (it is computed from a real conversation, not by this check)");
+    // M0.3: Scouter state is per-context in the engine runtime opaque; this
+    // doctor runtime has its own fresh (unmeasured) state.
+    let sc = unsafe {
+        sofuu_core::rt::scouter::state_for_ctx(
+            rt.engine_ctx() as *mut sofuu_ffi::qjs::JSContext,
+        )
+    };
+    use std::sync::atomic::Ordering::Relaxed;
+    let ctx_score = sc
+        .filter(|s| s.context_measured.load(Relaxed))
+        .map(|s| s.context_score.load(Relaxed));
+    let brain_score = sc
+        .filter(|s| s.brain_measured.load(Relaxed))
+        .map(|s| s.brain_score.load(Relaxed));
+    match ctx_score {
+        Some(score) => info(&format!("context health: {score}% (measured in this process)")),
+        None => unverified("context health: not measured in this process — there is no score yet (it is computed from a real conversation, not by this check)"),
     }
-    if brain_measured {
-        info(&format!(
-            "brain health: {}% (measured in this process)",
-            sc.brain_score.load(std::sync::atomic::Ordering::Relaxed)
-        ));
-    } else {
-        unverified("brain health: not measured in this process — there is no score yet");
+    match brain_score {
+        Some(score) => info(&format!("brain health: {score}% (measured in this process)")),
+        None => unverified("brain health: not measured in this process — there is no score yet"),
     }
     let scouter_report = serde_json::json!({
-        "contextScore": if ctx_measured { Some(sc.context_score.load(std::sync::atomic::Ordering::Relaxed)) } else { None },
-        "brainScore": if brain_measured { Some(sc.brain_score.load(std::sync::atomic::Ordering::Relaxed)) } else { None },
-        "contextMeasured": ctx_measured,
-        "brainMeasured": brain_measured,
-        "totalAlerts": sc.total_alerts.load(std::sync::atomic::Ordering::Relaxed),
+        "contextScore": ctx_score,
+        "brainScore": brain_score,
+        "contextMeasured": ctx_score.is_some(),
+        "brainMeasured": brain_score.is_some(),
+        "totalAlerts": sc.map_or(0, |s| s.total_alerts.load(Relaxed)),
     });
 
     // ── verdict ─────────────────────────────────────────────────────
@@ -1264,6 +1269,7 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
             "unavailable": counts.unavailable,
             "unverified": counts.unverified,
             "jail": jail_ok,
+            "tls": tls,
             "capabilities": caps,
             /* An unmeasured Scouter score is null, never 0 and never 100. */
             "scouter": scouter_report,

@@ -563,8 +563,7 @@ impl ContinuityCache {
         let mut l1 = self.l1.lock().unwrap_or_else(|e| e.into_inner());
         // Replace an existing entry and account the delta.
         if let Some(pos) = l1.iter().position(|e| e.key == envelope.cache_key()) {
-            let old = l1.remove(pos).expect("position was found");
-            let _ = old;
+            l1.remove(pos);
         }
         l1.push_front(L1Entry {
             key: envelope.cache_key(),

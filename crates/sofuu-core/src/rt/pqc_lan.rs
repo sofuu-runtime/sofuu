@@ -178,8 +178,8 @@ fn write_seed_file(path: &std::path::Path, seed: &[u8; HOST_SEED_LEN]) -> std::i
 fn host_identity() -> Result<&'static HostIdentity, String> {
     HOST.get_or_init(|| {
         let seed = host_seed()?;
-        let dual_seed: [u8; 64] = seed[..64].try_into().expect("dual seed slice");
-        let hybrid_seed: [u8; 96] = seed[64..].try_into().expect("hybrid seed slice");
+        let Ok(dual_seed) = seed[..64].try_into() else { return Err("dual seed slice".into()) };
+        let Ok(hybrid_seed) = seed[64..].try_into() else { return Err("hybrid seed slice".into()) };
         Ok(HostIdentity {
             dual: DualSecretKey::from_seed(&dual_seed),
             hybrid: HybridSecretKey::from_seed(&hybrid_seed),
@@ -288,7 +288,7 @@ fn open_frame(session_id: &str, frame_b64: &str, aad: &[u8]) -> Result<Vec<u8>, 
     if frame.len() < 8 + 16 {
         return Err("frame too short".into());
     }
-    let ctr = u64::from_be_bytes(frame[..8].try_into().expect("counter slice"));
+    let Ok(ctr) = frame[..8].try_into().map(u64::from_be_bytes) else { return Err("counter slice".into()) };
     let ct = frame[8..frame.len() - 16].to_vec();
     let mut tag_arr = [0u8; 16];
     tag_arr.copy_from_slice(&frame[frame.len() - 16..]);
@@ -357,7 +357,7 @@ fn handshake_inner(ct_hex: &str, nonce_hex: &str) -> Result<String, String> {
     nonce.copy_from_slice(&nonce_bytes);
     let host = host_identity()?;
     let ct = HybridCiphertext::from_bytes(
-        ct_bytes.as_slice().try_into().expect("ct length checked"),
+        ct_bytes.as_slice().try_into().map_err(|_| "ct length checked".to_string())?,
     );
     let ss = host
         .hybrid
@@ -402,7 +402,8 @@ fn client_hello_inner(server_hybrid_pub_hex: &str) -> Result<String, String> {
             pk_bytes.len()
         ));
     }
-    let pk = HybridPublicKey::from_bytes(pk_bytes.as_slice().try_into().expect("pk length"))
+    let Ok(pk_arr) = pk_bytes.as_slice().try_into() else { return Err("bad public key length".into()) };
+    let pk = HybridPublicKey::from_bytes(pk_arr)
         .map_err(|_| "malformed server hybrid public key".to_string())?;
     let (ct, ss) = pk
         .encapsulate_random()
@@ -459,7 +460,8 @@ fn verify_identity_inner(
     if pk_bytes.len() != DUAL_PK_LEN || nonce_bytes.len() != 32 || ed.len() != 64 {
         return false;
     }
-    let Ok(pk) = DualPublicKey::from_bytes(pk_bytes.as_slice().try_into().expect("pk len")) else {
+    let Ok(pk_arr) = pk_bytes.as_slice().try_into() else { return false };
+    let Ok(pk) = DualPublicKey::from_bytes(pk_arr) else {
         return false;
     };
     let mut sig_bytes = Vec::with_capacity(ed.len() + ml.len());
@@ -468,8 +470,8 @@ fn verify_identity_inner(
     if sig_bytes.len() != DUAL_SIG_LEN {
         return false;
     }
-    let Ok(sig) = sofuu_pqc::envelope::DualSignature::from_bytes(
-        sig_bytes.as_slice().try_into().expect("sig len"),
+    let Ok(sig_arr) = sig_bytes.as_slice().try_into() else { return false };
+    let Ok(sig) = sofuu_pqc::envelope::DualSignature::from_bytes(sig_arr,
     ) else {
         return false;
     };

@@ -4856,7 +4856,7 @@ mod tests {
         // Write the file directly (save() is a no-op in tests).
         std::fs::write(
             tmp.join("config.json"),
-            "{\n  \"provider\": \"openai\",\n  \"model\": \"gpt-4o\",\n  \"effort\": \"high\",\n  \"brain\": true,\n  \"ml\": false,\n  \"ctx_window\": 1000000,\n  \"max_output\": 384000,\n  \"permissions\": \"plan\"\n}\n",
+            "{\n  \"provider\": \"openai\",\n  \"model\": \"gpt-4o\",\n  \"effort\": \"high\",\n  \"brain\": true,\n  \"ml\": false,\n  \"ctx_window\": 1000000,\n  \"ctx_window_explicit\": true,\n  \"max_output\": 384000,\n  \"permissions\": \"plan\"\n}\n",
         )
         .unwrap();
 
@@ -4866,9 +4866,24 @@ mod tests {
         assert_eq!(l.effort, "high");
         assert!(l.brain);
         assert!(!l.ml, "ml flag round-trips from config.json");
+        // ctx_window/max_output round-trip only when marked explicit: without
+        // the flag the loader fills them from the model capability registry.
+        assert!(l.ctx_window_explicit);
         assert_eq!(l.ctx_window, 1_000_000);
         assert_eq!(l.max_output, 384_000);
         assert_eq!(l.permissions, "plan", "persisted permission mode loads");
+
+        // Without ctx_window_explicit, the model registry's capability bound
+        // replaces the inherited legacy values (M1.1 root cause).
+        std::fs::write(
+            tmp.join("config.json"),
+            "{\n  \"provider\": \"openai\",\n  \"model\": \"gpt-4o\",\n  \"ctx_window\": 1000000,\n  \"max_output\": 384000\n}\n",
+        )
+        .unwrap();
+        let inherited = ChatConfig::load();
+        assert!(!inherited.ctx_window_explicit);
+        assert_eq!(inherited.ctx_window, 128_000);
+        assert_ne!(inherited.max_output, 384_000);
 
         // A typo in config.json must never mean "more access": unknown
         // profiles fall back to the default, they never load.

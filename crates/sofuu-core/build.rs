@@ -380,6 +380,21 @@ fn main() {
             .expect("stage gzipped shipped JS asset");
     }
 
+    // M2.7: the error-code catalogue JSON is embedded gzipped and inflated
+    // only by `sofuu --errors` (saves ~25 KB of .rodata vs raw include_str).
+    {
+        use std::io::Write as _;
+        let catalogue = manifest.join("../../src/error_codes.json");
+        if let Ok(raw) = read_stable(&catalogue) {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            enc.write_all(&raw).expect("gzip error_codes.json");
+            let gz = enc.finish().expect("finish gzip error_codes.json");
+            std::fs::write(out_dir.join("error_codes.json.gz"), &gz)
+                .expect("stage gzipped error_codes.json");
+            println!("cargo:rerun-if-changed=../../src/error_codes.json");
+        }
+    }
+
     // ── Learned-model weight blobs, embedded gzipped ─────────────────────
     // ~320 KB of committed weights sat raw in .rodata. They compress poorly
     // (5% for the f32 nets, 21% for the .sem projectors), so each blob is

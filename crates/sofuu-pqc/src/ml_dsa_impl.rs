@@ -96,7 +96,9 @@ impl Signature {
         let mut out = [0u8; SIG_LEN];
         out.copy_from_slice(b);
         // Validate the hint part now so verification can assume it.
-        unpack_hint(&out[SIG_LEN - (OMEGA + K)..])?;
+        if !crate::ml_dsa_verify::validate_hint(&out[SIG_LEN - (OMEGA + K)..], K, OMEGA) {
+            return Err(Error::InvalidSignature);
+        }
         Ok(Self(out))
     }
     /// Raw bytes.
@@ -248,6 +250,7 @@ fn poly_pointwise(a: &mut Poly, b: &Poly) {
     }
 }
 
+#[allow(dead_code)]
 fn poly_shiftl(a: &mut Poly) {
     for c in a.iter_mut() {
         *c <<= D;
@@ -310,6 +313,7 @@ fn decompose(a: i32) -> (i32, i32) {
     (a1, a0)
 }
 
+#[allow(dead_code)]
 fn use_hint(hint: i32, a: i32) -> i32 {
     // FIPS 204 Algorithm 40. `a0 > 0` uses the centered representative.
     let (a1, a0) = decompose(a);
@@ -523,6 +527,7 @@ fn pack_pk(rho: &[u8; 32], t1: &[Poly]) -> PublicKey {
     PublicKey(out)
 }
 
+#[allow(dead_code)]
 fn unpack_pk(pk: &PublicKey) -> ([u8; 32], [Poly; K]) {
     let mut rho = [0u8; 32];
     rho.copy_from_slice(&pk.0[..32]);
@@ -622,6 +627,7 @@ fn pack_sig(c_tilde: &[u8], z: &[Poly], hint: &[Poly]) -> Signature {
     Signature(out)
 }
 
+#[allow(dead_code)]
 fn unpack_hint(h: &[u8]) -> Result<[[i32; N]; K], Error> {
     let mut hint = [[0i32; N]; K];
     let mut k = 0usize;
@@ -646,6 +652,7 @@ fn unpack_hint(h: &[u8]) -> Result<[[i32; N]; K], Error> {
     Ok(hint)
 }
 
+#[allow(dead_code)]
 fn unpack_sig_z(sig: &Signature) -> [Poly; L] {
     let mut z = [[0i32; N]; L];
     for (i, p) in z.iter_mut().enumerate() {
@@ -907,87 +914,23 @@ pub fn sign(sk: &SecretKey, msg: &[u8], ctx: &[u8]) -> Result<Signature, Error> 
     out
 }
 
+const VERIFY_PARAMS: crate::ml_dsa_verify::Params = crate::ml_dsa_verify::Params {
+    k: K,
+    l: L,
+    omega: OMEGA,
+    ctilde_bytes: CTILDE_BYTES,
+    tau: TAU,
+};
+
 /// Verify a signature. `ctx` must match the signing context.
 pub fn verify(pk: &PublicKey, msg: &[u8], sig: &Signature, ctx: &[u8]) -> bool {
-    if ctx.len() > 255 {
-        return false;
-    }
-    let (rho, t1) = unpack_pk(pk);
-    let hint = match unpack_hint(&sig.0[SIG_LEN - (OMEGA + K)..]) {
-        Ok(h) => h,
-        Err(_) => return false,
-    };
-    let z = unpack_sig_z(sig);
-    if z.iter().any(|p| !poly_chknorm(p, GAMMA1 - 1)) {
-        return false;
-    }
+    crate::ml_dsa_verify::verify(&VERIFY_PARAMS, &pk.0, msg, &sig.0, ctx)
+}
 
-    // μ = H(tr ‖ M'); tr = H(pk).
-    let tr = {
-        let mut h = [0u8; 64];
-        shake256(&pk.0, &mut h);
-        h
-    };
-    let mu = match mu_for(msg, ctx, false, &tr) {
-        Ok(m) => m,
-        Err(_) => return false,
-    };
-
-    let a = expand_a(&rho);
-    let c_tilde = &sig.0[..CTILDE_BYTES];
-    let c = sample_in_ball(c_tilde);
-    let mut c_hat = c;
-    poly_ntt(&mut c_hat);
-
-    let mut z_hat = z;
-    for p in z_hat.iter_mut() {
-        poly_ntt(p);
-    }
-    let mut w = [[0i32; N]; K];
-    for i in 0..K {
-        for j in 0..L {
-            let mut tmp = a[i][j];
-            poly_pointwise(&mut tmp, &z_hat[j]);
-            poly_add(&mut w[i], &tmp);
-        }
-        poly_reduce(&mut w[i]);
-        poly_invntt(&mut w[i]);
-    }
-
-    let mut t1_hat = t1;
-    for p in t1_hat.iter_mut() {
-        // Shift in the coefficient domain: after the NTT the coefficients are
-        // already full-width mod q and `<< 13` would overflow i32.
-        poly_shiftl(p);
-        poly_ntt(p);
-    }
-    for i in 0..K {
-        let mut tmp = c_hat;
-        poly_pointwise(&mut tmp, &t1_hat[i]);
-        poly_invntt(&mut tmp);
-        poly_sub(&mut w[i], &tmp);
-        poly_reduce(&mut w[i]);
-    }
-
-    let mut w1 = [[0i32; N]; K];
-    for i in 0..K {
-        for j in 0..N {
-            w1[i][j] = use_hint(hint[i][j], w[i][j]);
-        }
-    }
-    let mut w1_bytes = [0u8; K * N * W1_BITS / 8];
-    for (i, p) in w1.iter().enumerate() {
-        pack_poly(&mut w1_bytes[i * (N * W1_BITS / 8)..], p, W1_BITS, |c| c as u32);
-    }
-    let mut expected = [0u8; CTILDE_BYTES];
-    {
-        let mut h = Shake256::new(&[]);
-        h.update(&mu);
-        h.update(&w1_bytes);
-        h.read(&mut expected);
-    }
-
-    expected == *c_tilde
+/// Verify raw public-key and signature bytes without copying them into the
+/// fixed-size wrappers. Used by JWT verification on the hot CLI path.
+pub fn verify_bytes(pk: &[u8], msg: &[u8], sig: &[u8], ctx: &[u8]) -> bool {
+    crate::ml_dsa_verify::verify(&VERIFY_PARAMS, pk, msg, sig, ctx)
 }
 
 #[cfg(test)]

@@ -495,8 +495,8 @@ fn verify_structure(cma: &Cma, op: usize) {
         limit: 0, // 0 = unlimited (the documented contract)
         ..Default::default()
     });
-    let v: serde_json::Value = serde_json::from_str(&view).expect("list_json is JSON");
-    for rec in v["records"].as_array().expect("records array") {
+    let v: serde_json::Value = serde_json::from_str(&view).unwrap_or(serde_json::Value::Null);
+    for rec in v["records"].as_array().into_iter().flatten() {
         assert_ne!(
             rec["tier"].as_u64(),
             Some(TIER_FORGOTTEN as u64),

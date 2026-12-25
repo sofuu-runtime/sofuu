@@ -1916,6 +1916,20 @@ fn ssrf_url_reject(url: &str, policy_loop_ok: bool) -> Option<&'static str> {
     None
 }
 
+/// M3.4: publish the active libcurl/TLS posture and PQC LAN build state for
+/// sofuu doctor --json. The PQC-LAN route lives behind the opt-in feature;
+/// the fetch TLS backend is read from libcurl itself at runtime.
+pub fn tls_posture() -> serde_json::Value {
+    let p = sofuu_ffi::curl::tls_posture();
+    serde_json::json!({
+        "libcurl": p.version,
+        "ssl": p.ssl_version,
+        "x25519mlkem768": p.x25519mlkem768,
+        "pqc_lan_built": cfg!(feature = "pqc-lan"),
+        "strict_require_pqc_tls": crate::rt::policy::env_truthy("SOFUU_REQUIRE_PQC_TLS"),
+    })
+}
+
 /// Does the LOADED policy allow loopback? (net.allow_loopback / allowLoopback)
 /// The env switch is folded in by ssrf_url_reject itself.
 unsafe fn policy_loopback_ok(ctx: *mut JSContext) -> bool {
@@ -2113,11 +2127,7 @@ unsafe fn sockaddr_ip(sa: *const curl::CurlSockaddr) -> Option<std::net::IpAddr>
 /// Deliberately judged on the SOCKADDR, not on the URL host: a name that
 /// resolves to a denied/private address (and a redirect to one) is caught at
 /// the last moment before connect(2), with no extra DNS lookup.
-unsafe fn policy_refuses_address(
-    req: *mut FetchReq,
-    address: *mut curl::CurlSockaddr,
-) -> Option<&'static str> {
-    let ip = sockaddr_ip(address)?;
+unsafe fn policy_refuses_ip(req: *mut FetchReq, ip: std::net::IpAddr) -> Option<&'static str> {
     if crate::rt::policy::ip_denied(&(*req).policy_deny_ips, ip) {
         return Some("R7.1/net.deny");
     }
@@ -2136,6 +2146,94 @@ unsafe fn policy_refuses_address(
         }
     }
     None
+}
+
+unsafe fn policy_refuses_address(
+    req: *mut FetchReq,
+    address: *mut curl::CurlSockaddr,
+) -> Option<&'static str> {
+    policy_refuses_ip(req, sockaddr_ip(address)?)
+}
+
+/// Split an http(s) URL authority into (host, port). Bracketed IPv6 literals
+/// are accepted; credentials stay out of the returned host.
+fn host_and_port(url: &str) -> Option<(String, u16)> {
+    let (scheme, authority, _path) = url_parts(url)?;
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let default = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        let tail = &rest[end + 1..];
+        let port = tail
+            .strip_prefix(':')
+            .map(|p| p.parse::<u16>().ok())
+            .unwrap_or(Some(default))?;
+        return Some((host.to_ascii_lowercase(), port));
+    }
+    match hostport.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            Some((h.to_ascii_lowercase(), p.parse::<u16>().ok()?))
+        }
+        _ => Some((hostport.to_ascii_lowercase(), default)),
+    }
+}
+
+fn pin_entry(host: &str, port: u16, ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V6(v6) => format!("{host}:{port}:[{v6}]"),
+        std::net::IpAddr::V4(v4) => format!("{host}:{port}:{v4}"),
+    }
+}
+
+/// M3.1: resolve a hostname once, validate EVERY address against the
+/// request's network policy (and the metadata/link-local guard), then pin the
+/// validated addresses in libcurl with CURLOPT_RESOLVE. libcurl therefore
+/// never re-resolves the name during connect or redirects, closing the
+/// DNS-rebinding window between policy check and socket(2). The OPENSOCKET
+/// callback remains a second wire-level guard on the exact sockaddr.
+unsafe fn pin_host_for_url(req: *mut FetchReq, url: &str) -> Result<(), &'static str> {
+    let Some((host, port)) = host_and_port(url) else {
+        return Ok(());
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else {
+        return Err("fetch: could not resolve host");
+    };
+    let mut list: *mut curl::CurlSlist = ptr::null_mut();
+    let mut count = 0usize;
+    for sa in addrs {
+        let ip = sa.ip();
+        if let Some(rule) = policy_refuses_ip(req, ip) {
+            (*req).refused = 1;
+            (*req).policy_refused = Some(rule);
+            if !list.is_null() {
+                curl::curl_slist_free_all(list);
+            }
+            return Err("E_PERMISSION_DENIED: address refused by network policy");
+        }
+        if let Ok(entry) = CString::new(pin_entry(&host, port, ip)) {
+            list = curl::curl_slist_append(list, entry.as_ptr());
+            if list.is_null() {
+                return Err("fetch: out of memory pinning host address");
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        if !list.is_null() {
+            curl::curl_slist_free_all(list);
+        }
+        return Err("fetch: host did not resolve to a usable address");
+    }
+    // libcurl copies CURLOPT_RESOLVE entries into its DNS cache at setopt
+    // time; the temporary slist is not retained by the handle.
+    curl::curl_easy_setopt((*req).easy, curl::CURLOPT_RESOLVE, list);
+    curl::curl_slist_free_all(list);
+    Ok(())
 }
 
 /// CURLOPT_OPENSOCKETFUNCTION — replaces socket(2) for every connection
@@ -2293,6 +2391,7 @@ unsafe fn redirect_reissue(
         Ok(c) => c,
         Err(_) => return Err("fetch: invalid redirect Location"),
     };
+    pin_host_for_url(req, next_url)?;
     curl::curl_multi_remove_handle(curl_multi(), easy);
     curl::curl_easy_setopt(easy, curl::CURLOPT_URL, next_c.as_ptr());
     /* net-12: an unchecked add failure left the transfer outside the multi
@@ -2361,6 +2460,21 @@ unsafe extern "C" fn js_sofuu_fetch(
             qjs::sofuu_js_free_cstring(ctx, url_ptr);
             return qjs::JS_ThrowTypeError(ctx, c"fetch blocked: http(s) only".as_ptr());
         }
+        if let Some(code) = crate::rt::fault_inject::take("fetch") {
+            qjs::sofuu_js_free_cstring(ctx, url_ptr);
+            let msg = CString::new(format!("{code}: injected fault at fetch")).unwrap_or_default();
+            return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), msg.as_ptr());
+        }
+        if url_str.to_ascii_lowercase().starts_with("https://")
+            && crate::rt::policy::env_truthy("SOFUU_REQUIRE_PQC_TLS")
+            && !sofuu_ffi::curl::tls_posture().x25519mlkem768
+        {
+            qjs::sofuu_js_free_cstring(ctx, url_ptr);
+            return qjs::JS_ThrowTypeError(
+                ctx,
+                c"E_PQC_TLS_UNAVAILABLE: active libcurl TLS backend does not support X25519MLKEM768 (set SOFUU_REQUIRE_PQC_TLS=0 or pin an OpenSSL>=3.5 libcurl)".as_ptr(),
+            );
+        }
         /* H-02(b) (AUDIT-2026-10-29): the policy's network rules used to be
          * advisory here — sofuu.policy.explain({'op':'net.fetch'}) answered
          * "deny" for a host while fetch() dialled it anyway. Ask the SAME
@@ -2415,6 +2529,12 @@ unsafe extern "C" fn js_sofuu_fetch(
     if req.easy.is_null() {
         // curl_easy_init OOM — fail loudly instead of NULL-deref below.
         return qjs::JS_ThrowTypeError(ctx, c"fetch: out of memory (curl init failed)".as_ptr());
+    }
+    if let Err(reason) = pin_host_for_url(&mut *req, &CStr::from_ptr(url_ptr).to_string_lossy()) {
+        curl::curl_easy_cleanup(req.easy);
+        qjs::sofuu_js_free_cstring(ctx, url_ptr);
+        let reason_c = CString::new(reason).unwrap_or_default();
+        return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), reason_c.as_ptr());
     }
 
     curl::curl_easy_setopt(req.easy, curl::CURLOPT_URL, url_ptr);
@@ -2504,14 +2624,34 @@ unsafe extern "C" fn js_sofuu_fetch(
          * Without the option only the stall detector above applies (P3:
          * no more blanket 120s total-transfer cap). */
         let timeout_val = qjs::sofuu_js_get_property_str(ctx, *argv.add(1), c"timeoutMs".as_ptr());
+        let mut explicit_timeout = false;
         if qjs::is_number(timeout_val) {
             let mut tms: f64 = 0.0;
             qjs::JS_ToFloat64(ctx, &mut tms, timeout_val);
             if tms > 0.0 && tms <= 600_000.0 {
                 curl::curl_easy_setopt(req.easy, curl::CURLOPT_TIMEOUT_MS as c_int, tms as c_long);
+                explicit_timeout = true;
             }
         }
         qjs::sofuu_js_free_value(ctx, timeout_val);
+
+        /* M2.7: clamp curl connect / TTFB-idle / total timeouts to the
+         * active QuickJS deadline so an armed plugin/run budget cancels the
+         * in-flight transfer. A small grace lets the JS timer/AbortSignal or
+         * QuickJS deadline settle with its typed E_TIMEOUT/AbortError first
+         * (the signal poll aborts curl within ~10 ms) instead of surfacing
+         * libcurl's generic "Timeout was reached". */
+        if let Some(rem) = crate::rt::deadline::remaining_ms_for_ctx(ctx) {
+            let grace = 250u64;
+            let budget = rem.saturating_add(grace);
+            let connect_ms = budget.clamp(1, 30_000) as c_long;
+            let idle_s = (budget / 1000).clamp(1, 61) as c_long;
+            curl::curl_easy_setopt(req.easy, curl::CURLOPT_CONNECTTIMEOUT_MS as c_int, connect_ms);
+            curl::curl_easy_setopt(req.easy, curl::CURLOPT_LOW_SPEED_TIME as c_int, idle_s);
+            if !explicit_timeout {
+                curl::curl_easy_setopt(req.easy, curl::CURLOPT_TIMEOUT_MS as c_int, budget.max(1) as c_long);
+            }
+        }
 
         /* js-9: per-request body cap (0/absent = the BODY_CAP default). */
         let maxbody_val = qjs::sofuu_js_get_property_str(ctx, *argv.add(1), c"maxBodyBytes".as_ptr());
@@ -4839,6 +4979,16 @@ function go(f) {
             head.contains("user-agent: sofuu/"),
             "a default User-Agent must be sent, saw: {head}"
         );
+    }
+
+
+    #[test]
+    fn pin_entry_formats_v4_and_bracketed_v6() {
+        use std::net::IpAddr;
+        assert_eq!(pin_entry("Example.COM", 443, "203.0.113.7".parse::<IpAddr>().unwrap()), "Example.COM:443:203.0.113.7");
+        assert_eq!(pin_entry("example.com", 8443, "2001:db8::1".parse::<IpAddr>().unwrap()), "example.com:8443:[2001:db8::1]");
+        assert_eq!(host_and_port("https://user:pw@[2001:db8::1]:9443/x"), Some(("2001:db8::1".into(), 9443)));
+        assert_eq!(host_and_port("http://example.com/a"), Some(("example.com".into(), 80)));
     }
 
 }

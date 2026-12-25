@@ -8,11 +8,11 @@
 //   - allocates the context's exact storage (sizeof = 5032, align = 8 in
 //     the vendored checkout — qtsq_format.h, verified with an offsetof
 //     probe while porting) via calloc and hands the pointer to libqtsq;
-//   - reads the few fields the adapter pokes directly (header.data_type,
-//     schema.dimensions/num_dims, is_encrypted) through byte-offset
-//     accessors pinned to qtsq_format.h (verified: data_type=10,
-//     schema=112, schema.dimensions=68, schema.num_dims=100,
-//     is_encrypted=4908; all offsets re-asserted in the test below).
+//   - reads/writes the few fields the adapter pokes directly (header.data_type,
+//     header.strategy, schema.dimensions/num_dims, security.security_version,
+//     is_encrypted, codec) through explicit extern "C" accessors defined in
+//     the build-time layout guard (sofuu-ffi/build.rs), whose offsetof /
+//     _Static_assert checks pin them to the checkout's qtsq_format.h.
 //
 // Only the functions the adapter actually used are bound — qtsq.h declares
 // hundreds more; unbound ones stay out of the picture.
@@ -80,51 +80,37 @@ pub struct QtsqContext {
 /// `sizeof(qtsq_context_t)` in the vendored checkout (qtsq_format.h).
 pub const QTSQ_CONTEXT_SIZE: usize = 5032;
 
-
-// Field offsets verified against qtsq_format.h with a C offsetof probe
-// while porting M9 (the packed 112-byte qtsq_header_t leads the struct).
-const OFF_HEADER_DATA_TYPE: usize = 10; // qtsq_header_t.data_type
-const OFF_HEADER_STRATEGY: usize = 5; // qtsq_header_t.strategy
-const OFF_SCHEMA: usize = 112; // qtsq_schema_t (after the packed header)
-const OFF_SCHEMA_DIMENSIONS: usize = 68; // qtsq_schema_t.dimensions[8]
-const OFF_SCHEMA_NUM_DIMS: usize = 100; // qtsq_schema_t.num_dims
-const OFF_IS_ENCRYPTED: usize = 4908; // qtsq_context_t.is_encrypted (int)
-/// `qtsq_context_t.security.security_version` (uint8). Version 1 is the
-/// per-container Argon2id KDF; version 2 is the process-wide master KDF
-/// (`master = Argon2id(password, domain)`, then a cheap per-file PRF).
-/// Pinned by an offsetof probe against qtsq_format.h and asserted in the
-/// layout test below.
-const OFF_SECURITY_VERSION: usize = 400;
-const OFF_CODEC: usize = 5016; // qtsq_context_t.codec (uint8, Phase 6a)
-// Consumed only by the layout drift test below; in a release build the assert
-// is compiled out, so the constant has no reader and must not read as rot.
-#[cfg_attr(not(test), allow(dead_code))]
-const OFF_QUALITY: usize = 5020; // qtsq_context_t.quality (float, after codec)
-const OFF_STREAM_CODEC_ID: usize = 5024; // qtsq_context_t.stream_codec_id (uint32, Phase 1)
-
-// Compile-time sanity net for the layout facts above.
-const _: () = assert!(QTSQ_CONTEXT_SIZE >= OFF_STREAM_CODEC_ID + 4);
+// M0.10: the C struct stays opaque to Rust. Field reads/writes go through
+// explicit extern "C" accessors emitted into qtsq_layout_guard.c by
+// sofuu-ffi/build.rs, which checks every offset with _Static_assert /
+// offsetof against the live checkout's qtsq_format.h at build time.
+extern "C" {
+    fn sofuu_qtsq_get_data_type(ctx: *const QtsqContext) -> u8;
+    fn sofuu_qtsq_get_strategy(ctx: *const QtsqContext) -> u8;
+    fn sofuu_qtsq_get_is_encrypted(ctx: *const QtsqContext) -> c_int;
+    fn sofuu_qtsq_get_security_version(ctx: *const QtsqContext) -> u8;
+    fn sofuu_qtsq_get_schema_num_dims(ctx: *const QtsqContext) -> u8;
+    fn sofuu_qtsq_get_schema_dim(ctx: *const QtsqContext, i: c_uint) -> u32;
+    fn sofuu_qtsq_set_codec(ctx: *mut QtsqContext, codec: u8);
+}
 
 impl QtsqContext {
     /// # Safety
     /// `self` must be a live context (initialized by `qtsq_init`/`qtsq_read`).
     pub unsafe fn data_type(&self) -> u8 {
-        let base = self as *const QtsqContext as *const u8;
-        std::ptr::read_unaligned(base.add(OFF_HEADER_DATA_TYPE))
+        sofuu_qtsq_get_data_type(self as *const QtsqContext)
     }
 
     /// # Safety
     /// `self` must be a live context initialized by `qtsq_read`.
     pub unsafe fn strategy(&self) -> u8 {
-        let base = self as *const QtsqContext as *const u8;
-        std::ptr::read_unaligned(base.add(OFF_HEADER_STRATEGY))
+        sofuu_qtsq_get_strategy(self as *const QtsqContext)
     }
 
     /// # Safety
     /// `self` must be a live context (initialized by `qtsq_init`/`qtsq_read`).
     pub unsafe fn is_encrypted(&self) -> bool {
-        let base = self as *const QtsqContext as *const u8;
-        std::ptr::read_unaligned(base.add(OFF_IS_ENCRYPTED) as *const c_int) != 0
+        sofuu_qtsq_get_is_encrypted(self as *const QtsqContext) != 0
     }
 
     /// The QTSQ on-disk KDF generation this container declares.
@@ -139,25 +125,23 @@ impl QtsqContext {
     /// # Safety
     /// `self` must be a live context initialized by `qtsq_init`/`qtsq_read`.
     pub unsafe fn security_version(&self) -> u8 {
-        let base = self as *const QtsqContext as *const u8;
-        std::ptr::read_unaligned(base.add(OFF_SECURITY_VERSION))
+        sofuu_qtsq_get_security_version(self as *const QtsqContext)
     }
 
     /// # Safety
     /// `self` must be a live context whose schema is populated
     /// (e.g. after a successful `qtsq_decompress_tensor`).
     pub unsafe fn schema_num_dims(&self) -> u8 {
-        let base = self as *const QtsqContext as *const u8;
-        std::ptr::read_unaligned(base.add(OFF_SCHEMA + OFF_SCHEMA_NUM_DIMS))
+        sofuu_qtsq_get_schema_num_dims(self as *const QtsqContext)
     }
 
     /// # Safety
     /// `self` must be a live context whose schema is populated.
     pub unsafe fn schema_dim(&self, i: usize) -> u32 {
-        let base = self as *const QtsqContext as *const u8;
-        std::ptr::read_unaligned(
-            base.add(OFF_SCHEMA + OFF_SCHEMA_DIMENSIONS + i * 4) as *const u32,
-        )
+        let Ok(i) = c_uint::try_from(i) else {
+            return 0;
+        };
+        sofuu_qtsq_get_schema_dim(self as *const QtsqContext, i)
     }
 
     /// Force the container codec on a not-yet-written context. The calloc'd
@@ -172,8 +156,7 @@ impl QtsqContext {
     /// # Safety
     /// `self` must point to a context-sized block (calloc'd or initialized).
     pub unsafe fn set_codec(&mut self, codec: u8) {
-        let base = self as *mut QtsqContext as *mut u8;
-        std::ptr::write_unaligned(base.add(OFF_CODEC), codec);
+        sofuu_qtsq_set_codec(self as *mut QtsqContext, codec);
     }
 }
 
@@ -618,30 +601,27 @@ pub fn sha256_hex(data: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// The byte-offset accessors must stay pinned to the C header even if
-    /// a checkout bumps the layout (SOFUU_QTSQ_DIR). This test guards the
-    /// Rust-side constants against accidental edits; the REAL check against
-    /// the live checkout is the build-time `_Static_assert` guard that
-    /// sofuu-ffi/build.rs compiles against qtsq_format.h — a checkout that
-    /// changes the layout fails the build, not just this module's tests.
+    /// The Rust side holds no byte offsets: the build-time `_Static_assert`
+    /// guard in sofuu-ffi/build.rs checks every field offset against the
+    /// live checkout's qtsq_format.h, and the extern "C" accessors read the
+    /// struct natively. This test only pins the allocation size mirror.
     #[test]
-    fn context_layout_offsets_match_vendored_header() {
-        // (the header probe printed: data_type=10, schema=112,
-        //  schema.dimensions=68, schema.num_dims=100,
-        //  security.security_version=400, is_encrypted=4908,
-        //  codec=5016, quality=5020, sizeof=5032 align=8 — a future
-        //  checkout may change these)
-        assert_eq!(OFF_HEADER_DATA_TYPE, 10);
-        assert_eq!(OFF_HEADER_STRATEGY, 5);
-        assert_eq!(OFF_SCHEMA, 112);
-        assert_eq!(OFF_SCHEMA_DIMENSIONS, 68);
-        assert_eq!(OFF_SCHEMA_NUM_DIMS, 100);
-        assert_eq!(OFF_SECURITY_VERSION, 400);
-        assert_eq!(OFF_IS_ENCRYPTED, 4908);
-        assert_eq!(OFF_CODEC, 5016);
-        assert_eq!(OFF_QUALITY, 5020);
-        assert_eq!(OFF_STREAM_CODEC_ID, 5024);
+    fn context_layout_size_matches_vendored_header() {
         assert_eq!(QTSQ_CONTEXT_SIZE, 5032);
+        // Accessors are exercised end-to-end by the allocation/round-trip
+        // tests below; here verify untouched zeroed storage reads safely.
+        let ctx = unsafe { qtsq_ctx_alloc() };
+        assert!(!ctx.is_null());
+        unsafe {
+            assert_eq!((*ctx).data_type(), 0);
+            assert_eq!((*ctx).strategy(), 0);
+            assert!(!(*ctx).is_encrypted());
+            assert_eq!((*ctx).security_version(), 0);
+            assert_eq!((*ctx).schema_num_dims(), 0);
+            assert_eq!((*ctx).schema_dim(0), 0);
+            (*ctx).set_codec(QTSQ_CODEC_QTC);
+        }
+        unsafe { qtsq_ctx_free(ctx) };
     }
 
     #[test]

@@ -279,6 +279,10 @@ struct JSRuntime {
 
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
+    /* M0.4: hooks around lre_exec() for the embedder's per-runtime regexp
+       budget window (set by JS_SetRegexHooks; NULL for standalone runtimes). */
+    JSRegexHook *regex_enter_hook;
+    JSRegexHook *regex_leave_hook;
     /* S2/C-02: set while lre_poll_interrupts() invokes the interrupt handler
        so the handler can distinguish a native regexp engine poll from a
        bytecode interrupt-counter batch (see JS_GetInterruptPollSource). */
@@ -1813,6 +1817,14 @@ void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque)
 {
     rt->interrupt_handler = cb;
     rt->interrupt_opaque = opaque;
+}
+
+void JS_SetRegexHooks(JSRuntime *rt, JSRegexHook *enter, JSRegexHook *leave)
+{
+    if (!rt)
+        return;
+    rt->regex_enter_hook = enter;
+    rt->regex_leave_hook = leave;
 }
 
 int JS_GetInterruptCounter(JSContext *ctx)
@@ -43896,9 +43908,15 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     if (last_index > str->len) {
         rc = 2;
     } else {
+        /* M0.4: arm the per-runtime regexp budget window at the native C
+           entry point, not only around JS prototype wrappers. */
+        if (ctx->rt->regex_enter_hook)
+            ctx->rt->regex_enter_hook(ctx->rt);
         rc = lre_exec(capture, re_bytecode,
                       str_buf, last_index, str->len,
                       shift, ctx);
+        if (ctx->rt->regex_leave_hook)
+            ctx->rt->regex_leave_hook(ctx->rt);
     }
     if (rc != 1) {
         if (rc >= 0) {
@@ -44098,8 +44116,12 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValueCon
         if (last_index > str->len)
             break;
 
+        if (ctx->rt->regex_enter_hook)
+            ctx->rt->regex_enter_hook(ctx->rt);
         ret = lre_exec(capture, re_bytecode,
                        str_buf, last_index, str->len, shift, ctx);
+        if (ctx->rt->regex_leave_hook)
+            ctx->rt->regex_leave_hook(ctx->rt);
         if (ret != 1) {
             if (ret >= 0) {
                 if (ret == 2 || (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY))) {

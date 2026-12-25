@@ -451,7 +451,12 @@ pub unsafe fn compile_to_bytecode(ctx: *mut JSContext, src: &str, name: &str) ->
         c_src.as_ptr(),
         src.len(),
         c_name.as_ptr(),
-        qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY,
+        /* JS_EVAL_FLAG_STRIP drops debug/source/vardef-name tables from the
+         * compiled bytecode: the shipped drivers carry no source fallback in
+         * release builds and the stripped snapshot is materially smaller
+         * (needed for the 6 MiB cap). Function names and runtime semantics
+         * are unchanged. */
+        qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY | qjs::JS_EVAL_FLAG_STRIP,
     );
 
     if qjs::is_exception(fun_obj) {

@@ -37,8 +37,9 @@ pub const MAX_FRAMES: usize = 16;
 /// unclassifiable failure must not masquerade as a known one.
 pub const UNCLASSIFIED: &str = "UNCLASSIFIED";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Severity {
+    #[default]
     Error,
     Warning,
     Rejection,
@@ -63,12 +64,6 @@ impl Severity {
             "cancellation" => Some(Severity::Cancellation),
             _ => None,
         }
-    }
-}
-
-impl Default for Severity {
-    fn default() -> Self {
-        Severity::Error
     }
 }
 
@@ -488,68 +483,8 @@ static SUBSYSTEMS: &[&str] = &[
     "robotics",   // 14
 ];
 
-const R_POLICY: &str = "the active policy does not allow this operation";
-const H_POLICY: &str = "review the policy or ask its owner to grant the capability";
-const R_NET: &str = "network connection failed or timed out";
-const H_NET: &str = "verify network connectivity and endpoint availability";
-const R_LINK: &str = "telemetry link silent or disconnected";
-const H_LINK: &str = "handle link-loss with an otherwise block or retry policy";
 
-static CLASSIFIED: &[CodeEntry] = &[
-    CodeEntry { code: "E_TIMEOUT", subsystem: 2, severity: Severity::Error, reason: "the operation exceeded its deadline", hint: "retry only if the operation is safe to repeat" },
-    CodeEntry { code: "E_DENIED", subsystem: 1, severity: Severity::Rejection, reason: R_POLICY, hint: H_POLICY },
-    CodeEntry { code: "E_CAP_DENIED", subsystem: 1, severity: Severity::Rejection, reason: R_POLICY, hint: H_POLICY },
-    CodeEntry { code: "E_POLICY_DENIED", subsystem: 1, severity: Severity::Rejection, reason: R_POLICY, hint: H_POLICY },
-    CodeEntry { code: "E_PERMISSION_DENIED", subsystem: 1, severity: Severity::Rejection, reason: "operation prohibited by security policy", hint: "grant required permissions in policy.json" },
-    CodeEntry { code: "E_CAP_MISSING", subsystem: 1, severity: Severity::Rejection, reason: "required capability is not declared in policy", hint: "add required capability to the script needs section and policy" },
-    CodeEntry { code: "E_PATH_OUTSIDE", subsystem: 1, severity: Severity::Rejection, reason: "file access attempted outside allowed sandbox directory", hint: "ensure path stays within workspace boundaries" },
-    CodeEntry { code: "E_CAPABILITY", subsystem: 0, severity: Severity::Error, reason: "the capability is unavailable in this build", hint: "check the capability manifest with `sofuu doctor`" },
-    CodeEntry { code: "E_SCHEMA", subsystem: 3, severity: Severity::Error, reason: "a value did not match the expected schema", hint: "fix the value or the schema before retrying" },
-    CodeEntry { code: "E_INTERNAL", subsystem: 0, severity: Severity::Error, reason: "the runtime hit an internal invariant", hint: "capture the trace with `sofuu logs --last-error`" },
-    CodeEntry { code: "E_AUTH", subsystem: 7, severity: Severity::Error, reason: "authentication failed or credentials rejected", hint: "verify API keys and environment variables" },
-    CodeEntry { code: "E_NETWORK", subsystem: 6, severity: Severity::Error, reason: R_NET, hint: H_NET },
-    CodeEntry { code: "E_NETWORK_TIMEOUT", subsystem: 6, severity: Severity::Error, reason: R_NET, hint: H_NET },
-    CodeEntry { code: "E_RATE_LIMIT", subsystem: 8, severity: Severity::Error, reason: "provider rate limit exceeded", hint: "wait before retrying or request higher quota" },
-    CodeEntry { code: "E_BACKPRESSURE", subsystem: 0, severity: Severity::Error, reason: "system backpressure limit exceeded", hint: "reduce concurrency or increase queue capacity" },
-    CodeEntry { code: "E_CIRCUIT_OPEN", subsystem: 9, severity: Severity::Error, reason: "circuit breaker is open due to consecutive failures", hint: "wait for cooldown period before retrying" },
-    CodeEntry { code: "E_CANCELLED", subsystem: 0, severity: Severity::Cancellation, reason: "the operation was cancelled by caller or user", hint: "safe to restart when ready" },
-    CodeEntry { code: "E_TOOL", subsystem: 10, severity: Severity::Error, reason: "tool execution returned an error", hint: "check tool arguments and execution environment" },
-    CodeEntry { code: "E_SERVER_ERROR", subsystem: 8, severity: Severity::Error, reason: "remote provider returned an internal error", hint: "retry later or check provider status page" },
-    CodeEntry { code: "E_DIM", subsystem: 4, severity: Severity::Error, reason: "vector dimension does not match store schema", hint: "use matching embedding dimensions or recreate the store" },
-    CodeEntry { code: "E_LOCKED", subsystem: 4, severity: Severity::Error, reason: "vector store is locked by another process", hint: "wait for the active session to finish or check lockfile ownership" },
-    CodeEntry { code: "E_CORRUPT", subsystem: 4, severity: Severity::Error, reason: "storage record or manifest failed integrity check", hint: "run `sofuu brain repair` to quarantine damaged records" },
-    CodeEntry { code: "E_ENOSPC", subsystem: 4, severity: Severity::Error, reason: "storage capacity or quota exceeded", hint: "run `sofuu brain prune` to purge decayed memories" },
-    CodeEntry { code: "E_NONFINITE", subsystem: 4, severity: Severity::Error, reason: "embedding vector contains NaN or infinite components", hint: "verify embedding model output normalization" },
-    CodeEntry { code: "E_MCP_CONNECT", subsystem: 5, severity: Severity::Error, reason: "could not establish connection to the MCP server", hint: "verify the server command and transport configuration in ~/.sofuu/mcp.json" },
-    CodeEntry { code: "E_MCP_TIMEOUT", subsystem: 5, severity: Severity::Error, reason: "MCP server request timed out", hint: "check server responsiveness or increase timeout in config" },
-    CodeEntry { code: "E_MCP_PAYLOAD_TOO_LARGE", subsystem: 5, severity: Severity::Error, reason: "MCP payload exceeded maximum buffer size", hint: "reduce tool output size or chunk the payload" },
-    CodeEntry { code: "E_CONTEXT_CAP", subsystem: 11, severity: Severity::Error, reason: "the agent's context budget was exceeded", hint: "reduce the history, tools or memories before retrying" },
-    CodeEntry { code: "E_STEP_LIMIT", subsystem: 11, severity: Severity::Error, reason: "maximum agent step limit reached before task completion", hint: "increase max_steps or break task into smaller goals" },
-    CodeEntry { code: "E_MODEL_LOAD", subsystem: 12, severity: Severity::Error, reason: "failed to load or map model weights", hint: "verify file existence, permissions, and GGUF format integrity" },
-    CodeEntry { code: "E_MODEL_FORMAT", subsystem: 12, severity: Severity::Error, reason: "unsupported model architecture or quantization format", hint: "use a supported GGUF model architecture and quantization type" },
-    CodeEntry { code: "E_MODEL_CONTEXT", subsystem: 12, severity: Severity::Error, reason: "input sequence exceeds model context window limit", hint: "truncate prompt context or reduce conversation history" },
-    CodeEntry { code: "E_KAZE_PARSE", subsystem: 13, severity: Severity::Error, reason: "the Kaze source did not parse", hint: "fix the reported line and column" },
-    CodeEntry { code: "E_KAZE_CHECK", subsystem: 13, severity: Severity::Error, reason: "the Kaze source failed static validation checks", hint: "review routine arguments, capabilities, and types" },
-    CodeEntry { code: "E_KAZE_PARAM", subsystem: 13, severity: Severity::Error, reason: "one or more required routine parameters were not supplied", hint: "supply via CLI --arg, environment variable AGENT_<PARAM>, or agent.config.json" },
-    CodeEntry { code: "E_KAZE_DIV0", subsystem: 13, severity: Severity::Error, reason: "a Kaze division or modulo used zero", hint: "guard the divisor before dividing" },
-    CodeEntry { code: "E_KAZE_BOUNDS", subsystem: 13, severity: Severity::Error, reason: "array or collection index out of bounds", hint: "guard index within collection length before accessing" },
-    CodeEntry { code: "E_KAZE_ARGS", subsystem: 13, severity: Severity::Error, reason: "invalid configuration or routine arguments", hint: "check CLI flags, environment variables, or config file" },
-    CodeEntry { code: "E_KAZE_MEMORY", subsystem: 13, severity: Severity::Error, reason: "Kaze memory arena or heap limit exceeded", hint: "increase memory limits or release retained objects" },
-    CodeEntry { code: "E_KAZE_ENTRY", subsystem: 13, severity: Severity::Error, reason: "entry routine not found in script", hint: "specify an existing routine with --entry or define a main routine" },
-    CodeEntry { code: "E_KAZE_RESULT", subsystem: 13, severity: Severity::Error, reason: "an asynchronous capability returned a value outside its contract", hint: "review the provider result and validate it before using it" },
-    CodeEntry { code: "E_KAZE_OUTCOME_UNKNOWN", subsystem: 13, severity: Severity::Error, reason: "a dispatched tool may have completed without a received result", hint: "inspect the operation's actual state before deciding whether to retry" },
-    CodeEntry { code: "E_KAZE_LINK", subsystem: 13, severity: Severity::Warning, reason: R_LINK, hint: H_LINK },
-    CodeEntry { code: "E_KAZE_LINK_TIMEOUT", subsystem: 13, severity: Severity::Warning, reason: R_LINK, hint: H_LINK },
-    CodeEntry { code: "E_KAZE_TYPE", subsystem: 13, severity: Severity::Error, reason: "type mismatch in expression or operation", hint: "ensure operands match expected types" },
-    CodeEntry { code: "E_SAFETY_VIOLATION", subsystem: 14, severity: Severity::Rejection, reason: "a safety gate vetoed the action", hint: "review the gate's rule; the veto must not be bypassed" },
-    CodeEntry { code: "E_HEARTBEAT_LOST", subsystem: 14, severity: Severity::Rejection, reason: "heartbeat lost from telemetry source", hint: "check transport connection; vehicle entered failsafe hold" },
-    CodeEntry { code: "E_ACTUATOR_VETO", subsystem: 14, severity: Severity::Rejection, reason: "actuator command vetoed by safety policy", hint: "command exceeded physical or geographic safety envelope" },
-    CodeEntry { code: "E_TELEMETRY_INVALID", subsystem: 14, severity: Severity::Rejection, reason: "telemetry stream contains invalid or corrupted packets", hint: "inspect sensor link integrity; command refused" },
-    CodeEntry { code: "ERR_SOFUU_NATIVE_ADDON", subsystem: 0, severity: Severity::Error, reason: "incompatible package contains compiled C++ V8 addon", hint: "use a pure-JS or WebAssembly alternative (Sofuu runs zero-JIT)" },
-    CodeEntry { code: "ERR_SOFUU_UNSUPPORTED_NODE_API", subsystem: 0, severity: Severity::Error, reason: "unsupported Node.js API in single-address-space runtime", hint: "use in-runtime Sofuu equivalent API" },
-    CodeEntry { code: "ERR_SOFUU_RESOLUTION", subsystem: 0, severity: Severity::Error, reason: "module resolution failed to locate package or entry point", hint: "check node_modules installation and import path specifier" },
-    CodeEntry { code: "ERR_SOFUU_REQUIRE_ESM", subsystem: 0, severity: Severity::Error, reason: "cannot require() ES module in CommonJS mode", hint: "use standard `import` or dynamic `await import()`" },
-];
+include!("diag_classified.rs");
 
 /// The highest-value codes the tree already publishes. A code absent here is
 /// not guessed: it stays unclassified and its message is shown as written.
@@ -564,48 +499,116 @@ pub fn classify(code: &str) -> Option<CodeInfo> {
 
 // ── sanitization ────────────────────────────────────────────────────────────
 
-/// Strip ANSI CSI/OSC escapes from untrusted text before it reaches a
-/// terminal or a log line.
-pub fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
+/// True for the Unicode bidi/zero-width format characters that can visually
+/// reorder terminal text or hide payloads. Shared by the ANSI/control scrubber
+/// and diagnostic redaction so every surface uses one boundary.
+pub(crate) fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Whether `c` is a terminal-unsafe character that the scrubber must handle.
+/// Newline and TAB are the only layout controls allowed through.
+fn is_unsafe_terminal_char(c: char) -> bool {
+    if c == '\n' || c == '\t' {
+        return false;
+    }
+    c.is_control() || is_bidi_control(c)
+}
+
+/// True when `s` contains any character that needs terminal/diagnostic
+/// scrubbing: ASCII C0 controls (except `\n`/`\t`), DEL/C1 (0x7F..=0x9F),
+/// ESC, or bidi/zero-width format characters.
+///
+/// Callers may use this for a no-allocation fast path; a false result means
+/// the shared scrubber would return the input unchanged.
+pub fn has_unsafe_terminal_chars(s: &str) -> bool {
+    s.chars().any(is_unsafe_terminal_char)
+}
+
+fn skip_csi<I: Iterator<Item = char>>(chars: &mut std::iter::Peekable<I>) {
+    for c in chars.by_ref() {
+        if ('@'..='~').contains(&c) {
+            break;
         }
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                for c2 in chars.by_ref() {
-                    if ('@'..='~').contains(&c2) {
-                        break;
-                    }
+    }
+}
+
+fn skip_string<I: Iterator<Item = char>>(chars: &mut std::iter::Peekable<I>, allow_bel: bool) {
+    while let Some(c) = chars.next() {
+        if (allow_bel && c == '\u{7}') || c == '\u{9C}' {
+            break;
+        }
+        if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
+fn sanitize_chars(chars: std::str::Chars<'_>) -> String {
+    let mut chars = chars.peekable();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    skip_csi(&mut chars);
                 }
-            }
-            Some(']') => {
-                chars.next();
-                while let Some(c2) = chars.next() {
-                    if c2 == '\u{7}' {
-                        break;
-                    }
-                    if c2 == '\u{1b}' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
+                Some(']') => {
+                    chars.next();
+                    skip_string(&mut chars, true);
                 }
-            }
-            Some(_) => {
-                chars.next();
-            }
-            None => {}
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    skip_string(&mut chars, false);
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\u{9B}' => skip_csi(&mut chars),
+            '\u{9D}' => skip_string(&mut chars, true),
+            '\u{90}' | '\u{98}' | '\u{9E}' | '\u{9F}' => skip_string(&mut chars, false),
+            '\n' | '\t' => out.push(c),
+            c if is_unsafe_terminal_char(c) => out.push('\u{FFFD}'),
+            c => out.push(c),
         }
     }
     out
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{FEFF}')
+/// The one hardened terminal scrubber (M0.1/M0.2). Strips ESC CSI/OSC/DCS
+/// sequences and 8-bit C1 introductions, replaces remaining C0/C1/DEL
+/// controls, `\r`, and bidi/zero-width characters with U+FFFD, and preserves
+/// newline/TAB and ordinary Unicode text. Invalid UTF-8 bytes are decoded
+/// lossily to U+FFFD rather than discarding the whole stream.
+pub fn sanitize_terminal_bytes(bytes: &[u8]) -> String {
+    sanitize_chars(String::from_utf8_lossy(bytes).chars())
+}
+
+/// Strip ANSI CSI/OSC escapes and dangerous controls/bidi from untrusted text
+/// before it reaches a terminal or a log line. Shared with
+/// `rt::scouter::sanitize_terminal_stream` and diagnostic redaction.
+pub fn strip_ansi(s: &str) -> String {
+    if !has_unsafe_terminal_chars(s) {
+        return s.to_string();
+    }
+    sanitize_chars(s.chars())
+}
+
+/// Scrub a `&str` terminal stream through the shared sanitizer.
+pub fn sanitize_terminal(s: &str) -> String {
+    strip_ansi(s)
 }
 
 fn escape_untrusted(s: &str, preserve_layout: bool) -> String {
@@ -627,12 +630,7 @@ fn find_ascii_ci(hay: &str, needle: &str) -> Option<usize> {
     if n.is_empty() || h.len() < n.len() {
         return None;
     }
-    for i in 0..=h.len() - n.len() {
-        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
-            return Some(i);
-        }
-    }
-    None
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn token_byte(b: u8) -> bool {
@@ -759,8 +757,7 @@ fn scrub_key_values(s: &str) -> String {
 fn scrub_home(s: &str) -> String {
     let mut s = s.to_string();
     for prefix in ["/Users/", "/home/"] {
-        loop {
-            let Some(i) = s.find(prefix) else { break };
+        while let Some(i) = s.find(prefix) {
             let after = &s[i + prefix.len()..];
             match after.find('/') {
                 Some(j) => {
@@ -811,7 +808,8 @@ fn scrub_url_userinfo(s: &str) -> String {
     let mut pos = 0;
     while let Some(rel) = s[pos..].find("://") {
         let start = pos + rel + 3;
-        let authority_end = s[start..].find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\n' | '\r' | '\t' | '"' | '\''))
+        let authority_end = s[start..]
+            .find(['/', '?', '#', ' ', '\n', '\r', '\t', '"', '\''])
             .map_or(s.len(), |n| start + n);
         if let Some(at) = s[start..authority_end].rfind('@') {
             out.push_str(&s[pos..start]);
@@ -1038,6 +1036,8 @@ fn parse_location_text(text: &str) -> Option<SourceLocation> {
 
 /// Read only own string-valued data properties from a genuine QuickJS Error.
 /// Proxies, accessors, inherited properties and object coercions are skipped.
+/// # Safety
+/// `ctx` must be a live `JSContext`; `obj` a valid `JSValue` owned by it.
 pub unsafe fn js_error_own_string(ctx: *mut JSContext, obj: JSValueConst, key: &CStr) -> Option<String> {
     if qjs::JS_IsError(ctx, obj) == 0 { return None; }
     let atom = qjs::JS_NewAtom(ctx, key.as_ptr());
@@ -1069,6 +1069,8 @@ pub unsafe fn js_error_own_string(ctx: *mut JSContext, obj: JSValueConst, key: &
 }
 
 /// Read a primitive exception without calling user-defined conversion hooks.
+/// # Safety
+/// `ctx` must be a live `JSContext`; `reason` a valid exception `JSValue`.
 pub unsafe fn safe_exception_fallback(ctx: *mut JSContext, reason: JSValueConst) -> String {
     if !qjs::is_string(reason) && !qjs::is_number(reason)
         && reason.tag as i32 != qjs::JS_TAG_BOOL && !qjs::is_null(reason)
@@ -1339,6 +1341,8 @@ unsafe extern "C" fn js_diag_event(
 
 /// Register `sofuu.diagnostics.*`. Additive: every existing surface and code
 /// is unchanged; this is a new, versioned view of the same failures.
+/// # Safety
+/// `ctx` must be a live `JSContext` on this thread.
 pub unsafe fn mod_diag_contract_register(ctx: *mut JSContext) {
     let global = qjs::sofuu_js_get_global_object(ctx);
     let mut sofuu_obj = qjs::sofuu_js_get_property_str(ctx, global, c"sofuu".as_ptr());
@@ -1562,5 +1566,38 @@ mod tests {
         assert!(!clean.contains('\u{0}'));
         assert!(!clean.contains('\u{202E}'));
         assert!(clean.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn terminal_scrubber_strips_csi_c1_c0_bidi_and_preserves_text() {
+        // M0.1: no literal ESC is needed for \r, BEL or 8-bit C1 CSI (U+009B).
+        assert!(has_unsafe_terminal_chars("safe\rtext"));
+        assert!(has_unsafe_terminal_chars("safe\u{7}text"));
+        assert!(has_unsafe_terminal_chars("safe\u{9B}2Ktext"));
+        assert!(has_unsafe_terminal_chars("safe\u{202E}text"));
+        assert!(!has_unsafe_terminal_chars("safe\ntext\twith unicode café"));
+        let clean = strip_ansi("A\rB\u{7}C\u{9B}2KD\u{202E}E\u{200B}F");
+        assert!(clean.contains("A") && clean.contains("B") && clean.contains("C"));
+        assert!(clean.contains("D") && clean.contains("E") && clean.contains("F"));
+        assert!(!clean.chars().any(|c| c.is_control() || is_bidi_control(c)));
+        assert!(!clean.contains("2K"), "C1 CSI body must be stripped: {clean:?}");
+        assert_eq!(strip_ansi("plain\nline\ttext"), "plain\nline\ttext");
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
+        assert_eq!(strip_ansi("\x1b]8;;https://x\x07link\x1b]8;;\x1b\\"), "link");
+    }
+
+    #[test]
+    fn terminal_scrubber_is_lossy_utf8_and_preserves_surrounding_text() {
+        // M0.2: a single invalid byte becomes U+FFFD inline, never wipes the stream.
+        let got = sanitize_terminal_bytes(b"before\xFFafter");
+        assert!(got.starts_with("before"), "{got:?}");
+        assert!(got.ends_with("after"), "{got:?}");
+        assert!(got.contains('\u{FFFD}'));
+        // Chunk-split multi-byte sequences decode lossily per chunk.
+        let chunk_a = sanitize_terminal_bytes(b"left\xE2\x82");
+        let chunk_b = sanitize_terminal_bytes(b"\xACright");
+        assert!(chunk_a.starts_with("left") && chunk_b.ends_with("right"), "{chunk_a:?} {chunk_b:?}");
+        // Consolidating the split bytes in one buffer recovers the euro sign.
+        assert_eq!(sanitize_terminal_bytes(b"left\xE2\x82\xACright"), "left\u{20AC}right");
     }
 }

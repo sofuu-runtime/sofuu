@@ -24,22 +24,36 @@ else
 fi
 BINARY="sofuu"
 
-# ── Release signature (R7.P4) ─────────────────────────────────
-# Published minisign public key for SHA256SUMS. An empty value means no key
-# has been published yet: this script then says so and installs on the
-# SHA-256 checksum alone. Set this to the base64 "RW…" key to turn signature
-# verification ON — after that, a missing signature or tool is a hard failure,
-# not a warning. NEVER paste a private key here.
-SOFUU_MINISIGN_PUBKEY=""
+# ── Release signatures (R7.P4 + PQC2, M0.12) ─────────────────
+# Published trust anchors for SHA256SUMS:
+#   * SOFUU_MINISIGN_PUBKEY — base64 "RW…" Ed25519 minisign public key
+#   * SOFUU_PQC_PUBKEY      — hex ML-DSA-65 (3968 chars) or ML-DSA-87
+#                             (5248 chars) root public key
+# Both keys MUST be pinned before publishing a release. When either is empty
+# the installer fails closed BEFORE downloading anything: it never falls back
+# to a checksum-only install. NEVER paste a private key here.
+#
+# The environment overrides exist only so a release branch/fork or an offline
+# verification harness can supply its own public trust anchor; every artifact
+# is still verified against the supplied public key. See SECURITY.md
+# "Release signing keys" for the maintainer provisioning procedure.
+PINNED_MINISIGN_PUBKEY=""
+PINNED_PQC_PUBKEY=""
+SOFUU_MINISIGN_PUBKEY="${SOFUU_MINISIGN_PUBKEY:-$PINNED_MINISIGN_PUBKEY}"
+SOFUU_PQC_PUBKEY="${SOFUU_PQC_PUBKEY:-$PINNED_PQC_PUBKEY}"
 
-# ── Hybrid PQC signature (PQC2) ───────────────────────────────
-# Dual Ed25519 + ML-DSA root public key (hex) for SHA256SUMS.sig.pqc.json.
-# Empty (default) means no PQC key is pinned yet and this half is skipped,
-# exactly like the minisign key above. Pin the 1984-byte ML-DSA-65 key
-# (3968 hex chars) or the 2624-byte ML-DSA-87 root key (5248 hex chars) —
-# or export SOFUU_PQC_PUBKEY — to turn dual verification ON; after that a
-# missing manifest/helper or a bad signature is a hard failure.
-SOFUU_PQC_PUBKEY="${SOFUU_PQC_PUBKEY:-}"
+if [ -z "$SOFUU_MINISIGN_PUBKEY" ] || [ -z "$SOFUU_PQC_PUBKEY" ]; then
+    echo "✗ Refusing to install: release signing keys are not pinned in this installer." >&2
+    if [ -z "$SOFUU_MINISIGN_PUBKEY" ]; then
+        echo "  - missing SOFUU_MINISIGN_PUBKEY (Ed25519 minisign public key)" >&2
+    fi
+    if [ -z "$SOFUU_PQC_PUBKEY" ]; then
+        echo "  - missing SOFUU_PQC_PUBKEY (ML-DSA-65/87 root public key)" >&2
+    fi
+    echo "  Sofuu does not offer checksum-only release installs. Until the maintainers" >&2
+    echo "  publish pinned keys (SECURITY.md § Release signing keys), build from source." >&2
+    exit 1
+fi
 
 # ── Detect platform ───────────────────────────────────────────
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
@@ -97,88 +111,79 @@ fi
 cd -
 
 # ── Verify the signed manifest (R7.P4) ────────────────────────
-# Fail-closed once a key is published: a missing SHA256SUMS, a missing
-# signature, a missing minisign, or a bad signature all abort the install.
-# With no key published the script states that plainly instead of implying
-# a verification that did not happen.
-if [ -n "$SOFUU_MINISIGN_PUBKEY" ]; then
-    echo "→ Verifying release signature..."
-    command -v minisign > /dev/null 2>&1 || {
-        echo "✗ minisign is required to verify this release — install it (brew install minisign / apt install minisign)." >&2
+# Fail-closed: the key guard above guarantees a pinned key, so a missing
+# SHA256SUMS, missing signature, missing minisign, or bad signature all abort.
+echo "→ Verifying release signature..."
+command -v minisign > /dev/null 2>&1 || {
+    echo "✗ minisign is required to verify this release — install it (brew install minisign / apt install minisign)." >&2
+    exit 1
+}
+if ! curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"; then
+    echo "✗ signed manifest SHA256SUMS is missing for this release — refusing." >&2
+    exit 1
+fi
+if ! curl -fsSL "${BASE_URL}/SHA256SUMS.minisig" -o "${TMP_DIR}/SHA256SUMS.minisig"; then
+    echo "✗ signature SHA256SUMS.minisig is missing for this release — refusing." >&2
+    exit 1
+fi
+minisign -Vm "${TMP_DIR}/SHA256SUMS" -P "$SOFUU_MINISIGN_PUBKEY" \
+    -x "${TMP_DIR}/SHA256SUMS.minisig" > /dev/null || {
+    echo "✗ Release signature does not verify — refusing to install." >&2
+    exit 1
+}
+SIGNED_LINE=$(grep -E "[[:space:]]\*?${ARCHIVE_NAME}\$" "${TMP_DIR}/SHA256SUMS" | head -1 || true)
+[ -n "$SIGNED_LINE" ] || {
+    echo "✗ Signed manifest does not list ${ARCHIVE_NAME} — refusing." >&2
+    exit 1
+}
+SIGNED_HASH=$(printf '%s\n' "$SIGNED_LINE" | cut -d' ' -f1)
+if command -v sha256sum > /dev/null 2>&1; then
+    ACTUAL=$(sha256sum "${TMP_DIR}/${ARCHIVE_NAME}" | cut -d' ' -f1)
+else
+    ACTUAL=$(shasum -a 256 "${TMP_DIR}/${ARCHIVE_NAME}" | cut -d' ' -f1)
+fi
+if [ "$ACTUAL" != "$SIGNED_HASH" ]; then
+    echo "✗ Archive hash does not match the SIGNED manifest — refusing." >&2
+    exit 1
+fi
+echo "→ Release signature verified."
+
+# ── Verify the hybrid PQC envelope (PQC2) ─────────────────────
+# Unconditional and fail-closed: a malformed key, missing helper/manifest,
+# or a signature that does not verify aborts the install.
+echo "→ Verifying hybrid PQC signature..."
+case ${#SOFUU_PQC_PUBKEY} in
+    3968) PQC_PARAMS="65" ;;
+    5248) PQC_PARAMS="87" ;;
+    *)
+        echo "✗ SOFUU_PQC_PUBKEY is not a 1984-byte (ML-DSA-65) or 2624-byte (ML-DSA-87) hex key — refusing." >&2
         exit 1
-    }
+        ;;
+esac
+PQC_BIN="${SOFUU_PQC_BIN:-}"
+if [ -z "$PQC_BIN" ]; then
+    PQC_BIN=$(command -v pqc-artifact || true)
+fi
+[ -n "$PQC_BIN" ] && [ -x "$PQC_BIN" ] || {
+    echo "✗ pqc-artifact helper is required to verify this release — build it with: cargo build -p sofuu-pqc --bin pqc-artifact (or set SOFUU_PQC_BIN)." >&2
+    exit 1
+}
+if [ ! -f "${TMP_DIR}/SHA256SUMS" ]; then
     if ! curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"; then
         echo "✗ signed manifest SHA256SUMS is missing for this release — refusing." >&2
         exit 1
     fi
-    if ! curl -fsSL "${BASE_URL}/SHA256SUMS.minisig" -o "${TMP_DIR}/SHA256SUMS.minisig"; then
-        echo "✗ signature SHA256SUMS.minisig is missing for this release — refusing." >&2
-        exit 1
-    fi
-    minisign -Vm "${TMP_DIR}/SHA256SUMS" -P "$SOFUU_MINISIGN_PUBKEY" \
-        -x "${TMP_DIR}/SHA256SUMS.minisig" > /dev/null || {
-        echo "✗ Release signature does not verify — refusing to install." >&2
-        exit 1
-    }
-    SIGNED_LINE=$(grep -E "[[:space:]]\*?${ARCHIVE_NAME}\$" "${TMP_DIR}/SHA256SUMS" | head -1 || true)
-    [ -n "$SIGNED_LINE" ] || {
-        echo "✗ Signed manifest does not list ${ARCHIVE_NAME} — refusing." >&2
-        exit 1
-    }
-    SIGNED_HASH=$(printf '%s\n' "$SIGNED_LINE" | cut -d' ' -f1)
-    if command -v sha256sum > /dev/null 2>&1; then
-        ACTUAL=$(sha256sum "${TMP_DIR}/${ARCHIVE_NAME}" | cut -d' ' -f1)
-    else
-        ACTUAL=$(shasum -a 256 "${TMP_DIR}/${ARCHIVE_NAME}" | cut -d' ' -f1)
-    fi
-    if [ "$ACTUAL" != "$SIGNED_HASH" ]; then
-        echo "✗ Archive hash does not match the SIGNED manifest — refusing." >&2
-        exit 1
-    fi
-    echo "→ Release signature verified."
-else
-    echo "→ Signature: no public key published yet — SHA-256 checksum only."
 fi
-
-# ── Verify the hybrid PQC envelope (PQC2) ─────────────────────
-# Runs only when a root key is pinned above or via the environment. Once
-# pinned it is fail-closed: a malformed key, a missing helper/manifest, or
-# a signature that does not verify aborts the install.
-if [ -n "$SOFUU_PQC_PUBKEY" ]; then
-    echo "→ Verifying hybrid PQC signature..."
-    case ${#SOFUU_PQC_PUBKEY} in
-        3968) PQC_PARAMS="65" ;;
-        5248) PQC_PARAMS="87" ;;
-        *)
-            echo "✗ SOFUU_PQC_PUBKEY is not a 1984-byte (ML-DSA-65) or 2624-byte (ML-DSA-87) hex key — refusing." >&2
-            exit 1
-            ;;
-    esac
-    PQC_BIN="${SOFUU_PQC_BIN:-}"
-    if [ -z "$PQC_BIN" ]; then
-        PQC_BIN=$(command -v pqc-artifact || true)
-    fi
-    [ -n "$PQC_BIN" ] && [ -x "$PQC_BIN" ] || {
-        echo "✗ pqc-artifact helper is required to verify this release — build it with: cargo build -p sofuu-pqc --bin pqc-artifact (or set SOFUU_PQC_BIN)." >&2
-        exit 1
-    }
-    if [ ! -f "${TMP_DIR}/SHA256SUMS" ]; then
-        if ! curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"; then
-            echo "✗ signed manifest SHA256SUMS is missing for this release — refusing." >&2
-            exit 1
-        fi
-    fi
-    if ! curl -fsSL "${BASE_URL}/SHA256SUMS.sig.pqc.json" -o "${TMP_DIR}/SHA256SUMS.sig.pqc.json"; then
-        echo "✗ PQC signature SHA256SUMS.sig.pqc.json is missing for this release — refusing." >&2
-        exit 1
-    fi
-    "$PQC_BIN" verify --artifact "${TMP_DIR}/SHA256SUMS" --params "$PQC_PARAMS" \
-        --manifest "${TMP_DIR}/SHA256SUMS.sig.pqc.json" --pubkey "$SOFUU_PQC_PUBKEY" || {
-        echo "✗ E_UI_SIG_INVALID: hybrid PQC signature does not verify — refusing to install." >&2
-        exit 1
-    }
-    echo "→ Hybrid PQC signature verified (Ed25519 + ML-DSA-${PQC_PARAMS})."
+if ! curl -fsSL "${BASE_URL}/SHA256SUMS.sig.pqc.json" -o "${TMP_DIR}/SHA256SUMS.sig.pqc.json"; then
+    echo "✗ PQC signature SHA256SUMS.sig.pqc.json is missing for this release — refusing." >&2
+    exit 1
 fi
+"$PQC_BIN" verify --artifact "${TMP_DIR}/SHA256SUMS" --params "$PQC_PARAMS" \
+    --manifest "${TMP_DIR}/SHA256SUMS.sig.pqc.json" --pubkey "$SOFUU_PQC_PUBKEY" || {
+    echo "✗ E_UI_SIG_INVALID: hybrid PQC signature does not verify — refusing to install." >&2
+    exit 1
+}
+echo "→ Hybrid PQC signature verified (Ed25519 + ML-DSA-${PQC_PARAMS})."
 
 # ── Sanity-check archive members ──────────────────────────────
 # P3 (AUDIT-2026-09-07): extraction used to run on whatever the tarball

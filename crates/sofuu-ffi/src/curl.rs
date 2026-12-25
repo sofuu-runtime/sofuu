@@ -34,6 +34,9 @@ pub const CURLOPT_WRITEDATA: c_int = 10001;
 pub const CURLOPT_URL: c_int = 10002;
 pub const CURLOPT_TIMEOUT: c_int = 13;
 pub const CURLOPT_HTTPHEADER: c_int = 10023;
+// Pinned DNS result (curl.h SLISTPOINT(10000)+203): one "host:port:ip" entry
+// per host, used by http_client for post-DNS policy validation.
+pub const CURLOPT_RESOLVE: c_int = 10203;
 pub const CURLOPT_HEADERDATA: c_int = 10029;
 pub const CURLOPT_CUSTOMREQUEST: c_int = 10036;
 pub const CURLOPT_FOLLOWLOCATION: c_long = 52;
@@ -161,7 +164,18 @@ pub type CurlSocketCallback = unsafe extern "C" fn(
 /// CURLMOPT_TIMERFUNCTION signature: int (*)(CURLM*, long timeout_ms, void*)
 pub type CurlTimerCallback = unsafe extern "C" fn(*mut CurlM, c_long, *mut c_void) -> c_int;
 
+#[repr(C)]
+pub struct CurlVersionInfoPrefix {
+    pub age: c_int,
+    pub version: *const c_char,
+    pub version_num: std::os::raw::c_uint,
+    pub host: *const c_char,
+    pub features: c_int,
+    pub ssl_version: *const c_char,
+}
+
 extern "C" {
+    pub fn curl_version_info(age: c_int) -> *mut CurlVersionInfoPrefix;
     pub fn curl_global_init(flags: c_long) -> c_int;
     // Bound through the wrapper below, so every handle inherits the
     // runtime-supplied trust store (see apply_ca_defaults).
@@ -299,4 +313,55 @@ fn apply_ca_defaults(easy: *mut Curl) {
 
 fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+/// Active libcurl/TLS backend summary for sofuu doctor and PQC policy.
+#[derive(Clone, Debug)]
+pub struct CurlTlsPosture {
+    pub version: String,
+    pub ssl_version: String,
+    pub x25519mlkem768: bool,
+}
+
+fn cstr_or_empty(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: libcurl version strings are static NUL-terminated C strings.
+    unsafe { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() }
+}
+
+/// Parse the SSL backend string and report whether it is a TLS library version
+/// known to offer the X25519MLKEM768 hybrid group (OpenSSL >= 3.5). This is a
+/// posture signal, not a wire probe: OpenSSL 3.5/3.6/4.x advertise the group
+/// by default, while SecureTransport/LibreSSL and older OpenSSL do not.
+pub fn tls_posture() -> CurlTlsPosture {
+    // CURLVERSION_FIRST (0) returns the stable prefix through ssl_version.
+    let info = unsafe { curl_version_info(0) };
+    if info.is_null() {
+        return CurlTlsPosture {
+            version: String::new(),
+            ssl_version: String::new(),
+            x25519mlkem768: false,
+        };
+    }
+    let vi = unsafe { &*info };
+    let version = cstr_or_empty(vi.version);
+    let ssl_version = cstr_or_empty(vi.ssl_version);
+    CurlTlsPosture {
+        version,
+        x25519mlkem768: ssl_supports_x25519mlkem768(&ssl_version),
+        ssl_version,
+    }
+}
+
+pub fn ssl_supports_x25519mlkem768(ssl_version: &str) -> bool {
+    let Some(pos) = ssl_version.find("OpenSSL/") else {
+        return false;
+    };
+    let rest = &ssl_version[pos + "OpenSSL/".len()..];
+    let mut nums = rest.split(|c: char| !c.is_ascii_digit());
+    let major = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minor = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    major > 3 || (major == 3 && minor >= 5)
 }

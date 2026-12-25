@@ -1056,7 +1056,7 @@ unsafe fn client_dispatch(c: *mut Client) {
         qjs::sofuu_js_new_string(ctx, method_c.as_ptr()),
     );
     let url_c = if (*c).url.is_empty() {
-        CString::new("/").unwrap()
+        CString::new("/").unwrap_or_default()
     } else {
         CString::new((*c).url.clone()).unwrap_or_default()
     };

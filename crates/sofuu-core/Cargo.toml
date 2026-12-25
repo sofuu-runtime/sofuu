@@ -20,7 +20,7 @@ infer-tests = []
 # ML-DSA-65 host identity + ChaCha20-Poly1305 frames in rt/pqc_lan.rs).
 # Off by default: the stripped crypto footprint (~345 KB) cannot fit the
 # lean release size cap, so only opt-in builds carry it.
-pqc-lan = ["dep:sofuu-pqc"]
+pqc-lan = []
 
 [[bin]]
 name = "sofuu"
@@ -37,7 +37,7 @@ path = "src/micro_main.rs"
 [dependencies]
 sofuu-ffi = { path = "../sofuu-ffi" }
 sofuu-alloc = { path = "../sofuu-alloc" }
-sofuu-pqc = { path = "../sofuu-pqc", optional = true }
+sofuu-pqc = { path = "../sofuu-pqc" }
 # MS2/MS4: hot pure-compute kernels compiled at opt-level 3 (see workspace
 # profile override); keeps them out of the size-optimized core crate.
 sofuu-kernels = { path = "../sofuu-kernels" }

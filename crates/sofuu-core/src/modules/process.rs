@@ -25,6 +25,7 @@ use sofuu_ffi::qjs::{self, JSContext, JSValue, JSValueConst};
 use sofuu_ffi::uv::{self, UvHandle, UvPipe, UvSignal, UvStream, UvTimer, UvTty};
 
 use crate::embed_config;
+use crate::rt::diag_contract::strip_ansi;
 use crate::rt::event_loop::sofuu_loop_get;
 use crate::rt::promise::{
     sofuu_flush_jobs, sofuu_promise_new, sofuu_promise_reject_str, sofuu_promise_resolve,
@@ -57,12 +58,17 @@ extern "C" {
     fn tui_place_cursor(col: usize);
 }
 
-// Windows has no `environ` symbol (the CRT keeps the block internal);
-// the process.env builder below uses std::env::vars() there instead.
-#[cfg(not(target_os = "windows"))]
+// M0.8: process.env is built from a thread-safe std::env::vars_os()
+// snapshot filtered by the runtime's R7 policy (env.allow / env.deny).
+// Never read the raw C `environ` global: POSIX multithreaded mutation of it
+// is UB and exposing every host variable leaks provider secrets.
 extern "C" {
-    /// The C environment block (like `extern char **environ`).
-    static mut environ: *mut *mut c_char;
+    fn JS_DeleteProperty(
+        ctx: *mut JSContext,
+        obj: JSValueConst,
+        prop: qjs::JSAtom,
+        flags: c_int,
+    ) -> c_int;
 }
 
 // ── module state (single-threaded runtime — C-stattic parity) ────────
@@ -2759,32 +2765,6 @@ unsafe fn sel_show_notice(ctx: *mut JSContext, n_lines: usize) {
     notice_timer_kick();
 }
 
-/// Remove ANSI/CSI escape sequences from a byte string (SGR colors etc.).
-pub(crate) fn strip_ansi(s: &str) -> String {
-    let b = s.as_bytes();
-    let n = b.len();
-    let mut out = Vec::with_capacity(n);
-    let mut i = 0;
-    while i < n {
-        if b[i] == 0x1b {
-            // ESC [ … final byte in 0x40..=0x7E; also cover 2-char escapes.
-            i += 1;
-            if i < n && b[i] == b'[' {
-                i += 1;
-                while i < n && !(0x40..=0x7E).contains(&b[i]) {
-                    i += 1;
-                }
-                i += 1; /* consume the final byte */
-            } else if i < n {
-                i += 1;
-            }
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
 
 /// Monotonic milliseconds (uv loop time — the cached coarse clock).
 unsafe fn now_ms() -> i64 {
@@ -4319,6 +4299,77 @@ unsafe extern "C" fn js_process_off(
     qjs::sofuu_js_undefined()
 }
 
+// ── process.env snapshot (M0.8) ─────────────────────────────────────
+
+/// Rebuild `process.env` in place from a thread-safe host environment
+/// snapshot, filtered through the runtime's R7 `env.allow` / `env.deny`
+/// policy. A denied variable is absent from the object (not just undefined),
+/// so neither read nor enumeration leaks it. With no policy rules installed,
+/// all host variables remain visible for backward compatibility.
+///
+/// # Safety
+/// `ctx` must be a live context on this runtime thread.
+pub(crate) unsafe fn refresh_process_env(ctx: *mut JSContext) {
+    let global = qjs::sofuu_js_get_global_object(ctx);
+    let process = qjs::sofuu_js_get_property_str(ctx, global, c"process".as_ptr());
+    qjs::sofuu_js_free_value(ctx, global);
+    if !qjs::is_object(process) {
+        qjs::sofuu_js_free_value(ctx, process);
+        return;
+    }
+    let env_obj = qjs::sofuu_js_get_property_str(ctx, process, c"env".as_ptr());
+    qjs::sofuu_js_free_value(ctx, process);
+    if !qjs::is_object(env_obj) {
+        qjs::sofuu_js_free_value(ctx, env_obj);
+        return;
+    }
+    let policy = crate::rt::policy::policy_json(ctx);
+
+    /* Clear existing own string keys (including JS-side assignments/deletes
+     * made since the last policy change). */
+    let mut props: *mut qjs::JSPropertyEnum = ptr::null_mut();
+    let mut nprops: u32 = 0;
+    if qjs::JS_GetOwnPropertyNames(
+        ctx,
+        &mut props,
+        &mut nprops,
+        env_obj,
+        qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY,
+    ) == 0
+    {
+        for i in 0..nprops as usize {
+            // SAFETY: props has nprops entries allocated by QuickJS.
+            let atom = (*props.add(i)).atom;
+            JS_DeleteProperty(ctx, env_obj, atom, 0);
+        }
+        qjs::js_free(ctx, props as *mut c_void);
+    }
+
+    for (k_os, v_os) in std::env::vars_os() {
+        let key = k_os.to_string_lossy();
+        if key.is_empty() || key.contains('=') {
+            continue;
+        }
+        if !crate::rt::policy::env_name_allowed(&policy, &key) {
+            continue;
+        }
+        let val = v_os.to_string_lossy();
+        let Ok(key_c) = CString::new(key.as_ref()) else {
+            continue;
+        };
+        let Ok(val_c) = CString::new(val.as_ref()) else {
+            continue;
+        };
+        qjs::sofuu_js_set_property_str(
+            ctx,
+            env_obj,
+            key_c.as_ptr(),
+            qjs::sofuu_js_new_string(ctx, val_c.as_ptr()),
+        );
+    }
+    qjs::sofuu_js_free_value(ctx, env_obj);
+}
+
 // ── registration (C symbol replacement for mod_process_register) ─────
 
 /// # Safety
@@ -4380,46 +4431,9 @@ pub unsafe extern "C" fn mod_process_register(ctx: *mut JSContext) {
     });
     qjs::sofuu_js_set_property_str(ctx, process, c"argv".as_ptr(), argv_arr);
 
-    /* -- process.env -- */
+    /* -- process.env (populated after `process` is attached, see
+     * refresh_process_env below; M0.8 policy-filtered host snapshot) -- */
     let env_obj = qjs::sofuu_js_new_object(ctx);
-    #[cfg(not(target_os = "windows"))]
-    {
-        // SAFETY: environ is the process environment block.
-        if !environ.is_null() {
-            let mut i = 0;
-            loop {
-                let entry = *environ.add(i);
-                if entry.is_null() {
-                    break;
-                }
-                let entry_c = CStr::from_ptr(entry);
-                if let Some(eq) = entry_c.to_bytes().iter().position(|&b| b == b'=') {
-                    let key = CString::new(&entry_c.to_bytes()[..eq]).unwrap_or_default();
-                    let val = CStr::from_ptr(entry.add(eq + 1));
-                    qjs::sofuu_js_set_property_str(
-                        ctx,
-                        env_obj,
-                        key.as_ptr(),
-                        qjs::sofuu_js_new_string(ctx, val.as_ptr()),
-                    );
-                }
-                i += 1;
-            }
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        for (k, v) in std::env::vars() {
-            let key = CString::new(k).unwrap_or_default();
-            let val = CString::new(v).unwrap_or_default();
-            qjs::sofuu_js_set_property_str(
-                ctx,
-                env_obj,
-                key.as_ptr(),
-                qjs::sofuu_js_new_string(ctx, val.as_ptr()),
-            );
-        }
-    }
     qjs::sofuu_js_set_property_str(ctx, process, c"env".as_ptr(), env_obj);
 
     /* -- Functions -- */
@@ -4568,6 +4582,11 @@ pub unsafe extern "C" fn mod_process_register(ctx: *mut JSContext) {
 
     /* Attach to global */
     qjs::sofuu_js_set_property_str(ctx, global, c"process".as_ptr(), process);
+
+    /* M0.8: populate process.env from the policy-filtered host snapshot now
+     * that `process` exists on the global. Every policy install refreshes it
+     * again before scripts run. */
+    refresh_process_env(ctx);
 
     /* Register prompt functions as globals */
     qjs::sofuu_js_set_property_str(

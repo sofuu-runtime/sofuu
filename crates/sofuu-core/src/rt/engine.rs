@@ -939,6 +939,11 @@ unsafe fn engine_register_builtins(eng: *mut SofuuEngine) -> Result<(), &'static
         crate::rt::scouter::mod_scouter_register(ctx);
     }
 
+    // M4.6 (D04): bounded native schema cache with lease guards (sofuu.schemaCache.*)
+    unsafe {
+        crate::rt::schema_cache::mod_schema_cache_register(ctx);
+    }
+
     if boot_trace {
         eprintln!("[boot] {:<24} {:>7.3} ms", "native_modules", t0.elapsed().as_secs_f64() * 1e3);
     }
@@ -1880,9 +1885,11 @@ pub(crate) unsafe fn report_uncaught(ctx: *mut qjs::JSContext, reason: qjs::JSVa
     let diag = unsafe {
         crate::rt::diag_contract::from_js_exception_message(ctx, reason, &msg_s)
     };
-    match crate::rt::interrupt::classify_interrupted(&diag.message)
-        .or_else(|| crate::rt::deadline::classify_interrupted(&diag.message))
-    {
+    let classified = unsafe {
+        crate::rt::interrupt::classify_interrupted(ctx, &diag.message)
+            .or_else(|| crate::rt::deadline::classify_interrupted(ctx, &diag.message))
+    };
+    match classified {
         Some(named) => eprintln!("{}", paint("31", &format!("[sofuu] {}", named))),
         None => {
             /* PLAN-UNIFIED-DIAGNOSTICS: one concise block — code, message,
@@ -2508,7 +2515,11 @@ unsafe fn engine_destroy(eng: *mut SofuuEngine) {
     unsafe { mod_process_cleanup((*eng).ctx) };
     unsafe { qjs::JS_RunGC((*eng).rt) };
     unsafe { qjs::JS_FreeContext((*eng).ctx) };
+    // M0.3/M0.4: detach and free this runtime's isolated state after the
+    // context is gone and before the JSRuntime disappears.
+    let runtime_state = unsafe { crate::rt::runtime_state::take((*eng).rt) };
     unsafe { qjs::JS_FreeRuntime((*eng).rt) };
+    drop(runtime_state);
     // A5: the runtime returned every block through `js_free`; reclaim the
     // heap opaque last so a late callback can never see a freed Arc.
     if !(*eng).heap.is_null() {
@@ -2543,10 +2554,9 @@ fn g_format(d: f64) -> String {
     let ad = d.abs();
     // 6 significant digits, rounded — "d.ddddde±n".
     let sci = format!("{:.5e}", ad);
-    let epos = sci.find('e').unwrap();
-    let exp: i32 = sci[epos + 1..].parse().unwrap();
-    let out;
-    if exp < -4 || exp >= 6 {
+    let Some(epos) = sci.find('e') else { return sci };
+    let Ok(exp) = sci[epos + 1..].parse::<i32>() else { return sci };
+    let out = if !(-4..6).contains(&exp) {
         // Scientific: trim trailing zeros from the mantissa.
         let mut mant = sci[..epos].to_string();
         if mant.contains('.') {
@@ -2558,7 +2568,7 @@ fn g_format(d: f64) -> String {
             }
         }
         let sign = if exp < 0 { "-" } else { "+" };
-        out = format!("{}e{}{:02}", mant, sign, exp.abs());
+        format!("{}e{}{:02}", mant, sign, exp.abs())
     } else {
         // Fixed notation, rounded to (5 - exp) decimals, trailing zeros
         // trimmed (%.6g semantics).
@@ -2572,8 +2582,8 @@ fn g_format(d: f64) -> String {
                 fs.pop();
             }
         }
-        out = fs;
-    }
+        fs
+    };
     if neg {
         format!("-{}", out)
     } else {

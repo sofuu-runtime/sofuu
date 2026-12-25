@@ -398,7 +398,7 @@ fn worker_loop(rt: sofuu_ffi::SofuuRuntime, spec: ModelSpec, rx: Receiver<Job>) 
     }
 }
 
-fn js_request_payload(spec: &ModelSpec, messages: &[Value], json_mode: bool) -> String {
+fn js_request_payload(spec: &ModelSpec, messages: &[Value], schema: Option<&Value>) -> String {
     // Omit blank fields: an empty `provider` string would be treated as an
     // explicit unknown provider (Custom) instead of the provider default.
     let mut obj = serde_json::Map::new();
@@ -415,14 +415,24 @@ fn js_request_payload(spec: &ModelSpec, messages: &[Value], json_mode: bool) -> 
     if let Some(k) = spec.api_key.as_deref().filter(|s| !s.is_empty()) {
         obj.insert("apiKey".into(), Value::String(k.to_string()));
     }
-    if json_mode {
-        obj.insert("responseFormat".into(), Value::String("json".into()));
+    if let Some(schema) = schema {
+        // Structured-output request: providers that support token-level
+        // schema/grammar constraints (OpenAI json_schema, Ollama/llama.cpp
+        // `format`) receive the schema; the runtime degrades it to JSON
+        // mode where only that is supported.
+        obj.insert(
+            "responseFormat".into(),
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": { "name": "sofuu_response", "schema": schema }
+            }),
+        );
     }
     Value::Object(obj).to_string()
 }
 
-fn stream_script(spec: &ModelSpec, messages: &[Value], json_mode: bool) -> String {
-    let request = js_request_payload(spec, messages, json_mode);
+fn stream_script(spec: &ModelSpec, messages: &[Value], schema: Option<&Value>) -> String {
+    let request = js_request_payload(spec, messages, schema);
     format!(concat!(
         "globalThis.__sofuu_dev_ai = {{ done: false, chunks: [], error: '' }};\n",
         "(async function() {{\n",
@@ -438,7 +448,7 @@ fn stream_script(spec: &ModelSpec, messages: &[Value], json_mode: bool) -> Strin
 }
 
 fn complete_script(spec: &ModelSpec, messages: &[Value]) -> String {
-    let request = js_request_payload(spec, messages, false);
+    let request = js_request_payload(spec, messages, None);
     format!(concat!(
         "globalThis.__sofuu_dev_ai = {{ done: false, result: '', error: '' }};\n",
         "(async function() {{\n",
@@ -481,7 +491,7 @@ fn run_stream(
     schema: Option<&Value>,
     tx: &Sender<Result<StreamEvent, AiError>>,
 ) {
-    let script = stream_script(spec, messages, schema.is_some());
+    let script = stream_script(spec, messages, schema);
     if rt.eval_string(&script, "<dev-ai-stream>") != 0 {
         let _ = tx.send(Err(AiError::new("E_DEV_AI_START", "failed to start the AI stream")));
         return;
@@ -530,6 +540,382 @@ fn validate_streamed_json(text: &str, schema: &Value) -> Result<(), String> {
     validate_json_schema(&value, schema)
 }
 
+// ── bounded JSON Schema `pattern` matcher ─────────────────────────────────
+// JSON Schema patterns are regexes. The schema subset needs no full engine
+// and must never be a backtracking DoS: this is a small Thompson-NFA matcher
+// (literals, ., [classes], \d/\w/\s, groups, alternation, anchors, bounded
+// quantifiers) with hard caps on pattern size, instruction count and input
+// length. Matching is linear in text length.
+
+#[derive(Clone, Debug)]
+enum RxNode {
+    Empty,
+    Any,
+    Lit(char),
+    Class(bool, Vec<(char, char)>),
+    Start,
+    End,
+    Seq(Vec<RxNode>),
+    Alt(Vec<RxNode>),
+    Repeat(Box<RxNode>, usize, Option<usize>),
+}
+
+struct RxParser {
+    chars: Vec<char>,
+    pos: usize,
+    depth: usize,
+}
+
+impl RxParser {
+    fn new(p: &str) -> Self {
+        Self { chars: p.chars().collect(), pos: 0, depth: 0 }
+    }
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+    fn parse(&mut self) -> Result<RxNode, String> {
+        let n = self.alt()?;
+        if self.pos != self.chars.len() {
+            return Err("invalid pattern: unexpected trailing characters".into());
+        }
+        Ok(n)
+    }
+    fn alt(&mut self) -> Result<RxNode, String> {
+        let mut options = vec![self.seq()?];
+        while self.peek() == Some('|') {
+            self.bump();
+            options.push(self.seq()?);
+        }
+        Ok(if options.len() == 1 { options.remove(0) } else { RxNode::Alt(options) })
+    }
+    fn seq(&mut self) -> Result<RxNode, String> {
+        let mut items = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == ')' || c == '|' {
+                break;
+            }
+            items.push(self.quantified()?);
+        }
+        Ok(match items.len() {
+            0 => RxNode::Empty,
+            1 => items.remove(0),
+            _ => RxNode::Seq(items),
+        })
+    }
+    fn quantified(&mut self) -> Result<RxNode, String> {
+        let atom = self.atom()?;
+        let q = match self.peek() {
+            Some('*') => { self.bump(); Some((0usize, None)) }
+            Some('+') => { self.bump(); Some((1, None)) }
+            Some('?') => { self.bump(); Some((0, Some(1))) }
+            Some('{') => {
+                let save = self.pos;
+                self.bump();
+                let mut lo_s = String::new();
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_digit() { lo_s.push(c); self.bump(); } else { break; }
+                }
+                if lo_s.is_empty() {
+                    self.pos = save;
+                    None
+                } else if self.peek() == Some('}') {
+                    self.bump();
+                    let n = lo_s.parse::<usize>().map_err(|_| "invalid pattern repeat".to_string())?;
+                    Some((n, Some(n)))
+                } else if self.peek() == Some(',') {
+                    self.bump();
+                    let mut hi_s = String::new();
+                    while let Some(c) = self.peek() {
+                        if c.is_ascii_digit() { hi_s.push(c); self.bump(); } else { break; }
+                    }
+                    if self.peek() != Some('}') {
+                        self.pos = save;
+                        None
+                    } else {
+                        self.bump();
+                        let lo = lo_s.parse::<usize>().map_err(|_| "invalid pattern repeat".to_string())?;
+                        let hi = if hi_s.is_empty() {
+                            None
+                        } else {
+                            Some(hi_s.parse::<usize>().map_err(|_| "invalid pattern repeat".to_string())?)
+                        };
+                        Some((lo, hi))
+                    }
+                } else {
+                    self.pos = save;
+                    None
+                }
+            }
+            _ => None,
+        };
+        match q {
+            Some((lo, hi)) => {
+                if lo > 64 || hi.map(|h| h > 64).unwrap_or(false) {
+                    return Err("invalid pattern: repetition bound is too large".into());
+                }
+                if let Some(h) = hi {
+                    if h < lo {
+                        return Err("invalid pattern: inverted repetition range".into());
+                    }
+                }
+                Ok(RxNode::Repeat(Box::new(atom), lo, hi))
+            }
+            None => Ok(atom),
+        }
+    }
+    fn atom(&mut self) -> Result<RxNode, String> {
+        let c = self.bump().ok_or_else(|| "invalid pattern: unexpected end".to_string())?;
+        match c {
+            '^' => Ok(RxNode::Start),
+            '$' => Ok(RxNode::End),
+            '.' => Ok(RxNode::Any),
+            '(' => {
+                self.depth += 1;
+                if self.depth > 16 {
+                    return Err("invalid pattern: nesting is too deep".into());
+                }
+                let inner = self.alt()?;
+                if self.bump() != Some(')') {
+                    return Err("invalid pattern: unclosed group".into());
+                }
+                self.depth -= 1;
+                Ok(inner)
+            }
+            '[' => self.class(),
+            '\\' => self.escape(),
+            '*' | '+' | '?' => Err("invalid pattern: dangling quantifier".into()),
+            other => Ok(RxNode::Lit(other)),
+        }
+    }
+    fn escape(&mut self) -> Result<RxNode, String> {
+        let c = self.bump().ok_or_else(|| "invalid pattern: dangling escape".to_string())?;
+        Ok(match c {
+            'd' => RxNode::Class(false, vec![('0', '9')]),
+            'w' => RxNode::Class(false, vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')]),
+            's' => RxNode::Class(false, vec![(' ', ' '), ('\t', '\r')]),
+            'D' => RxNode::Class(true, vec![('0', '9')]),
+            'W' => RxNode::Class(true, vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')]),
+            'S' => RxNode::Class(true, vec![(' ', ' '), ('\t', '\r')]),
+            'n' => RxNode::Lit('\n'),
+            't' => RxNode::Lit('\t'),
+            'r' => RxNode::Lit('\r'),
+            other => RxNode::Lit(other),
+        })
+    }
+    fn class(&mut self) -> Result<RxNode, String> {
+        let mut neg = false;
+        if self.peek() == Some('^') {
+            neg = true;
+            self.bump();
+        }
+        let mut ranges: Vec<(char, char)> = Vec::new();
+        let mut first = true;
+        loop {
+            let c = self.bump().ok_or_else(|| "invalid pattern: unclosed class".to_string())?;
+            if c == ']' && !first {
+                break;
+            }
+            first = false;
+            let lo = if c == '\\' {
+                match self.bump().ok_or_else(|| "invalid pattern: dangling escape".to_string())? {
+                    'd' => { ranges.push(('0', '9')); continue; }
+                    'w' => { ranges.extend([('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')]); continue; }
+                    's' => { ranges.extend([(' ', ' '), ('\t', '\r')]); continue; }
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    other => other,
+                }
+            } else {
+                c
+            };
+            if self.peek() == Some('-') && self.chars.get(self.pos + 1).copied() != Some(']') {
+                self.bump();
+                let mut hi = self.bump().ok_or_else(|| "invalid pattern: unclosed range".to_string())?;
+                if hi == '\\' {
+                    hi = self.bump().ok_or_else(|| "invalid pattern: dangling escape".to_string())?;
+                }
+                ranges.push((lo, hi));
+            } else {
+                ranges.push((lo, lo));
+            }
+        }
+        Ok(RxNode::Class(neg, ranges))
+    }
+}
+
+enum RxInst {
+    Lit(char),
+    Any,
+    Class(bool, Vec<(char, char)>),
+    Start,
+    End,
+    Split(usize, usize),
+    Jump(usize),
+    Match,
+}
+
+fn rx_compile(node: &RxNode, out: &mut Vec<RxInst>) -> Result<(), String> {
+    if out.len() > 20_000 {
+        return Err("invalid pattern: expansion is too large".into());
+    }
+    match node {
+        RxNode::Empty => {}
+        RxNode::Lit(c) => out.push(RxInst::Lit(*c)),
+        RxNode::Any => out.push(RxInst::Any),
+        RxNode::Class(neg, ranges) => out.push(RxInst::Class(*neg, ranges.clone())),
+        RxNode::Start => out.push(RxInst::Start),
+        RxNode::End => out.push(RxInst::End),
+        RxNode::Seq(items) => {
+            for it in items {
+                rx_compile(it, out)?;
+            }
+        }
+        RxNode::Alt(options) => {
+            let mut jumps = Vec::new();
+            for (i, opt) in options.iter().enumerate() {
+                if i + 1 == options.len() {
+                    rx_compile(opt, out)?;
+                } else {
+                    let split_at = out.len();
+                    out.push(RxInst::Split(split_at + 1, 0));
+                    rx_compile(opt, out)?;
+                    let jump_at = out.len();
+                    out.push(RxInst::Jump(0));
+                    let next_alt = out.len();
+                    if let RxInst::Split(_, b) = &mut out[split_at] {
+                        *b = next_alt;
+                    }
+                    jumps.push(jump_at);
+                }
+            }
+            let end = out.len();
+            for j in jumps {
+                if let RxInst::Jump(t) = &mut out[j] {
+                    *t = end;
+                }
+            }
+        }
+        RxNode::Repeat(inner, lo, hi) => {
+            for _ in 0..*lo {
+                rx_compile(inner, out)?;
+            }
+            match hi {
+                None => {
+                    let split_at = out.len();
+                    out.push(RxInst::Split(split_at + 1, 0));
+                    rx_compile(inner, out)?;
+                    out.push(RxInst::Jump(split_at));
+                    let end = out.len();
+                    if let RxInst::Split(_, b) = &mut out[split_at] {
+                        *b = end;
+                    }
+                }
+                Some(h) => {
+                    let extra = h.saturating_sub(*lo);
+                    let mut splits = Vec::new();
+                    for _ in 0..extra {
+                        let split_at = out.len();
+                        out.push(RxInst::Split(split_at + 1, 0));
+                        splits.push(split_at);
+                        rx_compile(inner, out)?;
+                    }
+                    let end = out.len();
+                    for s in splits {
+                        if let RxInst::Split(_, b) = &mut out[s] {
+                            *b = end;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rx_add_state(insts: &[RxInst], pc: usize, pos: usize, len: usize, out: &mut Vec<usize>) {
+    if pc >= insts.len() || out.contains(&pc) {
+        return;
+    }
+    match &insts[pc] {
+        RxInst::Jump(t) => rx_add_state(insts, *t, pos, len, out),
+        RxInst::Split(a, b) => {
+            rx_add_state(insts, *a, pos, len, out);
+            rx_add_state(insts, *b, pos, len, out);
+        }
+        RxInst::Start => {
+            if pos == 0 {
+                rx_add_state(insts, pc + 1, pos, len, out);
+            }
+        }
+        RxInst::End => {
+            if pos == len {
+                rx_add_state(insts, pc + 1, pos, len, out);
+            }
+        }
+        _ => out.push(pc),
+    }
+}
+
+fn pattern_matches(pattern: &str, text: &str) -> Result<bool, String> {
+    if pattern.len() > 512 {
+        return Err("invalid pattern: pattern is too long".into());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() > 8192 {
+        return Err("string is too long for pattern validation".into());
+    }
+    let mut parser = RxParser::new(pattern);
+    let root = parser.parse()?;
+    // Unanchored search: prefix with `.*` so any suffix position can start.
+    let wrapped = RxNode::Seq(vec![
+        RxNode::Repeat(Box::new(RxNode::Any), 0, None),
+        root,
+    ]);
+    let mut insts = Vec::new();
+    rx_compile(&wrapped, &mut insts)?;
+    insts.push(RxInst::Match);
+    let mut cur: Vec<usize> = Vec::new();
+    rx_add_state(&insts, 0, 0, chars.len(), &mut cur);
+    if cur.iter().any(|&pc| matches!(insts[pc], RxInst::Match)) {
+        return Ok(true);
+    }
+    for (pos, ch) in chars.iter().enumerate() {
+        let mut next: Vec<usize> = Vec::new();
+        for &pc in &cur {
+            match &insts[pc] {
+                RxInst::Lit(c) if c == ch => {
+                    rx_add_state(&insts, pc + 1, pos + 1, chars.len(), &mut next)
+                }
+                RxInst::Any => rx_add_state(&insts, pc + 1, pos + 1, chars.len(), &mut next),
+                RxInst::Class(neg, ranges) => {
+                    let mut hit = ranges.iter().any(|(lo, hi)| ch >= lo && ch <= hi);
+                    if *neg {
+                        hit = !hit;
+                    }
+                    if hit {
+                        rx_add_state(&insts, pc + 1, pos + 1, chars.len(), &mut next);
+                    }
+                }
+                _ => {}
+            }
+        }
+        cur = next;
+        if cur.iter().any(|&pc| matches!(insts[pc], RxInst::Match)) {
+            return Ok(true);
+        }
+        if cur.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
 fn validate_schema_at(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
     if schema.is_null() {
         return Ok(());
@@ -545,6 +931,11 @@ fn validate_schema_at(value: &Value, schema: &Value, path: &str) -> Result<(), S
         return if allowed { Ok(()) } else { schema_fail(path, "schema is false") };
     }
     let Some(object) = schema.as_object() else { return Ok(()); };
+    if let Some(expected) = object.get("const") {
+        if value != expected {
+            return schema_fail(path, "value does not match const");
+        }
+    }
     if let Some(options) = object.get("enum").and_then(Value::as_array) {
         if !options.iter().any(|candidate| candidate == value) {
             return schema_fail(path, "value is not one of the allowed values");
@@ -562,12 +953,39 @@ fn validate_schema_at(value: &Value, schema: &Value, path: &str) -> Result<(), S
                 }
             }
         }
-        if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+        let properties = object.get("properties").and_then(Value::as_object);
+        if let Some(properties) = properties {
             for (name, sub_schema) in properties {
                 if let Some(sub_value) = map.get(name) {
                     validate_schema_at(sub_value, sub_schema, &format!("{}.{}", path, name))?;
                 }
             }
+        }
+        match object.get("additionalProperties") {
+            Some(Value::Bool(false)) => {
+                for name in map.keys() {
+                    let known = properties
+                        .map(|p| p.contains_key(name))
+                        .unwrap_or(false);
+                    if !known {
+                        return schema_fail(
+                            &format!("{}.{}", path, name),
+                            "additional property is not allowed",
+                        );
+                    }
+                }
+            }
+            Some(sub @ Value::Object(_)) => {
+                for (name, sub_value) in map {
+                    let known = properties
+                        .map(|p| p.contains_key(name))
+                        .unwrap_or(false);
+                    if !known {
+                        validate_schema_at(sub_value, sub, &format!("{}.{}", path, name))?;
+                    }
+                }
+            }
+            _ => {}
         }
         return Ok(());
     }
@@ -593,6 +1011,13 @@ fn validate_schema_at(value: &Value, schema: &Value, path: &str) -> Result<(), S
         }
         if let Some(max_len) = object.get("maxLength").and_then(Value::as_f64) {
             if len > max_len { return schema_fail(path, "string is too long"); }
+        }
+        if let Some(pattern) = object.get("pattern").and_then(Value::as_str) {
+            match pattern_matches(pattern, text) {
+                Ok(true) => {}
+                Ok(false) => return schema_fail(path, "string does not match pattern"),
+                Err(err) => return schema_fail(path, &err),
+            }
         }
         return Ok(());
     }
@@ -863,15 +1288,67 @@ mod tests {
     #[test]
     fn request_payload_includes_endpoint_fields_and_omits_blank_provider() {
         let spec = ModelSpec { provider: String::new(), model: "m".into(), base_url: Some("http://x/v1".into()), api_key: Some("k".into()) };
-        let payload: Value = serde_json::from_str(&js_request_payload(&spec, &[], false)).unwrap();
+        let payload: Value = serde_json::from_str(&js_request_payload(&spec, &[], None)).unwrap();
         assert!(payload.get("provider").is_none());
         assert_eq!(payload["model"], "m");
         assert_eq!(payload["baseUrl"], "http://x/v1");
         assert_eq!(payload["apiKey"], "k");
         assert!(payload["messages"].is_array());
         assert!(payload.get("responseFormat").is_none());
-        let json_payload: Value = serde_json::from_str(&js_request_payload(&spec, &[], true)).unwrap();
-        assert_eq!(json_payload["responseFormat"], "json");
+        let schema = serde_json::json!({"type":"object","properties":{"ok":{"type":"boolean"}}});
+        let shaped: Value = serde_json::from_str(&js_request_payload(&spec, &[], Some(&schema))).unwrap();
+        assert_eq!(shaped["responseFormat"]["type"], "json_schema");
+        assert_eq!(shaped["responseFormat"]["json_schema"]["schema"], schema);
+    }
+
+    #[test]
+    fn schema_validator_supports_pattern_const_and_additional_properties() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["code", "kind"],
+            "additionalProperties": false,
+            "properties": {
+                "code": { "type": "string", "pattern": "^[A-Z]{2}-\\d{3}$" },
+                "kind": { "const": "item" },
+                "tags": { "type": "array", "items": { "type": "string", "pattern": "^(a|b)+$" } }
+            }
+        });
+        let good = serde_json::json!({"code": "AB-123", "kind": "item", "tags": ["a", "bab"]});
+        assert_eq!(validate_json_schema(&good, &schema), Ok(()));
+
+        let bad_code = serde_json::json!({"code": "ab-123", "kind": "item"});
+        let err = validate_json_schema(&bad_code, &schema).unwrap_err();
+        assert!(err.contains("$.code") && err.contains("pattern"), "{err}");
+
+        let bad_const = serde_json::json!({"code": "AB-123", "kind": "other"});
+        assert!(validate_json_schema(&bad_const, &schema).unwrap_err().contains("const"));
+
+        let extra = serde_json::json!({"code": "AB-123", "kind": "item", "extra": 1});
+        let err = validate_json_schema(&extra, &schema).unwrap_err();
+        assert!(err.contains("$.extra") && err.contains("additional"), "{err}");
+
+        let bad_tag = serde_json::json!({"code": "AB-123", "kind": "item", "tags": ["c"]});
+        assert!(validate_json_schema(&bad_tag, &schema).unwrap_err().contains("$.tags[0]"));
+
+        // additionalProperties as a schema validates unknown keys instead of refusing them.
+        let typed = serde_json::json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } },
+            "additionalProperties": { "type": "integer" }
+        });
+        assert_eq!(validate_json_schema(&serde_json::json!({"name": "x", "n": 2}), &typed), Ok(()));
+        assert!(validate_json_schema(&serde_json::json!({"name": "x", "n": "no"}), &typed).is_err());
+
+        // Pattern engine: anchors, classes, escapes, alternation and unanchored search.
+        assert_eq!(pattern_matches("^[a-z]+$", "hello"), Ok(true));
+        assert_eq!(pattern_matches("^[a-z]+$", "hello1"), Ok(false));
+        assert_eq!(pattern_matches("\\d{3}-\\d{2}", "call 555-12 now"), Ok(true));
+        assert_eq!(pattern_matches("(cat|dog)s?", "two dogs"), Ok(true));
+        assert_eq!(pattern_matches("^a+$", "aaa"), Ok(true));
+        assert_eq!(pattern_matches("^a+$", ""), Ok(false));
+        assert!(pattern_matches("(", "x").is_err(), "invalid pattern must error");
+        let long = "a".repeat(600);
+        assert!(pattern_matches(&long, "a").is_err(), "oversized pattern must error");
     }
 
     #[test]
@@ -931,7 +1408,7 @@ mod tests {
             "required": ["name"],
             "properties": { "name": {"type": "string"}, "count": {"type": "integer"} }
         });
-        let rx = worker.chat_stream_object(&[serde_json::json!({"role": "user", "content": "make a person"})], schema);
+        let rx = worker.chat_stream_object(&[serde_json::json!({"role": "user", "content": "make a person"})], schema.clone());
         let (text, done, err) = drain_object_stream(rx);
         worker.shutdown();
         assert!(err.is_none(), "unexpected worker error: {err:?}");
@@ -940,7 +1417,14 @@ mod tests {
 
         let raw = captured.recv_timeout(Duration::from_secs(5)).expect("provider request body");
         let request: Value = serde_json::from_str(&raw).expect("provider request JSON");
-        assert_eq!(request["response_format"], serde_json::json!({"type": "json_object"}), "{request}");
+        assert_eq!(
+            request["response_format"],
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": { "name": "sofuu_response", "schema": schema }
+            }),
+            "{request}"
+        );
         assert_eq!(request["stream"], true);
         assert_eq!(request["messages"][0]["content"], "make a person");
     }

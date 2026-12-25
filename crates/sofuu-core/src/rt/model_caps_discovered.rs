@@ -173,7 +173,7 @@ pub fn ingest_one(api_root: &str, model_id: &str, entry: &serde_json::Value) -> 
     if root.is_empty() || id.is_empty() || !entry.is_object() {
         return false;
     }
-    let obj = entry.as_object().unwrap();
+    let Some(obj) = entry.as_object() else { return false };
 
     // Context window: context_length | context_window | ctx_window | ctx | n_ctx | max_context_length
     // Checked direct fields first, then nested meta object (llama.cpp format: {"meta":{"n_ctx": 8192}}).

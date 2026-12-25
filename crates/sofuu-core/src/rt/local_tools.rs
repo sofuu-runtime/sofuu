@@ -167,7 +167,7 @@ fn repair_trailing_commas(s: &str) -> String {
             let mut look = Vec::new();
             while let Some(&n) = iter.peek() {
                 if n.is_whitespace() {
-                    look.push(iter.next().unwrap());
+                    if let Some(ch) = iter.next() { look.push(ch); }
                 } else {
                     break;
                 }

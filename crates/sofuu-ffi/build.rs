@@ -721,6 +721,7 @@ fn main() {
         std::fs::write(
             &guard_src,
             r#"#include <stddef.h>
+#include <stdint.h>
 #include "qtsq_format.h"
 /* cc's default archive step warns about an empty TOC on macOS — a single
  * INITIALIZED symbol keeps the object in the .a as a defined global
@@ -729,14 +730,40 @@ fn main() {
 int qtsq_layout_guard_present = 1;
 _Static_assert(sizeof(qtsq_context_t) == 5032, "QTSQ_CONTEXT_SIZE drifted");
 _Static_assert(offsetof(qtsq_context_t, header.data_type) == 10, "OFF_HEADER_DATA_TYPE drifted");
-
+_Static_assert(offsetof(qtsq_context_t, header.strategy) == 5, "OFF_HEADER_STRATEGY drifted");
 _Static_assert(offsetof(qtsq_context_t, schema) == 112, "OFF_SCHEMA drifted");
 _Static_assert(offsetof(qtsq_schema_t, dimensions) == 68, "OFF_SCHEMA_DIMENSIONS drifted");
 _Static_assert(offsetof(qtsq_schema_t, num_dims) == 100, "OFF_SCHEMA_NUM_DIMS drifted");
+_Static_assert(offsetof(qtsq_context_t, security.security_version) == 400, "OFF_SECURITY_VERSION drifted");
 _Static_assert(offsetof(qtsq_context_t, is_encrypted) == 4908, "OFF_IS_ENCRYPTED drifted");
 _Static_assert(offsetof(qtsq_context_t, codec) == 5016, "OFF_CODEC drifted");
 _Static_assert(offsetof(qtsq_context_t, quality) == 5020, "OFF_QUALITY drifted");
 _Static_assert(offsetof(qtsq_context_t, stream_codec_id) == 5024, "OFF_STREAM_CODEC_ID drifted");
+
+/* Explicit field accessors for the Rust side (M0.10): no Rust code reads a
+ * byte offset into qtsq_context_t; the layout stays checked above by
+ * offsetof/_Static_assert against the live checkout's header. */
+unsigned char sofuu_qtsq_get_data_type(const qtsq_context_t *ctx) {
+    return ctx ? ctx->header.data_type : 0;
+}
+unsigned char sofuu_qtsq_get_strategy(const qtsq_context_t *ctx) {
+    return ctx ? ctx->header.strategy : 0;
+}
+int sofuu_qtsq_get_is_encrypted(const qtsq_context_t *ctx) {
+    return ctx ? ctx->is_encrypted : 0;
+}
+unsigned char sofuu_qtsq_get_security_version(const qtsq_context_t *ctx) {
+    return ctx ? ctx->security.security_version : 0;
+}
+unsigned char sofuu_qtsq_get_schema_num_dims(const qtsq_context_t *ctx) {
+    return ctx ? ctx->schema.num_dims : 0;
+}
+uint32_t sofuu_qtsq_get_schema_dim(const qtsq_context_t *ctx, unsigned int i) {
+    return (ctx && i < 8) ? ctx->schema.dimensions[i] : 0;
+}
+void sofuu_qtsq_set_codec(qtsq_context_t *ctx, unsigned char codec) {
+    if (ctx) ctx->codec = codec;
+}
 "#,
         )
         .expect("write qtsq layout guard");

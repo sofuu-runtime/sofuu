@@ -1168,10 +1168,9 @@ impl Supervisor {
             };
             match state {
                 WorkerState::Active => {
-                    let entry = inner
-                        .workers
-                        .get_mut(key)
-                        .expect("state was read under the same lock");
+                    let Some(entry) = inner.workers.get_mut(key) else {
+                        return Err(SupervisorError::UnknownWorker(key.to_string()));
+                    };
                     entry.leases = entry.leases.saturating_add(1);
                     entry.last_used_ms = now_ms;
                     // Re-request inside the thrash window: double the TTL so
@@ -2719,6 +2718,31 @@ mod tests {
         assert!(sched
             .stop_now(200, |c| if c == WorkerClass::Mcp { 1 } else { 0 })
             .is_empty());
+    }
+
+    #[test]
+    fn activity_scheduler_phase_churn_benchmark() {
+        let phases = [
+            ActivePhase::Recall,
+            ActivePhase::Code,
+            ActivePhase::ToolCall,
+            ActivePhase::Ui,
+            ActivePhase::Idle,
+        ];
+        let mut sched = ActivityScheduler::new();
+        let t0 = std::time::Instant::now();
+        let transitions = 100_000usize;
+        for i in 0..transitions {
+            sched.set_phase(phases[i % phases.len()], i as u64);
+            let _ = sched.stop_now(i as u64, |_| 0);
+        }
+        let elapsed = t0.elapsed();
+        let per = elapsed.as_nanos() as f64 / transitions as f64;
+        println!(
+            "[bench] ActivityScheduler phase churn: {transitions} transitions in {:?} ({per:.1} ns/transition)",
+            elapsed
+        );
+        assert!(per < 20_000.0, "phase churn too slow: {per:.1} ns/transition");
     }
 
     #[test]

@@ -58,6 +58,8 @@ pub const LEGACY_PASSWORD: &str = crate::rt::brain_key::LEGACY_PASSWORD;
 /// from a decrypt failure: a caller may fall back to another reader for
 /// this, but must REFUSE a container it cannot open.
 pub const ERR_NOT_CONTAINER: c_int = -1001;
+/// Encrypted with the legacy fixed password while `SOFUU_STRICT_VAULT` is on.
+pub const ERR_STRICT_VAULT: c_int = -1002;
 
 /// Codec tensor-compression level: 0 = full contest (see rt/memory.rs).
 ///
@@ -94,8 +96,23 @@ pub const QTSQ_LEVEL_STORE: c_int = 2;
 /// left to correct. Large payloads still compress: there the saved megabytes
 /// are worth the seconds.
 fn stream_level(len: usize) -> c_int {
+    // M2.1 adaptive tiers: STORE (identity) for tiny hot records/segments
+    // where codec CPU dominates writes; FAST for medium payloads where cheap
+    // compression still pays for itself; FULL only for large streams where
+    // the saved bytes dominate. SOFUU_QTSQ_LEVEL=store|fast|full overrides
+    // for operator/benchmark tuning.
+    if let Ok(v) = std::env::var("SOFUU_QTSQ_LEVEL") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "store" => return QTSQ_LEVEL_STORE,
+            "fast" => return QTSQ_LEVEL_FAST,
+            "full" => return QTSQ_LEVEL_FULL,
+            _ => {}
+        }
+    }
     if len <= 1 << 20 {
         QTSQ_LEVEL_STORE
+    } else if len <= 8 << 20 {
+        QTSQ_LEVEL_FAST
     } else {
         QTSQ_LEVEL_FULL
     }
@@ -506,7 +523,7 @@ fn relieve_allocator_after_kdf() {
 }
 
 unsafe fn encrypt(ctx: *mut qtsq::QtsqContext) -> c_int {
-    let pw = CString::new(vault_password()).unwrap_or_default();
+    let pw = crate::rt::brain_key::SecretCString::new(vault_password());
     qtsq::qtsq_vault_encrypt_password(ctx, pw.as_ptr())
 }
 
@@ -522,12 +539,16 @@ unsafe fn decrypt_with_fallback(ctx: *mut qtsq::QtsqContext) -> Result<bool, c_i
     if !(*ctx).is_encrypted() {
         return Ok(false);
     }
-    let pw = CString::new(vault_password()).unwrap_or_default();
+    let pw = crate::rt::brain_key::SecretCString::new(vault_password());
     if qtsq::qtsq_vault_decrypt_password(ctx, pw.as_ptr()) == qtsq::QTSQ_OK {
         return Ok(false);
     }
-    let legacy = CString::new(LEGACY_PASSWORD).unwrap_or_default();
+    let legacy = crate::rt::brain_key::SecretCString::new(LEGACY_PASSWORD.to_string());
     if qtsq::qtsq_vault_decrypt_password(ctx, legacy.as_ptr()) == qtsq::QTSQ_OK {
+        if crate::rt::brain_key::strict_vault_enabled() {
+            crate::rt::brain_key::report_strict_vault_refusal();
+            return Err(ERR_STRICT_VAULT);
+        }
         return Ok(true);
     }
     Err(qtsq::QTSQ_ERR_FORMAT)
@@ -2661,6 +2682,16 @@ mod tests {
              (halves {halves:?}); a per-read leak of the tensor would retain ~{leaked} B — \
              find_stream must release every stream it scans past (AUDIT-2026-10-31 P2-4)"
         );
+    }
+
+
+    #[test]
+    fn adaptive_stream_levels_cover_tiny_medium_and_large() {
+        let _ = std::env::remove_var("SOFUU_QTSQ_LEVEL");
+        assert_eq!(stream_level(1024), QTSQ_LEVEL_STORE);
+        assert_eq!(stream_level(1 << 20), QTSQ_LEVEL_STORE);
+        assert_eq!(stream_level(4 << 20), QTSQ_LEVEL_FAST);
+        assert_eq!(stream_level(16 << 20), QTSQ_LEVEL_FULL);
     }
 
 }

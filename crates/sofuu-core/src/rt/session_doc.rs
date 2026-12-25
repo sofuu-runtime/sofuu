@@ -231,6 +231,13 @@ pub fn build(project: &str, sid: &str, meta: Option<&Value>) -> Result<Value, St
             if let Some(a) = t.get("assistant") {
                 turn_map.insert("assistant".into(), a.clone());
             }
+            /* M4.5: lossless tool_use/tool_result pairing and multimodal
+             * media fields survive the canonicalization verbatim. */
+            for keep in ["messages", "tool_pairs", "tool_use", "tool_result", "media"] {
+                if let Some(v) = t.get(keep) {
+                    turn_map.insert(keep.into(), v.clone());
+                }
+            }
             turns.push(Value::Object(turn_map));
         }
     } else {
@@ -249,7 +256,7 @@ pub fn build(project: &str, sid: &str, meta: Option<&Value>) -> Result<Value, St
             let raw_usage = t.get("usage").cloned().unwrap_or_else(|| json!({}));
             let usage =
                 events::canonical_usage(&merge_meta_into_usage(&raw_usage, &model, &provider));
-            turns.push(json!({
+            let mut turn = json!({
                 "id": t.get("turn_id").cloned().unwrap_or(json!(format!("t_{i}"))),
                 "index": i,
                 "prompt": t.get("prompt").cloned().unwrap_or(json!("")),
@@ -259,7 +266,14 @@ pub fn build(project: &str, sid: &str, meta: Option<&Value>) -> Result<Value, St
                 "tools": t.get("tools").cloned().unwrap_or_else(|| json!([])),
                 "served_by": t.get("served_by").cloned().unwrap_or(json!(served_by)),
                 "error": Value::Null,
-            }));
+            });
+            if let Some(tp) = t.get("tool_pairs") {
+                turn["tool_pairs"] = tp.clone();
+            }
+            if let Some(md) = t.get("media") {
+                turn["media"] = md.clone();
+            }
+            turns.push(turn);
         }
     }
 
@@ -516,10 +530,10 @@ pub fn list(project: &str) -> Value {
                 "turns": doc.get("turns").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
             });
             if let Some(k) = doc.pointer("/session/kind") {
-                item.as_object_mut().unwrap().insert("kind".into(), k.clone());
+                if let Some(o) = item.as_object_mut() { o.insert("kind".into(), k.clone()); }
             }
             if let Some(st) = doc.pointer("/session/status") {
-                item.as_object_mut().unwrap().insert("status".into(), st.clone());
+                if let Some(o) = item.as_object_mut() { o.insert("status".into(), st.clone()); }
             }
             out.push(item);
         }

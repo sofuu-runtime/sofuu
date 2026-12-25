@@ -10,6 +10,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use sofuu_ffi::SofuuRuntime;
+// M1.7: one terminal scrubber for CLI/diagnostics (strips CSI/OSC/C1/BiDi).
+use sofuu_core::rt::diag_contract::strip_ansi;
 
 fn mcp_config_path() -> PathBuf {
     if let Ok(p) = std::env::var("SOFUU_MCP_CONFIG") {
@@ -70,27 +72,6 @@ fn save_mcp_config(list: &[serde_json::Value]) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         format!("cannot replace {}: {e}", path.display())
     })
-}
-
-/// Strip ANSI SGR sequences (eval_repl's display colors every value).
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::new();
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\u{1b}' {
-            if it.peek() == Some(&'[') {
-                it.next();
-                while let Some(n) = it.next() {
-                    if n.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Run a script that prints its own output and leaves the exit code in

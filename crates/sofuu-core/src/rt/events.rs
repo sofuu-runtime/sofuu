@@ -30,7 +30,8 @@ use std::ffi::CString;
 use std::io::{BufRead, Write};
 use std::os::raw::c_int;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const SCHEMA_VERSION: u64 = 1;
 
@@ -43,7 +44,7 @@ pub const KINDS: [&str; 10] = [
 /// Kinds the shipped drivers additionally emit, recognized with envelope-only
 /// validation (identity fields required, no payload rules). The required ten
 /// are a subset; a driver may not invent kinds outside this registry.
-pub const KNOWN_KINDS: [&str; 36] = [
+pub const KNOWN_KINDS: [&str; 38] = [
     "start", "plan", "think", "answer", "answer_delta", "llm", "delegate", "recall",
     "consolidated", "stored", "learned", "evidence", "schema", "verify", "warn", "mlgate",
     "allocgate", "compact", "done", "approval_request", "approval_resolved",
@@ -53,6 +54,8 @@ pub const KNOWN_KINDS: [&str; 36] = [
     "run_start", "turn_start", "tool_call", "model_complete", "memory_recall",
     "memory_store", "checkpoint", "warning", "fatal_error", "retry", "halt",
     "run_complete", "stream_chunk",
+    /* M4.5: lossless tool_use/tool_result pairing + multimodal media events. */
+    "tool_pairs", "media",
 ];
 
 pub const SURFACES: [&str; 6] = ["js", "cli", "http", "cabi", "swift", "kotlin"];
@@ -386,29 +389,66 @@ fn last_seq_in_bytes(buf: &[u8]) -> Option<u64> {
     None
 }
 
-/// MS4.1: process-local sequence cursor. `len` is the file length after the
-/// last append made through this process; a cache hit means nobody appended
-/// behind our back, so the next seq is known without touching the file.
-struct SeqCursor {
-    len: u64,
-    last: u64,
+/// MS4.1 / M0.9: session-scoped sequence cursor. The first append opens the
+/// session and initializes `last` from the existing log (tail scan once);
+/// every later append reuses the cached `last` as long as the file length is
+/// unchanged. `len` is the length written through this cursor; a mismatch
+/// means another process (or a torn write) changed the file, so the cursor
+/// reinitializes from disk under the log lock. Atomics keep the hot path
+/// readable without taking the registry mutex.
+struct SessionCursor {
+    last: AtomicU64,
+    len: AtomicU64,
+    initialized: AtomicBool,
 }
 
-static SEQ_CACHE: OnceLock<Mutex<HashMap<PathBuf, SeqCursor>>> = OnceLock::new();
+impl SessionCursor {
+    fn new() -> Self {
+        Self {
+            last: AtomicU64::new(0),
+            len: AtomicU64::new(0),
+            initialized: AtomicBool::new(false),
+        }
+    }
+}
 
-fn seq_cache() -> &'static Mutex<HashMap<PathBuf, SeqCursor>> {
+static SEQ_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<SessionCursor>>>> = OnceLock::new();
+
+fn seq_cache() -> &'static Mutex<HashMap<PathBuf, Arc<SessionCursor>>> {
     SEQ_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cached_seq(path: &PathBuf, len: u64) -> Option<u64> {
-    let cache = seq_cache().lock().ok()?;
-    cache.get(path).filter(|c| c.len == len).map(|c| c.last)
+fn session_cursor(path: &PathBuf) -> Arc<SessionCursor> {
+    if let Ok(mut cache) = seq_cache().lock() {
+        if let Some(cur) = cache.get(path) {
+            return cur.clone();
+        }
+        let cur = Arc::new(SessionCursor::new());
+        cache.insert(path.clone(), cur.clone());
+        cur
+    } else {
+        Arc::new(SessionCursor::new())
+    }
 }
 
-fn remember_seq(path: &PathBuf, len: u64, last: u64) {
-    if let Ok(mut cache) = seq_cache().lock() {
-        cache.insert(path.clone(), SeqCursor { len, last });
+fn cursor_lookup(cursor: &SessionCursor, len: u64) -> Option<u64> {
+    if cursor.initialized.load(Ordering::Acquire)
+        && cursor.len.load(Ordering::Acquire) == len
+    {
+        Some(cursor.last.load(Ordering::Acquire))
+    } else {
+        None
     }
+}
+
+fn cursor_remember(cursor: &SessionCursor, len: u64, last: u64) {
+    cursor.last.store(last, Ordering::Release);
+    cursor.len.store(len, Ordering::Release);
+    cursor.initialized.store(true, Ordering::Release);
+}
+
+fn cursor_invalidate(cursor: &SessionCursor) {
+    cursor.initialized.store(false, Ordering::Release);
 }
 
 /// Kinds whose batch forces `sync_all` even without `durable`: these are the
@@ -520,16 +560,39 @@ pub fn append(args: &Value) -> Value {
         Err(e) => return json!({"ok": false, "code": "E_INTERNAL", "message": e}),
     };
     let len_before = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut seq = match cached_seq(&path, len_before) {
-        Some(last) => last,
-        None => last_seq_locked(&mut file),
+    let cursor = session_cursor(&path);
+    let (mut seq, needs_newline) = match cursor_lookup(&cursor, len_before) {
+        Some(last) => (last, false),
+        None => {
+            let last = last_seq_locked(&mut file);
+            cursor_remember(&cursor, len_before, last);
+            // A crash may leave a torn final line without a newline. Start
+            // the new batch on its own line so the new record is not glued to
+            // the corrupt fragment (the fragment stays as invalid history).
+            let mut nl = false;
+            if len_before > 0 {
+                use std::io::{Read, Seek, SeekFrom};
+                if file.seek(SeekFrom::Start(len_before - 1)).is_ok() {
+                    let mut tail = [0u8; 1];
+                    if file.read_exact(&mut tail).is_ok() && tail[0] != b'\n' {
+                        nl = true;
+                    }
+                }
+            }
+            (last, nl)
+        }
     };
     /* `seq` may be advanced by an explicit value on a rejected event; the
-     * cache must only remember what actually landed. */
+     * cursor must only remember what actually landed. */
     let mut last_written = seq;
-    let mut written = 0usize;
     let mut errors: Vec<Value> = Vec::new();
     let mut sync_wanted = args.get("durable").and_then(Value::as_bool).unwrap_or(false);
+    // M0.9: buffer the whole NDJSON batch and issue ONE write_all under the
+    // exclusive log lock. Every line ends with a newline, and the lock keeps another
+    // writer from interleaving between records; a torn line is still possible
+    // only on a crash, which the tail reader already tolerates.
+    let mut out: Vec<u8> = if needs_newline { vec![b'\n'] } else { Vec::new() };
+    let mut written = 0usize;
     for ev in events {
         let mut ev = redact(ev);
         normalise_run_id(&mut ev);
@@ -553,24 +616,27 @@ pub fn append(args: &Value) -> Value {
             continue;
         }
         if let Ok(mut line) = serde_json::to_string(&ev) {
-            // ONE write syscall for the whole line. Body-then-newline is two
-            // syscalls, and O_APPEND only makes a single write atomic: a
-            // concurrent appender slipping between them glues two JSON objects
-            // onto one line and both records are lost (stress case A11).
             line.push('\n');
-            if file.write_all(line.as_bytes()).is_ok() {
-                written += 1;
-                last_written = seq;
-                // Only a line that actually landed moves the resume point.
-                if forces_sync(ev.get("kind").and_then(Value::as_str).unwrap_or("")) {
-                    sync_wanted = true;
-                }
+            out.extend_from_slice(line.as_bytes());
+            last_written = seq;
+            written += 1;
+            // Only a line that actually lands moves the resume point (checked
+            // after the single write below).
+            if forces_sync(ev.get("kind").and_then(Value::as_str).unwrap_or("")) {
+                sync_wanted = true;
             }
         }
     }
     if written > 0 {
-        let len_after = file.metadata().map(|m| m.len()).unwrap_or(0);
-        remember_seq(&path, len_after, last_written);
+        if file.write_all(&out).is_ok() {
+            let len_after = len_before + out.len() as u64;
+            cursor_remember(&cursor, len_after, last_written);
+        } else {
+            // Partial/failed write: do not trust the cursor or report success.
+            cursor_invalidate(&cursor);
+            written = 0;
+            errors.push(json!({"error": "write failed"}));
+        }
     }
     // Flush unconditionally: `File` is unbuffered today, so this costs nothing
     // now and keeps "the batch left the process" a property of the writer if
@@ -650,7 +716,7 @@ pub fn reconstruct(args: &Value) -> Value {
                 json!({"turn_id": turn, "answer": "", "tools": [], "usage": {"in": 0, "out": 0}}),
             );
         }
-        let t = turns.get_mut(&turn).unwrap();
+        let Some(t) = turns.get_mut(&turn) else { continue };
         let Some(obj) = t.as_object_mut() else { continue };
         let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
         let p = ev.get("payload").cloned().unwrap_or_else(|| ev.clone());
@@ -673,7 +739,7 @@ pub fn reconstruct(args: &Value) -> Value {
                 }
             }
             "prompt" => {
-                if !obj.get("prompt").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                if obj.get("prompt").and_then(Value::as_str).is_none_or(|s| s.is_empty()) {
                     obj.insert("prompt".into(), p.get("text").cloned().unwrap_or(json!("")));
                 }
             }
@@ -683,7 +749,7 @@ pub fn reconstruct(args: &Value) -> Value {
             "tool" | "tool_result" => {
                 let name = p.get("name").and_then(Value::as_str).unwrap_or("?");
                 let id = p.get("id").and_then(Value::as_str).unwrap_or("?");
-                let tools = obj.get_mut("tools").and_then(Value::as_array_mut).unwrap();
+                let Some(tools) = obj.get_mut("tools").and_then(Value::as_array_mut) else { continue };
                 if let Some(existing) = tools.iter_mut().find(|t| t.get("id").and_then(Value::as_str) == Some(id)) {
                     if kind == "tool_result" {
                         existing["ok"] = p.get("ok").cloned().unwrap_or(json!(false));
@@ -693,10 +759,24 @@ pub fn reconstruct(args: &Value) -> Value {
                     tools.push(json!({"id": id, "name": name, "ok": null, "ms": 0}));
                 }
             }
+            /* M4.5: lossless tool_use/tool_result pairing + multimodal media
+             * events persist the full transcript instead of only a summary. */
+            "tools" => {
+                if let Some(tools) = p.get("tools") {
+                    obj.insert("tools".into(), tools.clone());
+                }
+            }
+            "tool_pairs" => {
+                let msgs = p.get("messages").cloned().unwrap_or_else(|| json!([]));
+                obj.insert("tool_pairs".into(), msgs);
+            }
+            "media" => {
+                obj.insert("media".into(), p.clone());
+            }
             "usage" => {
                 let i = p.get("in").and_then(Value::as_u64).unwrap_or(0);
                 let o = p.get("out").and_then(Value::as_u64).unwrap_or(0);
-                let u = obj.get_mut("usage").unwrap();
+                let Some(u) = obj.get_mut("usage") else { continue };
                 u["in"] = json!(u["in"].as_u64().unwrap_or(0) + i);
                 u["out"] = json!(u["out"].as_u64().unwrap_or(0) + o);
             }
@@ -865,11 +945,9 @@ unsafe fn read_json_arg(ctx: *mut JSContext, argc: c_int, argv: *const JSValueCo
     }
     let raw = std::ffi::CStr::from_ptr(c).to_string_lossy().into_owned();
     qjs::sofuu_js_free_cstring(ctx, c);
-    serde_json::from_str::<Value>(&raw).ok().or_else(|| {
-        // A bare object literal cannot arrive through JS_ToCString; treat a
-        // parse failure as absent so the caller reports E_SCHEMA.
-        None
-    })
+    // A bare object literal cannot arrive through JS_ToCString; treat a
+    // parse failure as absent so the caller reports E_SCHEMA.
+    serde_json::from_str::<Value>(&raw).ok()
 }
 
 unsafe extern "C" fn js_events_schema(
@@ -965,6 +1043,9 @@ unsafe extern "C" fn js_events_canonical_usage(
 }
 
 /// Register `sofuu.events.*`. Called from `engine_register_builtins`.
+///
+/// # Safety
+/// `ctx` must be a live `JSContext` on this thread.
 pub unsafe fn mod_events_register(ctx: *mut JSContext) {
     let global = qjs::sofuu_js_get_global_object(ctx);
     let mut sofuu_obj = qjs::sofuu_js_get_property_str(ctx, global, c"sofuu".as_ptr());
@@ -1142,6 +1223,77 @@ mod tests {
         assert_eq!(res["ok"], false);
         assert_eq!(res["written"], 1);
         assert_eq!(res["errors"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cursor_reuses_next_seq_and_ignores_torn_tail() {
+        let dir = std::env::temp_dir().join(format!("sofuu-ev3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let project = dir.to_str().unwrap().to_string();
+        let mk = |seq: u64| {
+            json!({"project": project, "sid": "s1", "events": [
+                ev("delta", "t1", seq, json!({"text": "a"}))
+            ]})
+        };
+        let res = append(&mk(1));
+        assert_eq!(res["ok"], true, "{res}");
+        // The second batch auto-assigns seq 2 from the session cursor without
+        // re-parsing the log.
+        let mut e2 = ev("delta", "t1", 0, json!({"text": "b"}));
+        e2.as_object_mut().unwrap().remove("seq");
+        let res = append(&json!({"project": project, "sid": "s1", "events": [e2]}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["seq_end"], 2);
+        // Simulate a crash leaving a torn final line; the next append must
+        // start after the last complete record (seq 2), never reuse it.
+        {
+            use std::io::Write as _;
+            let p = log_path(&project, "s1");
+            let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+            f.write_all(b"{\"seq\":3,\"kind\":\"del").unwrap();
+        }
+        let mut e3 = ev("delta", "t1", 0, json!({"text": "c"}));
+        e3.as_object_mut().unwrap().remove("seq");
+        let res = append(&json!({"project": project, "sid": "s1", "events": [e3]}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["seq_end"], 3);
+        // The torn line remains visible as invalid on read (the appender did
+        // not rewrite history), while the new record is valid.
+        let read = read(&json!({"project": project, "sid": "s1"}));
+        assert_eq!(read["invalid"], 1);
+        assert_eq!(read["events"].as_array().unwrap().len(), 3);
+        assert_eq!(read["events"][2]["seq"], 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_appends_mint_unique_ordered_sequences() {
+        let dir = std::env::temp_dir().join(format!("sofuu-ev4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let project = dir.to_str().unwrap().to_string();
+        let mut handles = Vec::new();
+        for _t in 0..8 {
+            let p = project.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10u64 {
+                    let mut e = ev("delta", "t1", 0, json!({"text": format!("t{i}")}));
+                    e.as_object_mut().unwrap().remove("seq");
+                    let res = append(&json!({"project": p, "sid": "s1", "events": [e]}));
+                    assert_eq!(res["ok"], true, "{res}");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let rd = read(&json!({"project": project, "sid": "s1"}));
+        assert_eq!(rd["ok"], true, "{rd}");
+        let evs = rd["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 80);
+        let mut seqs: Vec<u64> = evs.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1..=80).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

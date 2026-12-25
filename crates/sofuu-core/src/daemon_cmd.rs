@@ -108,12 +108,254 @@ fn service_path_for(name: &str) -> PathBuf {
     systemd_user_dir().join(format!("sofuu-{name}.service"))
 }
 
-fn clean_service_name(s: &str) -> String {
-    let clean: String = s
+/// Maximum accepted daemon/service name length (keeps plist/unit filenames
+/// well inside platform limits while allowing readable names).
+const MAX_SERVICE_NAME_LEN: usize = 64;
+
+/// Strict CLI service-name validation: `[A-Za-z0-9_-]+`.
+///
+/// Every name that reaches a path join or an XML/INI template goes through
+/// this first. Rejecting `.`, `/`, `\\`, whitespace, quotes, and control
+/// characters closes path traversal and template injection at the boundary.
+fn validate_service_name(s: &str) -> Result<&str, String> {
+    if s.is_empty()
+        || s.len() > MAX_SERVICE_NAME_LEN
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "invalid service name '{s}': expected 1..={MAX_SERVICE_NAME_LEN} characters of [A-Za-z0-9_-]"
+        ));
+    }
+    Ok(s)
+}
+
+fn validate_or_report(raw: &str) -> Option<String> {
+    match validate_service_name(raw) {
+        Ok(valid) => Some(valid.to_string()),
+        Err(e) => {
+            eprintln!("\x1b[31mError:\x1b[0m {e}");
+            None
+        }
+    }
+}
+
+fn required_service_name(args: &[String], usage: &str) -> Result<String, i32> {
+    let Some(raw) = args.first() else {
+        eprintln!("\x1b[31mError:\x1b[0m {usage}");
+        return Err(1);
+    };
+    validate_or_report(raw).ok_or(1)
+}
+
+/// Derive a safe default service name from a target filename stem. Unlike
+/// `validate_service_name`, this is for names Sofuu computes itself (the
+/// stem of an arbitrary user file), so unsupported characters are collapsed
+/// to `-` and the result is bounded.
+fn sanitize_service_name(s: &str) -> String {
+    let mut clean: String = s
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(MAX_SERVICE_NAME_LEN)
         .collect();
-    if clean.is_empty() { "agent".to_string() } else { clean }
+    if clean.is_empty() {
+        clean = "agent".to_string();
+    }
+    clean
+}
+
+/// Escape a value for XML text/attribute context (launchd plist).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' => out.push_str("&#9;"),
+            c if c.is_control() => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Decode the five predefined XML entities plus the numeric controls emitted
+/// by `xml_escape`. Used by the launcher status reader, not by any writer.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn xml_unescape(s: &str) -> String {
+    s.replace("&#10;", "\n")
+        .replace("&#13;", "\r")
+        .replace("&#9;", "\t")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Escape one systemd unit-file value: double `%` (specifier expansion),
+/// encode control bytes as C-style `\xNN`, and quote when the value contains
+/// whitespace, quotes, or backslashes. No raw newline can survive, so a
+/// hostile path/argument cannot inject a second unit directive.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn systemd_escape_value(s: &str, escape_dollar: bool) -> String {
+    let mut escaped = String::with_capacity(s.len());
+    let mut needs_quotes = s.is_empty();
+    for c in s.chars() {
+        match c {
+            '%' => {
+                needs_quotes = true;
+                escaped.push_str("%%");
+            }
+            '$' if escape_dollar => {
+                needs_quotes = true;
+                escaped.push_str("$$");
+            }
+            '\\' => {
+                needs_quotes = true;
+                escaped.push_str("\\\\");
+            }
+            '"' => {
+                needs_quotes = true;
+                escaped.push_str("\\\"");
+            }
+            c if c.is_control() => {
+                needs_quotes = true;
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).as_bytes() {
+                    escaped.push('\\');
+                    escaped.push('x');
+                    escaped.push(HEX[(b >> 4) as usize] as char);
+                    escaped.push(HEX[(b & 0x0f) as usize] as char);
+                }
+            }
+            c if c.is_whitespace() => {
+                needs_quotes = true;
+                escaped.push(c);
+            }
+            c => escaped.push(c),
+        }
+    }
+    if needs_quotes {
+        format!("\"{escaped}\"")
+    } else {
+        escaped
+    }
+}
+
+/// systemd `ExecStart=` argument quoting (`$VAR` expansion is active there,
+/// so literal `$` must become `$$` in addition to `%` -> `%%`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn systemd_escape_arg(s: &str) -> String {
+    systemd_escape_value(s, true)
+}
+
+/// systemd path/setting value (`WorkingDirectory=`, `StandardOutput=`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn systemd_escape_path(s: &str) -> String {
+    systemd_escape_value(s, false)
+}
+
+/// Render the launchd plist body with every interpolated value XML-escaped.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn render_launchd_plist(
+    name: &str,
+    exec_cmd: &str,
+    exec_args: &[String],
+    keep_alive: bool,
+    work_dir: &str,
+    stdout_log: &str,
+    stderr_log: &str,
+) -> String {
+    let mut prog_args_xml = format!("        <string>{}</string>\n", xml_escape(exec_cmd));
+    for arg in exec_args {
+        prog_args_xml.push_str(&format!("        <string>{}</string>\n", xml_escape(arg)));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.sofuu.{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+{prog_args_xml}    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <{keep_alive}/>
+    <key>WorkingDirectory</key>
+    <string>{work_dir}</string>
+    <key>StandardOutPath</key>
+    <string>{stdout_log}</string>
+    <key>StandardErrorPath</key>
+    <string>{stderr_log}</string>
+</dict>
+</plist>
+"#,
+        label = xml_escape(name),
+        keep_alive = keep_alive,
+        work_dir = xml_escape(work_dir),
+        stdout_log = xml_escape(stdout_log),
+        stderr_log = xml_escape(stderr_log),
+    )
+}
+
+/// Render the systemd user unit body with every interpolated value escaped.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn render_systemd_unit(
+    name: &str,
+    exec_cmd: &str,
+    exec_args: &[String],
+    keep_alive: bool,
+    work_dir: &str,
+    stdout_log: &str,
+    stderr_log: &str,
+) -> String {
+    let mut full_cmd = systemd_escape_arg(exec_cmd);
+    for a in exec_args {
+        full_cmd.push(' ');
+        full_cmd.push_str(&systemd_escape_arg(a));
+    }
+    let restart_pol = if keep_alive { "always" } else { "on-failure" };
+    format!(
+        r#"[Unit]
+Description=Sofuu Autonomous Agent - {name}
+After=network.target
+
+[Service]
+Type=simple
+ExecStart={full_cmd}
+WorkingDirectory={work_dir}
+StandardOutput=append:{stdout}
+StandardError=append:{stderr}
+Restart={restart_pol}
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+"#,
+        name = systemd_escape_value(name, false),
+        work_dir = systemd_escape_path(work_dir),
+        stdout = systemd_escape_path(stdout_log),
+        stderr = systemd_escape_path(stderr_log),
+        restart_pol = restart_pol,
+    )
 }
 
 fn parse_interval_ms(s: &str) -> u64 {
@@ -240,8 +482,11 @@ fn cmd_install(args: &[String]) -> i32 {
     };
 
     let name = match custom_name {
-        Some(n) => clean_service_name(&n),
-        None => clean_service_name(
+        Some(n) => match validate_or_report(&n) {
+            Some(valid) => valid,
+            None => return 1,
+        },
+        None => sanitize_service_name(
             canonical_target
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -354,37 +599,16 @@ fn cmd_install(args: &[String]) -> i32 {
         }
 
         let plist_path = plist_path_for(&name);
-        let mut prog_args_xml = format!("        <string>{exec_cmd}</string>\n");
-        for arg in &exec_args {
-            let escaped = arg.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-            prog_args_xml.push_str(&format!("        <string>{escaped}</string>\n"));
-        }
-
-        let plist_content = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.sofuu.{name}</string>
-    <key>ProgramArguments</key>
-    <array>
-{prog_args_xml}    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <{keep_alive}/>
-    <key>WorkingDirectory</key>
-    <string>{work_dir}</string>
-    <key>StandardOutPath</key>
-    <string>{}</string>
-    <key>StandardErrorPath</key>
-    <string>{}</string>
-</dict>
-</plist>
-"#,
-            stdout_log.to_string_lossy(),
-            stderr_log.to_string_lossy()
+        let stdout_log_s = stdout_log.to_string_lossy();
+        let stderr_log_s = stderr_log.to_string_lossy();
+        let plist_content = render_launchd_plist(
+            &name,
+            &exec_cmd,
+            &exec_args,
+            keep_alive,
+            &work_dir,
+            &stdout_log_s,
+            &stderr_log_s,
         );
 
         if let Err(e) = fs::write(&plist_path, plist_content) {
@@ -471,32 +695,16 @@ fn cmd_install(args: &[String]) -> i32 {
         }
 
         let svc_path = service_path_for(&name);
-        let mut full_cmd = exec_cmd.clone();
-        for a in &exec_args {
-            full_cmd.push(' ');
-            full_cmd.push_str(a);
-        }
-
-        let restart_pol = if keep_alive { "always" } else { "on-failure" };
-        let unit_content = format!(
-            r#"[Unit]
-Description=Sofuu Autonomous Agent - {name}
-After=network.target
-
-[Service]
-Type=simple
-ExecStart={full_cmd}
-WorkingDirectory={work_dir}
-StandardOutput=append:{}
-StandardError=append:{}
-Restart={restart_pol}
-RestartSec=3
-
-[Install]
-WantedBy=default.target
-"#,
-            stdout_log.to_string_lossy(),
-            stderr_log.to_string_lossy()
+        let stdout_log_s = stdout_log.to_string_lossy();
+        let stderr_log_s = stderr_log.to_string_lossy();
+        let unit_content = render_systemd_unit(
+            &name,
+            &exec_cmd,
+            &exec_args,
+            keep_alive,
+            &work_dir,
+            &stdout_log_s,
+            &stderr_log_s,
         );
 
         if let Err(e) = fs::write(&svc_path, unit_content) {
@@ -607,7 +815,8 @@ fn print_trigger_health_from_plist(plist: &Path) {
                     .trim()
                     .trim_start_matches("<string>")
                     .trim_end_matches("</string>");
-                print_trigger_health(wd);
+                let wd = xml_unescape(wd);
+                print_trigger_health(&wd);
             }
             return;
         }
@@ -627,7 +836,13 @@ fn print_trigger_health_from_unit(unit: &Path) {
 }
 
 fn cmd_status(args: &[String]) -> i32 {
-    let name_query = args.first().map(|s| clean_service_name(s));
+    let name_query = match args.first() {
+        Some(raw) => match validate_or_report(raw) {
+            Some(name) => Some(name),
+            None => return 1,
+        },
+        None => None,
+    };
 
     #[cfg(target_os = "macos")]
     {
@@ -835,7 +1050,10 @@ fn cmd_logs(args: &[String]) -> i32 {
             lines = args[i + 1].parse().unwrap_or(50);
             i += 2;
         } else if !a.starts_with('-') && name_opt.is_none() {
-            name_opt = Some(clean_service_name(a));
+            match validate_or_report(a) {
+                Some(valid) => name_opt = Some(valid),
+                None => return 1,
+            }
             i += 1;
         } else {
             i += 1;
@@ -896,9 +1114,9 @@ fn cmd_logs(args: &[String]) -> i32 {
 // ── Command: stop ──────────────────────────────────────────────────
 
 fn cmd_stop(args: &[String]) -> i32 {
-    let Some(name) = args.first().map(|s| clean_service_name(s)) else {
-        eprintln!("\x1b[31mError:\x1b[0m 'sofuu daemon stop <name>' requires a service name");
-        return 1;
+    let name = match required_service_name(args, "'sofuu daemon stop <name>' requires a service name") {
+        Ok(name) => name,
+        Err(exit) => return exit,
     };
 
     #[cfg(target_os = "macos")]
@@ -961,9 +1179,9 @@ fn cmd_stop(args: &[String]) -> i32 {
 // ── Command: start ─────────────────────────────────────────────────
 
 fn cmd_start(args: &[String]) -> i32 {
-    let Some(name) = args.first().map(|s| clean_service_name(s)) else {
-        eprintln!("\x1b[31mError:\x1b[0m 'sofuu daemon start <name>' requires a service name");
-        return 1;
+    let name = match required_service_name(args, "'sofuu daemon start <name>' requires a service name") {
+        Ok(name) => name,
+        Err(exit) => return exit,
     };
 
     #[cfg(target_os = "macos")]
@@ -1040,9 +1258,9 @@ fn cmd_restart(args: &[String]) -> i32 {
 // ── Command: uninstall ─────────────────────────────────────────────
 
 fn cmd_uninstall(args: &[String]) -> i32 {
-    let Some(name) = args.first().map(|s| clean_service_name(s)) else {
-        eprintln!("\x1b[31mError:\x1b[0m 'sofuu daemon uninstall <name>' requires a service name");
-        return 1;
+    let name = match required_service_name(args, "'sofuu daemon uninstall <name>' requires a service name") {
+        Ok(name) => name,
+        Err(exit) => return exit,
     };
 
     #[cfg(target_os = "macos")]
@@ -1357,4 +1575,72 @@ fn cmd_run(args: &[String]) -> i32 {
     );
 
     0
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_names_are_strictly_validated() {
+        for ok in ["agent", "my-agent_2", "A0", "x"] {
+            assert_eq!(validate_service_name(ok), Ok(ok));
+        }
+        for bad in [
+            "", "../evil", "a/b", "a\\b", "foo bar", "foo.bar", "foo:bar", "é",
+            "name\nExecStart=/bin/sh", &"x".repeat(MAX_SERVICE_NAME_LEN + 1),
+        ] {
+            assert!(validate_service_name(bad).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(sanitize_service_name("../my agent!"), "---my-agent-");
+        assert_eq!(sanitize_service_name(""), "agent");
+        assert!(sanitize_service_name(&"z".repeat(200)).len() <= MAX_SERVICE_NAME_LEN);
+    }
+
+    #[test]
+    fn launchd_plist_escapes_every_interpolated_field() {
+        let plist = render_launchd_plist(
+            "my_agent",
+            "/path/with & <tags>/sofuu",
+            &["daemon".into(), "run".into(), "a&b<c>\"d".into()],
+            true,
+            "/work/&<>",
+            "/logs/a&b<&>.log",
+            "/logs/c\"d.log",
+        );
+        assert!(plist.contains("<string>com.sofuu.my_agent</string>"));
+        assert!(plist.contains("<string>/path/with &amp; &lt;tags&gt;/sofuu</string>"));
+        assert!(plist.contains("<string>a&amp;b&lt;c&gt;&quot;d</string>"));
+        assert!(plist.contains("<string>/work/&amp;&lt;&gt;</string>"));
+        assert!(plist.contains("<string>/logs/a&amp;b&lt;&amp;&gt;.log</string>"));
+        assert!(plist.contains("<string>/logs/c&quot;d.log</string>"));
+        assert!(!plist.contains("<string>a&b"));
+        assert!(!plist.contains("/path/with & <tags>"));
+    }
+
+    #[test]
+    fn systemd_unit_escapes_every_interpolated_field() {
+        let unit = render_systemd_unit(
+            "my_agent",
+            "/path/with space/sofuu",
+            &["daemon".into(), "run".into(), "a b\"c\\d\nExecStart=/bin/sh".into(), "$PATH%n".into()],
+            true,
+            "/work/with space%n",
+            "/logs/a\nb.log",
+            "/logs/\"err\".log",
+        );
+        assert!(unit.contains("Description=Sofuu Autonomous Agent - my_agent\n"));
+        let expected_exec = format!(
+            "{}\n",
+            r#"ExecStart="/path/with space/sofuu" daemon run "a b\"c\\d\x0aExecStart=/bin/sh" "$$PATH%%n""#
+        );
+        assert!(unit.contains(&expected_exec), "unit was:\n{unit}");
+        assert!(unit.contains("WorkingDirectory=\"/work/with space%%n\"\n"));
+        assert!(unit.contains("StandardOutput=append:\"/logs/a\\x0ab.log\"\n"));
+        assert!(unit.contains("StandardError=append:\"/logs/\\\"err\\\".log\"\n"));
+        // Malicious argument cannot introduce a new ExecStart/ExecStartPre line.
+        assert_eq!(unit.matches("ExecStart=").count(), 2, "literal in quoted arg plus directive");
+        assert_eq!(unit.matches("StandardOutput=").count(), 1);
+    }
 }

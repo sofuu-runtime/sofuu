@@ -66,6 +66,7 @@ pub mod diag_contract; // PLAN-UNIFIED-DIAGNOSTICS: one versioned diagnostic mod
 pub mod async_context; // Phase 4: Native AsyncLocalStorage & Agent Context Propagation
 pub mod sandbox; // Phase 5: Deterministic Agent Sandboxing & Fuel Meters
 pub mod policy; // S4 (R7): one policy evaluator for tools/shell/fs/net/MCP
+pub mod fault_inject; // M2.8 RV2: SOFUU_FAULT_INJECT deterministic fault points
 pub use crate::domains::robotics::{
     drone_ops, gpio, hardware, kaze_live, mavlink, mavlink_gate, mavlink_js, mavlink_link,
 };
@@ -84,10 +85,12 @@ pub mod engine; // M10: engine.c + sofuu.c + repl.c (boot, loader, Sofuu aliases
 pub mod host_poke; // PLAN-DESKTOP A: thread-safe host→engine wakeup (uv_async poke)
 pub mod deadline; // sofuu.host.armDeadline/disarmDeadline: JS-callable interrupt deadline
 pub mod interrupt; // P1-14: the engine runtime's one interrupt slot + the regexp budget
+pub(crate) mod runtime_state; // M0.3/M0.4: per-JSRuntime opaque state (scouter/regex/deadline)
 pub mod session_js; // PLAN-DESKTOP C: sync session-mesh primitives for shipped chat.js
 pub mod tui; // M10: io/tui.c — the chat alt-screen renderer (tui_* exports)
 pub mod wasm_plugin; // PLAN-PLUGIN-MCP Pillar 5: Zero-trust WASM plugin sandbox
 pub mod scouter; // PLAN-SCOUTER: Tamper-proof mathematical context & brain health monitor
+pub mod schema_cache; // M4.6 (D04): bounded native schema cache under LeaseGuard
 
 /// End the process the way a default SIGPIPE disposition would have: quietly,
 /// with status 141 and no output.

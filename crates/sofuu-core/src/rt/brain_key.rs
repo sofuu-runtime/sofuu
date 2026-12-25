@@ -24,11 +24,122 @@
 // write (see rt/memory.rs + rt/brain_store.rs). A file that NEITHER
 // password opens fails closed — the open refuses, nothing is written.
 
+use std::ffi::CString;
 use std::sync::OnceLock;
 
 /// The password every brain file written before B4 carries. Kept only to
 /// read (and then migrate) those files.
 pub const LEGACY_PASSWORD: &str = "sofuu-kv-local-v1";
+
+/// Whether `SOFUU_STRICT_VAULT` (or enterprise policy) refuses the legacy
+/// password fallback. An explicit value always wins; enterprise is the
+/// default-strict posture for regulated deployments.
+fn env_truthy(v: &str) -> bool {
+    let v = v.trim();
+    v == "1"
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("on")
+}
+
+pub fn strict_vault_enabled() -> bool {
+    if legacy_vault_allowed() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(v) = TEST_STRICT_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    if let Ok(v) = std::env::var("SOFUU_STRICT_VAULT") {
+        if !v.trim().is_empty() {
+            return env_truthy(&v);
+        }
+    }
+    if std::env::var("SOFUU_POLICY_PROFILE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("enterprise")) {
+        return true;
+    }
+    std::env::var("SOFUU_ENTERPRISE").is_ok_and(|v| env_truthy(&v))
+}
+
+thread_local! {
+    /// Only `sofuu brain rekey` (the explicit operator migration command)
+    /// opens this narrow in-process window; it is never set from env/JS.
+    static LEGACY_MIGRATION_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn legacy_vault_allowed() -> bool {
+    LEGACY_MIGRATION_ALLOWED.with(|c| c.get())
+}
+
+/// Run `f` with the explicit-rekey legacy read permission. The previous
+/// state is restored even on unwind, so the permission cannot leak into
+/// ordinary opens after the command.
+pub fn with_legacy_vault_allowed<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LEGACY_MIGRATION_ALLOWED.with(|c| c.set(self.0));
+        }
+    }
+    let prev = LEGACY_MIGRATION_ALLOWED.with(|c| {
+        let p = c.get();
+        c.set(true);
+        p
+    });
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Print the one operator-facing refusal message for strict-vault mode.
+#[cold]
+#[inline(never)]
+pub fn report_strict_vault_refusal() {
+    eprintln!(
+        "[sofuu/vault] refused legacy-password vault (SOFUU_STRICT_VAULT=1 / enterprise policy); \
+         run `sofuu brain rekey <path>` to migrate it to the machine key"
+    );
+}
+
+/// Volatile wipe for secret buffers (best effort, compiler cannot elide).
+pub fn wipe_secret_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable byte reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A NUL-terminated secret password whose backing bytes are wiped on drop.
+pub struct SecretCString(CString);
+
+impl SecretCString {
+    pub fn new(mut secret: String) -> Self {
+        let c = CString::new(secret.as_bytes()).unwrap_or_default();
+        // Wipe the temporary String's bytes before its allocation is freed.
+        // SAFETY: replacing valid UTF-8 bytes with NUL preserves UTF-8.
+        unsafe { wipe_secret_bytes(secret.as_bytes_mut()) };
+        SecretCString(c)
+    }
+
+    pub fn as_ptr(&self) -> *const std::ffi::c_char {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for SecretCString {
+    fn drop(&mut self) {
+        let len = self.0.as_bytes_with_nul().len();
+        let p = self.0.as_ptr() as *mut u8;
+        // SAFETY: this CString uniquely owns the allocation during Drop; the
+        // volatile stores happen before free.
+        unsafe {
+            for i in 0..len {
+                std::ptr::write_volatile(p.add(i), 0);
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
 
 /// Environment override: 64 hex characters (32 bytes).
 pub const KEY_ENV: &str = "SOFUU_BRAIN_KEY";
@@ -314,11 +425,18 @@ thread_local! {
     /// leak between them.
     static TEST_KEY_OVERRIDE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_STRICT_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
 pub fn set_test_key(k: Option<&str>) {
     TEST_KEY_OVERRIDE.with(|c| *c.borrow_mut() = k.map(str::to_string));
+}
+
+#[cfg(test)]
+pub fn set_test_strict(v: Option<bool>) {
+    TEST_STRICT_OVERRIDE.with(|c| c.set(v));
 }
 
 #[cfg(test)]
@@ -370,5 +488,20 @@ mod tests {
         set_test_key(Some("deadbeef"));
         assert_eq!(local_vault_password(), "deadbeef");
         set_test_key(None);
+    }
+
+    #[test]
+    fn secret_buffers_are_wiped_and_strict_helper_works() {
+        let mut buf = *b"super-secret";
+        wipe_secret_bytes(&mut buf);
+        assert_eq!(buf, [0u8; 12]);
+        let c = SecretCString::new("hunter2".to_string());
+        assert_eq!(unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_str().unwrap(), "hunter2");
+        drop(c);
+        set_test_strict(Some(true));
+        assert!(strict_vault_enabled());
+        assert!(!with_legacy_vault_allowed(strict_vault_enabled));
+        assert!(strict_vault_enabled());
+        set_test_strict(None);
     }
 }

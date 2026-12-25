@@ -580,7 +580,7 @@ unsafe fn make_error_object(ctx: *mut JSContext, msg: &str) -> JSValue {
         if qjs::is_exception(err) {
             return qjs::sofuu_js_undefined();
         }
-        let c = CString::new(msg).unwrap_or_else(|_| CString::new("sandbox error").unwrap());
+        let c = CString::new(msg).unwrap_or_default();
         qjs::sofuu_js_set_property_str(ctx, err, c"message".as_ptr(), qjs::sofuu_js_new_string(ctx, c.as_ptr()));
         err
     }
@@ -2458,7 +2458,7 @@ unsafe fn build_js_result_object(ctx: *mut JSContext, res: &SandboxRunResult) ->
 
         if let Some(ref json_str) = res.result_json {
             let c_json = CString::new(json_str.as_str())
-                .unwrap_or_else(|_| CString::new("null").unwrap());
+                .unwrap_or_default();
             let val = qjs::JS_ParseJSON(ctx, c_json.as_ptr(), json_str.len(), c"<result>".as_ptr());
             qjs::sofuu_js_set_property_str(ctx, obj, c"result".as_ptr(), val);
         } else {
@@ -2467,7 +2467,7 @@ unsafe fn build_js_result_object(ctx: *mut JSContext, res: &SandboxRunResult) ->
 
         if let Some(ref err) = res.error {
             let c_err =
-                CString::new(err.as_str()).unwrap_or_else(|_| CString::new("error").unwrap());
+                CString::new(err.as_str()).unwrap_or_default();
             qjs::sofuu_js_set_property_str(
                 ctx,
                 obj,
@@ -2478,7 +2478,7 @@ unsafe fn build_js_result_object(ctx: *mut JSContext, res: &SandboxRunResult) ->
 
         if let Some(ref etype) = res.error_type {
             let c_etype =
-                CString::new(etype.as_str()).unwrap_or_else(|_| CString::new("unknown").unwrap());
+                CString::new(etype.as_str()).unwrap_or_default();
             qjs::sofuu_js_set_property_str(
                 ctx,
                 obj,
@@ -2487,7 +2487,7 @@ unsafe fn build_js_result_object(ctx: *mut JSContext, res: &SandboxRunResult) ->
             );
 
             let code = sandbox_error_code(etype);
-            let c_code = CString::new(code).unwrap_or_else(|_| CString::new("E_SANDBOX").unwrap());
+            let c_code = CString::new(code).unwrap_or_default();
             qjs::sofuu_js_set_property_str(
                 ctx,
                 obj,
@@ -2519,7 +2519,7 @@ unsafe fn build_js_result_object(ctx: *mut JSContext, res: &SandboxRunResult) ->
         let logs_arr = qjs::JS_NewArray(ctx);
         for (i, log_line) in res.logs.iter().enumerate() {
             let c_line =
-                CString::new(log_line.as_str()).unwrap_or_else(|_| CString::new("").unwrap());
+                CString::new(log_line.as_str()).unwrap_or_default();
             let line_val = qjs::sofuu_js_new_string(ctx, c_line.as_ptr());
             qjs::JS_SetPropertyUint32(ctx, logs_arr, i as u32, line_val);
         }
@@ -2539,13 +2539,13 @@ unsafe fn make_sandbox_error(ctx: *mut JSContext, result: &SandboxRunResult) -> 
         .error
         .clone()
         .unwrap_or_else(|| "Sandbox error".to_string());
-    let c_msg = CString::new(err_msg).unwrap_or_else(|_| CString::new("Sandbox error").unwrap());
+    let c_msg = CString::new(err_msg).unwrap_or_default();
 
     unsafe {
         if err_type != "timeout" {
             let code = sandbox_error_code(err_type);
             let e = make_error_object(ctx, result.error.as_deref().unwrap_or("Sandbox error"));
-            let c = CString::new(code).unwrap_or_else(|_| CString::new("E_SANDBOX").unwrap());
+            let c = CString::new(code).unwrap_or_default();
             qjs::sofuu_js_set_property_str(
                 ctx,
                 e,

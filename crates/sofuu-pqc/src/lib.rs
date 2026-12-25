@@ -31,6 +31,7 @@ pub mod manifest;
 pub mod manifest87;
 pub mod ml_dsa;
 pub mod ml_dsa87;
+mod ml_dsa_verify;
 pub mod ml_kem;
 pub mod sha256;
 pub mod sha512;

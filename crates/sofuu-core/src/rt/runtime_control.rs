@@ -176,7 +176,7 @@ impl Drop for ControlServer {
         self.stop.store(true, Ordering::SeqCst);
         // Wake the blocking accept() with one throwaway connection.
         let _ = UnixStream::connect(&self.socket);
-        if let Some(handle) = self.thread.lock().unwrap().take() {
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
         let _ = std::fs::remove_file(&self.socket);
@@ -464,7 +464,7 @@ pub fn untrack_ephemeral_opt(key: Option<String>) {
 impl Drop for CoordinatorRuntime {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.maintenance.lock().unwrap().take() {
+        if let Some(handle) = self.maintenance.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
         let _ = self.supervisor.drain_idle(now_ms());

@@ -66,7 +66,7 @@ unsafe fn fs_req_free(req: *mut UvFs) {
         }
     });
     if !pooled {
-        fs_req_free(req);
+        unsafe { libc::free(req as *mut c_void); }
     }
 }
 
@@ -79,6 +79,19 @@ fn uv_err_str(err: c_int) -> CString {
     } else {
         CString::new(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()).unwrap_or_default()
     }
+}
+
+/// Reject a promise synchronously created for an openat error (M3.2).
+unsafe fn rejected_promise(ctx: *mut JSContext, errno: c_int) -> JSValue {
+    let mut out: *mut PromiseHandle = ptr::null_mut();
+    let promise = sofuu_promise_new(ctx, &mut out);
+    if !out.is_null() {
+        let msg = CString::new(std::io::Error::from_raw_os_error(errno).to_string())
+            .unwrap_or_default();
+        sofuu_promise_reject_str(out, msg.as_ptr());
+        sofuu_flush_jobs(ctx);
+    }
+    promise
 }
 
 // ── read_file: open → fstat → read → close → resolve ─────────────────
@@ -197,7 +210,10 @@ unsafe extern "C" fn rf_open_cb(req_fs: *mut UvFs) {
         return;
     }
     (*r).fd = result as c_int;
+    rf_after_open(r);
+}
 
+unsafe fn rf_after_open(r: *mut ReadReq) {
     /* Synchronous fstat to get file size */
     let st = fs_req_alloc();
     uv::uv_fs_fstat(sofuu_loop_get(), st, (*r).fd as u64, None);
@@ -289,6 +305,15 @@ pub(crate) unsafe fn fs_path_arg(
     label: &str,
     kind: crate::rt::policy::FsKind,
 ) -> Result<CString, JSValue> {
+    let fault_point = match kind {
+        crate::rt::policy::FsKind::Read => "fs.read",
+        crate::rt::policy::FsKind::Write => "fs.write",
+    };
+    if let Some(code) = crate::rt::fault_inject::take(fault_point) {
+        let msg = format!("{code}: injected fault at {fault_point}");
+        let cm = CString::new(msg).unwrap_or_default();
+        return Err(qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), cm.as_ptr()));
+    }
     let path_ptr = qjs::sofuu_js_to_cstring(ctx, v);
     if path_ptr.is_null() {
         return Err(qjs::sofuu_js_exception());
@@ -441,20 +466,38 @@ unsafe extern "C" fn js_read_file(
     }
     let path = match fs_path_arg(ctx, *argv, "readFile", crate::rt::policy::FsKind::Read) { Ok(p) => p, Err(e) => return e };
 
+    let gated_fd = match crate::rt::policy::open_confined_fd(
+        ctx,
+        crate::rt::policy::FsKind::Read,
+        &path.to_string_lossy(),
+        libc::O_RDONLY,
+        0,
+    ) {
+        Ok(v) => v,
+        Err(crate::rt::policy::OpenError::Denied(d)) => {
+            return crate::rt::policy::throw_denied(ctx, &d)
+        }
+        Err(crate::rt::policy::OpenError::Io(errno)) => return rejected_promise(ctx, errno),
+    };
+
     let mut out: *mut PromiseHandle = ptr::null_mut();
     let promise = sofuu_promise_new(ctx, &mut out);
 
     let r = Box::into_raw(Box::new(ReadReq {
         promise: out,
-        fd: -1,
+        fd: gated_fd.unwrap_or(-1),
         buf: Vec::new(),
         path,
         offset: 0,
         fsize: 0,
     }));
-    let req = fs_req_alloc();
-    *(req as *mut *mut ReadReq) = r;
-    uv::uv_fs_open(sofuu_loop_get(), req, (*r).path.as_ptr(), libc::O_RDONLY, 0, Some(rf_open_cb));
+    if gated_fd.is_some() {
+        rf_after_open(r);
+    } else {
+        let req = fs_req_alloc();
+        *(req as *mut *mut ReadReq) = r;
+        uv::uv_fs_open(sofuu_loop_get(), req, (*r).path.as_ptr(), libc::O_RDONLY, 0, Some(rf_open_cb));
+    }
 
     promise
 }
@@ -518,7 +561,10 @@ unsafe extern "C" fn wf_open_cb(req_fs: *mut UvFs) {
         return;
     }
     (*r).fd = result as c_int;
+    wf_after_open(r);
+}
 
+unsafe fn wf_after_open(r: *mut WriteReq) {
     let wr = fs_req_alloc();
     *(wr as *mut *mut WriteReq) = r;
     let buf = UvBuf {
@@ -549,36 +595,47 @@ unsafe fn write_impl(
     let data = unsafe { std::slice::from_raw_parts(data_ptr as *const u8, data_len) }.to_vec();
     qjs::sofuu_js_free_cstring(ctx, data_ptr);
 
+    let gated_fd = match crate::rt::policy::open_confined_fd(
+        ctx,
+        crate::rt::policy::FsKind::Write,
+        &path.to_string_lossy(),
+        flags,
+        0o644,
+    ) {
+        Ok(v) => v,
+        Err(crate::rt::policy::OpenError::Denied(d)) => {
+            return crate::rt::policy::throw_denied(ctx, &d)
+        }
+        Err(crate::rt::policy::OpenError::Io(errno)) => return rejected_promise(ctx, errno),
+    };
+
     let mut out: *mut PromiseHandle = ptr::null_mut();
     let promise = sofuu_promise_new(ctx, &mut out);
 
     let r = Box::into_raw(Box::new(WriteReq {
         promise: out,
-        fd: -1,
+        fd: gated_fd.unwrap_or(-1),
         buf: data,
         path,
     }));
-    let req = fs_req_alloc();
-    *(req as *mut *mut WriteReq) = r;
-    /* P1-12 (AUDIT-2026-09-07): the write jail checks the realpath in
-     * tools.js (mustBeInRoot), then hands the LEXICAL path here — an
-     * attacker-writable directory could swap the checked path for a symlink
-     * between check and open, and this open followed it, writing outside
-     * the project. O_NOFOLLOW closes the window for the final component:
-     * a symlink there fails the open with ELOOP instead of being followed.
-     * In-project symlink targets stay writable because mustBeInRoot now
-     * hands writeFile the canonical path it already vetted. Windows has no
-     * O_NOFOLLOW equivalent through these CRT flags. */
-    #[cfg(unix)]
-    let flags = flags | libc::O_NOFOLLOW;
-    uv::uv_fs_open(
-        sofuu_loop_get(),
-        req,
-        (*r).path.as_ptr(),
-        flags,
-        0o644,
-        Some(wf_open_cb),
-    );
+    if gated_fd.is_some() {
+        wf_after_open(r);
+    } else {
+        let req = fs_req_alloc();
+        *(req as *mut *mut WriteReq) = r;
+        /* P1-12 (AUDIT-2026-09-07): O_NOFOLLOW closes the final-component
+         * symlink swap window on unconfined paths too. */
+        #[cfg(unix)]
+        let flags = flags | libc::O_NOFOLLOW;
+        uv::uv_fs_open(
+            sofuu_loop_get(),
+            req,
+            (*r).path.as_ptr(),
+            flags,
+            0o644,
+            Some(wf_open_cb),
+        );
+    }
     promise
 }
 
@@ -731,7 +788,7 @@ unsafe extern "C" fn js_mkdir(
         loop {
             if s == bytes.len() || bytes[s] == b'/' {
                 let prefix = if s == 0 && bytes.first() == Some(&b'/') {
-                    CString::new("/").unwrap()
+                    CString::new("/").unwrap_or_default()
                 } else {
                     // SAFETY: no interior NUL (bytes came from a C string).
                     CString::new(&bytes[..s]).unwrap_or_default()
@@ -878,7 +935,10 @@ unsafe extern "C" fn rfb_open_cb(req_fs: *mut UvFs) {
         return;
     }
     (*r).fd = result as c_int;
+    rfb_after_open(r);
+}
 
+unsafe fn rfb_after_open(r: *mut RfbReq) {
     let st = fs_req_alloc();
     uv::uv_fs_fstat(sofuu_loop_get(), st, (*r).fd as u64, None);
     let sz = uv::sofuu_uv_fs_stat_size(st);
@@ -915,18 +975,36 @@ unsafe extern "C" fn js_read_file_bytes(
     }
     let path = match fs_path_arg(ctx, *argv, "readFileBytes", crate::rt::policy::FsKind::Read) { Ok(p) => p, Err(e) => return e };
 
+    let gated_fd = match crate::rt::policy::open_confined_fd(
+        ctx,
+        crate::rt::policy::FsKind::Read,
+        &path.to_string_lossy(),
+        libc::O_RDONLY,
+        0,
+    ) {
+        Ok(v) => v,
+        Err(crate::rt::policy::OpenError::Denied(d)) => {
+            return crate::rt::policy::throw_denied(ctx, &d)
+        }
+        Err(crate::rt::policy::OpenError::Io(errno)) => return rejected_promise(ctx, errno),
+    };
+
     let mut out: *mut PromiseHandle = ptr::null_mut();
     let promise = sofuu_promise_new(ctx, &mut out);
 
     let r = Box::into_raw(Box::new(RfbReq {
         promise: out,
-        fd: -1,
+        fd: gated_fd.unwrap_or(-1),
         buf: Vec::new(),
         path,
     }));
-    let req = fs_req_alloc();
-    *(req as *mut *mut RfbReq) = r;
-    uv::uv_fs_open(sofuu_loop_get(), req, (*r).path.as_ptr(), libc::O_RDONLY, 0, Some(rfb_open_cb));
+    if gated_fd.is_some() {
+        rfb_after_open(r);
+    } else {
+        let req = fs_req_alloc();
+        *(req as *mut *mut RfbReq) = r;
+        uv::uv_fs_open(sofuu_loop_get(), req, (*r).path.as_ptr(), libc::O_RDONLY, 0, Some(rfb_open_cb));
+    }
 
     promise
 }
@@ -1028,8 +1106,35 @@ unsafe extern "C" fn js_read_file_sync(
         false
     };
 
+    let gated_fd = match crate::rt::policy::open_confined_fd(
+        ctx,
+        crate::rt::policy::FsKind::Read,
+        path_str.as_ref(),
+        libc::O_RDONLY,
+        0,
+    ) {
+        Ok(v) => v,
+        Err(crate::rt::policy::OpenError::Denied(d)) => {
+            return crate::rt::policy::throw_denied(ctx, &d)
+        }
+        Err(crate::rt::policy::OpenError::Io(_)) => {
+            return qjs::JS_ThrowInternalError(ctx, c"readFileSync failed".as_ptr())
+        }
+    };
+    let read_bytes = || -> std::io::Result<Vec<u8>> {
+        #[cfg(unix)]
+        if let Some(fd) = gated_fd {
+            use std::io::Read as _;
+            use std::os::unix::io::FromRawFd;
+            let mut f = std::fs::File::from_raw_fd(fd);
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)?;
+            return Ok(buf);
+        }
+        std::fs::read(path_str.as_ref())
+    };
     if is_utf8 {
-        match std::fs::read_to_string(path_str.as_ref()) {
+        match read_bytes().and_then(|b| String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))) {
             Ok(content) => {
                 let Ok(c_str) = CString::new(content) else {
                     return qjs::JS_ThrowInternalError(ctx, c"invalid utf8 in file".as_ptr());
@@ -1039,7 +1144,7 @@ unsafe extern "C" fn js_read_file_sync(
             Err(_) => qjs::JS_ThrowInternalError(ctx, c"readFileSync failed".as_ptr()),
         }
     } else {
-        match std::fs::read(path_str.as_ref()) {
+        match read_bytes() {
             Ok(bytes) => {
                 let ab = qjs::JS_NewArrayBufferCopy(ctx, bytes.as_ptr(), bytes.len());
                 if qjs::is_exception(ab) {
@@ -1074,6 +1179,28 @@ unsafe extern "C" fn js_write_file_sync(
     let data_val = *argv.add(1);
     let path_str = path.to_string_lossy();
 
+    let write_bytes = |bytes: &[u8]| -> bool {
+        let gated_fd = match crate::rt::policy::open_confined_fd(
+            ctx,
+            crate::rt::policy::FsKind::Write,
+            path_str.as_ref(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+            0o644,
+        ) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        #[cfg(unix)]
+        if let Some(fd) = gated_fd {
+            use std::io::Write as _;
+            use std::os::unix::io::FromRawFd;
+            let mut f = std::fs::File::from_raw_fd(fd);
+            return f.write_all(bytes).is_ok();
+        }
+        let _ = gated_fd;
+        std::fs::write(path_str.as_ref(), bytes).is_ok()
+    };
+
     let mut off: usize = 0;
     let mut len: usize = 0;
     let ab = qjs::JS_GetTypedArrayBuffer(ctx, data_val, &mut off, &mut len, std::ptr::null_mut());
@@ -1083,7 +1210,7 @@ unsafe extern "C" fn js_write_file_sync(
         qjs::sofuu_js_free_value(ctx, ab);
         if !ptr.is_null() && off + len <= ab_len {
             let slice = std::slice::from_raw_parts(ptr.add(off), len);
-            if std::fs::write(path_str.as_ref(), slice).is_err() {
+            if !write_bytes(slice) {
                 return qjs::JS_ThrowInternalError(ctx, c"writeFileSync failed".as_ptr());
             }
             return qjs::sofuu_js_undefined();
@@ -1094,10 +1221,9 @@ unsafe extern "C" fn js_write_file_sync(
     if str_ptr.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"writeFileSync: data must be string or Buffer".as_ptr());
     }
-    let text = CStr::from_ptr(str_ptr).to_bytes();
-    let res = std::fs::write(path_str.as_ref(), text);
+    let text = CStr::from_ptr(str_ptr).to_bytes().to_vec();
     qjs::sofuu_js_free_cstring(ctx, str_ptr);
-    if res.is_err() {
+    if !write_bytes(&text) {
         return qjs::JS_ThrowInternalError(ctx, c"writeFileSync failed".as_ptr());
     }
     qjs::sofuu_js_undefined()

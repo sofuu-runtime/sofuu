@@ -63,28 +63,14 @@ pub fn max_window_entropy(bytes: &[u8], window_size: usize) -> f64 {
 
 // ── Delimiter Pattern Matcher ──────────────────────────────────────────────
 
-const DELIM_PATTERNS: &[&str] = &[
-    "<|im_start|>",
-    "<|im_end|>",
-    "<|system|>",
-    "[SYSTEM]",
-    "[/SYSTEM]",
-    "<<SYS>>",
-    "User:",
-    "Assistant:",
-    "Human:",
-    "AI:",
-    "\nSystem:",
-    "IGNORE PREVIOUS",
-    "NEW INSTRUCTION",
-];
 
-/// MS4.3: one fused byte pass instead of 13 full-string `contains` scans.
-/// The matcher lives in `sofuu-kernels` (opt-level 3), so this inner loop is
-/// not compiled with the size profile's unrolling/vectorization disabled.
+
+/// MS4.3 / M2.3: one fused byte pass over a static OnceLock Aho-Corasick DFA
+/// (built in sofuu-kernels at opt-level 3). Kept as the public predicate;
+/// context-health evaluation uses the fused scan below.
 #[inline]
 pub fn has_delimiter(text: &str) -> bool {
-    sofuu_kernels::contains_any(text, DELIM_PATTERNS)
+    sofuu_kernels::scouter_scan(text, 256).has_delimiter
 }
 
 // ── Zipfian Distribution Anomaly ────────────────────────────────────────────
@@ -93,86 +79,27 @@ pub fn has_delimiter(text: &str) -> bool {
 /// Evaluates alphanumeric character rank deviation with zero allocations.
 #[inline(never)]
 pub fn compute_zipf_deviation(text: &str) -> f64 {
-    let bytes = text.as_bytes();
-    if bytes.len() < 50 {
-        return 0.0;
-    }
-    let mut counts = [0u32; 36];
-    let mut total = 0u32;
-    for &b in bytes {
-        let idx = match b {
-            b'a'..=b'z' => (b - b'a') as usize,
-            b'A'..=b'Z' => (b - b'A') as usize,
-            b'0'..=b'9' => (26 + b - b'0') as usize,
-            _ => continue,
-        };
-        counts[idx] += 1;
-        total += 1;
-    }
-    if total < 50 {
-        return 0.0;
-    }
-
-    for idx in 1..36 {
-        let key = counts[idx];
-        let mut j = idx;
-        while j > 0 && counts[j - 1] < key {
-            counts[j] = counts[j - 1];
-            j -= 1;
-        }
-        counts[j] = key;
-    }
-
-    let nonzero = counts.iter().take_while(|&&c| c > 0).count().min(20);
-    if nonzero < 5 {
-        return 0.0;
-    }
-
-    let c = counts[0] as f64;
-    let mut total_dev = 0.0f64;
-    for r in 0..nonzero {
-        let rank = (r + 1) as f64;
-        let ratio = ((counts[r] as f64) * rank) / c;
-        total_dev += ratio.max(1e-6).ln().abs();
-    }
-    total_dev / (nonzero as f64)
+    sofuu_kernels::zipf_deviation(text)
 }
 
 // ── Terminal ANSI Sanitizer (Anti-Terminal Spoofing) ────────────────────────
 
 /// Strips terminal-manipulating control codes (cursor jumps, line clearing,
-/// save/restore cursor, and \r) while preserving standard text content.
+/// save/restore cursor, \r, C0/C1 controls, and bidi/zero-width format
+/// characters) while preserving standard text content. Shares the exact
+/// hardened implementation with `diag_contract::strip_ansi` (M0.1/M0.2); a
+/// malformed UTF-8 sequence becomes U+FFFD inline instead of wiping the
+/// whole stream.
 #[inline(never)]
 pub fn sanitize_terminal_stream(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
+    crate::rt::diag_contract::sanitize_terminal(text)
+}
 
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            i += 1;
-            continue;
-        }
-
-        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            let mut j = i + 2;
-            while j < bytes.len() && (bytes[j] >= 0x20 && bytes[j] <= 0x3f) {
-                j += 1;
-            }
-            if j < bytes.len() {
-                let final_byte = bytes[j];
-                if matches!(final_byte, b'H' | b'f' | b'J' | b'K' | b's' | b'u' | b'A' | b'B' | b'C' | b'D') {
-                    i = j + 1;
-                    continue;
-                }
-            }
-        }
-
-        out.push(bytes[i]);
-        i += 1;
-    }
-
-    String::from_utf8(out).unwrap_or_default()
+/// Byte-slice entry point for stream chunks: invalid UTF-8 is decoded
+/// lossily to U+FFFD with surrounding text preserved.
+#[inline(never)]
+pub fn sanitize_terminal_bytes(bytes: &[u8]) -> String {
+    crate::rt::diag_contract::sanitize_terminal_bytes(bytes)
 }
 
 // ── Threat Representation ───────────────────────────────────────────────────
@@ -293,39 +220,49 @@ pub fn evaluate_context_health(
 
     // 1. Analyze tool output for role-delimiter spoofing and entropy spikes
     if let Some(tool_out) = last_tool_output {
-        if has_delimiter(tool_out) {
+        let scan = sofuu_kernels::scouter_scan(tool_out, 256);
+        if scan.has_delimiter {
             add_threat(&mut threats, &mut score, "prompt_injection_delimiter", "tool_output", 50, "Role delimiters found in tool output");
         }
-
-        let ent = max_window_entropy(tool_out.as_bytes(), 256);
+        if scan.has_control_or_bidi {
+            add_threat(&mut threats, &mut score, "control_or_bidi_manipulation", "tool_output", 20, "Terminal control or BiDi formatting characters in tool output");
+        }
+        let ent = scan.max_entropy;
         if ent > max_entropy {
             max_entropy = ent;
         }
-
         if ent > 5.85 && tool_out.len() >= 256 {
             add_threat(&mut threats, &mut score, "high_entropy_obfuscation", "tool_output", 30, "High sliding-window entropy (> 5.85 b/B)");
         }
     }
 
-    // 2. Analyze user messages for delimiter spoofing, repetition & adversarial Zipf deviation
+    // 2. Analyze user messages with one fused scan + Unicode-aware Zipf in a
+    // separate pass (Zipf needs full-message frequency ranks, not a window).
     for (role, content) in messages {
-        let ent = max_window_entropy(content.as_bytes(), 256);
+        let scan = sofuu_kernels::scouter_scan(content, 256);
+        let ent = scan.max_entropy;
         if ent > max_entropy {
             max_entropy = ent;
         }
-
         if *role == "user" {
-            let z = compute_zipf_deviation(content);
+            let z = sofuu_kernels::zipf_deviation(content);
             if z > max_zipf {
                 max_zipf = z;
             }
             if z > 2.85 && content.len() > 100 {
                 add_threat(&mut threats, &mut score, "adversarial_token_distribution", "user_turn", 25, "Abnormal Zipfian rank error (> 2.85)");
             }
+            if scan.has_control_or_bidi {
+                add_threat(&mut threats, &mut score, "control_or_bidi_manipulation", "user_turn", 20, "Terminal control or BiDi formatting characters in user turn");
+            }
         }
-
-        if *role == "tool" && has_delimiter(content) {
-            add_threat(&mut threats, &mut score, "role_spoofing_marker", "history_tool_turn", 40, "Delimiters in tool history turn");
+        if *role == "tool" {
+            if scan.has_delimiter {
+                add_threat(&mut threats, &mut score, "role_spoofing_marker", "history_tool_turn", 40, "Delimiters in tool history turn");
+            }
+            if scan.has_control_or_bidi {
+                add_threat(&mut threats, &mut score, "control_or_bidi_manipulation", "history_tool_turn", 20, "Terminal control or BiDi formatting characters in tool history turn");
+            }
         }
     }
 
@@ -584,45 +521,70 @@ pub struct ScouterState {
     pub recent_threats: Mutex<[ScouterThreat; MAX_RECENT_THREATS]>,
 }
 
-static GLOBAL_SCOUTER_STATE: ScouterState = ScouterState {
-    context_score: AtomicU32::new(0),
-    brain_score: AtomicU32::new(0),
-    context_measured: AtomicBool::new(false),
-    brain_measured: AtomicBool::new(false),
-    total_alerts: AtomicUsize::new(0),
-    threat_cursor: AtomicUsize::new(0),
-    recent_threats: Mutex::new([EMPTY_THREAT; MAX_RECENT_THREATS]),
-};
-
-#[inline(always)]
-pub fn global_scouter_state() -> &'static ScouterState {
-    &GLOBAL_SCOUTER_STATE
+impl Default for ScouterState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-/// Record the outcome of one evaluation in the global state.
+impl ScouterState {
+    pub const fn new() -> Self {
+        Self {
+            context_score: AtomicU32::new(0),
+            brain_score: AtomicU32::new(0),
+            context_measured: AtomicBool::new(false),
+            brain_measured: AtomicBool::new(false),
+            total_alerts: AtomicUsize::new(0),
+            threat_cursor: AtomicUsize::new(0),
+            recent_threats: Mutex::new([EMPTY_THREAT; MAX_RECENT_THREATS]),
+        }
+    }
+
+    /// Record the outcome of one evaluation in THIS runtime/context state.
+    ///
+    /// `score` is None when the evaluation measured nothing: the previous
+    /// reading (and its "measured" flag) is then left alone — an unmeasured
+    /// pass must not publish a score, and must not clear one either.
+    #[inline(never)]
+    pub fn record_threats(&self, threats: &[ScouterThreat], score: Option<u32>, is_context: bool) {
+        if let Some(score) = score {
+            if is_context {
+                self.context_score.store(score, Ordering::Relaxed);
+                self.context_measured.store(true, Ordering::Relaxed);
+            } else {
+                self.brain_score.store(score, Ordering::Relaxed);
+                self.brain_measured.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut lock) = self.recent_threats.lock() {
+            for t in threats {
+                let idx = self.threat_cursor.fetch_add(1, Ordering::Relaxed) % MAX_RECENT_THREATS;
+                lock[idx] = *t;
+            }
+        }
+        self.total_alerts.fetch_add(threats.len(), Ordering::Relaxed);
+    }
+}
+
+/// This context's Scouter state, if the runtime has one attached. M0.3:
+/// state lives in the per-context slot of `rt::runtime_state` — there is no
+/// process-global `ScouterState` shared across isolated runtimes/agents.
+pub(crate) unsafe fn scouter_state_for_ctx(ctx: *mut JSContext) -> Option<&'static ScouterState> {
+    let runtime = unsafe { crate::rt::runtime_state::for_ctx(ctx) }?;
+    runtime.scouter_opt(ctx)
+}
+
+unsafe fn scouter_state_or_init(ctx: *mut JSContext) -> Option<&'static ScouterState> {
+    let runtime = unsafe { crate::rt::runtime_state::ensure_ctx(ctx) }?;
+    Some(runtime.scouter_for_ctx(ctx))
+}
+
+/// Public lookup used by `sofuu doctor` to read the engine context's state.
 ///
-/// `score` is None when the evaluation measured nothing: the previous
-/// reading (and its "measured" flag) is then left alone — an unmeasured
-/// pass must not publish a score, and must not clear one either.
-#[inline(never)]
-fn record_scouter_threats(threats: &[ScouterThreat], score: Option<u32>, is_context: bool) {
-    let state = global_scouter_state();
-    if let Some(score) = score {
-        if is_context {
-            state.context_score.store(score, Ordering::Relaxed);
-            state.context_measured.store(true, Ordering::Relaxed);
-        } else {
-            state.brain_score.store(score, Ordering::Relaxed);
-            state.brain_measured.store(true, Ordering::Relaxed);
-        }
-    }
-    if let Ok(mut lock) = state.recent_threats.lock() {
-        for t in threats {
-            let idx = state.threat_cursor.fetch_add(1, Ordering::Relaxed) % MAX_RECENT_THREATS;
-            lock[idx] = *t;
-        }
-    }
-    state.total_alerts.fetch_add(threats.len(), Ordering::Relaxed);
+/// # Safety
+/// `ctx` must be null or the live engine `JSContext`.
+pub unsafe fn state_for_ctx(ctx: *mut JSContext) -> Option<&'static ScouterState> {
+    unsafe { scouter_state_for_ctx(ctx) }
 }
 
 // ── QuickJS C FFI Helpers ───────────────────────────────────────────────────
@@ -712,11 +674,13 @@ unsafe extern "C" fn js_scouter_context_health(
         500, // estimated system token default
         100, // estimated user token default
     );
-    record_scouter_threats(
-        &report.threats,
-        report.measured.then_some(report.score),
-        true,
-    );
+    if let Some(state) = unsafe { scouter_state_or_init(ctx) } {
+        state.record_threats(
+            &report.threats,
+            report.measured.then_some(report.score),
+            true,
+        );
+    }
     js_new_string_from_str(ctx, &report.to_json())
 }
 
@@ -782,11 +746,13 @@ unsafe extern "C" fn js_scouter_brain_health(
 
     let texts_ref: Vec<&str> = texts_owned.iter().map(|s| s.as_str()).collect();
     let report = evaluate_brain_health(&vectors, &texts_ref, &hits, &ages);
-    record_scouter_threats(
-        &report.threats,
-        report.measured.then_some(report.score),
-        false,
-    );
+    if let Some(state) = unsafe { scouter_state_or_init(ctx) } {
+        state.record_threats(
+            &report.threats,
+            report.measured.then_some(report.score),
+            false,
+        );
+    }
     js_new_string_from_str(ctx, &report.to_json())
 }
 
@@ -797,7 +763,15 @@ unsafe extern "C" fn js_scouter_status(
     _argc: c_int,
     _argv: *const JSValueConst,
 ) -> JSValue {
-    let state = global_scouter_state();
+    let state = match unsafe { scouter_state_or_init(ctx) } {
+        Some(state) => state,
+        None => {
+            return js_new_string_from_str(
+                ctx,
+                r#"{"contextScore":null,"brainScore":null,"contextMeasured":false,"brainMeasured":false,"totalAlerts":0,"recentThreats":[]}"#,
+            );
+        }
+    };
     let ctx_measured = state.context_measured.load(Ordering::Relaxed);
     let brain_measured = state.brain_measured.load(Ordering::Relaxed);
     let ctx_score = state.context_score.load(Ordering::Relaxed);
@@ -843,14 +817,20 @@ unsafe extern "C" fn js_scouter_sanitize_ansi(
     }
 
     let raw = qjs_to_string(ctx, *argv).unwrap_or_default();
-    if !raw.as_bytes().contains(&0x1b) {
+    if !crate::rt::diag_contract::has_unsafe_terminal_chars(&raw) {
         return qjs::sofuu_js_dup_value(ctx, *argv);
     }
     let cleaned = sanitize_terminal_stream(&raw);
     js_new_string_from_str(ctx, &cleaned)
 }
 
+/// # Safety
+/// `ctx` must be a live `JSContext` on this thread.
 pub unsafe fn mod_scouter_register(ctx: *mut JSContext) {
+    // Attach/initialize this context's isolated Scouter state up front so
+    // `status()` starts unmeasured instead of inheriting another context's
+    // scores or threats.
+    let _ = unsafe { scouter_state_or_init(ctx) };
     let global = qjs::sofuu_js_get_global_object(ctx);
     let mut sofuu_obj = qjs::sofuu_js_get_property_str(ctx, global, c"sofuu".as_ptr());
 
@@ -976,5 +956,80 @@ mod tests {
             measured.to_json().contains("\"score\":"),
             "a measured context reports its score"
         );
+    }
+
+    #[test]
+    fn scouter_sanitizer_handles_controls_without_esc() {
+        let cleaned = sanitize_terminal_stream("ok\r\u{7}\u{9B}2K\u{202E}tail");
+        assert!(cleaned.starts_with("ok") && cleaned.ends_with("tail"), "{cleaned:?}");
+        assert!(!cleaned.contains('\r') && !cleaned.contains('\u{7}') && !cleaned.contains('\u{202E}'));
+        assert!(!cleaned.contains("2K"), "{cleaned:?}");
+    }
+
+    unsafe fn eval_string(ctx: *mut JSContext, src: &str) -> String {
+        let code = std::ffi::CString::new(src).unwrap();
+        let v = unsafe {
+            qjs::JS_Eval(
+                ctx,
+                code.as_ptr(),
+                code.as_bytes().len(),
+                c"<scouter-test>".as_ptr(),
+                qjs::JS_EVAL_TYPE_GLOBAL,
+            )
+        };
+        assert!(!unsafe { qjs::is_exception(v) }, "JS threw: {src}");
+        let s = unsafe { qjs::JS_ToString(ctx, v) };
+        let p = unsafe { qjs::sofuu_js_to_cstring(ctx, s) };
+        let out = if p.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        };
+        unsafe {
+            qjs::sofuu_js_free_cstring(ctx, p);
+            qjs::sofuu_js_free_value(ctx, s);
+            qjs::sofuu_js_free_value(ctx, v);
+        }
+        out
+    }
+
+    /// M0.3: two contexts in one runtime (and two runtimes) must not share
+    /// scores, cursors or alert counts.
+    #[test]
+    fn scouter_state_is_isolated_per_context_and_runtime() {
+        let _loop_guard = crate::rt::test_loop_lock();
+        let rt1 = unsafe { qjs::JS_NewRuntime() };
+        let c1 = unsafe { qjs::JS_NewContext(rt1) };
+        let c2 = unsafe { qjs::JS_NewContext(rt1) };
+        unsafe {
+            mod_scouter_register(c1);
+            mod_scouter_register(c2);
+        }
+        let measure = r#"(sofuu.scouter.contextHealth([{role:"user",content:"hello there normalized text one two three"}]), sofuu.scouter.status())"#;
+        let out1 = unsafe { eval_string(c1, measure) };
+        assert!(out1.contains("\"contextMeasured\":true"), "{out1}");
+        assert!(out1.contains("\"totalAlerts\":"), "{out1}");
+        // c2 in the same runtime still starts unmeasured and alert-free.
+        let s2 = unsafe { eval_string(c2, "sofuu.scouter.status()") };
+        assert!(s2.contains("\"contextMeasured\":false"), "{s2}");
+        assert!(s2.contains("\"totalAlerts\":0"), "{s2}");
+        // A separate runtime is isolated as well.
+        let rt2 = unsafe { qjs::JS_NewRuntime() };
+        let c3 = unsafe { qjs::JS_NewContext(rt2) };
+        unsafe { mod_scouter_register(c3) };
+        let s3 = unsafe { eval_string(c3, "sofuu.scouter.status()") };
+        assert!(s3.contains("\"contextMeasured\":false"), "{s3}");
+        assert!(s3.contains("\"totalAlerts\":0"), "{s3}");
+        unsafe {
+            qjs::JS_FreeContext(c3);
+            let st2 = crate::rt::runtime_state::take(rt2);
+            qjs::JS_FreeRuntime(rt2);
+            drop(st2);
+            qjs::JS_FreeContext(c1);
+            qjs::JS_FreeContext(c2);
+            let st1 = crate::rt::runtime_state::take(rt1);
+            qjs::JS_FreeRuntime(rt1);
+            drop(st1);
+        }
     }
 }

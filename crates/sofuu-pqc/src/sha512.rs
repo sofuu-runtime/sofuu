@@ -118,7 +118,28 @@ impl Default for Sha512 {
     }
 }
 
+const H384: [u64; 8] = [
+    0xcbbb9d5dc1059ed8,
+    0x629a292a367cd507,
+    0x9159015a3070dd17,
+    0x152fecd8f70e5939,
+    0x67332667ffc00b31,
+    0x8eb44a8768581511,
+    0xdb0c2e0d64f98fa7,
+    0x47b5481dbefa4fa4,
+];
+
 impl Sha512 {
+    /// Fresh SHA-512 state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Finish and return the digest (alias for [`Self::finish`]).
+    pub fn finalize(self) -> [u8; 64] {
+        self.finish()
+    }
+
     fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
         let mut w = [0u64; 80];
         for i in 0..16 {
@@ -207,6 +228,17 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
     let mut h = Sha512::default();
     h.update(data);
     h.finish()
+}
+
+/// One-shot SHA-384: SHA-512 compression with the SHA-384 IV, truncated to
+/// 48 bytes (FIPS 180-4).
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    let mut h = Sha512 { state: H384, ..Default::default() };
+    h.update(data);
+    let full = h.finish();
+    let mut out = [0u8; 48];
+    out.copy_from_slice(&full[..48]);
+    out
 }
 
 #[cfg(test)]

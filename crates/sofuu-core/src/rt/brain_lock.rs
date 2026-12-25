@@ -157,8 +157,8 @@ impl BrainLock {
         /* W2.1: a shared handle only releases the kernel lock when it is the
          * LAST handle for this path in the process. */
         if let Some(entry) = self.shared.take() {
-            let mut reg = in_process_registry().lock().expect("lock registry");
-            let mut e = entry.lock().expect("lock entry");
+            let mut reg = in_process_registry().lock().unwrap_or_else(|e| e.into_inner());
+            let mut e = entry.lock().unwrap_or_else(|e| e.into_inner());
             e.refs = e.refs.saturating_sub(1);
             if e.refs == 0 {
                 if let Some(file) = e.file.take() {
@@ -313,10 +313,10 @@ pub fn acquire(brain: &str, mode: Mode) -> Result<BrainLock, LockError> {
      * every in-process reopen (after close(), or a second handle in a test)
      * would be reported as "another writer holds it" and refused. */
     {
-        let reg = in_process_registry().lock().expect("lock registry");
+        let reg = in_process_registry().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = reg.get(&lock_file) {
             let upgraded = {
-                let mut e = entry.lock().expect("lock entry");
+                let mut e = entry.lock().unwrap_or_else(|e| e.into_inner());
                 e.refs += 1;
                 (e.refs, mode)
             };
@@ -363,7 +363,7 @@ pub fn acquire(brain: &str, mode: Mode) -> Result<BrainLock, LockError> {
     }));
     in_process_registry()
         .lock()
-        .expect("lock registry")
+        .unwrap_or_else(|e| e.into_inner())
         .insert(lock_file, entry.clone());
     Ok(BrainLock {
         file: None,

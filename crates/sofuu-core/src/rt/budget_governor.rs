@@ -540,6 +540,18 @@ impl BudgetGovernor {
     /// Kernel address-space ceiling handed to a spawned companion. The
     /// emulator maps OS fonts lazily, so a strict RSS-sized `RLIMIT_AS` would
     /// kill a healthy render; give it 6x the RSS budget with a 2 GiB floor.
+    /// Separate address-space headroom multiplier for the emulator's
+    /// SOFUU_EMU_MEM_BUDGET_MB RSS cap (fonts/images are lazily mapped). An
+    /// operator can tune it with SOFUU_EMU_HEADROOM_MULTIPLIER (1..=64);
+    /// default 6 preserves the 6x policy.
+    pub fn emu_headroom_multiplier() -> u64 {
+        std::env::var("SOFUU_EMU_HEADROOM_MULTIPLIER")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|m| m.clamp(1, 64))
+            .unwrap_or(6)
+    }
+
     pub fn rlimit_as_bytes(class: WorkerClass, rss_cap: Option<u64>) -> Option<u64> {
         if std::env::var_os("SOFUU_NO_RLIMIT").is_some() {
             return None;
@@ -547,7 +559,9 @@ impl BudgetGovernor {
         match (class, rss_cap) {
             // The root process is never capped: it IS the budget.
             (WorkerClass::Coordinator | WorkerClass::Micro, _) => None,
-            (WorkerClass::Emu, Some(cap)) => Some(cap.saturating_mul(6).max(2 * 1024 * MIB)),
+            (WorkerClass::Emu, Some(cap)) => {
+                Some(cap.saturating_mul(Self::emu_headroom_multiplier()).max(2 * 1024 * MIB))
+            }
             (_, Some(cap)) => Some(cap.saturating_mul(3).max(256 * MIB)),
             _ => None,
         }

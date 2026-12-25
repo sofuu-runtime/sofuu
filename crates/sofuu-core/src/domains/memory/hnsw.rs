@@ -1603,7 +1603,18 @@ impl Hnsw {
                             ),
                         ));
                     }
-                    slot.as_ref().expect("arena initialized").clone()
+                    match slot.as_ref() {
+                        Some(a) => a.clone(),
+                        None => {
+                            let a = sofuu_alloc::SofuuArena::new_shared(
+                                64 * 1024,
+                                sofuu_alloc::ArenaMode::RetainOneChunk,
+                                sofuu_alloc::account::MemoryAccount::global(sofuu_alloc::AccountId::Brain(0)),
+                            );
+                            *slot = Some(a.clone());
+                            a
+                        }
+                    }
                 };
                 // SAFETY: prior non-nested query on this thread returned.
                 unsafe { arena.reset_shared() };
@@ -1626,8 +1637,23 @@ impl Hnsw {
                 }
             };
             let mut expanded = 0usize;
-            let mut candidates: BinaryHeap<Cand> = BinaryHeap::new(); // min-heap: closest pops
-            let mut results: BinaryHeap<FarCand> = BinaryHeap::new(); // max-heap: worst on top
+            // M2.6: recycle the candidate/result heap backing Vecs per thread
+            // instead of allocating fresh scratch on every query.
+            thread_local! {
+                static HEAP_SCRATCH: std::cell::RefCell<(Vec<Cand>, Vec<FarCand>)> =
+                    const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+            }
+            let (mut cvec, mut rvec) = HEAP_SCRATCH.with(|h| h.replace((Vec::new(), Vec::new())));
+            cvec.clear();
+            rvec.clear();
+            if cvec.capacity() < ef {
+                cvec.reserve(ef - cvec.capacity());
+            }
+            if rvec.capacity() < ef + 4 {
+                rvec.reserve(ef + 4 - rvec.capacity());
+            }
+            let mut candidates: BinaryHeap<Cand> = BinaryHeap::from(cvec); // min-heap: closest pops
+            let mut results: BinaryHeap<FarCand> = BinaryHeap::from(rvec); // max-heap: worst on top
 
             let d0 = self.dist_query(q, ep);
             candidates.push(Cand { dist: d0, id: ep });
@@ -1680,7 +1706,14 @@ impl Hnsw {
             // results is a max-heap (worst on top); drain into sorted-by-dist vec.
             let mut out: Vec<FarCand> = results.into_sorted_vec();
             out.sort_by(|a, b| a.dist.total_cmp(&b.dist));
-            out.into_iter().map(|c| c.id).collect()
+            let ids: Vec<u32> = out.iter().map(|c| c.id).collect();
+            // Return both backing Vecs to the thread-local scratch cache.
+            let cvec_back = candidates.into_vec();
+            out.clear();
+            HEAP_SCRATCH.with(|h| {
+                *h.borrow_mut() = (cvec_back, out);
+            });
+            ids
         })
     }
 

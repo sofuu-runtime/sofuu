@@ -97,7 +97,7 @@ mod impl_qtsq {
      * ══════════════════════════════════════════════════════════════ */
 
     unsafe fn qtsq_adapter_encrypt(ctx: *mut QtsqContext) -> c_int {
-        let pw = CString::new(sofuu_qtsq_password()).unwrap_or_default();
+        let pw = crate::rt::brain_key::SecretCString::new(sofuu_qtsq_password());
         qtsq::qtsq_vault_encrypt_password(ctx, pw.as_ptr())
     }
 
@@ -110,12 +110,16 @@ mod impl_qtsq {
         if !(*ctx).is_encrypted() {
             return Ok(false);
         }
-        let pw = CString::new(sofuu_qtsq_password()).unwrap_or_default();
+        let pw = crate::rt::brain_key::SecretCString::new(sofuu_qtsq_password());
         if qtsq::qtsq_vault_decrypt_password(ctx, pw.as_ptr()) == QTSQ_OK {
             return Ok(false);
         }
-        let legacy = CString::new(SOFUU_QTSQ_LEGACY_PASSWORD).unwrap_or_default();
+        let legacy = crate::rt::brain_key::SecretCString::new(SOFUU_QTSQ_LEGACY_PASSWORD.to_string());
         if qtsq::qtsq_vault_decrypt_password(ctx, legacy.as_ptr()) == QTSQ_OK {
+            if crate::rt::brain_key::strict_vault_enabled() {
+                crate::rt::brain_key::report_strict_vault_refusal();
+                return Err(crate::rt::brain_store::ERR_STRICT_VAULT);
+            }
             return Ok(true);
         }
         Err(qtsq::QTSQ_ERR_FORMAT)
@@ -1773,6 +1777,11 @@ mod impl_qtsq {
         /// Record VERSIONS lost with those files. An upper bound on lost
         /// memories: a later version of the same id may have survived.
         dropped_versions: usize,
+        /// W3.5 per-record CRC failures inside otherwise valid segments.
+        /// Those records are dropped by `read_segment_report`; unlike a
+        /// missing/torn segment the file itself still verifies, so this is
+        /// tracked separately to trigger a clean rewrite and manifest heal.
+        per_record_dropped: usize,
         any_legacy: bool,
         /// A gap in the survivor ids forced a renumbering.
         renumbered: bool,
@@ -1788,6 +1797,7 @@ mod impl_qtsq {
                 || !self.missing.is_empty()
                 || !self.left_in_place.is_empty()
                 || self.renumbered
+                || self.per_record_dropped > 0
         }
     }
 
@@ -1834,7 +1844,10 @@ mod impl_qtsq {
          */
         let mut preloaded: std::collections::HashMap<
             String,
-            (Option<String>, Result<(Vec<crate::rt::brain_store::SegRecord>, bool), c_int>),
+            (
+                Option<String>,
+                Result<(crate::rt::brain_store::SegmentRead, bool), c_int>,
+            ),
         > = {
             let files: Vec<(String, String)> = m
                 .segments
@@ -1858,7 +1871,7 @@ mod impl_qtsq {
                             let mut local = Vec::with_capacity(part.len());
                             for (name, path) in part {
                                 let digest = crate::rt::brain_store::file_digest(path);
-                                let read = crate::rt::brain_store::read_segment_ex(path);
+                                let read = crate::rt::brain_store::read_segment_report(path);
                                 local.push((name.clone(), (digest, read)));
                             }
                             collected.lock().expect("segment preload").extend(local);
@@ -1910,10 +1923,10 @@ mod impl_qtsq {
             let t0 = std::time::Instant::now();
             let decode = match pre {
                 Some((_, r)) => r,
-                None => crate::rt::brain_store::read_segment_ex(&file),
+                None => crate::rt::brain_store::read_segment_report(&file),
             };
             t_decode += t0.elapsed().as_secs_f64() * 1000.0;
-            let (recs, legacy) = match decode {
+            let (read, legacy) = match decode {
                 Ok(v) => v,
                 Err(_) => {
                     if readonly {
@@ -1960,6 +1973,12 @@ mod impl_qtsq {
                     continue;
                 }
             };
+            let dropped = read.dropped;
+            let recs = read.records;
+            if dropped > 0 {
+                scan.per_record_dropped += dropped;
+                scan.dropped_versions += dropped;
+            }
             /* W1.1 (+W1.8): a segment is a TRUST boundary as much as the JS
              * argument is. A NaN/Inf component — written by an older build, a
              * hostile file, or a codec bug — would poison every distance in
@@ -2108,7 +2127,7 @@ mod impl_qtsq {
         let dir = crate::rt::brain_store::segments_dir(path);
         let mut segments = scan.segments.clone();
         let mut epoch = m.epoch.max(1);
-        if scan.renumbered && !scan.recs.is_empty() {
+        if (scan.renumbered || scan.per_record_dropped > 0) && !scan.recs.is_empty() {
             let dim = scan.recs[0].vec.len();
             epoch += 1;
             match write_segment_chunks(&dir, epoch, 1, dim, &scan.recs, plaintext) {
@@ -8115,6 +8134,44 @@ mod impl_qtsq {
                 "after migration the legacy password must not open the manifest"
             );
         }
+        crate::rt::brain_key::set_test_key(None);
+    }
+
+    /// M0.5: strict vault mode refuses the legacy fallback silently opening a
+    /// legacy-encrypted store, while the explicit rekey window migrates it.
+    #[test]
+    fn strict_vault_refuses_legacy_fallback_until_rekeyed() {
+        crate::rt::brain_key::set_test_key(Some(
+            "ee55ff6600112233445566778899aabbccddeeff00112233aa44bb55cc66dd77",
+        ));
+        crate::rt::brain_key::set_test_strict(Some(true));
+        let dir = fresh_test_dir("strict-vault");
+        let path = dir.join("brain.qtsq");
+        let p = path.to_str().unwrap().to_string();
+        let dim = 16;
+        unsafe { write_legacy_encrypted_brain(&p, dim, &["legacy one"]) };
+        let before = std::fs::read(&path).unwrap();
+
+        assert!(
+            unsafe { cma_open_loaded(&p, dim, Some(crate::embedding::INPUT_EMBEDDER_ID)) }.is_none(),
+            "strict vault must refuse the legacy password fallback"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before, "refusal leaves bytes untouched");
+
+        /* Explicit rekey path opens, migrates and backs up. */
+        let mut shell = crate::rt::brain_key::with_legacy_vault_allowed(|| unsafe {
+            cma_open_loaded(&p, dim, Some(crate::embedding::INPUT_EMBEDDER_ID))
+        })
+        .expect("explicit rekey window may read legacy");
+        assert!(shell.legacy_encryption);
+        assert_eq!(unsafe { cma_flush(&mut shell) }, 0);
+        drop(shell);
+
+        /* Strict mode now opens it under the machine key without the window. */
+        let ok = unsafe { cma_open_loaded(&p, dim, Some(crate::embedding::INPUT_EMBEDDER_ID)) };
+        assert!(ok.is_some(), "rekeyed store opens under strict mode");
+        assert!(!crate::rt::brain_key::with_legacy_vault_allowed(|| false));
+        crate::rt::brain_key::set_test_strict(None);
         crate::rt::brain_key::set_test_key(None);
     }
 

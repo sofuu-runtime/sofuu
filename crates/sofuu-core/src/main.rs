@@ -160,7 +160,7 @@ fn print_help() {
     println!("  sofuu eval \"<code>\"      Evaluate JS inline (prints value; -q to silence)");
     println!("  sofuu repl               Interactive QuickJS evaluation REPL");
     println!("  sofuu bundle <entry.js>  Bundle nested ESM/TypeScript imports to a single file (-o <out.js>)");
-    println!("  sofuu compile <entry>    Compile to standalone native binary (-o, --profile micro|lean|full, --embed-brain, --policy|--dev)");
+    println!("  sofuu compile <entry>    Compile to standalone native binary (-o, --profile micro|lean|full, --target, --embed-brain, --policy|--dev)");
     println!("  sofuu inspect-binary <b> Inspect a compiled artifact offline: manifest, capabilities, hashes (--json)");
     println!("  sofuu sdk-verify         Third-party integration gate: header codes, ABI symbols, compile gate, refusal shapes (--json)");
     println!("  sofuu compile-bc <entry> Compile JavaScript/TypeScript directly to AOT QuickJS bytecode (-o <out.bc>)");
@@ -284,6 +284,7 @@ fn print_help() {
     println!("  sofuu doctor             Run environment health check (QTSQ, Metal GPU, SIMD, policy)");
     println!("  sofuu version            Print version, commit hash, and target architecture");
     println!("  sofuu --js-gc-threshold <m> Set the QuickJS GC threshold in MiB (default 8-16 by host)");
+    println!("  sofuu --js-mem-limit <m>    Set the QuickJS heap limit in MiB (default quarter of RAM)");
     println!("  sofuu licenses           Print open-source licenses and attribution");
     println!("  sofuu help               Print this help overview");
     println!("  sofuu <command> --help   Show detailed help and all flags for a subcommand");
@@ -418,6 +419,7 @@ fn print_subcommand_help(cmd: &str) -> bool {
                --full                   compile with all engines included (same as --with-inference)\n\
                --with-inference         bundle full local inference engine inside binary\n\
                --base <path>            use a custom base executable binary\n\
+               --target <name>           pick a target base (darwin-arm64|darwin-x86_64|linux-x86_64|linux-arm64|windows-x86_64)\n\
                --embed-brain <file>     carry a brain; `sofuu.memory.embedded` opens it\n\
                --policy <file>          attach a policy document; strict builds require one\n\
                                         when the entry touches fs/net/exec/mcp/memory/ui/wasm\n\
@@ -931,11 +933,11 @@ fn print_repl_value(display: &str) {
     let _ = out.flush();
 }
 
-/// Drop ANSI SGR sequences (ESC '[' … final letter).
+/// Drop ANSI SGR sequences (ESC '[' … final letter) for the eval display.
 ///
-/// cli_protocols.rs, doctor.rs and modules/process.rs each carry this same
-/// private helper for the same reason: a value read back through `eval_repl`
-/// arrives painted, and whatever consumes it wants the text.
+/// cli_protocols.rs, doctor.rs and modules/process.rs route through
+/// `sofuu_core::rt::diag_contract::strip_ansi` (M1.7); this binary-only
+/// helper stays for the eval display path that predates the shared scrubber.
 fn strip_sgr(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars().peekable();
@@ -2619,6 +2621,63 @@ fn run_web_companion(args: &[String]) -> Option<ExitCode> {
     }
 }
 
+/// Report a `sofuu-web compile --web` launcher payload (SFUUWEB1/2 trailer).
+fn report_web_payload(
+    path: &str,
+    bytes: &[u8],
+    web: &sofuu_core::compiler::WebPayloadInfo,
+    want_json: bool,
+) -> ExitCode {
+    let files = web
+        .payload
+        .get(..4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0);
+    let sha = web
+        .sha256
+        .as_ref()
+        .map(|d| sofuu_core::rt::digest::hex(d));
+    let report = serde_json::json!({
+        "path": path,
+        "bytes": bytes.len(),
+        "format": "sofuu-web-aot",
+        "webTrailerVersion": web.version,
+        "payloadBytes": web.payload.len(),
+        "files": files,
+        "sha256": sha,
+        "verified": web.version == 2,
+        "executed": false,
+    });
+    if want_json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("\x1b[31mError:\x1b[0m cannot render the report: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    println!("\x1b[1msofuu inspect-binary\x1b[0m");
+    println!("  File:    {path} ({} B)", bytes.len());
+    println!(
+        "  Format:  sofuu-web AOT launcher · trailer v{} · {} file(s) · {} B archive",
+        web.version,
+        files,
+        web.payload.len()
+    );
+    println!(
+        "  Hash:    {}",
+        match &sha {
+            Some(s) => format!("sha256 {s} (verified)"),
+            None => "(none — legacy SFUUWEB1 trailer has no checksum)".to_string(),
+        }
+    );
+    println!("\x1b[90mNothing was executed: this report is parsed from the file.\x1b[0m");
+    ExitCode::SUCCESS
+}
+
 fn cmd_inspect_binary(args: &[String]) -> ExitCode {
     let Some(path) = args.get(2).filter(|p| !p.starts_with('-')) else {
         eprintln!("Usage: sofuu inspect-binary <bin> [--json]");
@@ -2635,11 +2694,24 @@ fn cmd_inspect_binary(args: &[String]) -> ExitCode {
     let payload = match sofuu_core::compiler::embedded_payload(&bytes) {
         Ok(Some(p)) => p,
         Ok(None) => {
-            eprintln!(
-                "\x1b[31mError:\x1b[0m {path} carries no Sofuu payload (not a compiled agent, \
-                 or the trailer is missing)"
+            let require_v2 = matches!(
+                std::env::var("SOFUU_AOT_VERIFY").ok().as_deref(),
+                Some("1") | Some("true") | Some("yes")
             );
-            return ExitCode::FAILURE;
+            match sofuu_core::compiler::web_embedded_payload(&bytes, require_v2) {
+                Ok(Some(web)) => return report_web_payload(path, &bytes, &web, want_json),
+                Ok(None) => {
+                    eprintln!(
+                        "\x1b[31mError:\x1b[0m {path} carries no Sofuu payload (not a compiled agent, \
+                         or the trailer is missing)"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    eprintln!("\x1b[31mError:\x1b[0m {path}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
         Err(e) => {
             eprintln!("\x1b[31mError:\x1b[0m {path}: {e}");
@@ -2798,6 +2870,59 @@ struct CompileArgs {
     options: sofuu_core::compiler::CompileOptions,
 }
 
+/// M10.3: --target resolves a prebuilt base executable for cross compilation.
+/// The host target uses the running executable; other targets must already have
+/// a base binary in dist/ (or SOFUU_COMPILE_BASE_<TARGET>) so we never pretend a
+/// foreign artifact was produced from the local binary.
+fn resolve_target_base(raw: &str) -> Result<Option<String>, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    let key = match norm.as_str() {
+        "darwin-arm64" | "macos-arm64" | "aarch64-apple-darwin" | "arm64-apple-darwin" => "darwin-arm64",
+        "darwin-x86_64" | "macos-x86_64" | "x86_64-apple-darwin" => "darwin-x86_64",
+        "linux-x86_64" | "x86_64-unknown-linux-musl" | "x86_64-unknown-linux-gnu" | "x86_64-linux" => "linux-x86_64",
+        "linux-arm64" | "linux-aarch64" | "aarch64-unknown-linux-musl" | "aarch64-unknown-linux-gnu" => "linux-arm64",
+        "windows-x86_64" | "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc" => "windows-x86_64",
+        other => {
+            return Err(format!(
+                "unknown --target '{other}' (expected darwin-arm64, darwin-x86_64, linux-x86_64, linux-arm64, or windows-x86_64)"
+            ))
+        }
+    };
+    let host = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "darwin-arm64",
+        ("macos", "x86_64") => "darwin-x86_64",
+        ("linux", "x86_64") => "linux-x86_64",
+        ("linux", "aarch64") => "linux-arm64",
+        ("windows", "x86_64") => "windows-x86_64",
+        _ => "",
+    };
+    if key == host {
+        return Ok(None);
+    }
+    let env_key = format!("SOFUU_COMPILE_BASE_{}", key.to_ascii_uppercase().replace('-', "_"));
+    if let Ok(p) = std::env::var(&env_key) {
+        if !p.trim().is_empty() {
+            if std::path::Path::new(&p).is_file() {
+                return Ok(Some(p));
+            }
+            return Err(format!("{env_key} does not name a file: {p}"));
+        }
+    }
+    let candidates = [
+        format!("dist/sofuu-{key}"),
+        format!("dist/sofuu-{key}.exe"),
+    ];
+    for cand in &candidates {
+        if std::path::Path::new(cand).is_file() {
+            return Ok(Some(cand.clone()));
+        }
+    }
+    Err(format!(
+        "--target {key}: no prebuilt base executable found (looked for {}; build the cross target or pass --base <path>)",
+        candidates.join(", ")
+    ))
+}
+
 /// `sofuu compile <entry.ts|js> [-o <out>] [--embed-brain <file.qtsq>] [--no-strip]`
 ///
 /// A trailing flag that expects a value is an ERROR, not a silently ignored
@@ -2809,6 +2934,7 @@ fn parse_compile_args(rest: &[String]) -> Result<CompileArgs, String> {
      * silently re-gated by upgrading. */
     let mut options = sofuu_core::compiler::CompileOptions::release();
     let mut entry: Option<String> = None;
+    let mut target: Option<String> = None;
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i].as_str();
@@ -2841,6 +2967,17 @@ fn parse_compile_args(rest: &[String]) -> Result<CompileArgs, String> {
             }
             _ if a.starts_with("--base=") => {
                 options.base = Some(a["--base=".len()..].to_string());
+                i += 1;
+            }
+            "--target" => {
+                let v = rest
+                    .get(i + 1)
+                    .ok_or_else(|| "--target requires a target name".to_string())?;
+                target = Some(v.clone());
+                i += 2;
+            }
+            _ if a.starts_with("--target=") => {
+                target = Some(a["--target=".len()..].to_string());
                 i += 1;
             }
             "--profile" => {
@@ -2933,11 +3070,22 @@ fn parse_compile_args(rest: &[String]) -> Result<CompileArgs, String> {
     let Some(entry) = entry else {
         return Err(
             "'sofuu compile' requires an entry file\nUsage: sofuu compile <entry.ts|js|kaze> \
-             [-o <out>] [--lean|--full|--micro] [--embed-brain <file.qtsq>] \
+             [-o <out>] [--target <target>] [--lean|--full|--micro] [--embed-brain <file.qtsq>] \
              [--policy <file> | --no-policy] [--dev] [--no-verify]"
                 .to_string(),
         );
     };
+    if let Some(t) = target {
+        let resolved = resolve_target_base(&t)?;
+        if let Some(base_path) = resolved {
+            if options.base.is_none() {
+                options.base = Some(base_path);
+            }
+            // A foreign binary cannot be executed on this host for the C6
+            // boot probe; record unverified instead of pretending it ran.
+            options.verify = false;
+        }
+    }
     Ok(CompileArgs { entry, options })
 }
 
@@ -3846,10 +3994,23 @@ fn cmd_serve(rt: &SofuuRuntime, args: &[String]) -> i32 {
         Some(home)
     }
 
-    // Default brain path.
+    // Default brain path — M4.5: the SAME project-local chain `sofuu chat`
+    // and the agent runtime use (<cwd>/.sofuu/brain/brain.qtsq, then
+    // ~/.sofuu/brain/brain.qtsq) so a memory stored through serve is
+    // recalled by chat in the same workspace and vice versa.
     if brain_path.is_empty() {
-        let home = home_checked().unwrap_or_else(|| ".".into());
-        brain_path = format!("{home}/.sofuu_brain.qtsq");
+        let cwd_local = std::env::current_dir()
+            .ok()
+            .map(|d| d.join(".sofuu").join("brain").join("brain.qtsq"))
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty());
+        brain_path = match cwd_local {
+            Some(p) => p,
+            None => {
+                let home = home_checked().unwrap_or_else(|| ".".into());
+                format!("{home}/.sofuu/brain/brain.qtsq")
+            }
+        };
     }
 
     // Generate a token if none supplied. 16 bytes from /dev/urandom — a
@@ -4560,6 +4721,42 @@ fn take_js_gc_threshold(args: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Consume --js-mem-limit <MiB> / --js-mem-limit=<MiB> (alias
+/// --js-heap-limit) and export SOFUU_JS_HEAP_MB for engine_create. Same
+/// fail-closed validation as --js-gc-threshold.
+fn take_js_mem_limit(args: &mut Vec<String>) -> Result<(), String> {
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].clone();
+        let value = if arg == "--js-mem-limit" || arg == "--js-heap-limit" {
+            if i + 1 >= args.len() {
+                return Err("--js-mem-limit needs a value in MiB".to_string());
+            }
+            let v = args[i + 1].clone();
+            args.drain(i..=i + 1);
+            v
+        } else if let Some(v) = arg
+            .strip_prefix("--js-mem-limit=")
+            .or_else(|| arg.strip_prefix("--js-heap-limit="))
+        {
+            let v = v.to_string();
+            args.remove(i);
+            v
+        } else {
+            i += 1;
+            continue;
+        };
+        let mb: u64 = value
+            .parse()
+            .map_err(|_| format!("--js-mem-limit '{value}' is not a number of MiB"))?;
+        if mb < 16 {
+            return Err("--js-mem-limit must be at least 16 MiB".to_string());
+        }
+        std::env::set_var("SOFUU_JS_HEAP_MB", mb.min(65536).to_string());
+    }
+    Ok(())
+}
+
 /// PLAN-ADAPTIVE-COORDINATOR: managed commands own the always-on coordinator.
 /// One-shot commands never call this, and non-Unix targets (no UDS control
 /// socket) start nothing.
@@ -4617,6 +4814,10 @@ fn main() -> ExitCode {
      * sees it and no subcommand parser has to know about it. It sets the
      * same environment variable the engine reads at `engine_create`. */
     if let Err(e) = take_js_gc_threshold(&mut args) {
+        eprintln!("\x1b[31mError:\x1b[0m {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = take_js_mem_limit(&mut args) {
         eprintln!("\x1b[31mError:\x1b[0m {e}");
         return ExitCode::FAILURE;
     }
@@ -5050,7 +5251,12 @@ fn main() -> ExitCode {
              * answers from the BINARY, so a release archive without docs/
              * still reports every code it can emit. */
             if args.iter().any(|a| a == "--errors") {
-                print!("{}", include_str!("../../../src/error_codes.json"));
+                let gz = include_bytes!(concat!(env!("OUT_DIR"), "/error_codes.json.gz"));
+                print!(
+                    "{}",
+                    sofuu_core::shipped::inflate_gz(gz, "src/error_codes.json")
+                        .unwrap_or_default()
+                );
                 return ExitCode::SUCCESS;
             }
             let rt = match SofuuRuntime::init() {

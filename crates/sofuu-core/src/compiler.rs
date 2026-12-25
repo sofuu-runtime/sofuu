@@ -60,6 +60,12 @@ const PAYLOAD_HEADER_LEN_V1: usize = 28;
 const PAYLOAD_HEADER_LEN: usize = 32;
 
 const FLAG_BC_GZIPPED: u16 = 1 << 0;
+/// Trailer flag: an optional SOFUUSIG signature block sits between the
+/// payload and the trailer (M3.5, Ed25519 + ML-DSA dual envelope).
+const TRAILER_FLAG_PQC_SIGNED: u16 = 1 << 0;
+/// Magic of the optional payload-signature block.
+const SIG_BLOCK_MAGIC: &[u8; 8] = b"SOFUUSIG";
+const SIG_CTX: &[u8] = b"sofuu-bin-v1";
 
 /* ------------------------------------------------------------------ */
 /* Trailer                                                             */
@@ -71,6 +77,10 @@ pub struct Trailer {
     pub flags: u16,
     pub payload_len: u64,
     pub crc32: u32,
+    /// Optional signature-block length stored between payload and trailer.
+    /// Zero on old artifacts (the reserved bytes were zero), so v1 layout
+    /// stays fully backward compatible.
+    pub sig_len: u32,
 }
 
 impl Trailer {
@@ -81,8 +91,7 @@ impl Trailer {
         out[14..16].copy_from_slice(&self.flags.to_le_bytes());
         out[16..24].copy_from_slice(&self.payload_len.to_le_bytes());
         out[24..28].copy_from_slice(&self.crc32.to_le_bytes());
-        /* 28..32 reserved — zeros, so a future field can take them without
-         * moving any offset a reader already knows. */
+        out[28..32].copy_from_slice(&self.sig_len.to_le_bytes());
         out
     }
 
@@ -98,6 +107,7 @@ impl Trailer {
             flags: u16::from_le_bytes([bytes[14], bytes[15]]),
             payload_len: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
             crc32: u32::from_le_bytes(bytes[24..28].try_into().ok()?),
+            sig_len: u32::from_le_bytes(bytes[28..32].try_into().ok()?),
         })
     }
 }
@@ -395,8 +405,13 @@ fn find_trailer(bytes: &[u8]) -> Option<Found> {
 /// (base + payload1 + payload2 + …).
 pub fn base_len(bytes: &[u8]) -> usize {
     match find_trailer(bytes) {
-        Some(f) if f.trailer.payload_len <= f.trailer_at as u64 => {
-            f.trailer_at - f.trailer.payload_len as usize
+        Some(f)
+            if f.trailer
+                .payload_len
+                .saturating_add(f.trailer.sig_len as u64)
+                <= f.trailer_at as u64 =>
+        {
+            f.trailer_at - f.trailer.payload_len as usize - f.trailer.sig_len as usize
         }
         _ => bytes.len(),
     }
@@ -404,17 +419,119 @@ pub fn base_len(bytes: &[u8]) -> usize {
 
 /// base ‖ payload ‖ trailer — the entire artifact, before any code signature.
 pub fn assemble(base: &[u8], payload: &[u8]) -> Vec<u8> {
+    assemble_with_signature(base, payload, None)
+}
+
+/// base ‖ payload ‖ optional signature block ‖ trailer.
+pub fn assemble_with_signature(base: &[u8], payload: &[u8], sig_block: Option<&[u8]>) -> Vec<u8> {
+    let sig_len = sig_block.map_or(0, |b| b.len() as u32);
     let trailer = Trailer {
         version: TRAILER_VERSION,
-        flags: 0,
+        flags: if sig_block.is_some() { TRAILER_FLAG_PQC_SIGNED } else { 0 },
         payload_len: payload.len() as u64,
         crc32: crc32(payload),
+        sig_len,
     };
-    let mut out = Vec::with_capacity(base.len() + payload.len() + TRAILER_LEN);
+    let mut out =
+        Vec::with_capacity(base.len() + payload.len() + sig_len as usize + TRAILER_LEN);
     out.extend_from_slice(base);
     out.extend_from_slice(payload);
+    if let Some(sig) = sig_block {
+        out.extend_from_slice(sig);
+    }
     out.extend_from_slice(&trailer.to_bytes());
     out
+}
+
+fn sig_block_len(params: u8) -> Option<(usize, usize)> {
+    match params {
+        65 => Some((sofuu_pqc::envelope::DUAL_PK_LEN, sofuu_pqc::envelope::DUAL_SIG_LEN)),
+        87 => Some((sofuu_pqc::envelope87::DUAL87_PK_LEN, sofuu_pqc::envelope87::DUAL87_SIG_LEN)),
+        _ => None,
+    }
+}
+
+/// Load an optional pre-built SOFUUSIG block from SOFUU_COMPILE_SIG_FILE and
+/// verify it against this payload. Signing lives in the pqc-artifact helper
+/// (not in the size-capped sofuu binary, which only carries verification).
+fn build_payload_signature(payload: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let path = match std::env::var("SOFUU_COMPILE_SIG_FILE") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => return Ok(None),
+    };
+    let block = std::fs::read(path.trim())
+        .map_err(|e| format!("cannot read SOFUU_COMPILE_SIG_FILE: {e}"))?;
+    verify_payload_signature(payload, Some(&block))?;
+    Ok(Some(block))
+}
+
+/// Verify an embedded SOFUUSIG block. The block is always checked for internal
+/// consistency against its embedded public key; when SOFUU_PQC_PUBKEY (dual
+/// public key hex) is present, the embedded key must match that pinned root.
+/// SOFUU_REQUIRE_SIGNED_BIN=1 refuses unsigned payloads and missing roots.
+fn verify_payload_signature(payload: &[u8], sig_block: Option<&[u8]>) -> Result<(), String> {
+    let require = std::env::var_os("SOFUU_REQUIRE_SIGNED_BIN").is_some_and(|v| !v.is_empty() && v != "0");
+    let Some(block) = sig_block else {
+        if require {
+            return Err("ERR_BINARY_SIGNATURE: SOFUU_REQUIRE_SIGNED_BIN=1 but this payload has no embedded Ed25519+ML-DSA signature".to_string());
+        }
+        return Ok(());
+    };
+    if block.len() < 12 || &block[..8] != SIG_BLOCK_MAGIC {
+        return Err("ERR_BINARY_SIGNATURE: malformed signature block (bad magic)".to_string());
+    }
+    let ver = u16::from_le_bytes([block[8], block[9]]);
+    if ver != 1 {
+        return Err(format!("ERR_BINARY_SIGNATURE: unsupported signature block v{ver}"));
+    }
+    let params = block[10];
+    let (pk_len, sig_len) = sig_block_len(params)
+        .ok_or_else(|| format!("ERR_BINARY_SIGNATURE: unsupported ML-DSA params {params}"))?;
+    if block.len() != 12 + pk_len + sig_len {
+        return Err("ERR_BINARY_SIGNATURE: signature block length mismatch".to_string());
+    }
+    let pk_bytes = &block[12..12 + pk_len];
+    let sig_bytes = &block[12 + pk_len..];
+    if let Ok(pinned_hex) = std::env::var("SOFUU_PQC_PUBKEY") {
+        let pinned = crate::rt::digest::unhex(pinned_hex.trim())
+            .ok_or_else(|| "ERR_BINARY_SIGNATURE: SOFUU_PQC_PUBKEY is not hex".to_string())?;
+        if !crate::rt::crypto::timing_safe_equal(&pinned, pk_bytes) {
+            return Err("ERR_BINARY_SIGNATURE: embedded signing key does not match pinned SOFUU_PQC_PUBKEY".to_string());
+        }
+    }
+    let embedded_pk = pk_bytes.to_vec();
+    if params == 87 {
+        let pk_arr: [u8; sofuu_pqc::envelope87::DUAL87_PK_LEN] = embedded_pk
+            .as_slice()
+            .try_into()
+            .map_err(|_| "ERR_BINARY_SIGNATURE: bad dual public key length".to_string())?;
+        let sig_arr: [u8; sofuu_pqc::envelope87::DUAL87_SIG_LEN] = sig_bytes
+            .try_into()
+            .map_err(|_| "ERR_BINARY_SIGNATURE: bad dual signature length".to_string())?;
+        let pk = sofuu_pqc::envelope87::Dual87PublicKey::from_bytes(&pk_arr)
+            .map_err(|e| format!("ERR_BINARY_SIGNATURE: invalid public key: {e}"))?;
+        let sig = sofuu_pqc::envelope87::Dual87Signature::from_bytes(&sig_arr)
+            .map_err(|e| format!("ERR_BINARY_SIGNATURE: invalid signature: {e}"))?;
+        if !pk.verify(payload, SIG_CTX, &sig) {
+            return Err("ERR_BINARY_SIGNATURE: Ed25519+ML-DSA-87 payload signature does not verify".to_string());
+        }
+    } else {
+        let pk_arr: [u8; sofuu_pqc::envelope::DUAL_PK_LEN] = embedded_pk
+            .as_slice()
+            .try_into()
+            .map_err(|_| "ERR_BINARY_SIGNATURE: bad dual public key length".to_string())?;
+        let sig_arr: [u8; sofuu_pqc::envelope::DUAL_SIG_LEN] = sig_bytes
+            .try_into()
+            .map_err(|_| "ERR_BINARY_SIGNATURE: bad dual signature length".to_string())?;
+        let pk = sofuu_pqc::envelope::DualPublicKey::from_bytes(&pk_arr)
+            .map_err(|e| format!("ERR_BINARY_SIGNATURE: invalid public key: {e}"))?;
+        let sig = sofuu_pqc::envelope::DualSignature::from_bytes(&sig_arr)
+            .map_err(|e| format!("ERR_BINARY_SIGNATURE: invalid signature: {e}"))?;
+        if !pk.verify(payload, SIG_CTX, &sig) {
+            return Err("ERR_BINARY_SIGNATURE: Ed25519+ML-DSA-65 payload signature does not verify".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Decode the payload of an in-memory executable image.
@@ -435,19 +552,26 @@ pub fn embedded_payload(bytes: &[u8]) -> Result<Option<EmbeddedPayload>, String>
             t.version
         ));
     }
-    if t.payload_len > f.trailer_at as u64 {
+    let total_claim = t.payload_len.saturating_add(t.sig_len as u64);
+    if total_claim > f.trailer_at as u64 {
         return Err(format!(
-            "ERR_BINARY_CORRUPTED: the embedded payload is truncated (trailer claims {} bytes, file holds {})",
-            t.payload_len, f.trailer_at
+            "ERR_BINARY_CORRUPTED: the embedded payload is truncated (trailer claims {total_claim} bytes, file holds {})",
+            f.trailer_at
         ));
     }
-    let start = f.trailer_at - t.payload_len as usize;
-    let body = &bytes[start..f.trailer_at];
+    let body_start = f.trailer_at - t.payload_len as usize - t.sig_len as usize;
+    let body = &bytes[body_start..body_start + t.payload_len as usize];
     if crc32(body) != t.crc32 {
         return Err(
             "ERR_BINARY_CORRUPTED: the embedded payload is corrupt (CRC32 mismatch) — rebuild the agent".to_string(),
         );
     }
+    let sig_block = if t.sig_len > 0 {
+        Some(&bytes[body_start + t.payload_len as usize..f.trailer_at])
+    } else {
+        None
+    };
+    verify_payload_signature(body, sig_block)?;
     decode_payload(body, t.crc32).map(Some)
 }
 
@@ -537,23 +661,30 @@ pub fn detect_embedded_payload() -> Result<Option<EmbeddedPayload>, String> {
             t.version
         ));
     }
-    if t.payload_len > found.trailer_at as u64 {
+    let total_claim = t.payload_len.saturating_add(t.sig_len as u64);
+    if total_claim > found.trailer_at as u64 {
         return Err(format!(
-            "ERR_BINARY_CORRUPTED: the embedded payload is truncated (trailer claims {} bytes, file holds {})",
-            t.payload_len, found.trailer_at
+            "ERR_BINARY_CORRUPTED: the embedded payload is truncated (trailer claims {total_claim} bytes, file holds {})",
+            found.trailer_at
         ));
     }
-    let start = found.trailer_at as u64 - t.payload_len;
+    let start = found.trailer_at as u64 - total_claim;
     f.seek(SeekFrom::Start(start))
         .map_err(|e| format!("cannot seek {}: {e}", exe.display()))?;
     let mut body = vec![0u8; t.payload_len as usize];
     f.read_exact(&mut body)
         .map_err(|e| format!("cannot read the payload of {}: {e}", exe.display()))?;
+    let mut sig_buf = vec![0u8; t.sig_len as usize];
+    if t.sig_len > 0 {
+        f.read_exact(&mut sig_buf)
+            .map_err(|e| format!("cannot read the payload signature of {}: {e}", exe.display()))?;
+    }
     if crc32(&body) != t.crc32 {
         return Err(
             "ERR_BINARY_CORRUPTED: the embedded payload is corrupt (CRC32 mismatch) — rebuild the agent".to_string(),
         );
     }
+    verify_payload_signature(&body, if t.sig_len > 0 { Some(&sig_buf) } else { None })?;
     decode_payload(&body, t.crc32).map(Some)
 }
 
@@ -581,6 +712,66 @@ pub struct MountedBrain {
 pub fn aot_probe(payload: &EmbeddedPayload) -> Result<String, String> {
     let rt = sofuu_ffi::SofuuRuntime::init().ok_or_else(|| "runtime init failed".to_string())?;
     aot_probe_with_runtime(payload, &rt)
+}
+
+/// C6 RSS check: current process high-water RSS in bytes.
+/// macOS reports ru_maxrss in bytes; Linux reports KiB.
+fn aot_probe_rss_bytes() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 {
+            let raw = ru.ru_maxrss as u64;
+            #[cfg(target_os = "macos")]
+            {
+                return raw;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return raw.saturating_mul(1024);
+            }
+        }
+    }
+    0
+}
+
+/// C6 native-module check: list loaded `.node` native addons (must stay empty;
+/// Sofuu is a zero-JIT runtime and refuses compiled V8 addons).
+fn aot_probe_native_addons() -> Vec<String> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn _dyld_image_count() -> u32;
+            fn _dyld_get_image_name(index: u32) -> *const std::os::raw::c_char;
+        }
+        let count = unsafe { _dyld_image_count() };
+        for i in 0..count {
+            let name = unsafe { _dyld_get_image_name(i) };
+            if name.is_null() {
+                continue;
+            }
+            let s = unsafe { std::ffi::CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned();
+            if s.ends_with(".node") {
+                out.push(s);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+            for line in maps.lines() {
+                if let Some(path) = line.split_whitespace().last() {
+                    if path.ends_with(".node") && !out.iter().any(|p| p == path) {
+                        out.push(path.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// C6 over the runtime the artifact will actually boot with.
@@ -617,8 +808,29 @@ pub fn aot_probe_with_runtime(
         ),
         None => None,
     };
+    // C6 resource + native-module checks: a boot probe that cannot stay under
+    // its RSS budget, or that somehow loaded a native addon, is a failed probe.
+    let rss_bytes = aot_probe_rss_bytes();
+    let max_rss_mb = std::env::var("SOFUU_AOT_PROBE_MAX_RSS_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(512);
+    if max_rss_mb > 0 && rss_bytes > max_rss_mb.saturating_mul(1024 * 1024) {
+        return Err(format!(
+            "C6 probe RSS is {} KiB, above SOFUU_AOT_PROBE_MAX_RSS_MB={} MiB",
+            rss_bytes / 1024,
+            max_rss_mb
+        ));
+    }
+    let addons = aot_probe_native_addons();
+    if !addons.is_empty() {
+        return Err(format!(
+            "C6 probe found native addon(s) loaded in the runtime: {}",
+            addons.join(", ")
+        ));
+    }
     Ok(format!(
-        "entry={} bytecode={loaded}B gzip={} brain={} manifest={} schema={}",
+        "entry={} bytecode={loaded}B gzip={} brain={} manifest={} schema={} rss_kb={} native_addons=0",
         payload.entry,
         payload.gzipped,
         brain
@@ -631,6 +843,7 @@ pub fn aot_probe_with_runtime(
             .map(|m| format!("{}B", m.len()))
             .unwrap_or_else(|| "none".to_string()),
         schema.as_deref().unwrap_or("-"),
+        rss_bytes / 1024,
     ))
 }
 
@@ -876,12 +1089,15 @@ fn strict_refusal(entry: &str, audit: &Audit) -> CompileError {
 /// omits the memory store, inference (ai), Kaze, UI, wasm, and the agent,
 /// RLM and drone stacks.
 fn micro_unsupported_surface(op: &str, target: &str) -> bool {
+    let domain_surface = op.split_once('.').is_some_and(|(family, _)| {
+        crate::sfs::caps::manifests().iter().any(|m| m.families.contains(&family))
+    });
     matches!(op, "memory.open" | "ui.render" | "wasm.invoke" | "kaze.run")
         || op.starts_with("ai.")
         || op.starts_with("kaze.")
         || op.starts_with("agent.")
         || op.starts_with("rlm.")
-        || op.starts_with("drone.")
+        || domain_surface
         || target.starts_with("kaze.")
 }
 
@@ -1526,14 +1742,26 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
     /* On Mach-O the load commands have to grow with the file, or the kernel
      * and codesign both reject the result. Patching the base BEFORE appending
      * keeps the helper's invariant simple: the last segment ends at EOF now
-     * and must end at EOF after the payload lands. */
+     * and must end at EOF after the payload lands. A cross-compiled ELF/PE
+     * base (--target) is left byte-for-byte intact and is not codesigned. */
+    let sig_block = build_payload_signature(&payload).map_err(|e| err("E_SIGN", e))?;
+    let base_is_macho = base.len() >= 4
+        && base[0] == 0xcf
+        && base[1] == 0xfa
+        && base[2] == 0xed
+        && base[3] == 0xfe;
     #[cfg(target_os = "macos")]
     let mut base = base;
     #[cfg(target_os = "macos")]
-    macho_extend_last_segment(&mut base, payload.len() as u64 + TRAILER_LEN as u64)
+    if base_is_macho {
+        macho_extend_last_segment(
+            &mut base,
+            payload.len() as u64 + sig_block.as_ref().map_or(0, |b| b.len() as u64) + TRAILER_LEN as u64,
+        )
         .map_err(|e| err("E_SIGN", e))?;
+    }
 
-    let artifact = assemble(&base, &payload);
+    let artifact = assemble_with_signature(&base, &payload, sig_block.as_deref());
     let mut f = std::fs::File::create(&tmp)
         .map_err(|e| err("E_OUTPUT", format!("cannot write {tmp}: {e}")))?;
     if let Err(e) = f.write_all(&artifact).and_then(|_| f.sync_all()) {
@@ -1552,12 +1780,16 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
     }
 
     #[cfg(target_os = "macos")]
-    let signed = match adhoc_sign(&tmp) {
-        Ok(signed) => signed,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+    let signed = if base_is_macho {
+        match adhoc_sign(&tmp) {
+            Ok(signed) => signed,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
+    } else {
+        false
     };
     #[cfg(not(target_os = "macos"))]
     let signed = false;
@@ -3196,6 +3428,156 @@ fn generate_kaze_agent_bootstrap(entry_path: &Path, kaze_bytes: &[u8]) -> Result
 }
 
 /* ------------------------------------------------------------------ */
+/* sofuu-web compile --web launcher trailers (SFUUWEB1 / SFUUWEB2)     */
+/* ------------------------------------------------------------------ */
+
+/// Legacy `sofuu-web compile --web` launcher trailer magic (no checksum).
+pub const WEB_MAGIC_V1: &[u8; 8] = b"SFUUWEB1";
+/// Current launcher trailer magic: `[archive][len:u64][sha256:32][magic]`.
+pub const WEB_MAGIC_V2: &[u8; 8] = b"SFUUWEB2";
+const WEB_TRAILER_WINDOW: usize = 1 << 20;
+
+#[derive(Debug, Clone)]
+pub struct WebPayloadInfo {
+    /// Trailer version (2 = checksummed, 1 = legacy unchecksummed).
+    pub version: u8,
+    /// The encoded archive bytes (file list + contents).
+    pub payload: Vec<u8>,
+    /// Verified SHA-256 digest (v2 only).
+    pub sha256: Option<[u8; 32]>,
+}
+
+fn web_sha256_raw(data: &[u8]) -> [u8; 32] {
+    let hex = compiler_strict::sha256_hex(data);
+    let mut out = [0u8; 32];
+    if let Some(bytes) = crate::rt::digest::unhex(&hex) {
+        if bytes.len() == 32 {
+            out.copy_from_slice(&bytes);
+        }
+    }
+    out
+}
+
+/// Locate a `sofuu-web compile --web` launcher archive in `bytes`.
+///
+/// v2 trailers embed a SHA-256 of the archive and are always verified (a
+/// mismatch is an error, never a fallback). Legacy v1 trailers are returned
+/// only when `require_v2` is false, so `SOFUU_AOT_VERIFY=1` and
+/// `sofuu inspect-binary` can refuse unchecksummed artifacts explicitly.
+pub fn web_embedded_payload(
+    bytes: &[u8],
+    require_v2: bool,
+) -> Result<Option<WebPayloadInfo>, String> {
+    if bytes.len() < 16 {
+        return Ok(None);
+    }
+    let win_start = bytes.len().saturating_sub(WEB_TRAILER_WINDOW);
+    let win = &bytes[win_start..];
+    if let Some(pos) = win.windows(WEB_MAGIC_V2.len()).rposition(|w| w == WEB_MAGIC_V2) {
+        let abs_magic = win_start + pos;
+        if abs_magic < 40 {
+            return Err("ERR_WEB_TRAILER: truncated SFUUWEB2 trailer".into());
+        }
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&bytes[abs_magic - 32..abs_magic]);
+        let plen = u64::from_le_bytes(
+            bytes[abs_magic - 40..abs_magic - 32]
+                .try_into()
+                .map_err(|_| "ERR_WEB_TRAILER: bad payload length".to_string())?,
+        ) as usize;
+        let start = abs_magic
+            .checked_sub(40)
+            .and_then(|x| x.checked_sub(plen))
+            .ok_or_else(|| "ERR_WEB_TRAILER: payload length out of range".to_string())?;
+        let payload = bytes[start..abs_magic - 40].to_vec();
+        let got = web_sha256_raw(&payload);
+        if got != digest {
+            return Err(format!(
+                "ERR_WEB_INTEGRITY: launcher payload checksum mismatch (stored {}, computed {})",
+                crate::rt::digest::hex(&digest),
+                crate::rt::digest::hex(&got)
+            ));
+        }
+        return Ok(Some(WebPayloadInfo {
+            version: 2,
+            payload,
+            sha256: Some(digest),
+        }));
+    }
+    if let Some(pos) = win.windows(WEB_MAGIC_V1.len()).rposition(|w| w == WEB_MAGIC_V1) {
+        if require_v2 {
+            return Err(
+                "ERR_WEB_INTEGRITY: legacy SFUUWEB1 launcher has no payload checksum; \
+                 rebuild it with a current `sofuu-web compile --web`"
+                    .into(),
+            );
+        }
+        let abs_magic = win_start + pos;
+        if abs_magic < 8 {
+            return Err("ERR_WEB_TRAILER: truncated SFUUWEB1 trailer".into());
+        }
+        let plen = u64::from_le_bytes(
+            bytes[abs_magic - 8..abs_magic]
+                .try_into()
+                .map_err(|_| "ERR_WEB_TRAILER: bad payload length".to_string())?,
+        ) as usize;
+        let start = abs_magic
+            .checked_sub(8)
+            .and_then(|x| x.checked_sub(plen))
+            .ok_or_else(|| "ERR_WEB_TRAILER: payload length out of range".to_string())?;
+        return Ok(Some(WebPayloadInfo {
+            version: 1,
+            payload: bytes[start..abs_magic - 8].to_vec(),
+            sha256: None,
+        }));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod web_payload_tests {
+    use super::*;
+
+    fn trailer_v2(payload: &[u8]) -> Vec<u8> {
+        let mut out = payload.to_vec();
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&web_sha256_raw(payload));
+        out.extend_from_slice(WEB_MAGIC_V2);
+        out
+    }
+
+    #[test]
+    fn v2_trailer_roundtrips_and_detects_tampering() {
+        let archive = b"archive-bytes";
+        let mut file = b"ELF-binary-prefix".to_vec();
+        file.extend_from_slice(&trailer_v2(archive));
+        let info = web_embedded_payload(&file, true).unwrap().expect("payload");
+        assert_eq!(info.version, 2);
+        assert_eq!(info.payload, archive);
+        assert!(info.sha256.is_some());
+
+        // Flip one archive byte (after the binary prefix): checksum
+        // verification must fail closed.
+        file[b"ELF-binary-prefix".len()] ^= 0xff;
+        let err = web_embedded_payload(&file, false).unwrap_err();
+        assert!(err.contains("ERR_WEB_INTEGRITY"), "{err}");
+    }
+
+    #[test]
+    fn legacy_v1_trailer_requires_opt_out_and_v2_presence_wins() {
+        let archive = b"legacy";
+        let mut file = b"ELF".to_vec();
+        file.extend_from_slice(archive);
+        file.extend_from_slice(&(archive.len() as u64).to_le_bytes());
+        file.extend_from_slice(WEB_MAGIC_V1);
+        let info = web_embedded_payload(&file, false).unwrap().expect("v1 payload");
+        assert_eq!(info.version, 1);
+        assert!(info.sha256.is_none());
+        assert!(web_embedded_payload(&file, true).is_err());
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Tests                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -3729,6 +4111,7 @@ mod tests {
             flags: 7,
             payload_len: 1234,
             crc32: 0xDEADBEEF,
+            sig_len: 0,
         };
         let bytes = t.to_bytes();
         assert_eq!(bytes.len(), 32);
@@ -4043,4 +4426,41 @@ mod tests {
         assert!(e.contains("v99"), "{e}");
         assert!(e.contains("recompile"), "{e}");
     }
+
+    #[test]
+    fn embedded_dual_signature_roundtrips_and_rejects_tamper_and_key_mismatch() {
+        let seed = [42u8; 64];
+        let key = sofuu_pqc::envelope::DualSecretKey::from_seed(&seed);
+        let payload = encode_payload("signed.js", b"bytecode", false, None, 0);
+        let sig = key
+            .sign_with_rnd(&payload, SIG_CTX, &[0u8; 32])
+            .expect("sign");
+        let mut block = Vec::new();
+        block.extend_from_slice(SIG_BLOCK_MAGIC);
+        block.extend_from_slice(&1u16.to_le_bytes());
+        block.push(65);
+        block.push(0);
+        block.extend_from_slice(&key.public_key().to_bytes());
+        block.extend_from_slice(&sig.to_bytes());
+        let img = assemble_with_signature(&fake_base(16), &payload, Some(&block));
+        let got = embedded_payload(&img).unwrap().expect("signed payload");
+        assert_eq!(got.entry, "signed.js");
+        let parsed = Trailer::parse(&img[img.len() - TRAILER_LEN..]).unwrap();
+        assert_eq!(parsed.sig_len as usize, block.len());
+        assert_eq!(parsed.flags & TRAILER_FLAG_PQC_SIGNED, TRAILER_FLAG_PQC_SIGNED);
+
+        // Tampered signature block fails verification.
+        let mut bad = img.clone();
+        let pos = bad.len() - TRAILER_LEN - block.len() + 12;
+        bad[pos] ^= 1;
+        assert!(embedded_payload(&bad).unwrap_err().contains("ERR_BINARY_SIGNATURE"));
+
+        // Wrong pinned root key fails closed.
+        let other = sofuu_pqc::envelope::DualSecretKey::from_seed(&[9u8; 64]).public_key().to_bytes();
+        std::env::set_var("SOFUU_PQC_PUBKEY", crate::rt::digest::hex(&other));
+        let res = embedded_payload(&img);
+        std::env::remove_var("SOFUU_PQC_PUBKEY");
+        assert!(res.is_err());
+    }
+
 }

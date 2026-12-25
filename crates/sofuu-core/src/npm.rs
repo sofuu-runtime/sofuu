@@ -39,25 +39,18 @@ pub fn spec_is_safe(s: &str) -> bool {
 /// Split `name@version` handling scoped packages (`@scope/name@version`).
 /// Returns (name, version_or_latest).
 pub fn split_spec(spec: &str) -> (String, String) {
-    if spec.starts_with('@') {
+    if let Some(rest) = spec.strip_prefix('@') {
         // scoped: the version '@' comes after the '/'
-        if spec[1..].contains('/') {
-            let after_scope = &spec[1..]; // skip leading @
-            let slash_idx = after_scope.find('/').unwrap();
-            if let Some(at) = spec[slash_idx + 1..].find('@') {
-                let at = slash_idx + 1 + at;
-                return (spec[..at].to_string(), spec[at + 1..].to_string());
+        if let Some((name, ver)) = rest.split_once('@') {
+            if name.contains('/') {
+                return (format!("@{name}"), ver.to_string());
             }
         }
-        (spec.to_string(), "latest".to_string())
-    } else if let Some(at) = spec.find('@') {
-        if at == 0 {
-            (spec.to_string(), "latest".to_string())
-        } else {
-            (spec[..at].to_string(), spec[at + 1..].to_string())
-        }
-    } else {
-        (spec.to_string(), "latest".to_string())
+        return (spec.to_string(), "latest".to_string());
+    }
+    match spec.split_once('@') {
+        Some((name, ver)) if !name.is_empty() => (name.to_string(), ver.to_string()),
+        _ => (spec.to_string(), "latest".to_string()),
     }
 }
 

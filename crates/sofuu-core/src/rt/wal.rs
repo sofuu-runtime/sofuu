@@ -261,6 +261,9 @@ pub fn publish(tmp: &str, target: &str) -> bool {
 /// un-write the file, it only leaves the rename itself unrecorded across a
 /// power loss.
 pub fn publish_paths(tmp: &Path, target: &Path) -> bool {
+    if crate::rt::fault_inject::take("wal.publish").is_some() {
+        return false;
+    }
     if !publish_no_dir_sync(tmp, target) {
         return false;
     }
@@ -454,6 +457,9 @@ impl Journal {
 
     /// Record one staged file (hashed now, before any rename).
     pub fn record(&mut self, tmp: &str, target: &str) -> bool {
+        if crate::rt::fault_inject::take("wal.record").is_some() {
+            return false;
+        }
         let Some(sha) = sha256_file(tmp) else {
             return false;
         };
@@ -467,6 +473,9 @@ impl Journal {
 
     /// Clear the journal — every recorded rename has landed durably.
     pub fn commit(self) -> bool {
+        if crate::rt::fault_inject::take("wal.commit").is_some() {
+            return false;
+        }
         if std::fs::remove_file(&self.path).is_err() {
             return false;
         }

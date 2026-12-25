@@ -10,6 +10,30 @@
 //! configured threshold without adding Sofuu encryption. The archive adds
 //! owner-only permissions, redaction, an atomic metadata index, and an
 //! advisory project-local lock around index mutation.
+//!
+//! ## At-rest encryption decision (M1.7)
+//!
+//! Default KDF-v2 machine-key encryption for `.sofuu/outputs/` was evaluated
+//! and is intentionally **not** enabled:
+//!
+//! - The output-archive contract explicitly puts new encryption behavior out
+//!   of scope and requires new records to follow Sofuu's plaintext/raw policy
+//!   (`docs/plans/PLAN-OUTPUT-ARCHIVE.md` §2, §14, §23). The codec-policy test
+//!   asserts `encrypted_records == 0` and checks both raw and compressed
+//!   records are plaintext QTSQ.
+//! - The machine key used by KDF v2 lives on the same host under `~/.sofuu/`.
+//!   It is auto-unlocked by the running user, so it raises the cost of casual
+//!   offline inspection but does not protect against same-user compromise or
+//!   process access; redaction and owner-only permissions remain the primary
+//!   controls.
+//! - The QTSQ security block adds about 4,501 bytes per record/index and ties
+//!   archive readability and migration to key availability/rotation; a raw
+//!   fallback path would still need to be plaintext. These costs are not
+//!   justified for bounded local output records under the v1 contract.
+//!
+//! Revisit only as an explicit opt-in with its own format/migration and
+//! key-loss story; the current bridge path (`atomic_qtsq_write` →
+//! `qtsq_session_save`) must stay plaintext/raw-or-compressed.
 
 use crate::session;
 use serde::{Deserialize, Serialize};

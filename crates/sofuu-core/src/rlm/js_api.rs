@@ -219,6 +219,28 @@ unsafe fn json_to_js(ctx: *mut JSContext, v: &Value) -> JSValue {
     }
 }
 
+/// M2.5: accept a real JS string array (rlm.js no longer JSON.stringify's
+/// every LLM/tool result batch), with the old JSON-string shape retained as
+/// a compatibility fallback for embedders and tests.
+unsafe fn js_string_list_arg(ctx: *mut JSContext, v: JSValueConst) -> Result<Vec<String>, String> {
+    if qjs::JS_IsArray(ctx, v) != 0 {
+        let lv = qjs::sofuu_js_get_property_str(ctx, v, c"length".as_ptr());
+        let mut n: i32 = 0;
+        let _ = qjs::JS_ToInt32(ctx, &mut n, lv);
+        qjs::sofuu_js_free_value(ctx, lv);
+        let mut out = Vec::with_capacity(n.max(0) as usize);
+        for i in 0..n.max(0) as u32 {
+            let item = qjs::JS_GetPropertyUint32(ctx, v, i);
+            let s = js_to_string(ctx, item).ok_or_else(|| format!("array item {i} is not a string"))?;
+            qjs::sofuu_js_free_value(ctx, item);
+            out.push(s);
+        }
+        return Ok(out);
+    }
+    let raw = js_to_string(ctx, v).ok_or_else(|| "expected a string array".to_string())?;
+    serde_json::from_str::<Vec<String>>(&raw).map_err(|e| e.to_string())
+}
+
 unsafe fn messages_array(ctx: *mut JSContext, messages: &[super::Message]) -> JSValue {
     let arr = qjs::JS_NewArray(ctx);
     for (i, m) in messages.iter().enumerate() {
@@ -418,15 +440,11 @@ unsafe extern "C" fn js_rlm_feed_llm(
     } else {
         String::new()
     };
-    let raw = if argc >= 2 {
-        js_to_string(ctx, *argv.add(1)).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    match serde_json::from_str::<Vec<String>>(&raw) {
+    let arg_val = if argc >= 2 { *argv.add(1) } else { qjs::sofuu_js_undefined() };
+    match js_string_list_arg(ctx, arg_val) {
         Err(e) => error_value(
             ctx,
-            &format!("rlm: answers must be a JSON string array: {e}"),
+            &format!("rlm: answers must be a string array: {e}"),
         ),
         Ok(answers) => match with_episode(&id, |ep| {
             let a = ep.feed_llm_answers(answers);
@@ -453,15 +471,11 @@ unsafe extern "C" fn js_rlm_feed_tools(
     } else {
         String::new()
     };
-    let raw = if argc >= 2 {
-        js_to_string(ctx, *argv.add(1)).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    match serde_json::from_str::<Vec<String>>(&raw) {
+    let arg_val = if argc >= 2 { *argv.add(1) } else { qjs::sofuu_js_undefined() };
+    match js_string_list_arg(ctx, arg_val) {
         Err(e) => error_value(
             ctx,
-            &format!("rlm: tool results must be a JSON string array: {e}"),
+            &format!("rlm: tool results must be a string array: {e}"),
         ),
         Ok(results) => match with_episode(&id, |ep| {
             let a = ep.feed_tool_results(results);
@@ -929,16 +943,17 @@ unsafe fn install_lazy_drivers(ctx: *mut JSContext) {
       loading = false;
       loaded = ok === true;
     }}
-    var names = ['VERSION','CORE_PROMPT','_agents_loaded','_approvalAllows','_sinkEmit',
+    var names = ['VERSION','CORE_PROMPT','_agents_loaded','_approvalAllows','_minifyToolSchema','_schemaCacheStats','_sinkEmit',
       'approvalStats','brainFor','cancel','canonicalUsage','classifyError','contextWindow',
       'createTUI','current','define','describe','drainEvents','effects','evalSuite',
-      'getModelConfig','getPermissions','getTrace','guard','handoff','handoffPlan','interact',
+      'getModelConfig','getPermissions','getTrace','guard','handoff','handoffPlan','inspectMemory',
+      'inspectModel','inspectSession','inspectTool','interact',
       'isTransientProviderError','list','loadDir','mapContext','maxOutputFor','mintApproval',
-      'modelCaps','obsRunPath','onErrorMode','onEvent','otel','pendingApprovals',
+      'modelCaps','obsRunPath','onErrorMode','onEvent','otel','pauseEvents','pendingApprovals',
       'pinProjectFact','prompts','pruneRuns','redact','register','rememberGist','remove',
-      'renderTrace','requireParts','resolveApproval','resume','routeBustsBudget',
+      'renderTrace','requireParts','resolveApproval','resume','resumeEvents','routeBustsBudget',
       'routeFallbackCodes','routePlan','run','runEvents','runInfo','runMany','runs',
-      'scoreCase','setPermissions','sinkStats','synthesize','timers','tui','update',
+      'scoreCase','setEventSinkMode','setPermissions','sinkBackpressure','sinkStats','synthesize','timers','tui','update',
       'validateParts','workflow'];
     for (var i = 0; i < names.length; i++) {{
       (function (name) {{

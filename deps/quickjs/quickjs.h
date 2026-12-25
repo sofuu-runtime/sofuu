@@ -855,6 +855,11 @@ void JS_SetAsyncContext(JSRuntime *rt, JSValueConst val);
 /* return != 0 if the JS code needs to be interrupted */
 typedef int JSInterruptHandler(JSRuntime *rt, void *opaque);
 void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque);
+/* M0.4: per-runtime hooks invoked immediately around native lre_exec(). They
+ * arm/close the embedder's regexp budget window at the C entry point, so a
+ * direct/native call cannot bypass the JS prototype wrappers. */
+typedef void JSRegexHook(JSRuntime *rt);
+void JS_SetRegexHooks(JSRuntime *rt, JSRegexHook *enter, JSRegexHook *leave);
 int JS_GetInterruptCounter(JSContext *ctx);
 void JS_SetInterruptCounter(JSContext *ctx, int counter);
 /* S2/C-02: 0 when the interrupt handler was called from a bytecode meter

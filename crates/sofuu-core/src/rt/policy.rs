@@ -144,6 +144,10 @@ const POLICY_SCHEMA: &[(&str, Ty)] = &[
         Ty::Section(&[
             ("deny", Ty::StrList { single: false }),
             ("auth", Ty::OneOf(&["none", "bearer"])),
+            ("sessions", Ty::OneOf(&["allow", "deny"])),
+            ("tools", Ty::OneOf(&["allow", "deny"])),
+            ("approvals", Ty::OneOf(&["allow", "deny"])),
+            ("strictScopes", Ty::Bool),
         ]),
     ),
     (
@@ -165,6 +169,16 @@ const POLICY_SCHEMA: &[(&str, Ty)] = &[
         Ty::Section(&[
             ("source", Ty::OneOf(&["env", "file", "keychain", "host"])),
             ("file", Ty::Str),
+        ]),
+    ),
+    /* M0.8: process.env is not the full host environment unless the policy
+     * says so. `env.deny` wins over `env.allow`; glob patterns follow the
+     * same matcher as tools/shell/net. */
+    (
+        "env",
+        Ty::Section(&[
+            ("allow", Ty::StrList { single: false }),
+            ("deny", Ty::StrList { single: false }),
         ]),
     ),
     ("memory", Ty::Section(&[("write", Ty::OneOf(&["on", "off"]))])),
@@ -553,6 +567,30 @@ pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
     glob_match(pattern, text)
 }
 
+/// May JS see host environment variable `name` under this policy?
+///
+/// Deny wins over allow. An empty `env.allow` means "all not denied"; when
+/// `env.allow` is non-empty only matching names are exposed. Patterns accept
+/// the same `*` / `?` wildcards as the other R7 lists; on Windows names are
+/// compared ASCII-case-insensitively.
+#[inline(never)]
+fn env_pattern_matches(pattern: &str, name: &str) -> bool {
+    if cfg!(windows) {
+        glob_match(&pattern.to_ascii_uppercase(), &name.to_ascii_uppercase())
+    } else {
+        glob_match(pattern, name)
+    }
+}
+
+pub(crate) fn env_name_allowed(policy: &serde_json::Value, name: &str) -> bool {
+    let deny = list_at(policy, &["env", "deny"]);
+    if deny.iter().any(|p| env_pattern_matches(p, name)) {
+        return false;
+    }
+    let allow = list_at(policy, &["env", "allow"]);
+    allow.is_empty() || allow.iter().any(|p| env_pattern_matches(p, name))
+}
+
 /// Normalize a host/authority before any rule sees it — the SAME
 /// normalization the evaluator applies, exported so the fetch path asks the
 /// policy about the host it will actually dial (`http_client`).
@@ -641,6 +679,36 @@ pub fn evaluate(req: &serde_json::Value, policy: &serde_json::Value) -> serde_js
      * the caller asked a tool-level question (an inventory row, H-01). */
     let mut conditional = false;
 
+    /* ── HTTP management scopes (M4.5): explicit R7 gates for the session,
+     * tool and approval management routes. `http.<scope>: "allow"|"deny"`;
+     * with `http.strictScopes: true` an absent key fails closed. ── */
+    if op == "http.sessions" || op == "http.tools" || op == "http.approvals" {
+        let key = op.trim_start_matches("http.");
+        let strict = bool_at(policy, &["http", "strictScopes"]) == Some(true);
+        match str_at(policy, &["http", key]) {
+            Some("allow") => {
+                return decision("allow", "R7.6/http.scope", &format!("{op} is allowed by policy"))
+            }
+            Some("deny") => {
+                return decision("deny", "R7.6/http.scope", &format!("{op} is denied by policy"))
+            }
+            _ => {
+                if strict {
+                    return decision(
+                        "deny",
+                        "R7.6/http.scope",
+                        &format!("{op} is fail-closed (set http.{key}: \"allow\")"),
+                    );
+                }
+                return decision(
+                    "allow",
+                    "R7.6/http.scope",
+                    &format!("{op} uses the legacy default (set http.strictScopes: true to fail closed)"),
+                );
+            }
+        }
+    }
+
     /* ── tools ─────────────────────────────────────────────────── */
     if op == "tool.run" && !tool.is_empty() {
         let deny = list_at(policy, &["tools", "deny"]);
@@ -658,6 +726,33 @@ pub fn evaluate(req: &serde_json::Value, policy: &serde_json::Value) -> serde_js
                 "R7.6/tools.allow",
                 &format!("tool '{tool}' is not in tools.allow"),
             );
+        }
+    }
+
+    /* ── environment (M0.8: process.env reads) ─────────────────── */
+    if op == "env.read" {
+        let name = req
+            .get("name")
+            .or_else(|| req.get("key"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !name.is_empty() {
+            let deny = list_at(policy, &["env", "deny"]);
+            if deny.iter().any(|p| env_pattern_matches(p, name)) {
+                return decision(
+                    "deny",
+                    "R7.6/env.deny",
+                    &format!("environment variable '{name}' is denied by policy"),
+                );
+            }
+            let allow = list_at(policy, &["env", "allow"]);
+            if !allow.is_empty() && !allow.iter().any(|p| env_pattern_matches(p, name)) {
+                return decision(
+                    "deny",
+                    "R7.6/env.allow",
+                    &format!("environment variable '{name}' is not in env.allow"),
+                );
+            }
         }
     }
 
@@ -810,7 +905,7 @@ pub fn evaluate(req: &serde_json::Value, policy: &serde_json::Value) -> serde_js
      * loopback alias) needs no resolver, and that is exactly the question
      * `{host:'169.254.169.254'}` asks. */
     if op == "net.fetch" && !host.is_empty() && net_ssrf(policy) {
-        if let Some(ip) = parse_ip_literal(&host) {
+        if let Some(ip) = parse_ip_literal(host) {
             if let Some(class) = ip_internal_class(ip) {
                 /* JR-090: name the class, and let net.allow_loopback exempt
                  * loopback ONLY — a metadata endpoint stays refused. */
@@ -846,13 +941,46 @@ pub fn evaluate(req: &serde_json::Value, policy: &serde_json::Value) -> serde_js
 
     /* ── MCP trust boundary ────────────────────────────────────── */
     if op == "mcp.connect" {
-        let allow = list_at(policy, &["mcp", "servers", "allow"]);
-        if !allow.is_empty() {
+        let allow_arr = policy
+            .get("mcp")
+            .and_then(|v| v.get("servers"))
+            .and_then(|v| v.get("allow"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if !allow_arr.is_empty() {
             let requested = if !server.is_empty() { server } else { command };
-            let ok = allow.iter().any(|a| {
-                a == requested
-                    || glob_match(a, requested)
-                    || (!command.is_empty() && command.starts_with(a))
+            let ok = allow_arr.iter().any(|entry| {
+                if let Some(a) = entry.as_str() {
+                    return a == requested
+                        || glob_match(a, requested)
+                        || (!command.is_empty() && command.starts_with(a));
+                }
+                if let Some(obj) = entry.as_object() {
+                    if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+                        if name != server {
+                            return false;
+                        }
+                    }
+                    if let Some(path) = obj.get("path").and_then(|v| v.as_str()) {
+                        if resolve_mcp_binary(command.split_whitespace().next().unwrap_or(""))
+                            .is_none_or(|p| p.to_string_lossy() != path)
+                        {
+                            return false;
+                        }
+                    }
+                    if let Some(hash) = obj.get("sha256").and_then(|v| v.as_str()) {
+                        if !hash.is_empty() {
+                            let got = resolve_mcp_binary(command.split_whitespace().next().unwrap_or(""))
+                                .and_then(|p| crate::rt::wal::sha256_file(&p.to_string_lossy()));
+                            if !got.is_some_and(|h| h.eq_ignore_ascii_case(hash)) {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                }
+                false
             });
             if !ok {
                 return decision(
@@ -991,6 +1119,13 @@ fn merge_layers(layers: &[serde_json::Value]) -> serde_json::Value {
     out
 }
 
+/// Validate one policy document against the runtime's schema without a live
+/// runtime (hosts use this to fail closed at startup, before any worker is
+/// created). Same validator `sofuu.policy.set` runs.
+pub fn validate_policy_document(v: &serde_json::Value) -> Result<(), String> {
+    validate_policy(v)
+}
+
 /// Install an already-validated policy document into a runtime through the
 /// same `sofuu.policy.set` validator every CLI command uses.
 pub fn install_document(
@@ -1126,13 +1261,22 @@ fn layered_policy_from_paths_inner(
 /* ── JS surface ────────────────────────────────────────────────────── */
 
 unsafe fn read_json_arg(ctx: *mut JSContext, argc: c_int, argv: *const JSValueConst) -> Option<String> {
+    read_json_arg_at(ctx, 0, argc, argv)
+}
+
+unsafe fn read_json_arg_at(
+    ctx: *mut JSContext,
+    idx: usize,
+    argc: c_int,
+    argv: *const JSValueConst,
+) -> Option<String> {
     // argv is only valid for argc elements. A JS caller may pass nothing, so
     // reading argv[0] when argc is 0 would read whatever the frame happens to
     // hold and hand it to the parser as if it were the caller's argument.
-    if argc < 1 || argv.is_null() {
+    if argc < 1 || argv.is_null() || (idx as c_int) >= argc {
         return None;
     }
-    let arg = *argv;
+    let arg = *argv.add(idx);
     let v = arg;
     if qjs::is_object(v) {
         let js = qjs::JS_JSONStringify(ctx, v, qjs::sofuu_js_undefined(), qjs::sofuu_js_undefined());
@@ -1190,6 +1334,9 @@ unsafe fn install_policy(ctx: *mut JSContext, policy: &serde_json::Value) {
     let global = qjs::sofuu_js_get_global_object(ctx);
     qjs::sofuu_js_set_property_str(ctx, global, c"__sofuu_policy_json".as_ptr(), val);
     qjs::sofuu_js_free_value(ctx, global);
+    /* M0.8: process.env is a policy-filtered snapshot of the host env; any
+     * policy install/clear/load refreshes it before JS can read it again. */
+    crate::modules::process::refresh_process_env(ctx);
 }
 
 unsafe extern "C" fn js_policy_set(
@@ -1339,7 +1486,7 @@ fn resolve_secret(policy: &serde_json::Value, name: &str) -> Result<Option<Strin
 /// Sources (`policy.secrets.source`):
 ///   * `env`  (default) — the process environment
 ///   * `file` — a JSON object at `policy.secrets.file`, re-read per call so a
-///              rotated file is picked up without restarting
+///     rotated file is picked up without restarting
 ///
 /// The return value is a plain JS string the caller passes to the consumer
 /// (e.g. an MCP child's env). Nothing here logs it, and configs carry only
@@ -1405,7 +1552,22 @@ unsafe extern "C" fn js_policy_evaluate(
             return qjs::sofuu_js_new_string(ctx, cs.as_ptr());
         }
     };
-    let policy = policy_json(ctx);
+    /* An optional second argument evaluates `req` against a caller-supplied
+     * policy document instead of the runtime's installed one (per-tenant
+     * policies). An unparseable override fails closed. */
+    let policy = if argc >= 2 {
+        match read_json_arg_at(ctx, 1, argc, argv)
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        {
+            Some(v) if v.is_object() => v,
+            _ => {
+                let cs = json_str("{\"decision\":\"deny\",\"rule\":\"R7/bad-policy\",\"reason\":\"policy override is not a JSON object\"}");
+                return qjs::sofuu_js_new_string(ctx, cs.as_ptr());
+            }
+        }
+    } else {
+        policy_json(ctx)
+    };
     let result = evaluate(&req, &policy);
     let text = serde_json::to_string(&result).unwrap_or_else(|_| "{\"decision\":\"deny\",\"rule\":\"R7/internal\"}".into());
     let cs = json_str(&text);
@@ -1484,6 +1646,9 @@ unsafe extern "C" fn js_policy_load(
 
 /// Register `sofuu.policy.*`. Called from engine_register_builtins before
 /// the shipped drivers load, so tools.js/agent.js can consult it.
+///
+/// # Safety
+/// `ctx` must be a live `JSContext` on this thread.
 pub unsafe fn mod_policy_register(ctx: *mut JSContext) {
     let global = qjs::sofuu_js_get_global_object(ctx);
     let mut sofuu_obj = qjs::sofuu_js_get_property_str(ctx, global, c"sofuu".as_ptr());
@@ -1827,6 +1992,159 @@ pub(crate) unsafe fn gate_fs(
     ))
 }
 
+/// Result of a confined open request: None = this runtime has no
+/// confinement mode for the operation (caller uses its normal path); Some(fd)
+/// = an already-open descriptor reached through openat(2) from a held
+/// workspace root directory with O_NOFOLLOW on every component.
+pub(crate) enum OpenError {
+    Denied(PolicyDenied),
+    Io(i32),
+}
+
+/// M3.2: TOCTOU-safe confined open. gate_fs canonicalises and checks the
+/// target, but a symlink swapped in between canonicalise and open could still
+/// redirect the syscall. When policy confines the operation we re-open the
+/// vetted target relative to the canonical allowed root using openat(2) and
+/// O_NOFOLLOW at every path component, so neither final-component nor
+/// intermediate-directory symlink swaps can escape. The returned fd is
+/// O_CLOEXEC.
+///
+/// # Safety
+/// ctx must be a live QuickJS context on this thread.
+pub(crate) unsafe fn open_confined_fd(
+    ctx: *mut JSContext,
+    kind: FsKind,
+    path: &str,
+    flags: c_int,
+    mode: c_int,
+) -> Result<Option<c_int>, OpenError> {
+    if policy_is_empty(ctx) {
+        return Ok(None);
+    }
+    let policy = policy_json(ctx);
+    let key = kind.key();
+    let (mode_pol, roots) = fs_mode_and_roots(&policy, key);
+    if matches!(mode_pol.as_str(), "" | "any" | "all" | "on") {
+        return Ok(None);
+    }
+    let target = gate_fs(ctx, kind, path).map_err(OpenError::Denied)?;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let mut allowed: Vec<PathBuf> = Vec::new();
+        for r in &roots {
+            if let Some(c) = canonical_nearest(Path::new(r)) {
+                if !allowed.contains(&c) {
+                    allowed.push(c);
+                }
+            }
+        }
+        if mode_pol == "workspace" {
+            if let Ok(cwd) = std::env::current_dir() {
+                let c = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+                if !allowed.contains(&c) {
+                    allowed.push(c);
+                }
+            }
+        }
+        let Some(root) = allowed
+            .iter()
+            .filter(|r| target.starts_with(r))
+            .max_by_key(|r| r.as_os_str().len())
+        else {
+            return Err(OpenError::Denied(PolicyDenied::new(
+                "E_PATH_OUTSIDE",
+                kind.rule(),
+                format!("'{path}' is outside the confined roots"),
+            )));
+        };
+        let root_c = CString::new(root.as_os_str().as_bytes()).map_err(|_| OpenError::Io(libc::EINVAL))?;
+        let root_fd = libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        );
+        if root_fd < 0 {
+            return Err(OpenError::Io(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)));
+        }
+        let rel = target.strip_prefix(root).map_err(|_| {
+            libc::close(root_fd);
+            OpenError::Denied(PolicyDenied::new(
+                "E_PATH_OUTSIDE",
+                kind.rule(),
+                format!("'{path}' is outside the confined roots"),
+            ))
+        })?;
+        let comps: Vec<&std::ffi::OsStr> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        let mut dir_fd = root_fd;
+        let mut final_fd = -1;
+        let mut fail_errno = 0;
+        for (i, comp) in comps.iter().enumerate() {
+            let comp_c = match CString::new(comp.as_bytes()) {
+                Ok(c) => c,
+                Err(_) => {
+                    fail_errno = libc::EINVAL;
+                    break;
+                }
+            };
+            let last = i + 1 == comps.len();
+            let rc = if last {
+                libc::openat(
+                    dir_fd,
+                    comp_c.as_ptr(),
+                    flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    mode,
+                )
+            } else {
+                libc::openat(
+                    dir_fd,
+                    comp_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if rc < 0 {
+                fail_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+                break;
+            }
+            if last {
+                final_fd = rc;
+            } else {
+                if dir_fd != root_fd {
+                    libc::close(dir_fd);
+                }
+                dir_fd = rc;
+            }
+        }
+        if dir_fd != root_fd {
+            libc::close(dir_fd);
+        } else {
+            libc::close(root_fd);
+        }
+        if final_fd >= 0 {
+            Ok(Some(final_fd))
+        } else if fail_errno == libc::ELOOP {
+            Err(OpenError::Denied(PolicyDenied::new(
+                "E_PATH_OUTSIDE",
+                kind.rule(),
+                format!("'{path}' contains a symlink that escapes confinement"),
+            )))
+        } else {
+            Err(OpenError::Io(fail_errno.max(1)))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (flags, mode, target);
+        Ok(None)
+    }
+}
+
 /* ── process spawning (H-02a) ─────────────────────────────────────── */
 
 /// tools.js raises this integer depth while a policy-governed tool dispatch
@@ -1846,6 +2164,125 @@ unsafe fn tool_dispatch_active(ctx: *mut JSContext) -> bool {
     qjs::sofuu_js_free_value(ctx, v);
     qjs::sofuu_js_free_value(ctx, global);
     depth > 0
+}
+
+/// M3.3: canonicalize an MCP server executable. A bare name is looked up on
+/// PATH; a path is canonicalized directly. Returns None when no regular file
+/// resolves, so pinned allow entries fail closed.
+pub(crate) fn resolve_mcp_binary(arg0: &str) -> Option<PathBuf> {
+    let p = Path::new(arg0);
+    if arg0.contains('/') || arg0.contains('\\') {
+        let c = std::fs::canonicalize(p).ok()?;
+        return c.is_file().then_some(c);
+    }
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let cand = dir.join(arg0);
+        if let Ok(c) = std::fs::canonicalize(&cand) {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+/// M3.3: pin an MCP server binary against the policy's mcp.servers.allow
+/// entries. String entries keep the legacy name/glob match. Object entries
+/// pin a canonical binary path and/or SHA-256 hash:
+///   { "name": "files", "path": "/usr/local/bin/mcp-files", "sha256": "..." }
+/// If any object entry is present, the resolved binary must match one object
+/// entry (name when supplied, canonical path when supplied, hash when supplied)
+/// AND a matching string/name entry if the server is named. Fails closed.
+///
+/// # Safety
+/// ctx must be a live QuickJS context on this thread.
+pub(crate) unsafe fn gate_mcp_server(
+    ctx: *mut JSContext,
+    server_name: &str,
+    args: &[String],
+) -> Result<(), PolicyDenied> {
+    if policy_is_empty(ctx) || args.is_empty() {
+        return Ok(());
+    }
+    let policy = policy_json(ctx);
+    let Some(allow) = policy
+        .get("mcp")
+        .and_then(|v| v.get("servers"))
+        .and_then(|v| v.get("allow"))
+        .and_then(|v| v.as_array())
+    else {
+        return Ok(());
+    };
+    if allow.is_empty() {
+        return Ok(());
+    }
+    let requested = if !server_name.is_empty() { server_name } else { args[0].as_str() };
+    let command = args.join(" ");
+    let resolved = resolve_mcp_binary(&args[0]);
+    let hash = resolved
+        .as_ref()
+        .and_then(|p| crate::rt::wal::sha256_file(&p.to_string_lossy()));
+    let mut saw_object = false;
+    let mut matched = false;
+    for entry in allow {
+        if let Some(s) = entry.as_str() {
+            if s == requested
+                || glob_match(s, requested)
+                || command.starts_with(s)
+                || resolved
+                    .as_ref()
+                    .is_some_and(|p| p.to_string_lossy() == s)
+            {
+                matched = true;
+            }
+            continue;
+        }
+        let Some(obj) = entry.as_object() else { continue };
+        saw_object = true;
+        if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+            if name.is_empty() || name != server_name {
+                continue;
+            }
+        }
+        if let Some(want_path) = obj.get("path").and_then(|v| v.as_str()) {
+            let Some(got) = resolved.as_ref() else { continue };
+            let want = std::fs::canonicalize(want_path).unwrap_or_else(|_| PathBuf::from(want_path));
+            if got != &want && got.to_string_lossy() != want_path {
+                continue;
+            }
+        }
+        if let Some(want_hash) = obj.get("sha256").and_then(|v| v.as_str()) {
+            if !want_hash.is_empty()
+                && !hash
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(want_hash))
+            {
+                continue;
+            }
+        }
+        // An object with none of path/hash/name would match everything:
+        // refuse it unless it also carries a matching name (handled above).
+        if !obj.contains_key("path") && !obj.contains_key("sha256") && !obj.contains_key("name") {
+            continue;
+        }
+        matched = true;
+    }
+    if matched {
+        return Ok(());
+    }
+    Err(PolicyDenied::new(
+        "E_PERMISSION_DENIED",
+        if saw_object { "R7.7/mcp.pin" } else { "R7.7/mcp.allow" },
+        if saw_object {
+            format!(
+                "MCP server '{}' binary does not match any pinned path/hash entry in mcp.servers.allow",
+                args[0]
+            )
+        } else {
+            "MCP server is not in mcp.servers.allow".to_string()
+        },
+    ))
 }
 
 /// H-02(a): may this runtime start a process at all?
@@ -2852,4 +3289,67 @@ mod ssrf_class_tests {
             );
         }
     }
+
+    #[test]
+    fn env_policy_schema_allow_deny_and_evaluate() {
+        let ok = serde_json::json!({"env":{"allow":["SOFUU_*","HOME"],"deny":["SOFUU_SECRET_*"]}});
+        assert!(validate_policy(&ok).is_ok(), "{:?}", validate_policy(&ok));
+        assert!(validate_policy(&serde_json::json!({"env":{"allow":"HOME"}})).is_err());
+        assert!(validate_policy(&serde_json::json!({"env":{"denny":["X"]}})).is_err());
+        assert!(env_name_allowed(&ok, "HOME"));
+        assert!(env_name_allowed(&ok, "SOFUU_MODEL"));
+        assert!(!env_name_allowed(&ok, "SOFUU_SECRET_TOKEN"));
+        assert!(!env_name_allowed(&ok, "PATH"));
+        // deny wins over allow even on an explicit overlap
+        let overlap = serde_json::json!({"env":{"allow":["*"],"deny":["OPENAI_API_KEY"]}});
+        assert!(!env_name_allowed(&overlap, "OPENAI_API_KEY"));
+        assert!(env_name_allowed(&overlap, "PATH"));
+        // no rules preserve the legacy full environment
+        assert!(env_name_allowed(&serde_json::json!({}), "ANYTHING"));
+        // evaluator parity
+        let d = evaluate(&serde_json::json!({"op":"env.read","name":"SOFUU_SECRET_TOKEN"}), &ok);
+        assert_eq!(d["decision"], "deny");
+        assert_eq!(d["rule"], "R7.6/env.deny");
+        let d = evaluate(&serde_json::json!({"op":"env.read","name":"PATH"}), &ok);
+        assert_eq!(d["decision"], "deny");
+        assert_eq!(d["rule"], "R7.6/env.allow");
+        let d = evaluate(&serde_json::json!({"op":"env.read","name":"HOME"}), &ok);
+        assert_eq!(d["decision"], "allow");
+    }
+
+    #[test]
+    fn mcp_server_binary_pin_rejects_path_and_hash_mismatch() {
+        let dir = std::env::temp_dir().join(format!("sofuu-mcp-pin-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bin = dir.join("srv-bin");
+        let _ = std::fs::write(&bin, b"#!/bin/sh\nexit 0\n");
+        let canonical = std::fs::canonicalize(&bin).unwrap();
+        let hash = crate::rt::wal::sha256_file(&canonical.to_string_lossy()).unwrap();
+        let policy = serde_json::json!({
+            "mcp": {"servers": {"allow": [{
+                "name": "srv",
+                "path": canonical.to_string_lossy(),
+                "sha256": hash
+            }]}}
+        })
+        .to_string();
+        unsafe {
+            let rt = qjs::JS_NewRuntime();
+            let ctx = qjs::JS_NewContext(rt);
+            let global = qjs::sofuu_js_get_global_object(ctx);
+            let cpol = std::ffi::CString::new(policy).unwrap_or_default();
+            let v = qjs::sofuu_js_new_string(ctx, cpol.as_ptr());
+            qjs::sofuu_js_set_property_str(ctx, global, c"__sofuu_policy_json".as_ptr(), v);
+            qjs::sofuu_js_free_value(ctx, global);
+            let args = vec![canonical.to_string_lossy().into_owned()];
+            assert!(gate_mcp_server(ctx, "srv", &args).is_ok());
+            assert!(gate_mcp_server(ctx, "other", &args).is_err());
+            let wrong = vec!["/bin/sh".to_string()];
+            assert!(gate_mcp_server(ctx, "srv", &wrong).is_err());
+            qjs::JS_FreeContext(ctx);
+            qjs::JS_FreeRuntime(rt);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
 }

@@ -652,7 +652,7 @@ unsafe extern "C" fn js_storage_open(
             qjs::sofuu_js_new_int64(ctx, handle as i64)
         }
         Err(e) => {
-            let err_msg = CString::new(format!("storage open error: {e}")).unwrap();
+            let err_msg = CString::new(format!("storage open error: {e}")).unwrap_or_default();
             qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), err_msg.as_ptr())
         }
     }
@@ -684,7 +684,7 @@ unsafe extern "C" fn js_storage_insert(
     let obj: serde_json::Value = match serde_json::from_str(&row_json) {
         Ok(v) => v,
         Err(e) => {
-            let err_c = CString::new(format!("Invalid JSON row: {e}")).unwrap();
+            let err_c = CString::new(format!("Invalid JSON row: {e}")).unwrap_or_default();
             return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), err_c.as_ptr());
         }
     };
@@ -702,7 +702,7 @@ unsafe extern "C" fn js_storage_insert(
     match mgr.insert(&table_name, &obj) {
         Ok(id) => qjs::sofuu_js_new_int64(ctx, id),
         Err(e) => {
-            let err_c = CString::new(format!("Insert failed: {e}")).unwrap();
+            let err_c = CString::new(format!("Insert failed: {e}")).unwrap_or_default();
             qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), err_c.as_ptr())
         }
     }
@@ -734,7 +734,7 @@ unsafe extern "C" fn js_storage_query(
     let q = match parse_query(&query_json) {
         Ok(q) => q,
         Err(e) => {
-            let err_c = CString::new(e).unwrap();
+            let err_c = CString::new(e).unwrap_or_default();
             return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), err_c.as_ptr());
         }
     };
@@ -758,15 +758,15 @@ unsafe extern "C" fn js_storage_query(
                 Ok(s) => s,
                 Err(e) => {
                     let err_c = CString::new(format!("E_STORAGE: cannot serialize the query result: {e}"))
-                        .unwrap();
+                        .unwrap_or_default();
                     return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), err_c.as_ptr());
                 }
             };
-            let c_json = CString::new(json_str).unwrap();
+            let c_json = CString::new(json_str).unwrap_or_default();
             qjs::JS_ParseJSON(ctx, c_json.as_ptr(), c_json.as_bytes().len(), c"<query>".as_ptr())
         }
         Err(e) => {
-            let err_c = CString::new(format!("Query failed: {e}")).unwrap();
+            let err_c = CString::new(format!("Query failed: {e}")).unwrap_or_default();
             qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), err_c.as_ptr())
         }
     }

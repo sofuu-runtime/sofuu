@@ -1414,7 +1414,7 @@ impl Cma {
         }
         for i in 0..n {
             if rebuild_index {
-                let vecs = vecs.expect("checked above");
+                let Some(vecs) = vecs else { return false };
                 self.index.add_vector(&vecs[i * dim..(i + 1) * dim]);
             }
             let mut rec = Record::new(i as u32, "", "", 0);

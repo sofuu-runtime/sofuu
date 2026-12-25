@@ -174,22 +174,44 @@ pub unsafe extern "C" fn sofuu_sse_feed(
     let bytes = std::slice::from_raw_parts(chunk as *const u8, len);
     let events = parser.feed(bytes);
 
-    // Serialize compactly with serde_json (correct escaping for any bytes).
-    let mut arr: Vec<serde_json::Value> = events
-        .iter()
-        .map(|e| serde_json::json!({ "event": e.event, "data": e.data }))
-        .collect();
-    // P3 (AUDIT-2026-09-07): the buffer cap dropped the pending block (it
-    // lost its head and could never parse correctly) — surface the
-    // corruption as a synthetic error event (once per overflow) instead of
-    // silently emitting garbage data downstream.
-    if std::mem::take(&mut parser.overflowed) {
-        arr.push(serde_json::json!({
-            "event": "error",
-            "data": "sse buffer overflow: buffer cap hit, pending block dropped"
-        }));
+    // M2.5: serialize directly into one String instead of building a
+    // serde_json::Value DOM and then stringifying it (double pass).
+    fn push_json_str(out: &mut String, s: &str) {
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
     }
-    let out = serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into());
+    let mut out = String::from("[");
+    let mut first = true;
+    for e in &events {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str("{\"event\":");
+        push_json_str(&mut out, &e.event);
+        out.push_str(",\"data\":");
+        push_json_str(&mut out, &e.data);
+        out.push('}');
+    }
+    // P3 (AUDIT-2026-09-07): overflow surfaces as a synthetic error event.
+    if std::mem::take(&mut parser.overflowed) {
+        if !first {
+            out.push(',');
+        }
+        out.push_str("{\"event\":\"error\",\"data\":\"sse buffer overflow: buffer cap hit, pending block dropped\"}");
+    }
+    out.push(']');
     let b = out.as_bytes();
     let buf = libc::malloc(b.len() + 1) as *mut c_char;
     if buf.is_null() {

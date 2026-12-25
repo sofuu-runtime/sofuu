@@ -386,12 +386,40 @@ impl MigrateReport {
     }
 }
 
+/// Result of `sofuu brain rekey`: migrate legacy-password containers to the
+/// machine key (or report that nothing needed rekeying).
+#[derive(Clone, Debug, Default)]
+pub struct RekeyReport {
+    pub ok: bool,
+    pub rekeyed: bool,
+    pub src: String,
+    pub records: usize,
+    pub segments: usize,
+    pub message: String,
+    pub errors: Vec<String>,
+}
+
+impl RekeyReport {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "command": "rekey",
+            "ok": self.ok,
+            "rekeyed": self.rekeyed,
+            "src": self.src,
+            "records": self.records,
+            "segments": self.segments,
+            "message": self.message,
+            "errors": self.errors,
+        })
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Entry point + argument parsing                                      */
 /* ------------------------------------------------------------------ */
 
 const SUBCOMMANDS: &[&str] = &[
-    "verify", "repair", "stats", "backup", "restore", "migrate",
+    "verify", "repair", "stats", "backup", "restore", "migrate", "rekey",
 ];
 
 /// Run `sofuu brain …`. `args` is the WHOLE argv (argv[0] is the binary).
@@ -463,6 +491,7 @@ pub fn run(args: &[String], eval: &mut dyn FnMut(&str) -> Result<String, String>
         "backup" => cmd_backup(&positional[0], &positional[1], json, allow_damaged),
         "restore" => cmd_restore(&positional[0], &positional[1], json, allow_damaged),
         "migrate" => cmd_migrate(&positional[0], json, eval),
+        "rekey" => cmd_rekey(&positional[0], json, eval),
         _ => EXIT_USAGE, // unreachable: SUBCOMMANDS is the match above
     }
 }
@@ -885,21 +914,67 @@ fn cmd_migrate(path: &str, json: bool, eval: &mut dyn FnMut(&str) -> Result<Stri
                 EXIT_DAMAGE
             }
         }
-        Err(e) => {
-            if json {
-                print_json(&serde_json::json!({
-                    "command": "migrate",
-                    "src": path,
-                    "ok": false,
-                    "migrated": false,
-                    "errors": [e.message],
-                    "error": e.to_json(),
-                }));
-            }
-            emit_error(&e);
-            e.exit
-        }
+        Err(e) => emit_cmd_failure(path, json, &e, "migrate", "migrated"),
     }
+}
+
+fn cmd_rekey(path: &str, json: bool, eval: &mut dyn FnMut(&str) -> Result<String, String>) -> u8 {
+    match rekey_store(path, eval) {
+        Ok(r) => {
+            if json {
+                print_json(&r.to_json());
+            } else {
+                println!("\x1b[1mbrain rekey\x1b[0m {}", r.src);
+                if !r.message.is_empty() {
+                    println!("  {:<13}{}", "message", r.message);
+                }
+                if r.rekeyed {
+                    println!(
+                        "  {:<13}{} record(s) in {} segment(s) now under the machine key",
+                        "records", r.records, r.segments
+                    );
+                }
+                for e in &r.errors {
+                    println!("  \x1b[31m✗ {e}\x1b[0m");
+                }
+                println!(
+                    "  {}",
+                    if r.ok {
+                        "\x1b[32m✓ ok\x1b[0m"
+                    } else {
+                        "\x1b[31m✗ NOT OK\x1b[0m"
+                    }
+                );
+            }
+            if r.ok {
+                EXIT_OK
+            } else {
+                EXIT_DAMAGE
+            }
+        }
+        Err(e) => emit_cmd_failure(path, json, &e, "rekey", "rekeyed"),
+    }
+}
+
+fn emit_cmd_failure(
+    path: &str,
+    json: bool,
+    e: &BrainError,
+    command: &str,
+    flag_key: &str,
+) -> u8 {
+    if json {
+        let mut obj = serde_json::Map::new();
+        obj.insert("command".into(), command.into());
+        obj.insert("src".into(), path.into());
+        obj.insert("ok".into(), false.into());
+        obj.insert(flag_key.into(), false.into());
+        obj.insert("errors".into(), serde_json::json!([e.message]));
+        obj.insert("error".into(), e.to_json());
+        print_json(&serde_json::Value::Object(obj));
+    }
+    emit_error(e);
+    e.exit
 }
 
 fn print_json(v: &serde_json::Value) {
@@ -1018,6 +1093,21 @@ fn migrate_store(
     }
 }
 
+fn rekey_store(
+    path: &str,
+    eval: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<RekeyReport, BrainError> {
+    #[cfg(has_qtsq)]
+    {
+        store::rekey(path, eval)
+    }
+    #[cfg(not(has_qtsq))]
+    {
+        let _ = (path, eval);
+        Err(BrainError::codec_missing())
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* The store layer — everything below talks to the engine's own        */
 /* primitives (rt::brain_store, rt::memory, rt::wal); nothing here      */
@@ -1059,16 +1149,7 @@ mod store {
             match bs::read_manifest_ex(path) {
                 /* A container this key cannot open: fail loudly. Treating it
                  * as "absent" would report a wrong-key brain as an empty one. */
-                Err(rc) => {
-                    return Err(BrainError::new(
-                        "sofuu.brain.unreadable",
-                        format!(
-                            "{path}: the container exists but this machine's brain key \
-                             cannot open it (codec rc {rc})"
-                        ),
-                        EXIT_DAMAGE,
-                    ))
-                }
+                Err(rc) => return Err(unreadable_error(path, rc)),
                 Ok(Some((m, _legacy))) => return Ok(Fmt::Segmented(m)),
                 Ok(None) => { /* legacy single file, or not a brain */ }
             }
@@ -1114,8 +1195,32 @@ mod store {
                         declared_dim,
                     }))
                 }
+                Err(rc) if rc == bs::ERR_STRICT_VAULT => Err(unreadable_error(path, rc)),
                 Err(rc) => Ok(Fmt::Foreign(rc)),
             }
+        }
+    }
+
+    fn unreadable_error(path: &str, rc: i32) -> BrainError {
+        if rc == bs::ERR_STRICT_VAULT {
+            BrainError::new(
+                "sofuu.brain.legacy_refused",
+                format!(
+                    "{path}: this vault still uses the legacy fixed password and \
+                     SOFUU_STRICT_VAULT (or enterprise policy) refuses the silent fallback — \
+                     run `sofuu brain rekey {path}` to migrate it to the machine key"
+                ),
+                EXIT_DAMAGE,
+            )
+        } else {
+            BrainError::new(
+                "sofuu.brain.unreadable",
+                format!(
+                    "{path}: the container exists but this machine's brain key cannot open it \
+                     (codec rc {rc})"
+                ),
+                EXIT_DAMAGE,
+            )
         }
     }
 
@@ -1732,6 +1837,55 @@ mod store {
         ))
     }
 
+    fn run_engine_flush(
+        path: &str,
+        dim: usize,
+        space: &str,
+        verb: &str,
+        eval: &mut dyn FnMut(&str) -> Result<String, String>,
+    ) -> Result<serde_json::Value, BrainError> {
+        let spaces = if space.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", serde_json::to_string(space).unwrap_or_default())
+        };
+        /* The runtime's OWN open→flush path: the first flush converts a flat
+         * container to segmented (migrate) or re-encrypts a legacy vault
+         * under the machine key (rekey). No byte rewriting happens here. */
+        let script = format!(
+            "(function () {{
+                var out = {{ ok: false, records: 0, flushed: null, message: \"\" }};
+                try {{
+                    var b = sofuu.memory.open({path_lit}, {dim}{spaces});
+                    out.records = b.count();
+                    var f = b.flush();
+                    out.flushed = f;
+                    out.ok = (f === true) || (f === 0) || !!(f && f.ok === true);
+                }} catch (e) {{
+                    out.message = String((e && e.message) ? e.message : e);
+                }}
+                globalThis.__brainReport = JSON.stringify(out);
+            }})()",
+            path_lit = serde_json::to_string(path).unwrap_or_else(|_| "\"\"".to_string()),
+            dim = dim,
+            spaces = spaces,
+        );
+        let raw = eval(&script).map_err(|e| {
+            BrainError::new(
+                "sofuu.brain.engine",
+                format!("{path}: the runtime engine could not run the {verb}: {e}"),
+                EXIT_DAMAGE,
+            )
+        })?;
+        serde_json::from_str(&raw).map_err(|e| {
+            BrainError::new(
+                "sofuu.brain.engine",
+                format!("{path}: the {verb} returned an unparseable report: {e}"),
+                EXIT_DAMAGE,
+            )
+        })
+    }
+
     pub(super) fn migrate(
         path: &str,
         eval: &mut dyn FnMut(&str) -> Result<String, String>,
@@ -1764,49 +1918,7 @@ mod store {
          * flat container in place. */
         let backup = v1_snapshot(path)?;
 
-        let spaces = if flat.space.is_empty() {
-            String::new()
-        } else {
-            format!(", {}", serde_json::to_string(&flat.space).unwrap_or_default())
-        };
-        /* The runtime's OWN migration path: open the flat brain (which
-         * classifies the vector space and refuses an incompatible one), then
-         * flush — the first segmented flush is what converts the flat
-         * container into a manifest + segments. No byte rewriting here. */
-        let script = format!(
-            "(function () {{
-                var out = {{ ok: false, records: 0, flushed: null, message: \"\" }};
-                try {{
-                    var b = sofuu.memory.open({path_lit}, {dim}{spaces});
-                    out.records = b.count();
-                    /* W6.1: flush() returns {{ok, recordsWritten, segmentsSealed}}
-                     * (it used to return 0/1), so accept either shape. */
-                    var f = b.flush();
-                    out.flushed = f;
-                    out.ok = (f === true) || (f === 0) || !!(f && f.ok === true);
-                }} catch (e) {{
-                    out.message = String((e && e.message) ? e.message : e);
-                }}
-                globalThis.__brainReport = JSON.stringify(out);
-            }})()",
-            path_lit = serde_json::to_string(path).unwrap_or_else(|_| "\"\"".to_string()),
-            dim = flat.dim,
-            spaces = spaces,
-        );
-        let raw = eval(&script).map_err(|e| {
-            BrainError::new(
-                "sofuu.brain.engine",
-                format!("{path}: the runtime engine could not run the migration: {e}"),
-                EXIT_DAMAGE,
-            )
-        })?;
-        let engine: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            BrainError::new(
-                "sofuu.brain.engine",
-                format!("{path}: the migration returned an unparseable report: {e}"),
-                EXIT_DAMAGE,
-            )
-        })?;
+        let engine = run_engine_flush(path, flat.dim, &flat.space, "migration", eval)?;
         let engine_ok = engine.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         let engine_message = engine
             .get("message")
@@ -1899,6 +2011,147 @@ mod store {
         }
         Ok(rep)
     }
+
+    /* ---------------- rekey ---------------- */
+
+    #[inline(never)]
+    fn rekey_nothing(path: &str, records: usize, segments: usize, why: &str) -> RekeyReport {
+        RekeyReport {
+            ok: true,
+            rekeyed: false,
+            src: path.to_string(),
+            records,
+            segments,
+            message: format!("{path}: {why}"),
+            errors: Vec::new(),
+        }
+    }
+
+    /// Migrate a legacy-password vault to the machine key through the
+    /// runtime's own open→flush path (the engine backs the old container up
+    /// and rewrites every segment). Explicit operator opt-in to the legacy
+    /// read; `SOFUU_STRICT_VAULT` still governs all ordinary opens.
+    pub(super) fn rekey(
+        path: &str,
+        eval: &mut dyn FnMut(&str) -> Result<String, String>,
+    ) -> Result<RekeyReport, BrainError> {
+        enum Outcome {
+            Nothing(RekeyReport),
+            Ran { records_hint: usize, engine_msg: String, engine_ok: bool },
+        }
+        let outcome = crate::rt::brain_key::with_legacy_vault_allowed(|| {
+            let f = inspect(path)?;
+            let (dim, space, records_hint) = match f {
+                Fmt::Segmented(m) => {
+                    let legacy = unsafe {
+                        match bs::read_manifest_ex(path) {
+                            Ok(Some((_, legacy))) => legacy,
+                            Ok(None) => false,
+                            Err(rc) => return Err(unreadable_error(path, rc)),
+                        }
+                    };
+                    if !legacy {
+                        return Ok(Outcome::Nothing(rekey_nothing(
+                            path,
+                            m.records as usize,
+                            m.segments.len(),
+                            "already encrypted under the machine key — nothing to rekey",
+                        )));
+                    }
+                    (
+                        m.embedding.get("dimension").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                        m.embedding.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        m.records as usize,
+                    )
+                }
+                Fmt::Flat(flat) => {
+                    let legacy = unsafe {
+                        match bs::container_open_ex(path) {
+                            Ok((c, legacy)) => {
+                                bs::container_free(c);
+                                legacy
+                            }
+                            Err(rc) => return Err(unreadable_error(path, rc)),
+                        }
+                    };
+                    if !legacy {
+                        return Ok(Outcome::Nothing(rekey_nothing(
+                            path,
+                            flat.records,
+                            0,
+                            "not encrypted with the legacy password — nothing to rekey",
+                        )));
+                    }
+                    (flat.dim, flat.space.clone(), flat.records)
+                }
+                Fmt::Foreign(rc) => {
+                    return Err(BrainError::new(
+                        "sofuu.brain.foreign",
+                        format!("{path}: codec rc {rc}; not a QTSQ container this build can read"),
+                        EXIT_DAMAGE,
+                    ))
+                }
+            };
+            if dim == 0 {
+                return Err(BrainError::new(
+                    "sofuu.brain.rekey",
+                    format!("{path}: the vault declares no vector dimension; refusing to rekey blindly"),
+                    EXIT_DAMAGE,
+                ));
+            }
+            let engine = run_engine_flush(path, dim, &space, "rekey", eval)?;
+            Ok(Outcome::Ran {
+                records_hint,
+                engine_msg: engine.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                engine_ok: engine.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+            })
+        })?;
+        let (records_hint, engine_msg, engine_ok) = match outcome {
+            Outcome::Nothing(rep) => return Ok(rep),
+            Outcome::Ran { records_hint, engine_msg, engine_ok } => {
+                (records_hint, engine_msg, engine_ok)
+            }
+        };
+        /* Verify outside the legacy window: after a successful rekey the
+         * store must open under the machine key without the legacy fallback. */
+        let mut rep = RekeyReport {
+            ok: false,
+            rekeyed: true,
+            src: path.to_string(),
+            records: records_hint,
+            segments: 0,
+            message: String::new(),
+            errors: Vec::new(),
+        };
+        match verify(path) {
+            Ok(v) => {
+                rep.records = v.records;
+                rep.segments = v.segments;
+                rep.ok = v.ok;
+                if !v.ok {
+                    rep.errors.extend(v.errors.iter().cloned());
+                }
+                rep.message = if rep.ok {
+                    format!(
+                        "re-encrypted {} record(s) in {} segment(s) under the machine key",
+                        v.records, v.segments
+                    )
+                } else if engine_msg.is_empty() {
+                    "rekey did not leave a verifiable store".to_string()
+                } else {
+                    engine_msg
+                };
+                if !engine_ok && rep.ok {
+                    rep.message.push_str(" (engine reported not ok)");
+                }
+            }
+            Err(e) => {
+                rep.errors.push(e.message.clone());
+                rep.message = e.message;
+            }
+        }
+        Ok(rep)
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1915,6 +2168,7 @@ const HELP_TEXT: &str = concat!(
     "  sofuu brain backup <src> <dst> [--json] [--allow-damaged]\n",
     "  sofuu brain restore <backup> <dst> [--json] [--allow-damaged]\n",
     "  sofuu brain migrate <path> [--json]\n",
+    "  sofuu brain rekey <path> [--json]\n",
     "  sofuu brain <command> --help\n",
     "\n",
     "\x1b[1mWhat it operates on\x1b[0m — this runtime's brain store
@@ -1957,6 +2211,12 @@ const HELP_TEXT: &str = concat!(
                   snapshot is taken first at <path>.v1backup, and the imported
                   record count is reported. A brain already in the segmented
                   format reports migrated:false and exits 0.
+  \x1b[1mrekey\x1b[0m <path>     Re-encrypts a vault that still uses the legacy fixed
+                  password under the machine key, backing the old container up
+                  first and verifying the result. This is the explicit
+                  migration path `SOFUU_STRICT_VAULT=1` (or enterprise policy)
+                  directs refused opens to; ordinary opens never silently
+                  fall back when strict mode is active.
 
 \x1b[1mOptions\x1b[0m
   --json             machine-readable report (the same fields as the text)
@@ -1968,7 +2228,9 @@ const HELP_TEXT: &str = concat!(
   2  usage error       errors carry a sofuu.brain.* code on stderr
 
 \x1b[1mEnvironment\x1b[0m
-  SOFUU_BRAIN_KEY    vault key override (else the machine key file)\n"
+  SOFUU_BRAIN_KEY    vault key override (else the machine key file)
+  SOFUU_STRICT_VAULT 1/true refuses the legacy-password fallback (default
+                     on under SOFUU_POLICY_PROFILE=enterprise / SOFUU_ENTERPRISE=1)\n"
 );
 
 pub fn print_help() {
@@ -2076,6 +2338,22 @@ the consistency point, and the result is verified.
 \x1b[1mExit\x1b[0m  0 ok · 1 damage/loss · 2 usage (incl. a non-empty destination)
 ";
 
+const REKEY_HELP: &str = "\x1b[1mUsage:\x1b[0m sofuu brain rekey <path> [--json]
+
+Re-encrypts a legacy-password vault under the machine-local key through the
+runtime's own open→flush path. The engine backs up the legacy container beside
+the store and verifies the rewritten store; already-current stores report
+rekeyed:false and exit 0.
+
+\x1b[1mArguments\x1b[0m
+  <path>        brain path (must not be open by another process)
+
+\x1b[1mOptions\x1b[0m
+  --json        {\"ok\",\"rekeyed\",\"records\",\"segments\",\"message\",…}
+
+\x1b[1mExit\x1b[0m  0 ok · 1 failed · 2 usage
+";
+
 const MIGRATE_HELP: &str = "\x1b[1mUsage:\x1b[0m sofuu brain migrate <path> [--json]
 
 Migrates a \x1b[1mv1\x1b[0m brain — the flat single-file container written before the
@@ -2107,6 +2385,7 @@ fn sub_help_text(sub: &str) -> &'static str {
         "backup" => BACKUP_HELP,
         "restore" => RESTORE_HELP,
         "migrate" => MIGRATE_HELP,
+        "rekey" => REKEY_HELP,
         _ => HELP_TEXT,
     }
 }

@@ -200,6 +200,11 @@ fn has_ref_count(v: JSValueConst) -> bool {
 /// `__JS_NewFloat64(ctx, d)` — the inline body (quickjs.h:225): a plain
 /// float64-tagged JSValue; the context is only used for allocation in the
 /// NAN-boxing builds, never here.
+///
+/// # Safety
+/// Constructing an immediate tagged value does not touch the heap, but the
+/// result is only meaningful while its originating runtime/context is alive
+/// and must not be passed to a different runtime.
 #[inline]
 pub unsafe fn new_float64_value(d: f64) -> JSValue {
     JSValue { u: JSValueUnion { float64: d }, tag: JS_TAG_FLOAT64 as i64 }
@@ -683,6 +688,14 @@ extern "C" {
     );
     pub fn JS_GetInterruptCounter(ctx: *mut JSContext) -> c_int;
     pub fn JS_SetInterruptCounter(ctx: *mut JSContext, counter: c_int);
+    /// M0.4: per-runtime hooks invoked immediately around native lre_exec().
+    pub fn JS_SetRegexHooks(
+        rt: *mut JSRuntime,
+        enter: Option<unsafe extern "C" fn(rt: *mut JSRuntime)>,
+        leave: Option<unsafe extern "C" fn(rt: *mut JSRuntime)>,
+    );
+    pub fn JS_GetRuntimeOpaque(rt: *mut JSRuntime) -> *mut c_void;
+    pub fn JS_SetRuntimeOpaque(rt: *mut JSRuntime, opaque: *mut c_void);
     pub fn JS_PromiseState(ctx: *mut JSContext, promise: JSValue) -> JSPromiseStateEnum;
     pub fn JS_PromiseResult(ctx: *mut JSContext, promise: JSValue) -> JSValue;
     pub fn JS_GetContextOpaque(ctx: *mut JSContext) -> *mut c_void;

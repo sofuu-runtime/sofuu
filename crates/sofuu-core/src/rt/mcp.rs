@@ -390,12 +390,18 @@ unsafe extern "C" fn mcp_client_finalizer(_rt: *mut qjs::JSRuntime, _val: JSValu
 
 struct WriteReq {
     data: *mut c_char,
+    /// CA4/M2.6: large MCP write frames (>=16 KiB) are backed by the shared
+    /// mmap PageBuf pool so a multi-MB tool response returns pages immediately
+    /// when the write completes instead of sitting in libc's heap bins.
+    pooled: Option<sofuu_alloc::PageBuf>,
 }
 
 unsafe extern "C" fn on_mcp_write_done(req: *mut UvWriteReq, _status: c_int) {
     // SAFETY: req->data set at send.
     let wr = *(req as *mut *mut WriteReq);
-    libc::free((*wr).data as *mut c_void);
+    if (*wr).pooled.is_none() {
+        libc::free((*wr).data as *mut c_void);
+    }
     libc::free(req as *mut c_void);
     drop(Box::from_raw(wr));
 }
@@ -404,10 +410,33 @@ unsafe extern "C" fn on_mcp_write_done(req: *mut UvWriteReq, _status: c_int) {
 /// failure (EBADF/EPIPE — libuv will NOT call on_write_done in that case,
 /// so the caller owns any promise that was waiting on this write; P1-9).
 unsafe fn write_str_dup(stream: *mut UvStream, msg: &[u8]) -> c_int {
-    let copy = libc::malloc(msg.len()) as *mut c_char;
-    std::ptr::copy_nonoverlapping(msg.as_ptr(), copy as *mut u8, msg.len());
-    let wr = Box::into_raw(Box::new(WriteReq { data: copy }));
+    let mut pooled = None;
+    let mut copy: *mut c_char = std::ptr::null_mut();
+    if msg.len() >= sofuu_alloc::LARGE_THRESHOLD {
+        if let Ok(mut pb) = sofuu_alloc::pool::MmapBufferPool::global().get(msg.len()) {
+            pb.as_mut_slice().copy_from_slice(msg);
+            copy = pb.as_mut_ptr() as *mut c_char;
+            pooled = Some(pb);
+        }
+    }
+    if copy.is_null() {
+        copy = libc::malloc(msg.len().max(1)) as *mut c_char;
+        if copy.is_null() {
+            return -libc::ENOMEM;
+        }
+        std::ptr::copy_nonoverlapping(msg.as_ptr(), copy as *mut u8, msg.len());
+    }
+    let wr = Box::into_raw(Box::new(WriteReq { data: copy, pooled }));
     let req = libc::malloc(uv::sofuu_uv_write_size()) as *mut UvWriteReq;
+    if req.is_null() {
+        if let Some(pb) = (*wr).pooled.take() {
+            drop(pb);
+        } else {
+            libc::free(copy as *mut c_void);
+        }
+        drop(Box::from_raw(wr));
+        return -libc::ENOMEM;
+    }
     *(req as *mut *mut WriteReq) = wr;
     let buf = uv::UvBuf {
         base: copy,
@@ -417,7 +446,9 @@ unsafe fn write_str_dup(stream: *mut UvStream, msg: &[u8]) -> c_int {
     if rc < 0 {
         /* Synchronous failure (EPIPE/EBADF after child death): libuv will
          * NOT call on_write_done — free here or the req + payload leak. */
-        libc::free(copy as *mut c_void);
+        if (*wr).pooled.is_none() {
+            libc::free(copy as *mut c_void);
+        }
         libc::free(req as *mut c_void);
         drop(Box::from_raw(wr));
     }
@@ -1748,6 +1779,42 @@ unsafe extern "C" fn js_mcp_connect(
         return qjs::JS_ThrowTypeError(ctx, c"mcp.connect: empty command".as_ptr());
     }
 
+    /* M3.3: pin the server binary path/hash when mcp.servers.allow carries
+     * object entries. Runs after tokenization/argv expansion and before the
+     * child exists, so a substituted binary never reaches exec. */
+    let server_name = {
+        let mut name = String::new();
+        if !qjs::is_undefined(opts_val) {
+            let sv = qjs::sofuu_js_get_property_str(ctx, opts_val, c"server".as_ptr());
+            if qjs::sofuu_js_is_string(sv) != 0 {
+                let sp = qjs::sofuu_js_to_cstring(ctx, sv);
+                if !sp.is_null() {
+                    name = CStr::from_ptr(sp).to_string_lossy().into_owned();
+                    qjs::sofuu_js_free_cstring(ctx, sp);
+                }
+            }
+            qjs::sofuu_js_free_value(ctx, sv);
+        }
+        name
+    };
+    if let Err(denied) = crate::rt::policy::gate_mcp_server(ctx, &server_name, &args_arr) {
+        let msg = format!("mcp.connect: {}", denied.text_rule());
+        let data = serde_json::json!({
+            "code": denied.code,
+            "rule": denied.rule,
+            "command": args_arr.first().cloned().unwrap_or_default(),
+        });
+        let data_text = serde_json::to_string(&data).unwrap_or_else(|_| "null".into());
+        let err = mcp_error_value(ctx, MCP_ERR_POLICY_DENIED, &msg, Some(&data_text));
+        return mcp_rejected_promise(ctx, err);
+    }
+
+    if let Some(code) = crate::rt::fault_inject::take("mcp.spawn") {
+        let msg = format!("{code}: injected fault at mcp.spawn");
+        let err = mcp_type_error_value(ctx, &msg, MCP_ERR_TRANSPORT_UNAVAILABLE);
+        return mcp_rejected_promise(ctx, err);
+    }
+
     /* An MCP server is a process THIS runtime starts, so the process policy
      * binds it exactly as it binds sofuu.spawn: the operator's kill switch
      * (SOFUU_NO_SHELL) and `shell.enabled` / `shell.allow` apply to the
@@ -2696,6 +2763,47 @@ unsafe fn mcp_server_handle_message(srv: *mut McpServer, input: &str) -> Option<
     let ctx = (*srv).ctx;
     let mut out = String::new();
 
+    /* AGP-035: a response to a server-initiated request (no `method`, has
+     * `id` plus result/error) settles the JS-side pending promise; it is
+     * never treated as an inbound request. */
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(input) {
+        if v.is_object() && v.get("method").is_none() && v.get("id").is_some()
+            && (v.get("result").is_some() || v.get("error").is_some())
+        {
+            let cb = qjs::sofuu_js_get_property_str(
+                ctx,
+                (*srv).self_val,
+                c"__onServerResponse".as_ptr(),
+            );
+            if qjs::JS_IsFunction(ctx, cb) != 0 {
+                let id_s = v.get("id").map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+                let res_s = v.get("result").map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+                let err_s = v.get("error").map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+                let mk = |raw: &str| -> qjs::JSValue {
+                    let cs = cstr_json(raw);
+                    qjs::sofuu_js_new_string(ctx, cs.as_ptr())
+                };
+                let args = [mk(&id_s), mk(&res_s), mk(&err_s)];
+                let ret = qjs::JS_Call(
+                    ctx,
+                    cb,
+                    qjs::sofuu_js_undefined(),
+                    3,
+                    args.as_ptr(),
+                );
+                if qjs::is_exception(ret) {
+                    qjs::js_std_dump_error(ctx);
+                }
+                qjs::sofuu_js_free_value(ctx, ret);
+                for a in args {
+                    qjs::sofuu_js_free_value(ctx, a);
+                }
+            }
+            qjs::sofuu_js_free_value(ctx, cb);
+            return None;
+        }
+    }
+
     /* Parse inbound with the Rust jsonrpc::parse (safe serde). */
     let (req_id, method, req_params) = match crate::mcp::jsonrpc::parse(input) {
         Inbound::Request { id, method, params } => (id as i32, Some(method), params),
@@ -3575,8 +3683,38 @@ unsafe extern "C" fn js_server_stop(
     qjs::sofuu_js_undefined()
 }
 
+/// AGP-035: raw JSON-RPC line writer used by the JS `server.request()` API
+/// for server-initiated sampling/elicitation/roots requests over stdio.
+unsafe extern "C" fn js_server_send_line(
+    ctx: *mut JSContext,
+    this_val: JSValueConst,
+    argc: c_int,
+    argv: *const JSValueConst,
+) -> JSValue {
+    let srv = qjs::JS_GetOpaque(this_val, MCP_SERVER_CLASS_ID.load(Ordering::Relaxed)) as *mut McpServer;
+    if srv.is_null() {
+        return qjs::JS_ThrowTypeError(ctx, c"Invalid MCPServer".as_ptr());
+    }
+    if argc < 1 {
+        return qjs::JS_ThrowTypeError(ctx, c"_sendLine: a JSON string is required".as_ptr());
+    }
+    let ptr = qjs::sofuu_js_to_cstring(ctx, *argv);
+    if ptr.is_null() {
+        return qjs::sofuu_js_exception();
+    }
+    let line = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+    qjs::sofuu_js_free_cstring(ctx, ptr);
+    if (*srv).stdout_pipe.is_null() {
+        return qjs::sofuu_js_undefined();
+    }
+    let mut buf = line.into_bytes();
+    buf.push(b'\n');
+    mcp_server_write_str(srv, &buf);
+    qjs::sofuu_js_undefined()
+}
+
 thread_local! {
-    static MCP_SERVER_PROTO: [qjs::JSCFunctionListEntry; 5] = [
+    static MCP_SERVER_PROTO: [qjs::JSCFunctionListEntry; 6] = [
         qjs::JSCFunctionListEntry {
             name: c"tool".as_ptr(),
             prop_flags: qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE,
@@ -3611,6 +3749,13 @@ thread_local! {
             def_type: qjs::JS_DEF_CFUNC,
             magic: 0,
             u: qjs::JSCFunctionListEntryFunc { length: 0, cproto: 0, _pad: [0; 6], cfunc: js_server_stop },
+        },
+        qjs::JSCFunctionListEntry {
+            name: c"_sendLine".as_ptr(),
+            prop_flags: qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE,
+            def_type: qjs::JS_DEF_CFUNC,
+            magic: 0,
+            u: qjs::JSCFunctionListEntryFunc { length: 1, cproto: 0, _pad: [0; 6], cfunc: js_server_send_line },
         },
     ];
 }

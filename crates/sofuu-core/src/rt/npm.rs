@@ -5,7 +5,7 @@
 //                  sofuu_core::npm already served the loader since D3; the
 //                  C symbol is now provided here for the remaining callers).
 //   npm_install / npm_install_local_package_json — registry fetch via
-//                  synchronous curl_easy_perform, mkstemp'd tgz, SHA-1
+//                  synchronous curl_easy_perform, mkstemp'd tgz, SHA-512 SRI
 //                  verification, the Rust safe tarball extractor, and
 //                  transitive dependency recursion. The C code read
 //                  package.json dependency lists with throwaway QuickJS
@@ -19,9 +19,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr;
 extern "C" {
-    // Rust twins (ffi_exports.rs) the installer delegates to, exactly like
+    // Rust twin (ffi_exports.rs) the installer delegates to, exactly like
     // the C code did under SOFUU_RUST_CORE.
-    fn sofuu_npm_sha1_file_rs(path: *const c_char, out_hex: *mut c_char) -> c_int;
     fn sofuu_npm_extract_safe_rs(
         tgz_path: *const c_char,
         dest_dir: *const c_char,
@@ -145,7 +144,6 @@ fn json_get_str(json: &str, key: &str) -> Option<String> {
     match key {
         "tarball" => v.get("dist")?.get("tarball")?.as_str().map(|s| s.to_string()),
         "version" => v.get("version").and_then(|x| x.as_str()).map(|s| s.to_string()),
-        "shasum" => v.get("dist")?.get("shasum")?.as_str().map(|s| s.to_string()),
         "integrity" => v.get("dist")?.get("integrity")?.as_str().map(|s| s.to_string()),
         "main" => v.get("main").and_then(|x| x.as_str()).map(|s| s.to_string()),
         _ => None,
@@ -221,7 +219,6 @@ unsafe fn npm_install_recursive(
     let meta_text = String::from_utf8_lossy(&meta_buf.buf).into_owned();
     let tarball_url = json_get_str(&meta_text, "tarball");
     let resolved_version = json_get_str(&meta_text, "version");
-    let want_shasum = json_get_str(&meta_text, "shasum");
     let want_integrity = json_get_str(&meta_text, "integrity");
 
     let Some(tarball_url) = tarball_url else {
@@ -254,18 +251,20 @@ unsafe fn npm_install_recursive(
         }
     }
 
-    if want_shasum.as_deref().map(|s| s.is_empty()).unwrap_or(true) {
-        /* Fail closed: modern registries ship dist.integrity (sha512) and
-         * may omit the legacy shasum. We don't verify sha512 yet, so refuse
-         * to install unverifiable code instead of silently skipping the
-         * integrity check. */
-        eprintln!(
-            "  \x1b[31m✗\x1b[0m No verifiable shasum for {} (dist.integrity={} — sha512 verification not supported yet)",
-            name,
-            want_integrity.as_deref().unwrap_or("(none)")
-        );
-        return 1;
-    }
+    let expected_hashes = match want_integrity.as_deref().map(parse_sri_sha512) {
+        Some(Ok(v)) if !v.is_empty() => v,
+        Some(Err(why)) => {
+            eprintln!("  \x1b[31m✗\x1b[0m Refusing {}: {why}", name);
+            return 1;
+        }
+        _ => {
+            eprintln!(
+                "  \x1b[31m✗\x1b[0m Refusing {}: registry metadata has no dist.integrity SHA-512 SRI hash (legacy SHA-1 shasum is not accepted)",
+                name
+            );
+            return 1;
+        }
+    };
 
     if let Some(rv) = &resolved_version {
         /* proc-6: mark with the RESOLVED version — the dep-recursion cycle
@@ -343,23 +342,23 @@ unsafe fn npm_install_recursive(
         return 1;
     }
 
-    /* ── Step 3b: verify integrity against the registry shasum (SHA-1) ── */
+    /* ── Step 3b: verify integrity against the registry SHA-512 SRI ── */
     let tmp_c2 = CString::new(tmp_tgz.clone()).unwrap_or_default();
-    if let Some(want) = &want_shasum {
-        /* c_char is i8 on darwin/x86_64-linux but u8 on aarch64-linux —
-           never hardcode i8. */
-        let mut got = [0 as c_char; 41];
-        if sofuu_npm_sha1_file_rs(tmp_c2.as_ptr(), got.as_mut_ptr()) != 0 {
-            eprintln!("  \x1b[31m✗\x1b[0m Integrity check failed for {} (expected {})", name, want);
+    let got = match sha512_file(&tmp_tgz) {
+        Ok(h) => h,
+        Err(_) => {
+            eprintln!("  \x1b[31m✗\x1b[0m Integrity check failed for {} (file unreadable)", name);
             let _ = std::fs::remove_file(&tmp_tgz);
             return 1;
         }
-        let got_s = CStr::from_ptr(got.as_ptr()).to_string_lossy();
-        if !got_s.eq_ignore_ascii_case(want) {
-            eprintln!("  \x1b[31m✗\x1b[0m Integrity check failed for {} (expected {})", name, want);
-            let _ = std::fs::remove_file(&tmp_tgz);
-            return 1;
-        }
+    };
+    if !expected_hashes.contains(&got) {
+        eprintln!(
+            "  \x1b[31m✗\x1b[0m Integrity check failed for {} (SHA-512 SRI mismatch)",
+            name
+        );
+        let _ = std::fs::remove_file(&tmp_tgz);
+        return 1;
     }
 
     /* ── Step 4: extract into node_modules/<name> ── */
@@ -368,9 +367,9 @@ unsafe fn npm_install_recursive(
     let pkg_dir = nm_dir.join(&name);
 
     /* Create parent directories for scoped packages */
-    if name.starts_with('@') {
-        if let Some(slash) = name[1..].find('/') {
-            let scope_dir = nm_dir.join(&name[..1 + slash]);
+    if let Some(scoped) = name.strip_prefix('@') {
+        if let Some(slash) = scoped.find('/') {
+            let scope_dir = nm_dir.join(format!("@{}", &scoped[..slash]));
             let _ = std::fs::create_dir_all(&scope_dir);
         }
     }
@@ -423,19 +422,60 @@ unsafe fn npm_install_recursive(
 }
 
 fn split_spec(pkg_spec: &str) -> (String, String) {
-    let at = if pkg_spec.starts_with('@') {
-        /* scoped: find @ after the / */
-        match pkg_spec[1..].find('/') {
-            Some(slash) => pkg_spec[1 + slash..].find('@').map(|i| 1 + slash + i),
-            None => None,
+    crate::npm::split_spec(pkg_spec)
+}
+
+/// Decode the standard base64 alphabet used by Subresource Integrity (SRI)
+/// by translating it to the shared base64url decoder.
+fn b64_standard_decode(s: &str) -> Option<Vec<u8>> {
+    let translated = s.replace('+', "-").replace('/', "_");
+    crate::rt::crypto::base64url_decode(&translated).ok()
+}
+
+/// Parse a package `dist.integrity` SRI string into SHA-512 digests.
+/// Strong-hash-only: at least one `sha512-` entry is mandatory; legacy
+/// SHA-1 (and sha256-only) metadata is refused rather than downgraded.
+fn parse_sri_sha512(integrity: &str) -> Result<Vec<[u8; 64]>, &'static str> {
+    let mut out = Vec::new();
+    let mut saw_other = false;
+    for token in integrity.split_whitespace() {
+        let (alg, rest) = token.split_once('-').ok_or("malformed SRI integrity token")?;
+        if !alg.eq_ignore_ascii_case("sha512") {
+            saw_other = true;
+            continue;
         }
-    } else {
-        pkg_spec.find('@')
-    };
-    match at {
-        Some(i) if i > 0 => (pkg_spec[..i].to_string(), pkg_spec[i + 1..].to_string()),
-        _ => (pkg_spec.to_string(), "latest".to_string()),
+        let body = rest.split('?').next().unwrap_or(rest);
+        let bytes = b64_standard_decode(body).ok_or("malformed sha512 SRI base64")?;
+        if bytes.len() != 64 {
+            return Err("sha512 SRI digest is not 64 bytes");
+        }
+        let mut h = [0u8; 64];
+        h.copy_from_slice(&bytes);
+        out.push(h);
     }
+    if out.is_empty() {
+        return Err(if saw_other {
+            "dist.integrity has no SHA-512 SRI hash (SHA-1/SHA-256 downgrade refused)"
+        } else {
+            "dist.integrity has no SHA-512 SRI hash"
+        });
+    }
+    Ok(out)
+}
+
+fn sha512_file(path: &str) -> std::io::Result<[u8; 64]> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut st = crate::rt::digest::Sha512::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        st.update(&buf[..n]);
+    }
+    Ok(st.finalize())
 }
 
 /// C symbol: install one package (the retired resolver.h contract).
@@ -448,8 +488,7 @@ pub unsafe extern "C" fn npm_install(pkg_spec: *const c_char, dest_dir: *const c
         return 1;
     };
     let mut ctx = InstallCtx { installed: Vec::new() };
-    let rc = npm_install_recursive(spec, dest, &mut ctx);
-    rc
+    npm_install_recursive(spec, dest, &mut ctx)
 }
 
 /// C symbol: install all dependencies + devDependencies from package.json.
@@ -536,5 +575,34 @@ mod tests {
         assert_eq!(is_installed(&ctx, "left-pad") == Some("2.0.0"), false);
         /* Name lookups are exact. */
         assert_eq!(is_installed(&ctx, "left"), None);
+    }
+
+    #[test]
+    fn sha512_sri_is_required_and_verified() {
+        // SHA-512("abc") standard base64 (FIPS vector).
+        let sri = "sha512-3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw==";
+        let hashes = parse_sri_sha512(sri).expect("valid sha512 SRI");
+        assert_eq!(hashes.len(), 1);
+        assert_eq!(hashes[0], crate::rt::digest::sha512(b"abc"));
+        // Multiple tokens: a valid sha512 beside a weaker one still verifies.
+        let multi = format!("sha1-xxxx sha256-yyyy {sri}");
+        assert_eq!(parse_sri_sha512(&multi).unwrap().len(), 1);
+        // Legacy/weaker-only and malformed inputs are refused.
+        assert!(parse_sri_sha512("sha1-2b4c6f...").is_err());
+        assert!(parse_sri_sha512("sha256-AAAA").is_err());
+        assert!(parse_sri_sha512("").is_err());
+        assert!(parse_sri_sha512("sha512-not*base64").is_err());
+        assert!(parse_sri_sha512("sha512-AAAA").is_err());
+    }
+
+    #[test]
+    fn split_spec_handles_scoped_and_malformed_specs_without_panic() {
+        assert_eq!(split_spec("@scope/pkg@1.2.3"), ("@scope/pkg".into(), "1.2.3".into()));
+        assert_eq!(split_spec("@scope/pkg"), ("@scope/pkg".into(), "latest".into()));
+        assert_eq!(split_spec("@"), ("@".into(), "latest".into()));
+        assert_eq!(split_spec("@/"), ("@/".into(), "latest".into()));
+        assert_eq!(split_spec("@a/b@"), ("@a/b".into(), "".into()));
+        assert_eq!(split_spec("café@1.0"), ("café".into(), "1.0".into()));
+        assert_eq!(split_spec(""), ("".into(), "latest".into()));
     }
 }

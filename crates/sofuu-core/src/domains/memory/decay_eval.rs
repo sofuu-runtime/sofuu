@@ -59,7 +59,7 @@ fn decay_eval_reinforced_memory_survives_the_same_schedule() {
     let mut kept = Cma::new(DIM);
     let id = kept.remember(&unit(1), "weekly useful fact", "user", 0) as u32;
     let trace = survival_weekly(&mut kept, id, 4);
-    let s = *trace.last().unwrap();
+    let Some(s) = trace.last().copied() else { assert!(false, "survival trace is empty"); return };
     let rec = &kept.records[id as usize];
     println!("4 weeks of weekly use: final {s:.4}, half_life {} s", rec.half_life);
     /* The law: reinforcement keeps the memory alive where its idle twin
@@ -187,7 +187,7 @@ fn decay_eval_ledger_never_grows_past_its_cap() {
     println!("ledger size after {} deaths: {}", super::cma::DEATH_LEDGER_CAP + 50, cma.deaths.len());
     assert!(cma.deaths.len() <= super::cma::DEATH_LEDGER_CAP);
     /* Newest kept: the ring holds the LATEST deaths. */
-    assert_eq!(cma.deaths.last().unwrap().reason, "forget");
+    assert_eq!(cma.deaths.last().map(|d| d.reason.as_str()), Some("forget"));
 }
 
 /// H-08 (AUDIT-2026-10-29): the survival harness for a PIN. The decay law

@@ -454,11 +454,53 @@ pub fn run(args: &[String], eval: &mut dyn FnMut(&str) -> Result<String, String>
 
     let mut json = false;
     let mut allow_damaged = false;
+    let mut salvage = false;
+    let mut do_verify = false;
+    let mut from_fmt: Option<String> = None;
+    let mut to_fmt: Option<String> = None;
+    let mut in_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
-    for a in &rest {
+    let mut i = 0;
+    while i < rest.len() {
+        let a = &rest[i];
         match a.as_str() {
             "--json" => json = true,
             "--allow-damaged" => allow_damaged = true,
+            "--salvage" if sub == "migrate" => salvage = true,
+            "--verify" if sub == "migrate" => do_verify = true,
+            "--from" if sub == "migrate" => {
+                i += 1;
+                let Some(v) = rest.get(i) else {
+                    eprintln!("\x1b[31mError:\x1b[0m [sofuu.brain.usage] '--from' requires a value");
+                    return EXIT_USAGE;
+                };
+                from_fmt = Some(v.clone());
+            }
+            "--to" if sub == "migrate" => {
+                i += 1;
+                let Some(v) = rest.get(i) else {
+                    eprintln!("\x1b[31mError:\x1b[0m [sofuu.brain.usage] '--to' requires a value");
+                    return EXIT_USAGE;
+                };
+                to_fmt = Some(v.clone());
+            }
+            "--in" if sub == "migrate" => {
+                i += 1;
+                let Some(v) = rest.get(i) else {
+                    eprintln!("\x1b[31mError:\x1b[0m [sofuu.brain.usage] '--in' requires a value");
+                    return EXIT_USAGE;
+                };
+                in_path = Some(v.clone());
+            }
+            "--out" if sub == "migrate" => {
+                i += 1;
+                let Some(v) = rest.get(i) else {
+                    eprintln!("\x1b[31mError:\x1b[0m [sofuu.brain.usage] '--out' requires a value");
+                    return EXIT_USAGE;
+                };
+                out_path = Some(v.clone());
+            }
             other if other.starts_with('-') => {
                 eprintln!(
                     "\x1b[31mError:\x1b[0m [sofuu.brain.usage] unknown flag '{other}' for 'brain {sub}'"
@@ -468,6 +510,19 @@ pub fn run(args: &[String], eval: &mut dyn FnMut(&str) -> Result<String, String>
             }
             other => positional.push(other.to_string()),
         }
+        i += 1;
+    }
+
+    if sub == "migrate" && (from_fmt.is_some() || to_fmt.is_some() || in_path.is_some() || out_path.is_some()) {
+        return cmd_migrate_format(
+            from_fmt.as_deref(),
+            to_fmt.as_deref(),
+            in_path.as_deref().or_else(|| positional.first().map(String::as_str)),
+            out_path.as_deref().or_else(|| positional.get(1).map(String::as_str)),
+            salvage,
+            do_verify,
+            json,
+        );
     }
 
     let want_args = if sub == "backup" || sub == "restore" {
@@ -989,6 +1044,20 @@ fn print_json(v: &serde_json::Value) {
 /* ------------------------------------------------------------------ */
 
 fn verify_report(path: &str) -> Result<VerifyReport, BrainError> {
+    if crate::rt::storage_backend::is_sqlite_file(Path::new(path)) {
+        #[cfg(has_sqlite)]
+        {
+            return sqlite_verify_report(path);
+        }
+        #[cfg(not(has_sqlite))]
+        {
+            return Err(BrainError::new(
+                "sofuu.brain.codec_missing",
+                "this build has no SQLite backend linked (libsqlite3 absent)",
+                EXIT_DAMAGE,
+            ));
+        }
+    }
     #[cfg(has_qtsq)]
     {
         store::verify(path)
@@ -997,6 +1066,591 @@ fn verify_report(path: &str) -> Result<VerifyReport, BrainError> {
     {
         let _ = path;
         Err(BrainError::codec_missing())
+    }
+}
+
+#[cfg(has_sqlite)]
+fn sqlite_verify_report(path: &str) -> Result<VerifyReport, BrainError> {
+    use crate::rt::sqlite_store::SqliteStore;
+    use crate::rt::storage_backend::StorageBackend;
+
+    let p = Path::new(path);
+    if !p.exists() {
+        return Err(BrainError::missing(path));
+    }
+    let st = SqliteStore::open_ro(p).map_err(|e| BrainError::io(path, "open sqlite", e))?;
+    let rep = st.verify().map_err(|e| BrainError::io(path, "verify sqlite", e))?;
+    let stats = st.stats().unwrap_or_default();
+    Ok(VerifyReport {
+        path: path.to_string(),
+        format: "sqlite-wal".to_string(),
+        schema: stats.schema,
+        ok: rep.ok,
+        records: rep.records,
+        live: rep.live,
+        tombstones: rep.tombstones,
+        segments: 0,
+        verified_segments: 0,
+        damaged_segments: rep.corrupt_records.len(),
+        missing_files: Vec::new(),
+        errors: rep.errors,
+        notes: Vec::new(),
+        bytes: stats.bytes,
+        generation: 0,
+        embedding_id: stats.space,
+        embedding_dim: stats.dim as u64,
+    })
+}
+
+#[cfg(has_sqlite)]
+fn sqlite_stats_report(path: &str) -> Result<StatsReport, BrainError> {
+    use crate::rt::sqlite_store::SqliteStore;
+    use crate::rt::storage_backend::StorageBackend;
+
+    let p = Path::new(path);
+    if !p.exists() {
+        return Err(BrainError::missing(path));
+    }
+    let st = SqliteStore::open_ro(p).map_err(|e| BrainError::io(path, "open sqlite", e))?;
+    let rep = st.verify().map_err(|e| BrainError::io(path, "verify sqlite", e))?;
+    let stats = st.stats().map_err(|e| BrainError::io(path, "stats sqlite", e))?;
+    Ok(StatsReport {
+        path: path.to_string(),
+        format: "sqlite-wal".to_string(),
+        schema: stats.schema,
+        ok: rep.ok,
+        records: stats.records,
+        live: stats.live,
+        tombstones: stats.tombstones,
+        versions: stats.records,
+        bytes: stats.bytes,
+        disk_bytes: stats.bytes,
+        damaged_segments: rep.corrupt_records.len(),
+        embedding_id: stats.space,
+        embedding_dim: stats.dim as u64,
+        errors: rep.errors,
+        ..Default::default()
+    })
+}
+
+fn cmd_migrate_format(
+    from: Option<&str>,
+    to: Option<&str>,
+    src: Option<&str>,
+    dst: Option<&str>,
+    salvage: bool,
+    do_verify: bool,
+    json: bool,
+) -> u8 {
+    let from = from.unwrap_or("qtsq").to_ascii_lowercase();
+    let to = to.unwrap_or("sqlite").to_ascii_lowercase();
+    let (Some(src), Some(dst)) = (src, dst) else {
+        let e = BrainError::usage(
+            "format migration requires --from qtsq --to sqlite --in <src.qtsq> --out <dst.db>",
+        );
+        return emit_cmd_failure(src.unwrap_or(""), json, &e, "migrate", "migrated");
+    };
+    if from == "sqlite" && to == "qtsq" {
+        #[cfg(all(has_qtsq, has_sqlite))]
+        {
+            return migrate_sqlite_to_qtsq(src, dst, do_verify, json);
+        }
+        #[cfg(not(all(has_qtsq, has_sqlite)))]
+        {
+            let _ = (do_verify, dst);
+            let e = BrainError::new(
+                "sofuu.brain.codec_missing",
+                "sqlite -> qtsq migration requires both QTSQ and libsqlite3 linked",
+                EXIT_DAMAGE,
+            );
+            return emit_cmd_failure(src, json, &e, "migrate", "migrated");
+        }
+    }
+    if from != "qtsq" || to != "sqlite" {
+        let e = BrainError::usage(format!(
+            "unsupported migration '{from}' -> '{to}' (supported: 'qtsq' -> 'sqlite', 'sqlite' -> 'qtsq')"
+        ));
+        return emit_cmd_failure(src, json, &e, "migrate", "migrated");
+    }
+    #[cfg(all(has_qtsq, has_sqlite))]
+    {
+        return migrate_qtsq_to_sqlite(src, dst, salvage, do_verify, json);
+    }
+    #[cfg(not(all(has_qtsq, has_sqlite)))]
+    {
+        let _ = (salvage, do_verify, dst);
+        let e = BrainError::new(
+            "sofuu.brain.codec_missing",
+            "qtsq -> sqlite migration requires both QTSQ and libsqlite3 linked",
+            EXIT_DAMAGE,
+        );
+        emit_cmd_failure(src, json, &e, "migrate", "migrated")
+    }
+}
+
+#[cfg(all(has_qtsq, has_sqlite))]
+fn migrate_qtsq_to_sqlite(
+    src: &str,
+    dst: &str,
+    salvage: bool,
+    do_verify: bool,
+    json: bool,
+) -> u8 {
+    use crate::rt::brain_store as bs;
+    use crate::rt::sqlite_store::{SqliteStore, SqliteStoreConfig};
+    use crate::rt::storage_backend::{MemoryRecord, StorageBackend};
+    use std::collections::BTreeMap;
+
+    let src_p = Path::new(src);
+    if !src_p.exists() {
+        let e = BrainError::missing(src);
+        return emit_cmd_failure(src, json, &e, "migrate", "migrated");
+    }
+    let dst_p = Path::new(dst);
+    if dst_p.exists() {
+        let e = BrainError::usage(format!("{dst}: destination already exists (refusing to overwrite)"));
+        return emit_cmd_failure(src, json, &e, "migrate", "migrated");
+    }
+
+    let mut records: BTreeMap<u64, MemoryRecord> = BTreeMap::new();
+    let mut damaged: Vec<serde_json::Value> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut dim: usize = 0;
+    let mut space = String::new();
+    let mut src_format = "segmented";
+
+    // Read source strictly read-only (segmented first, then flat-v1).
+    let manifest_res = unsafe { bs::read_manifest_ex(src) };
+    match manifest_res {
+        Ok(Some((m, _legacy))) => {
+            if let Some(emb) = m.embedding.get("id").and_then(|v| v.as_str()) {
+                space = emb.to_string();
+            }
+            if let Some(d) = m.embedding.get("dimension").and_then(|v| v.as_u64()) {
+                dim = d as usize;
+            }
+            let dir = bs::segments_dir(src);
+            for (idx, seg) in m.segments.iter().enumerate() {
+                let seg_path = format!("{dir}/{}", seg.file);
+                if !seg.sha256.is_empty() {
+                    match bs::file_digest(&seg_path) {
+                        Some(actual_sha) if actual_sha != seg.sha256 => {
+                            damaged.push(serde_json::json!({
+                                "segment": seg.file,
+                                "kind": "sha256_mismatch",
+                                "stored_sha256": seg.sha256,
+                                "actual_sha256": actual_sha,
+                            }));
+                            errors.push(format!(
+                                "segment {} digest mismatch (stored {}, found {})",
+                                seg.file, seg.sha256, actual_sha
+                            ));
+                            continue;
+                        }
+                        None => {
+                            errors.push(format!("segment {} unreadable", seg.file));
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                match unsafe { bs::read_segment_detailed(&seg_path) } {
+                    Ok((intact, bad_recs, _leg)) => {
+                        for b in bad_recs {
+                            damaged.push(serde_json::json!({
+                                "segment": seg.file,
+                                "id": b.id,
+                                "stored_crc": format!("{:08x}", b.stored_crc),
+                                "actual_crc": format!("{:08x}", b.actual_crc),
+                            }));
+                            errors.push(format!(
+                                "record damage in {}: id {} (stored {:08x}, found {:08x})",
+                                seg.file, b.id, b.stored_crc, b.actual_crc
+                            ));
+                        }
+                        for rec in intact {
+                            if dim == 0 {
+                                dim = rec.vec.len();
+                            }
+                            let text = rec
+                                .meta
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let tomb = rec
+                                .meta
+                                .get("tier")
+                                .and_then(|v| v.as_u64())
+                                .map(|t| t as u8 == crate::memory::cma::TIER_FORGOTTEN)
+                                .unwrap_or(false);
+                            let updated_ms = rec
+                                .meta
+                                .get("ts")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            records.insert(
+                                rec.id as u64,
+                                MemoryRecord {
+                                    id: rec.id as u64,
+                                    epoch: idx as u64,
+                                    text,
+                                    metadata: rec.meta.to_string(),
+                                    vec: rec.vec,
+                                    tombstone: tomb,
+                                    updated_ms,
+                                },
+                            );
+                        }
+                    }
+                    Err(rc) => {
+                        let msg = format!("segment {} failed to decode (rc {rc})", seg.file);
+                        errors.push(msg);
+                    }
+                }
+            }
+        }
+        Ok(None) => {
+            // Try flat-v1 single-file container.
+            src_format = "flat-v1";
+            match unsafe { bs::container_open_ex(src) } {
+                Ok((c, _legacy)) => {
+                    let tensor = unsafe { bs::read_tensor_stream(c, bs::SEGMENT_TENSOR_STREAM) };
+                    let meta = unsafe { bs::read_json_stream(c, "metadata") };
+                    unsafe { bs::container_free(c) };
+                    let Some((vals, dims)) = tensor else {
+                        let e = BrainError::foreign(src, "no memories tensor stream");
+                        return emit_cmd_failure(src, json, &e, "migrate", "migrated");
+                    };
+                    if dims.len() < 2 {
+                        let e = BrainError::foreign(src, "invalid memories tensor shape");
+                        return emit_cmd_failure(src, json, &e, "migrate", "migrated");
+                    }
+                    let count = dims[0] as usize;
+                    dim = dims[1] as usize;
+                    let root: serde_json::Value = meta
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    if let Some(emb) = root.get("embedding") {
+                        space = emb.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    }
+                    if space.is_empty() && dim == crate::embedding::HASH_DIM {
+                        space = crate::embedding::INPUT_EMBEDDER_ID.to_string();
+                    }
+                    let metas = root
+                        .get("records")
+                        .or_else(|| root.get("memories"))
+                        .and_then(|v| v.as_array());
+                    for idx in 0..count {
+                        let lo = idx * dim;
+                        let hi = lo + dim;
+                        if hi > vals.len() {
+                            errors.push(format!("flat-v1 tensor truncated at record {idx}"));
+                            break;
+                        }
+                        let m_val = metas
+                            .and_then(|arr| arr.get(idx))
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        let text = m_val
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let updated_ms = m_val.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let tomb = m_val
+                            .get("tier")
+                            .and_then(|v| v.as_u64())
+                            .map(|t| t as u8 == crate::memory::cma::TIER_FORGOTTEN)
+                            .unwrap_or(false);
+                        records.insert(
+                            idx as u64,
+                            MemoryRecord {
+                                id: idx as u64,
+                                epoch: 1,
+                                text,
+                                metadata: m_val.to_string(),
+                                vec: vals[lo..hi].to_vec(),
+                                tombstone: tomb,
+                                updated_ms,
+                            },
+                        );
+                    }
+                }
+                Err(rc) => {
+                    let e = BrainError::foreign(src, format!("unreadable QTSQ container (rc {rc})"));
+                    return emit_cmd_failure(src, json, &e, "migrate", "migrated");
+                }
+            }
+        }
+        Err(rc) => {
+            let e = BrainError::foreign(src, format!("unreadable QTSQ manifest (rc {rc})"));
+            return emit_cmd_failure(src, json, &e, "migrate", "migrated");
+        }
+    }
+
+    // Refuse damaged store unless --salvage was explicitly requested.
+    if !errors.is_empty() && !salvage {
+        if json {
+            print_json(&serde_json::json!({
+                "command": "migrate",
+                "ok": false,
+                "migrated": false,
+                "from": src_format,
+                "to": "sqlite-wal",
+                "src": src,
+                "dst": dst,
+                "damaged_records": damaged,
+                "errors": errors,
+                "hint": "re-run with --salvage to skip damaged records and keep intact ones",
+            }));
+        } else {
+            eprintln!("\x1b[31mError:\x1b[0m [sofuu.brain.corrupt] {src} has {} damage error(s); refusing migration without --salvage", errors.len());
+            for err in &errors {
+                eprintln!("  \x1b[31m✗ {err}\x1b[0m");
+            }
+        }
+        return EXIT_DAMAGE;
+    }
+
+    // Write atomically to a sibling temp file, then verify + rename onto dst.
+    let tmp_path = std::path::PathBuf::from(format!("{dst}.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    let cfg = SqliteStoreConfig {
+        dim,
+        space: space.clone(),
+        strict_durability: true,
+        busy_timeout_ms: 5000,
+    };
+    let batch: Vec<MemoryRecord> = records.into_values().collect();
+    let imported = batch.len();
+    let write_res = (|| -> Result<Option<crate::rt::storage_backend::StorageVerifyReport>, String> {
+        let mut st = SqliteStore::open_rw(&tmp_path, &cfg).map_err(|e| e.to_string())?;
+        st.set_meta("migrated_from", src_format).map_err(|e| e.to_string())?;
+        st.set_meta("migrated_src", src).map_err(|e| e.to_string())?;
+        st.put_batch(&batch).map_err(|e| e.to_string())?;
+        st.flush().map_err(|e| e.to_string())?;
+        st.checkpoint_truncate().map_err(|e| e.to_string())?;
+        let ver = if do_verify {
+            let v = st.verify().map_err(|e| e.to_string())?;
+            if !v.ok || v.records != imported {
+                return Err(format!(
+                    "post-migration verify failed: ok={}, got {} record(s), expected {imported}",
+                    v.ok, v.records
+                ));
+            }
+            // Exact vector + metadata parity check (re-reads every row & CRC).
+            let reloaded = st.load_all_records().map_err(|e| format!("parity load failed: {e}"))?;
+            if reloaded.len() != batch.len() {
+                return Err(format!(
+                    "parity count mismatch: reloaded {} vs expected {}",
+                    reloaded.len(),
+                    batch.len()
+                ));
+            }
+            for (want, got) in batch.iter().zip(reloaded.iter()) {
+                if want.id != got.id || want.text != got.text || want.vec != got.vec {
+                    return Err(format!("parity mismatch on record id {}", want.id));
+                }
+            }
+            Some(v)
+        } else {
+            None
+        };
+        drop(st);
+        std::fs::rename(&tmp_path, dst_p).map_err(|e| format!("atomic rename failed: {e}"))?;
+        // Clean up empty WAL/SHM sidecars left from the temp name if any.
+        let _ = std::fs::remove_file(format!("{}-wal", tmp_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp_path.display()));
+        Ok(ver)
+    })();
+
+    match write_res {
+        Ok(ver) => {
+            let ok = damaged.is_empty() && errors.is_empty();
+            if json {
+                print_json(&serde_json::json!({
+                    "command": "migrate",
+                    "ok": ok,
+                    "migrated": true,
+                    "from": src_format,
+                    "to": "sqlite-wal",
+                    "src": src,
+                    "dst": dst,
+                    "records_imported": imported,
+                    "damaged_records": damaged,
+                    "verified": ver.as_ref().map(|v| v.ok),
+                    "salvaged": salvage && !damaged.is_empty(),
+                    "errors": errors,
+                }));
+            } else {
+                println!("\x1b[1mbrain migrate\x1b[0m {src} → {dst}");
+                println!("  {:<13}{src_format} → sqlite-wal", "format");
+                println!("  {:<13}{imported}", "records");
+                if let Some(v) = ver {
+                    println!("  {:<13}ok ({} record(s) verified)", "verify", v.records);
+                }
+                for err in &errors {
+                    println!("  \x1b[33m! skipped: {err}\x1b[0m");
+                }
+                if ok {
+                    println!("  \x1b[32m✓ ok\x1b[0m");
+                } else {
+                    println!("  \x1b[33m! salvaged with {} damaged record(s) skipped\x1b[0m", damaged.len());
+                }
+            }
+            if ok {
+                EXIT_OK
+            } else {
+                EXIT_DAMAGE
+            }
+        }
+        Err(msg) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            let _ = std::fs::remove_file(format!("{}-wal", tmp_path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", tmp_path.display()));
+            let e = BrainError::io(dst, "sqlite migration failed", msg);
+            emit_cmd_failure(src, json, &e, "migrate", "migrated")
+        }
+    }
+}
+
+#[cfg(all(has_qtsq, has_sqlite))]
+fn migrate_sqlite_to_qtsq(src: &str, dst: &str, do_verify: bool, json: bool) -> u8 {
+    use crate::rt::brain_store as bs;
+    use crate::rt::sqlite_store::SqliteStore;
+
+    let src_p = Path::new(src);
+    if !src_p.exists() {
+        let e = BrainError::missing(src);
+        return emit_cmd_failure(src, json, &e, "migrate", "migrated");
+    }
+    let dst_p = Path::new(dst);
+    let dst_dir = bs::segments_dir(dst);
+    if dst_p.exists() || Path::new(&dst_dir).exists() {
+        let e = BrainError::usage(format!(
+            "{dst}: destination already exists (refusing to overwrite)"
+        ));
+        return emit_cmd_failure(src, json, &e, "migrate", "migrated");
+    }
+
+    let st = match SqliteStore::open_ro(src_p) {
+        Ok(s) => s,
+        Err(e) => {
+            let be = BrainError::io(src, "open sqlite source", e);
+            return emit_cmd_failure(src, json, &be, "migrate", "migrated");
+        }
+    };
+    let recs = match st.load_all_records() {
+        Ok(r) => r,
+        Err(e) => {
+            let be = BrainError::io(src, "read sqlite records", e);
+            return emit_cmd_failure(src, json, &be, "migrate", "migrated");
+        }
+    };
+    let dim = if st.dim() > 0 {
+        st.dim()
+    } else {
+        recs.first().map(|r| r.vec.len()).unwrap_or(0)
+    };
+    let space = if st.space().is_empty() {
+        "hash-v1".to_string()
+    } else {
+        st.space().to_string()
+    };
+    drop(st);
+
+    let export_res = (|| -> Result<usize, String> {
+        std::fs::create_dir_all(&dst_dir)
+            .map_err(|e| format!("create segment dir {dst_dir}: {e}"))?;
+        let mut m = bs::Manifest::new(serde_json::json!({
+            "id": space,
+            "input": space,
+            "dimension": dim,
+            "artifact": "",
+        }));
+        m.epoch = 1;
+        let seg_recs: Vec<bs::SegRecord> = recs
+            .iter()
+            .map(|r| {
+                let mut meta: serde_json::Value = serde_json::from_str(&r.metadata)
+                    .unwrap_or_else(|_| serde_json::json!({ "text": r.text }));
+                if !meta.is_object() {
+                    meta = serde_json::json!({ "text": r.text });
+                }
+                if r.tombstone {
+                    meta["tier"] = serde_json::json!(crate::memory::cma::TIER_FORGOTTEN);
+                }
+                meta["vector_index"] = serde_json::json!(r.id);
+                bs::SegRecord {
+                    id: r.id as u32,
+                    vec: r.vec.clone(),
+                    meta,
+                }
+            })
+            .collect();
+        if !seg_recs.is_empty() {
+            let seg_name = bs::segment_file(1, 1);
+            let seg_file = format!("{dst_dir}/{seg_name}");
+            unsafe { bs::write_segment(&seg_file, dim, &seg_recs) }
+                .map_err(|rc| format!("qtsq write_segment failed (rc {rc})"))?;
+            let sha = bs::file_digest(&seg_file).ok_or_else(|| format!("digest {seg_file} failed"))?;
+            m.segments.push(bs::SegmentMeta {
+                file: seg_name,
+                records: seg_recs.len(),
+                sha256: sha,
+            });
+        }
+        m.records = seg_recs.len() as u64;
+        let tmp_manifest = format!("{dst}.tmp.{}", std::process::id());
+        unsafe { bs::write_manifest(&tmp_manifest, &m) }
+            .map_err(|rc| format!("qtsq write_manifest failed (rc {rc})"))?;
+        std::fs::rename(&tmp_manifest, dst_p)
+            .map_err(|e| format!("atomic rename manifest failed: {e}"))?;
+        if do_verify {
+            let vr = store::verify(dst).map_err(|e| e.message)?;
+            if !vr.ok || vr.records != seg_recs.len() {
+                return Err(format!(
+                    "post-export verify failed: ok={}, got {}, expected {}",
+                    vr.ok,
+                    vr.records,
+                    seg_recs.len()
+                ));
+            }
+        }
+        Ok(seg_recs.len())
+    })();
+
+    match export_res {
+        Ok(exported) => {
+            if json {
+                print_json(&serde_json::json!({
+                    "command": "migrate",
+                    "ok": true,
+                    "migrated": true,
+                    "from": "sqlite-wal",
+                    "to": "segmented",
+                    "src": src,
+                    "dst": dst,
+                    "records_exported": exported,
+                    "verified": do_verify,
+                }));
+            } else {
+                println!("\x1b[1mbrain migrate\x1b[0m {src} → {dst}");
+                println!("  {:<13}sqlite-wal → segmented", "format");
+                println!("  {:<13}{exported}", "records");
+                println!("  \x1b[32m✓ ok\x1b[0m");
+            }
+            EXIT_OK
+        }
+        Err(msg) => {
+            let _ = std::fs::remove_dir_all(&dst_dir);
+            let _ = std::fs::remove_file(dst_p);
+            let _ = std::fs::remove_file(format!("{dst}.tmp.{}", std::process::id()));
+            let e = BrainError::io(dst, "qtsq export failed", msg);
+            emit_cmd_failure(src, json, &e, "migrate", "migrated")
+        }
     }
 }
 
@@ -1050,6 +1704,20 @@ fn repair_outcome(path: &str) -> Result<RepairOutcome, BrainError> {
 }
 
 fn stats_report(path: &str) -> Result<StatsReport, BrainError> {
+    if crate::rt::storage_backend::is_sqlite_file(Path::new(path)) {
+        #[cfg(has_sqlite)]
+        {
+            return sqlite_stats_report(path);
+        }
+        #[cfg(not(has_sqlite))]
+        {
+            return Err(BrainError::new(
+                "sofuu.brain.codec_missing",
+                "this build has no SQLite backend linked (libsqlite3 absent)",
+                EXIT_DAMAGE,
+            ));
+        }
+    }
     #[cfg(has_qtsq)]
     {
         store::stats(path)
@@ -2354,27 +3022,33 @@ rekeyed:false and exit 0.
 \x1b[1mExit\x1b[0m  0 ok · 1 failed · 2 usage
 ";
 
-const MIGRATE_HELP: &str = "\x1b[1mUsage:\x1b[0m sofuu brain migrate <path> [--json]
+const MIGRATE_HELP: &str = "\x1b[1mUsage:\x1b[0m
+  sofuu brain migrate <path> [--json]
+  sofuu brain migrate --from qtsq --to sqlite --in <src.qtsq> --out <dst.db> [--salvage] [--verify] [--json]
+  sofuu brain migrate --from sqlite --to qtsq --in <src.db> --out <dst.qtsq> [--verify] [--json]
 
 Migrates a \x1b[1mv1\x1b[0m brain — the flat single-file container written before the
-segmented store — to the current format. The conversion runs through the
-runtime's own open→flush path (the same code a normal open uses), never by
-rewriting bytes here, and a byte-identical pre-migration snapshot is taken
-first at <path>.v1backup.
+segmented store — to the current segmented format, converts any QTSQ brain
+(flat-v1 or segmented) losslessly into a mature SQLite WAL database, OR exports
+a SQLite WAL store back to segmented QTSQ (when QTSQ is linked).
 
-A brain that is ALREADY segmented reports migrated:false and exits 0.
-A container this runtime cannot read (for example the sfb tool's SFB2/SFS2)
-fails with sofuu.brain.foreign: there is no such reader on this side, and this
-command will not pretend to convert one.
+With --salvage, CRC-damaged records are skipped and listed explicitly; without
+it, any damage aborts before replacing the destination. --verify re-checks
+PRAGMA integrity_check, record counts, and per-record vector CRCs atomically.
 
 \x1b[1mArguments\x1b[0m
-  <path>        brain path (must not be open by another process)
+  <path>        brain path (v1 → segmented; must not be open by another process)
 
 \x1b[1mOptions\x1b[0m
-  --json        {\"ok\",\"migrated\",\"from\",\"to\",\"records_imported\",
-                 \"segments\",\"v1backup\",…}
+  --from <fmt>  source format (qtsq)
+  --to <fmt>    destination format (sqlite)
+  --in <path>   source brain path (never modified)
+  --out <path>  new destination SQLite path (must not already exist)
+  --salvage     skip CRC-damaged records and report their exact ids/CRCs
+  --verify      verify integrity_check + record count + vec_crc32 before rename
+  --json        structured JSON report
 
-\x1b[1mExit\x1b[0m  0 migrated or already current · 1 refused/failed · 2 usage
+\x1b[1mExit\x1b[0m  0 ok · 1 damage/salvage/refused · 2 usage
 ";
 
 fn sub_help_text(sub: &str) -> &'static str {
@@ -2903,5 +3577,134 @@ mod tests {
         let err = verify_report("/nonexistent/definitely-not-a-brain").expect_err("missing");
         assert_eq!(err.code, "sofuu.brain.missing");
         assert_eq!(err.exit, EXIT_USAGE);
+    }
+
+    #[cfg(has_sqlite)]
+    #[test]
+    fn migrate_qtsq_segmented_to_sqlite_and_verify_stats() {
+        let dir = tmpdir("mig-qtsq-sqlite");
+        let src = dir.join("src.qtsq");
+        two_segments(&src);
+        let src_s = src.to_string_lossy().to_string();
+        let src_bytes_before = std::fs::read(&src).unwrap();
+        let dst = dir.join("dst.db");
+        let dst_s = dst.to_string_lossy().to_string();
+
+        let argv = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut eval = no_engine;
+        let rc = run(
+            &argv(&[
+                "sofuu", "brain", "migrate", "--from", "qtsq", "--to", "sqlite",
+                "--in", &src_s, "--out", &dst_s, "--verify", "--json",
+            ]),
+            &mut eval,
+        );
+        assert_eq!(rc, EXIT_OK);
+        assert!(dst.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), src_bytes_before, "source must remain untouched");
+
+        let v = verify_report(&dst_s).expect("sqlite verify");
+        assert!(v.ok);
+        assert_eq!(v.format, "sqlite-wal");
+        assert_eq!(v.records, 4);
+
+        let st = stats_report(&dst_s).expect("sqlite stats");
+        assert_eq!(st.format, "sqlite-wal");
+        assert_eq!(st.records, 4);
+
+        // Must refuse to clobber existing destination.
+        let rc_dup = run(
+            &argv(&[
+                "sofuu", "brain", "migrate", "--from", "qtsq", "--to", "sqlite",
+                "--in", &src_s, "--out", &dst_s, "--json",
+            ]),
+            &mut eval,
+        );
+        assert_eq!(rc_dup, EXIT_USAGE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(has_qtsq, has_sqlite))]
+    #[test]
+    fn migrate_qtsq_refuses_truncated_segment_and_supports_salvage() {
+        let dir = tmpdir("mig-trunc-salvage");
+        let src = dir.join("src.qtsq");
+        let m = two_segments(&src);
+        let src_s = src.to_string_lossy().to_string();
+        let victim = format!("{}/{}", bs::segments_dir(&src_s), m.segments[0].file);
+        let orig = std::fs::read(&victim).unwrap();
+        // Truncate segment 0 to 1/3 length (caught by manifest SHA-256 check).
+        std::fs::write(&victim, &orig[..orig.len() / 3]).unwrap();
+
+        let dst = dir.join("dst.db");
+        let dst_s = dst.to_string_lossy().to_string();
+        let argv = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut eval = no_engine;
+
+        let rc = run(
+            &argv(&[
+                "sofuu", "brain", "migrate", "--from", "qtsq", "--to", "sqlite",
+                "--in", &src_s, "--out", &dst_s, "--json",
+            ]),
+            &mut eval,
+        );
+        assert_eq!(rc, EXIT_DAMAGE, "truncated segment must fail closed without --salvage");
+        assert!(!dst.exists(), "refused migration must not leave dst.db");
+
+        // With --salvage, intact segment 1 (2 records) migrates cleanly, exit is EXIT_DAMAGE.
+        let rc_salv = run(
+            &argv(&[
+                "sofuu", "brain", "migrate", "--from", "qtsq", "--to", "sqlite",
+                "--in", &src_s, "--out", &dst_s, "--salvage", "--verify", "--json",
+            ]),
+            &mut eval,
+        );
+        assert_eq!(rc_salv, EXIT_DAMAGE);
+        assert!(dst.exists());
+        let v = verify_report(&dst_s).expect("verify salvaged sqlite");
+        assert!(v.ok);
+        assert_eq!(v.records, 2, "intact segment 1 records must survive salvage");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(has_qtsq, has_sqlite))]
+    #[test]
+    fn migrate_sqlite_to_qtsq_round_trips_and_verifies() {
+        let dir = tmpdir("mig-rt-qtsq");
+        let src = dir.join("src.qtsq");
+        two_segments(&src);
+        let src_s = src.to_string_lossy().to_string();
+        let mid = dir.join("mid.db");
+        let mid_s = mid.to_string_lossy().to_string();
+        let out = dir.join("out.qtsq");
+        let out_s = out.to_string_lossy().to_string();
+        let argv = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut eval = no_engine;
+
+        assert_eq!(
+            run(
+                &argv(&[
+                    "sofuu", "brain", "migrate", "--from", "qtsq", "--to", "sqlite",
+                    "--in", &src_s, "--out", &mid_s, "--verify", "--json",
+                ]),
+                &mut eval,
+            ),
+            EXIT_OK
+        );
+        assert_eq!(
+            run(
+                &argv(&[
+                    "sofuu", "brain", "migrate", "--from", "sqlite", "--to", "qtsq",
+                    "--in", &mid_s, "--out", &out_s, "--verify", "--json",
+                ]),
+                &mut eval,
+            ),
+            EXIT_OK
+        );
+        let v = verify_report(&out_s).expect("verify exported qtsq");
+        assert!(v.ok, "exported qtsq failed verify: {:?}", v.errors);
+        assert_eq!(v.format, "segmented");
+        assert_eq!(v.records, 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

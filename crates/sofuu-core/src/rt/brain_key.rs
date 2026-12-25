@@ -96,7 +96,7 @@ pub fn with_legacy_vault_allowed<T>(f: impl FnOnce() -> T) -> T {
 pub fn report_strict_vault_refusal() {
     eprintln!(
         "[sofuu/vault] refused legacy-password vault (SOFUU_STRICT_VAULT=1 / enterprise policy); \
-         run `sofuu brain rekey <path>` to migrate it to the machine key"
+         run `sofuu brain rekey <path>` or `sofuu brain migrate --from qtsq --to sqlite --in <path> --out <dst.db>`"
     );
 }
 

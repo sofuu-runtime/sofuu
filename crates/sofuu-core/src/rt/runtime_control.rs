@@ -233,6 +233,9 @@ fn handle_control(stream: UnixStream, supervisor: &Supervisor) -> Result<(), Str
                 ),
                 "quiescent": supervisor.is_quiescent(),
                 "workers": workers,
+                "storage_backend": crate::rt::storage_backend::default_backend_name(),
+                "qtsq_linked": cfg!(has_qtsq),
+                "sqlite_linked": cfg!(has_sqlite),
                 "allocator": allocator_status_json(),
             })
         }

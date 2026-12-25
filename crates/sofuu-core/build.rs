@@ -189,6 +189,9 @@ fn main() {
     // Declare the cfg so the `unexpected_cfgs` lint stays quiet in both
     // configurations (see Cargo's check-cfg docs).
     println!("cargo:rustc-check-cfg=cfg(has_qtsq)");
+    println!("cargo:rustc-check-cfg=cfg(has_sqlite)");
+    println!("cargo:rerun-if-env-changed=SOFUU_NO_SQLITE");
+    println!("cargo:rerun-if-env-changed=SOFUU_SQLITE_LIB_DIR");
     // The whitelisted experiment widths are emitted as cfgs below; declare
     // them so setting SOFUU_EMB_H doesn't trip the unexpected_cfgs lint.
     println!("cargo:rustc-check-cfg=cfg(emb_h_32,emb_h_36,emb_h_48,emb_h_64,emb_h_96,emb_h_128)");
@@ -462,6 +465,29 @@ fn main() {
         let gz = enc.finish().expect("finish gzip rlm_bootstrap.js");
         std::fs::write(out_dir.join("rlm_bootstrap.js.gz"), &gz)
             .expect("stage gzipped rlm_bootstrap.js");
+    }
+
+    // Mirror sofuu-ffi's system libsqlite3 probe (PLAN-FIX-QTSQ-AND-SQLITE-FALLBACK Q1).
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let no_sqlite = env::var("SOFUU_NO_SQLITE").ok().as_deref() == Some("1");
+    let has_sqlite = if no_sqlite {
+        false
+    } else if env::var("SOFUU_SQLITE_LIB_DIR").ok().is_some_and(|s| !s.is_empty()) {
+        true
+    } else if matches!(target_os.as_str(), "macos" | "ios") {
+        true
+    } else if matches!(target_os.as_str(), "linux" | "freebsd" | "android") {
+        Path::new("/usr/include/sqlite3.h").exists()
+            || Command::new("pkg-config")
+                .args(["--exists", "sqlite3"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+    } else {
+        false
+    };
+    if has_sqlite {
+        println!("cargo:rustc-cfg=has_sqlite");
     }
 
     // ── PC-07: stamp the source revision ─────────────────────────────────

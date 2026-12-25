@@ -85,16 +85,8 @@ SOFUU_REMAP_FLAGS := $(shell bash scripts/cross/remap_flags.sh 2>/dev/null)
 SOFUU_LINK_FLAGS := $(shell [ "$$(uname -s)" = Darwin ] && echo "-C link-arg=-Wl,-no_function_starts")
 
 cargo-build:
-	@if [ -z "$(SOFUU_QTSQ_DIR)" ]; then \
-		echo "  \033[31m✗ SOFUU_QTSQ_DIR is not set.\033[0m"; \
-		echo "    QTSQ is a mandatory core component of Sofuu."; \
-		echo "    Build with SOFUU_QTSQ_DIR set to a built QTSQ checkout:"; \
-		echo "      SOFUU_QTSQ_DIR=~/projects/<qtsq-checkout> make"; \
-		exit 1; \
-	elif [ -z "$(QTSQ_LIB_GUARD)" ]; then \
-		echo "  \033[31m✗ no libqtsq.a/libqtsq.dylib in SOFUU_QTSQ_DIR=$(SOFUU_QTSQ_DIR)\033[0m"; \
-		echo "    QTSQ is a mandatory core component of Sofuu."; \
-		exit 1; \
+	@if [ -z "$(SOFUU_QTSQ_DIR)" ] || [ -z "$(QTSQ_LIB_GUARD)" ]; then \
+		echo "  \033[33m!\033[0m building without QTSQ (SOFUU_QTSQ_DIR unset or libqtsq absent); SQLite WAL is active."; \
 	fi
 	@# E2b: build the offscreen GPU backend as a dylib. `sofuu`/`sofuu-emu`
 	@# load it at runtime via dlopen, so this does not link it into the CLI.

@@ -516,6 +516,9 @@ fn main() {
     // Declared unconditionally so the cfg name is always known to rustc —
     // otherwise no-QTSQ builds warn unexpected_cfgs on every #[cfg(has_qtsq)].
     println!("cargo:rustc-check-cfg=cfg(has_qtsq)");
+    println!("cargo:rustc-check-cfg=cfg(has_sqlite)");
+    println!("cargo:rerun-if-env-changed=SOFUU_NO_SQLITE");
+    println!("cargo:rerun-if-env-changed=SOFUU_SQLITE_LIB_DIR");
     if has_qtsq {
         let qtsq_dir = qtsq_dir.as_deref().expect("has_qtsq implies SOFUU_QTSQ_DIR");
 
@@ -781,6 +784,36 @@ void sofuu_qtsq_set_codec(qtsq_context_t *ctx, unsigned char codec) {
                  guard together.\n{e}"
             );
         }
+    }
+
+    // ── System libsqlite3 (PLAN-FIX-QTSQ-AND-SQLITE-FALLBACK Q1) ──────
+    // Links the OS libsqlite3 (0 extra bytes in `./sofuu` on macOS/iOS;
+    // dynamic link on Linux when present). SOFUU_NO_SQLITE=1 opts out;
+    // SOFUU_SQLITE_LIB_DIR overrides the search path.
+    let no_sqlite = env::var("SOFUU_NO_SQLITE").ok().as_deref() == Some("1");
+    let sqlite_lib_dir = env::var("SOFUU_SQLITE_LIB_DIR").ok().filter(|s| !s.is_empty());
+    let has_sqlite = if no_sqlite {
+        false
+    } else if let Some(dir) = &sqlite_lib_dir {
+        println!("cargo:rustc-link-search=native={dir}");
+        true
+    } else if matches!(target_os.as_str(), "macos" | "ios") {
+        true
+    } else if matches!(target_os.as_str(), "linux" | "freebsd" | "android") {
+        Path::new("/usr/include/sqlite3.h").exists()
+            || std::process::Command::new("pkg-config")
+                .args(["--exists", "sqlite3"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+    } else {
+        false
+    };
+    if has_sqlite {
+        println!("cargo:rustc-link-lib=sqlite3");
+        println!("cargo:rustc-cfg=has_sqlite");
+    } else if !no_sqlite {
+        println!("cargo:warning=sofuu-ffi: libsqlite3 not found — building without SQLite fallback");
     }
 
     println!("cargo:rerun-if-changed=build.rs");

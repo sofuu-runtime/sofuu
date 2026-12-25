@@ -352,6 +352,8 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     rt.run_jobs();
 
     let qtsq_linked = sofuu_ffi::qtsq_linked();
+    let sqlite_linked = sofuu_ffi::sqlite_linked();
+    let default_backend = sofuu_core::rt::storage_backend::default_backend_name();
     let round_trip = probe_out.contains("\"roundTrip\":true");
     let mem_type = if probe_out.contains("\"memory\":\"object\"") {
         "object"
@@ -359,11 +361,20 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
         "missing"
     };
 
-    if qtsq_linked {
-        ok("QTSQ linked into this binary (brain persistence available)");
+    if sqlite_linked {
+        ok(&format!(
+            "SQLite WAL backend linked (default={default_backend}; QTSQ linked={qtsq_linked})"
+        ));
     } else {
-        bad("QTSQ NOT linked — brain/memory/sessions silently no-op in this build");
-        info("rebuild with SOFUU_QTSQ_DIR=<qtsq checkout> make (see cli/README.md)");
+        warn("SQLite WAL backend NOT linked (relying solely on QTSQ if present)");
+    }
+    if qtsq_linked {
+        ok("QTSQ linked into this binary (legacy/opt-in container format available)");
+    } else if sqlite_linked {
+        info("QTSQ not linked (SQLite WAL fallback available; rebuild with SOFUU_QTSQ_DIR to read .qtsq)");
+    } else {
+        bad("neither SQLite nor QTSQ linked — brain/memory/sessions cannot persist");
+        info("rebuild with system libsqlite3 or SOFUU_QTSQ_DIR=<qtsq checkout> make");
         failures += 1;
     }
     info(&format!(

@@ -194,3 +194,6 @@ pub mod ui_bridge; // PLAN-CUSTOM-2D-GPU-UI-ENGINE: optional dynamic dlopen load
 /// BOTH configurations (the libsofuu test suite, `sofuu doctor`, docs)
 /// branch on this rather than assuming a brain exists.
 pub const HAS_QTSQ: bool = cfg!(has_qtsq);
+
+/// Whether THIS build linked system `libsqlite3` (PLAN-FIX-QTSQ-AND-SQLITE-FALLBACK Q1).
+pub const HAS_SQLITE: bool = cfg!(has_sqlite);

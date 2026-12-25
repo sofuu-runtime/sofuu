@@ -1521,6 +1521,41 @@ pub unsafe fn read_segment_report(
     Ok((SegmentRead { records, dropped }, legacy))
 }
 
+/// One record whose per-record CRC failed during verification or salvage migration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DamagedSegRecord {
+    pub id: u32,
+    pub stored_crc: u32,
+    pub actual_crc: u32,
+}
+
+/// Detailed read returning intact records plus exact damaged IDs & CRC pairs
+/// (used by `sofuu brain migrate --from qtsq --to sqlite [--salvage]`).
+pub unsafe fn read_segment_detailed(
+    path: &str,
+) -> Result<(Vec<SegRecord>, Vec<DamagedSegRecord>, bool), c_int> {
+    let raw = open_segment_raw(path)?;
+    let legacy = raw.legacy;
+    let Some(crcs) = raw.crcs else {
+        return Ok((raw.recs, Vec::new(), legacy));
+    };
+    let mut intact = Vec::with_capacity(raw.recs.len());
+    let mut damaged = Vec::new();
+    for (r, want) in raw.recs.into_iter().zip(crcs) {
+        let got = record_crc(r.id, &r.meta, &r.vec);
+        if got == want {
+            intact.push(r);
+        } else {
+            damaged.push(DamagedSegRecord {
+                id: r.id,
+                stored_crc: want,
+                actual_crc: got,
+            });
+        }
+    }
+    Ok((intact, damaged, legacy))
+}
+
 /// Write the manifest container (caller publishes it atomically).
 pub unsafe fn write_manifest(path: &str, m: &Manifest) -> Result<(), c_int> {
     write_manifest_mode(path, m, m.plaintext)

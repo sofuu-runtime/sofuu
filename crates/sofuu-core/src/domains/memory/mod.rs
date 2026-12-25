@@ -41,6 +41,8 @@ impl Subsystem for MemorySubsystem {
         }
         #[cfg(not(has_qtsq))]
         unsafe {
+            #[cfg(has_sqlite)]
+            crate::rt::storage_sqlite::mod_storage_register(ctx);
             crate::capabilities::mod_memory_unavailable_register(ctx);
         }
         Ok(())

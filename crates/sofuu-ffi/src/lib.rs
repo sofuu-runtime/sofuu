@@ -27,6 +27,8 @@ pub mod qjs_rt;
 pub mod qtsq; // M9: QTSQ codec bindings (brain/KV persistence; crates/sofuu-core/src/rt/memory.rs)
 #[cfg(has_qtsq)]
 pub mod qtsq_table; // Phase 3: Sofuu QTSQ columnar table engine (crates/sofuu-core/src/rt/storage.rs)
+#[cfg(has_sqlite)]
+pub mod sqlite; // PLAN-FIX-QTSQ-AND-SQLITE-FALLBACK Q1: thin libsqlite3 bindings
 pub mod uv;
 
 // ── User interrupt (CLI-062) ────────────────────────────────────
@@ -343,6 +345,12 @@ impl Drop for SofuuRuntime {
 /// and `sofuu doctor`).
 pub const fn qtsq_linked() -> bool {
     cfg!(has_qtsq)
+}
+
+/// True when THIS binary was linked against system `libsqlite3`
+/// (PLAN-FIX-QTSQ-AND-SQLITE-FALLBACK Q1).
+pub const fn sqlite_linked() -> bool {
+    cfg!(has_sqlite)
 }
 
 /// Persist a session-data payload as an unencrypted `.qtsq` file. 0 on success.

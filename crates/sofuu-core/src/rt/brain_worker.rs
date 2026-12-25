@@ -51,6 +51,8 @@ const FLUSH_AFTER_MS: u64 = 150;
 const STORE_SCHEMA: &str = "sofuu.worker.brain/1";
 const OPS_SCHEMA: &str = "sofuu.worker.opledger/1";
 const OPS_FILE: &str = "ops.json";
+const SQLITE_WORKER_FILE: &str = "brain.db";
+const SQLITE_OPS_TABLE: &str = "_worker_ops";
 const OP_ID_MAX: usize = 256;
 const ACK_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_POLL_MS: i32 = 200;
@@ -152,6 +154,10 @@ struct FlushState {
 struct Shared {
     dir: PathBuf,
     manifest: Mutex<StoreManifest>,
+    /// When present, `W_BRAIN` persists batches and idempotent ops in one
+    /// SQLite WAL database instead of JSON+gzip segments.
+    #[cfg(has_sqlite)]
+    sqlite: Option<Mutex<crate::rt::sqlite_store::SqliteStore>>,
     /// Records remembered but not yet durable (queued + handed to the flusher).
     dirty: AtomicU32,
     /// Uninterruptible critical section counter (§6.1.3).
@@ -204,53 +210,119 @@ struct BrainStore {
     last_error: Option<String>,
 }
 
+fn path_is_sqlite_ext(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".db") || lower.ends_with(".sqlite") || lower.ends_with(".sqlite3")
+}
+
+fn should_use_sqlite_worker(store_path: &str, dir: &Path) -> bool {
+    if !cfg!(has_sqlite) {
+        return false;
+    }
+    let manifest_path = dir.join("manifest.json");
+    if manifest_path.exists() {
+        // Existing legacy worker store: never silently split-brain.
+        return false;
+    }
+    if path_is_sqlite_ext(store_path) {
+        return true;
+    }
+    if dir.join(SQLITE_WORKER_FILE).exists() {
+        return true;
+    }
+    if !cfg!(has_qtsq) {
+        // Option A: without QTSQ linked, default new worker stores to SQLite WAL.
+        return true;
+    }
+    matches!(
+        crate::rt::storage_backend::env_backend_pref(),
+        Ok(Some(crate::rt::storage_backend::BackendKind::Sqlite))
+    )
+}
+
 impl BrainStore {
     fn open(store_path: &str, requested_dim: usize) -> Result<Self, String> {
         let dir = PathBuf::from(format!("{store_path}.worker"));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("{E_WORKER_STORE}: create {dir:?}: {e}"))?;
-        restrict_dir(&dir);
+        let use_sqlite = should_use_sqlite_worker(store_path, &dir);
+        if !use_sqlite || !path_is_sqlite_ext(store_path) {
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("{E_WORKER_STORE}: create {dir:?}: {e}"))?;
+            restrict_dir(&dir);
+        } else if let Some(parent) = Path::new(store_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{E_WORKER_STORE}: create {parent:?}: {e}"))?;
+            }
+        }
         let ops_path = dir.join(OPS_FILE);
-        let ops = if ops_path.exists() {
-            let body = std::fs::read(&ops_path)
-                .map_err(|e| format!("{E_WORKER_STORE}: read {OPS_FILE}: {e}"))?;
-            let doc: OpsDoc = serde_json::from_slice(&body)
-                .map_err(|e| format!("{E_WORKER_STORE}: parse {OPS_FILE}: {e}"))?;
-            if doc.schema != OPS_SCHEMA {
-                return Err(format!(
-                    "{E_WORKER_STORE}: unsupported op ledger schema {}",
-                    doc.schema
-                ));
-            }
-            doc.ops
-        } else {
-            BTreeMap::new()
-        };
-        let manifest_path = dir.join("manifest.json");
-        let (manifest, records) = if manifest_path.exists() {
-            let body = std::fs::read(&manifest_path)
-                .map_err(|e| format!("{E_WORKER_STORE}: read manifest: {e}"))?;
-            let manifest: StoreManifest = serde_json::from_slice(&body)
-                .map_err(|e| format!("{E_WORKER_STORE}: parse manifest: {e}"))?;
-            if manifest.schema != STORE_SCHEMA {
-                return Err(format!(
-                    "{E_WORKER_STORE}: unsupported schema {}",
-                    manifest.schema
-                ));
-            }
-            let merged = load_segments(&dir, &manifest)?;
-            (manifest, merged)
-        } else {
-            let m = StoreManifest {
-                schema: STORE_SCHEMA.to_string(),
+
+        #[cfg(has_sqlite)]
+        let (sqlite_opt, ops, manifest, records) = if use_sqlite {
+            use crate::rt::sqlite_store::{SqliteStore, SqliteStoreConfig};
+            use crate::rt::storage_backend::StorageBackend;
+
+            let db_path = if path_is_sqlite_ext(store_path) {
+                PathBuf::from(store_path)
+            } else {
+                dir.join(SQLITE_WORKER_FILE)
+            };
+            let cfg = SqliteStoreConfig {
                 dim: requested_dim,
-                epoch: 1,
+                space: String::new(),
+                strict_durability: false,
+                busy_timeout_ms: 5000,
+            };
+            let store = SqliteStore::open_rw(&db_path, &cfg)
+                .map_err(|e| format!("{E_WORKER_STORE}: open sqlite {db_path:?}: {e}"))?;
+            let dim = if store.dim() > 0 {
+                store.dim()
+            } else {
+                requested_dim
+            };
+            let raw_recs = store
+                .load_all_records()
+                .map_err(|e| format!("{E_WORKER_STORE}: load sqlite records: {e}"))?;
+            let mut merged: BTreeMap<u32, StoredRecord> = BTreeMap::new();
+            let mut max_epoch = 1u64;
+            for r in raw_recs {
+                max_epoch = max_epoch.max(r.epoch);
+                let meta: serde_json::Value = serde_json::from_str(&r.metadata)
+                    .unwrap_or_else(|_| serde_json::json!({ "text": r.text, "vector_index": r.id }));
+                merged.insert(
+                    r.id as u32,
+                    StoredRecord {
+                        id: r.id as u32,
+                        vec: r.vec,
+                        meta,
+                    },
+                );
+            }
+            let mut ops: BTreeMap<String, OpCommit> = BTreeMap::new();
+            for row in store
+                .table_scan(SQLITE_OPS_TABLE)
+                .map_err(|e| format!("{E_WORKER_STORE}: load sqlite ops: {e}"))?
+            {
+                let op: OpCommit = serde_json::from_str(&row.row_json)
+                    .map_err(|e| format!("{E_WORKER_STORE}: parse sqlite op {}: {e}", row.row_key))?;
+                ops.insert(row.row_key, op);
+            }
+            let m = StoreManifest {
+                schema: crate::rt::sqlite_store::SQLITE_SCHEMA_VERSION.to_string(),
+                dim,
+                epoch: max_epoch,
                 segments: Vec::new(),
-                records: 0,
+                records: merged.len() as u64,
                 updated_ms: now_ms(),
             };
-            (m, BTreeMap::new())
+            (Some(Mutex::new(store)), ops, m, merged)
+        } else {
+            let (ops, manifest, records) = load_legacy_worker_store(&dir, &ops_path, requested_dim)?;
+            (None, ops, manifest, records)
         };
+
+        #[cfg(not(has_sqlite))]
+        let (ops, manifest, records) = load_legacy_worker_store(&dir, &ops_path, requested_dim)?;
+
         let dim = if manifest.dim > 0 {
             manifest.dim
         } else {
@@ -290,6 +362,8 @@ impl BrainStore {
         let shared = Arc::new(Shared {
             dir: dir.clone(),
             manifest: Mutex::new(manifest),
+            #[cfg(has_sqlite)]
+            sqlite: sqlite_opt,
             dirty: AtomicU32::new(0),
             critical_guard: AtomicU32::new(0),
             bytes_written: AtomicU64::new(0),
@@ -299,13 +373,15 @@ impl BrainStore {
         });
         // Orphan segments from a crash between "segment written" and
         // "manifest published" are not referenced and are reclaimed lazily.
-        let keep = shared
-            .manifest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .segments
-            .clone();
-        cleanup_orphans(&dir, &keep);
+        if !use_sqlite {
+            let keep = shared
+                .manifest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .segments
+                .clone();
+            cleanup_orphans(&dir, &keep);
+        }
         let (tx, rx) = mpsc::channel::<FlushBatch>();
         let thread_shared = shared.clone();
         let handle = std::thread::Builder::new()
@@ -524,6 +600,26 @@ impl BrainStore {
     }
 
     fn publish_ops(&self) -> Result<(), String> {
+        #[cfg(has_sqlite)]
+        if let Some(sq) = &self.shared.sqlite {
+            use crate::rt::storage_backend::{KvTableRow, StorageBackend};
+            let _guard = CriticalGuard::enter(&self.shared.critical_guard);
+            let mut st = sq.lock().unwrap_or_else(|e| e.into_inner());
+            for (op_id, entry) in &self.ops {
+                let row_json = serde_json::to_string(entry).map_err(|e| e.to_string())?;
+                st.table_upsert(&KvTableRow {
+                    table_name: SQLITE_OPS_TABLE.to_string(),
+                    row_key: op_id.clone(),
+                    row_json,
+                    week_bucket: "worker".to_string(),
+                    updated_ms: entry.committed_ms as i64,
+                })
+                .map_err(|e| format!("{E_WORKER_STORE}: sqlite op upsert {op_id}: {e}"))?;
+            }
+            st.flush()
+                .map_err(|e| format!("{E_WORKER_STORE}: sqlite op flush: {e}"))?;
+            return Ok(());
+        }
         let doc = OpsDoc {
             schema: OPS_SCHEMA.to_string(),
             ops: self.ops.clone(),
@@ -583,8 +679,17 @@ impl BrainStore {
             .manifest
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        #[cfg(has_sqlite)]
+        let backend = if self.shared.sqlite.is_some() {
+            "sqlite-wal"
+        } else {
+            "worker-legacy"
+        };
+        #[cfg(not(has_sqlite))]
+        let backend = "worker-legacy";
         serde_json::json!({
             "path": self.store_path,
+            "backend": backend,
             "dim": self.dim,
             "count": count,
             "live": live,
@@ -846,9 +951,108 @@ fn gzip_bound(len: usize) -> usize {
     len.saturating_add(len / 16_384 * 5 + 1024)
 }
 
+fn load_legacy_worker_store(
+    dir: &Path,
+    ops_path: &Path,
+    requested_dim: usize,
+) -> Result<(BTreeMap<String, OpCommit>, StoreManifest, BTreeMap<u32, StoredRecord>), String> {
+    let ops = if ops_path.exists() {
+        let body = std::fs::read(ops_path)
+            .map_err(|e| format!("{E_WORKER_STORE}: read {OPS_FILE}: {e}"))?;
+        let doc: OpsDoc = serde_json::from_slice(&body)
+            .map_err(|e| format!("{E_WORKER_STORE}: parse {OPS_FILE}: {e}"))?;
+        if doc.schema != OPS_SCHEMA {
+            return Err(format!(
+                "{E_WORKER_STORE}: unsupported op ledger schema {}",
+                doc.schema
+            ));
+        }
+        doc.ops
+    } else {
+        BTreeMap::new()
+    };
+    let manifest_path = dir.join("manifest.json");
+    let (manifest, records) = if manifest_path.exists() {
+        let body = std::fs::read(&manifest_path)
+            .map_err(|e| format!("{E_WORKER_STORE}: read manifest: {e}"))?;
+        let manifest: StoreManifest = serde_json::from_slice(&body)
+            .map_err(|e| format!("{E_WORKER_STORE}: parse manifest: {e}"))?;
+        if manifest.schema != STORE_SCHEMA {
+            return Err(format!(
+                "{E_WORKER_STORE}: unsupported schema {}",
+                manifest.schema
+            ));
+        }
+        let merged = load_segments(dir, &manifest)?;
+        (manifest, merged)
+    } else {
+        let m = StoreManifest {
+            schema: STORE_SCHEMA.to_string(),
+            dim: requested_dim,
+            epoch: 1,
+            segments: Vec::new(),
+            records: 0,
+            updated_ms: now_ms(),
+        };
+        (m, BTreeMap::new())
+    };
+    Ok((ops, manifest, records))
+}
+
 fn write_batch(shared: &Shared, batch: &FlushBatch) -> Result<u64, String> {
     if batch.records.is_empty() {
         return Ok(0);
+    }
+    #[cfg(has_sqlite)]
+    if let Some(sq) = &shared.sqlite {
+        use crate::rt::storage_backend::{MemoryRecord, StorageBackend};
+        let _guard = CriticalGuard::enter(&shared.critical_guard);
+        let mut recs = Vec::with_capacity(batch.records.len());
+        let mut est_bytes = 0u64;
+        for r in &batch.records {
+            let text = r
+                .meta
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let metadata = r.meta.to_string();
+            let tomb = r
+                .meta
+                .get("tier")
+                .and_then(|v| v.as_u64())
+                .map(|t| t as u8 == crate::domains::memory::cma::TIER_FORGOTTEN)
+                .unwrap_or(false);
+            let updated_ms = r
+                .meta
+                .get("ts")
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|| now_ms() as i64);
+            est_bytes = est_bytes
+                .saturating_add(text.len() as u64)
+                .saturating_add(metadata.len() as u64)
+                .saturating_add((r.vec.len() * 4) as u64);
+            recs.push(MemoryRecord {
+                id: r.id as u64,
+                epoch: batch.epoch,
+                text,
+                metadata,
+                vec: r.vec.clone(),
+                tombstone: tomb,
+                updated_ms,
+            });
+        }
+        let mut st = sq.lock().unwrap_or_else(|e| e.into_inner());
+        st.put_batch(&recs)
+            .map_err(|e| format!("{E_WORKER_STORE}: sqlite put_batch: {e}"))?;
+        st.flush()
+            .map_err(|e| format!("{E_WORKER_STORE}: sqlite flush: {e}"))?;
+        drop(st);
+        let mut m = shared.manifest.lock().unwrap_or_else(|e| e.into_inner());
+        m.epoch = batch.epoch;
+        m.records = m.records.saturating_add(batch.records.len() as u64);
+        m.updated_ms = now_ms();
+        return Ok(est_bytes);
     }
     let mut names = Vec::new();
     let mut written = 0u64;
@@ -2955,5 +3159,49 @@ mod tests {
         assert_ne!(a, remember_op_id(&[0.0, 1.0], "alpha", "memory"));
         assert_ne!(a, remember_op_id(&[1.0, 0.0], "beta", "memory"));
         assert!(a.starts_with("remember-"));
+    }
+
+    #[cfg(has_sqlite)]
+    #[test]
+    fn sqlite_worker_flushes_reopens_and_persists_ops() {
+        let dir = std::env::temp_dir().join(format!(
+            "sofuu-brain-sqlite-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("brain.db");
+        let db_str = db_path.display().to_string();
+
+        let mut store = BrainStore::open(&db_str, 4).unwrap();
+        assert_eq!(store.stats()["backend"], "sqlite-wal");
+        let (id, replayed) = store
+            .remember_keyed(
+                vec![1.0, 0.0, 0.0, 0.0],
+                "durable sqlite fact".to_string(),
+                "memory".to_string(),
+                0,
+                "op-sq-1",
+            )
+            .unwrap();
+        assert_eq!((id, replayed), (0, false));
+        assert!(store.flush_sync(Duration::from_secs(5)));
+        assert!(db_path.exists(), "SQLite DB should exist at {db_path:?}");
+        assert!(
+            !PathBuf::from(format!("{db_str}.worker/manifest.json")).exists(),
+            "SQLite worker must not write legacy manifest.json"
+        );
+        store.shutdown_flusher();
+        drop(store);
+
+        let mut reopened = BrainStore::open(&db_str, 4).unwrap();
+        assert_eq!(reopened.stats()["backend"], "sqlite-wal");
+        assert_eq!(reopened.stats()["count"], 1);
+        assert!(reopened.check_committed("op-sq-1")["committed"].as_bool().unwrap());
+        let hits = reopened.recall(&[1.0, 0.0, 0.0, 0.0], 1, None).unwrap();
+        assert_eq!(hits[0]["text"], "durable sqlite fact");
+        reopened.shutdown_flusher();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

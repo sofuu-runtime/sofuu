@@ -234,6 +234,18 @@ published Linux archives on the download page still need a re-cut release.
 
 ---
 
+### M2/M3 receipt (2026-12-21)
+
+- `ActivityScheduler` phase churn: **507.3 ns/transition** over 100,000 `set_phase` + `stop_now` cycles (unit-test benchmark, Apple arm64; assertion bound 20 µs/transition).
+- Real-world gates (`scripts/bench/real_world_gates.py`, 2026-12-21, final binary): serve concurrency 428 requests with `remember` p50 41.2 ms and `/healthz` p99 62.4 ms; footprint slope +0.8% vs baseline, FD delta 0. These are serve-path numbers, not a QTSQ flush P99 re-measurement.
+- Stripped `./sofuu`: **6,270,320 B** against the `6,291,456 B` cap (RULES.md §3.1).
+
+### M6/M7/M10 receipt (2026-12-24)
+
+- Real ArduPilot SITL (`scripts/sitl/mavlink_sitl_smoke.py --json`): PASS — launched local `ArduCopter` SITL with `serial0=udpclient:127.0.0.1:14550` and observed three `HEARTBEAT` telemetry frames through `sofuu drone observe --json` under a scoped observe-only policy.
+- `ActivityScheduler` phase churn (re-measured 2026-12-21): 507.3 ns/transition over 100,000 transitions.
+- Stripped `./sofuu`: **6,221,168 B** ≤ 6,291,456 B (70,288 B headroom) after `JS_EVAL_FLAG_STRIP` bytecode and `advdef` recompression.
+
 ## 6. 🔄 How to Reproduce
 
 To verify these numbers on your own machine:

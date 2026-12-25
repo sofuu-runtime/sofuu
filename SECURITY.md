@@ -39,11 +39,11 @@ Send a private report to:
 
 ### Encrypted reports
 
-**No PGP key is published yet.** We will not pretend otherwise: until a key is
-generated and its fingerprint published in this file, reports travel as ordinary
-email. If your report is sensitive and you need encryption, say so first and we
-will publish a key fingerprint for you to verify out-of-band before you send
-details. Never send a working exploit to an unverified key.
+**No security PGP key is published yet.** We will not pretend otherwise: until
+a key is generated and its fingerprint published in this file, reports travel as
+ordinary email. If your report is sensitive and you need encryption, say so
+first and we will publish a key fingerprint for you to verify out-of-band before
+you send details. Never send a working exploit to an unverified key.
 
 ### What to include
 
@@ -92,7 +92,9 @@ malicious plugins or MCP servers you chose to install, prompt-injection that
 results in *allowed* actions, model behaviour, and denial of service that follows
 from budgets you deliberately unset. These are documented residual risks, not
 bugs — they follow from the trust model above (plugins, sandbox bridges, and
-MCP servers are trusted code; redaction is key-based; symlink TOCTOU remains).
+MCP servers are trusted code; redaction is key-based; symlink TOCTOU remains
+on unconfined paths — confined opens use fd-held `openat`+`O_NOFOLLOW` since
+2026-12-21).
 
 ## Bug bounty
 
@@ -106,11 +108,60 @@ offer public credit, a detailed write-up of the fix, and our genuine thanks.
 * Set `fs.roots` to the project directory and `fs.write: "off"` when reads are
   enough.
 * Keep `net.allow` narrow and enable the agent `netPolicy.ssrf` guard.
-* Verify release artifacts against `SHA256SUMS` before installing; `install.sh`
-  refuses to proceed when a checksum tool is unavailable.
+* `fetch` resolves and pins validated IPs per redirect hop (`CURLOPT_RESOLVE`);
+  run `sofuu doctor` to see the active TLS backend, and set
+  `SOFUU_REQUIRE_PQC_TLS=1` to refuse HTTPS without `X25519MLKEM768` support.
+* For robotic/MAVLink links, set `SOFUU_MAVLINK_SIGNING_KEY` (64 hex chars) and optionally `SOFUU_MAVLINK_LINK_ID` to sign outgoing MAVLink v2 frames; unsigned remains the default when unset.
+* For plugin provenance, ship a signed `plugins.trust.json` and require it
+  (`plugins.requireSigned` or `SOFUU_REQUIRE_SIGNED_PLUGINS=1`); pin MCP
+  servers by canonical path/SHA-256 under `mcp.servers.allow`.
+* Verify release artifacts against `SHA256SUMS` before installing. `install.sh`
+  is fail-closed: it refuses to download or install unless both release trust
+  anchors are pinned and both the Ed25519 `minisign` signature and the hybrid
+  `ML-DSA` envelope verify (see "Release signing keys" below).
 * Run untrusted logic in `sofuu.sandbox` with explicit `fuel`, `timeoutMs`, and
   `maxMemoryMB` rather than in the host realm.
 * Use the out-of-band **Scouter** engine (`/scouter` or `/health` in `sofuu chat`, or `sofuu.scouter` in scripts) to continuously monitor model context integrity and cognitive vector memory health.
+
+---
+
+## Release signing keys (M0.12 status: not yet provisioned)
+
+**Current status (2026-12-19): no release signing keys are provisioned or
+published yet.** Rather than silently falling back to SHA-256-only downloads,
+`install.sh` now fails closed before any download when a pinned key is missing.
+Until the maintainer generates offline root keys and pins their public halves:
+
+1. `SOFUU_MINISIGN_PUBKEY` in `install.sh` remains empty and the installer
+   refuses with an explicit "release signing keys are not pinned" diagnostic.
+2. `SOFUU_PQC_PUBKEY` in `install.sh` remains empty for the same reason.
+3. No security PGP key fingerprint is published in this document (see
+   "Encrypted reports" above).
+
+**Maintainer provisioning procedure (required before the next public
+release):**
+
+1. Generate an offline `minisign` keypair (`minisign -G -p sofuu.pub -s
+   sofuu.key`) and an offline ML-DSA root key (`cargo run -p sofuu-pqc --bin
+   pqc-artifact -- keygen --params 65` or `--params 87`). Keep private keys in
+   the release signing vault, never in the repository or CI logs.
+2. Pin the public values in `install.sh`:
+   `PINNED_MINISIGN_PUBKEY="RW…"` (base64) and `PINNED_PQC_PUBKEY="<hex>"`
+   (3968 hex chars for ML-DSA-65 or 5248 hex chars for ML-DSA-87).
+3. Generate and publish a security PGP key; record its full fingerprint in the
+   "Encrypted reports" section above.
+4. Sign each release manifest with `scripts/sign_release.sh` so the release
+   hosts `SHA256SUMS`, `SHA256SUMS.minisig`, and `SHA256SUMS.sig.pqc.json`.
+5. Verify a clean install end-to-end with real keys before publishing; the
+   installer rejects missing manifests, missing helpers, malformed keys, and
+   bad signatures.
+
+**Compiled binaries:** `sofuu compile` artifacts (`SOFUU_BIN_V1`) may carry an
+optional embedded Ed25519 + ML-DSA `SOFUUSIG` block, verified at boot against
+pinned `SOFUU_PQC_PUBKEY` (refused outright when `SOFUU_REQUIRE_SIGNED_BIN=1`
+and it is missing or mismatched). Ecosystem artifacts are dual-signed with
+`scripts/sign_ecosystem_artifacts.sh`. The keys above are still not
+provisioned, so no published artifact carries these signatures yet.
 
 ---
 

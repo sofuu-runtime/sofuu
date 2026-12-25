@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::hash::{Hash, Hasher};
 use std::os::raw::{c_char, c_int, c_void};
+use std::path::PathBuf;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,6 +72,13 @@ struct WorkerInner {
     modules: Rc<RefCell<ModuleStore>>,
     class: WebWorkerClass,
     fingerprint: u64,
+    /// Policy fingerprint the worker was created under (0 = none).
+    policy_fp: u64,
+    /// Embedded-brain fingerprint (AOT `--embed-brain`), 0 = none.
+    brain_fp: u64,
+    /// Fail-closed startup error (invalid/unreadable policy file). Any eval
+    /// on this worker returns it instead of running with default policy.
+    init_error: Option<String>,
     /// A SofuuRuntime binds thread-local loop and module-loader state, so a
     /// worker may only be reset on the OS thread that created it.
     owner_thread: std::thread::ThreadId,
@@ -111,6 +119,106 @@ static POOL: OnceLock<Mutex<Vec<Qjs>>> = OnceLock::new();
 
 fn pool() -> &'static Mutex<Vec<Qjs>> {
     POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Process-wide policy source for the QuickJS pool. Workers install it on
+/// creation (`sofuu.core::rt::policy::install_file`); a changed policy
+/// fingerprint prevents reuse of workers created under the previous policy.
+#[derive(Clone)]
+enum PolicySource {
+    File(PathBuf),
+    Document(serde_json::Value),
+}
+
+#[derive(Clone, Default)]
+struct PolicyConfig {
+    source: Option<PolicySource>,
+    fp: u64,
+}
+
+fn policy_cell() -> &'static Mutex<PolicyConfig> {
+    static CELL: OnceLock<Mutex<PolicyConfig>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(PolicyConfig::default()))
+}
+
+fn hash_bytes(parts: &[&[u8]]) -> u64 {
+    let mut h = DefaultHasher::new();
+    for p in parts {
+        p.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Configure the policy file every pooled worker installs before serving a
+/// request. Validates eagerly so an unreadable or invalid file fails closed
+/// at server start instead of letting workers run with default policy.
+pub fn configure_policy_file(path: Option<PathBuf>) -> Result<(), String> {
+    let mut cell = policy_cell().lock().unwrap_or_else(|e| e.into_inner());
+    match path {
+        None => {
+            *cell = PolicyConfig::default();
+            Ok(())
+        }
+        Some(p) => {
+            let raw = std::fs::read_to_string(&p)
+                .map_err(|e| format!("sofuu.web.json policyFile {}: {}", p.display(), e))?;
+            let doc: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("sofuu.web.json policyFile {}: not valid JSON: {}", p.display(), e))?;
+            sofuu_core::rt::policy::validate_policy_document(&doc)
+                .map_err(|e| format!("sofuu.web.json policyFile {}: {}", p.display(), e))?;
+            let fp = hash_bytes(&[b"file", p.to_string_lossy().as_bytes(), raw.as_bytes()]);
+            *cell = PolicyConfig {
+                source: Some(PolicySource::File(p)),
+                fp,
+            };
+            Ok(())
+        }
+    }
+}
+
+/// Configure an in-memory policy document (used by the AOT launcher, which
+/// carries the build-time policy in its manifest).
+pub fn configure_policy_document(doc: Option<serde_json::Value>) -> Result<(), String> {
+    let mut cell = policy_cell().lock().unwrap_or_else(|e| e.into_inner());
+    match doc {
+        None => {
+            *cell = PolicyConfig::default();
+            Ok(())
+        }
+        Some(v) => {
+            sofuu_core::rt::policy::validate_policy_document(&v)
+                .map_err(|e| format!("AOT policy document: {}", e))?;
+            let text = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+            let fp = hash_bytes(&[b"doc", text.as_bytes()]);
+            *cell = PolicyConfig {
+                source: Some(PolicySource::Document(v)),
+                fp,
+            };
+            Ok(())
+        }
+    }
+}
+
+fn current_policy() -> PolicyConfig {
+    policy_cell().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Optional embedded `.qtsq` brain configured by the AOT launcher. Every
+/// worker gets `globalThis.__SOFUU_EMBED_BRAIN__` pointing at the extracted
+/// store path; a changed path invalidates pooled workers.
+fn embed_brain_cell() -> &'static Mutex<Option<PathBuf>> {
+    static CELL: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(None))
+}
+
+pub fn configure_embed_brain(path: Option<PathBuf>) {
+    *embed_brain_cell().lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+fn current_embed_brain() -> Option<(PathBuf, u64)> {
+    let p = embed_brain_cell().lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let fp = hash_bytes(&[b"brain", p.to_string_lossy().as_bytes()]);
+    Some((p, fp))
 }
 
 /// Snapshot of the worker pool counters (used by tests and diagnostics).
@@ -257,10 +365,16 @@ impl Qjs {
         let store = ModuleStore { sources, bytecodes };
         let class = class_for_store(&store);
         let fp = fingerprint(&store);
+        let policy = current_policy();
+        let brain = current_embed_brain();
+        let brain_fp = brain.as_ref().map(|(_, fp)| *fp).unwrap_or(0);
         let mut maybe_reuse: Option<Qjs> = None;
         {
             let mut idle = pool().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = idle.iter().rposition(|w| w.can_reuse(class, fp)) {
+            if let Some(pos) = idle
+                .iter()
+                .rposition(|w| w.can_reuse(class, fp, policy.fp, brain_fp))
+            {
                 maybe_reuse = Some(idle.swap_remove(pos));
             }
         }
@@ -271,16 +385,22 @@ impl Qjs {
             }
             RECYCLED.fetch_add(1, Ordering::Relaxed);
             drop(w);
-            let w = Qjs::spawn(class, ModuleStore::default(), fp);
+            let w = Qjs::spawn(class, ModuleStore::default(), fp, policy, brain.map(|(p, _)| p));
             CREATED.fetch_add(1, Ordering::Relaxed);
             return w;
         }
-        let w = Qjs::spawn(class, store, fp);
+        let w = Qjs::spawn(class, store, fp, policy, brain.map(|(p, _)| p));
         CREATED.fetch_add(1, Ordering::Relaxed);
         w
     }
 
-    fn spawn(class: WebWorkerClass, store: ModuleStore, fp: u64) -> Self {
+    fn spawn(
+        class: WebWorkerClass,
+        store: ModuleStore,
+        fp: u64,
+        policy: PolicyConfig,
+        embed_brain: Option<PathBuf>,
+    ) -> Self {
         let runtime = SofuuRuntime::init().expect("sofuu-web: SofuuRuntime::init failed");
         let ctx = runtime.engine_ctx() as *mut qjs::JSContext;
         let rt = unsafe { qjs::JS_GetRuntime(ctx) };
@@ -290,6 +410,54 @@ impl Qjs {
             qjs::JS_SetMemoryLimit(rt, gov.js_heap_limit(budget));
             qjs::JS_SetGCThreshold(rt, gov.js_gc_threshold(budget));
         }
+        let mut init_error = None;
+        match &policy.source {
+            Some(PolicySource::File(path)) => {
+                if let Err(e) = sofuu_core::rt::policy::install_file(
+                    &runtime,
+                    &path.to_string_lossy(),
+                ) {
+                    init_error = Some(format!("E_POLICY: {}", e));
+                }
+            }
+            Some(PolicySource::Document(doc)) => {
+                if let Err(e) = sofuu_core::rt::policy::install_document(&runtime, doc) {
+                    init_error = Some(format!("E_POLICY: {}", e));
+                }
+            }
+            None => {}
+        }
+        let brain_fp = if let Some(path) = &embed_brain {
+            let code = format!(
+                "globalThis.__SOFUU_EMBED_BRAIN__ = {};",
+                crate::util::js_string_literal(&path.to_string_lossy())
+            );
+            let mut buf = code.into_bytes();
+            buf.push(0);
+            let v = unsafe {
+                qjs::JS_Eval(
+                    ctx,
+                    buf.as_ptr() as *const c_char,
+                    buf.len() - 1,
+                    c"<embed-brain>".as_ptr(),
+                    qjs::JS_EVAL_TYPE_GLOBAL,
+                )
+            };
+            if unsafe { qjs::is_exception(v) } {
+                unsafe { qjs::sofuu_js_free_value(ctx, v) };
+                if init_error.is_none() {
+                    init_error = Some(format!(
+                        "E_BRAIN: could not expose embedded brain {}",
+                        path.display()
+                    ));
+                }
+            } else {
+                unsafe { qjs::sofuu_js_free_value(ctx, v) };
+            }
+            hash_bytes(&[b"brain", path.to_string_lossy().as_bytes()])
+        } else {
+            0
+        };
         let modules = Rc::new(RefCell::new(store));
         let opaque = Rc::as_ptr(&modules) as *const c_void as *mut c_void;
         unsafe { qjs::JS_SetModuleLoaderFunc(rt, None, Some(module_loader), opaque) };
@@ -301,6 +469,9 @@ impl Qjs {
                 modules,
                 class,
                 fingerprint: fp,
+                policy_fp: policy.fp,
+                brain_fp,
+                init_error,
                 owner_thread: std::thread::current().id(),
                 uses: 1,
                 poisoned: false,
@@ -320,16 +491,26 @@ impl Qjs {
             .expect("sofuu-web: worker already released")
     }
 
-    fn can_reuse(&self, class: WebWorkerClass, fp: u64) -> bool {
+    fn can_reuse(&self, class: WebWorkerClass, fp: u64, policy_fp: u64, brain_fp: u64) -> bool {
         match &self.inner {
             Some(i) => {
                 i.class == class
                     && i.fingerprint == fp
+                    && i.policy_fp == policy_fp
+                    && i.brain_fp == brain_fp
+                    && i.init_error.is_none()
                     && i.owner_thread == std::thread::current().id()
                     && i.uses < MAX_REUSES
                     && !i.poisoned
             }
             None => false,
+        }
+    }
+
+    fn ensure_ready(&self) -> Result<(), String> {
+        match &self.inner().init_error {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
         }
     }
 
@@ -386,6 +567,7 @@ impl Qjs {
     }
 
     pub fn eval_global(&mut self, code: &str) -> Result<(), String> {
+        self.ensure_ready()?;
         let ctx = self.inner().ctx;
         let cname = CString::new("sofuu-web-global").unwrap_or_default();
         let mut buf = code.as_bytes().to_vec();
@@ -409,6 +591,7 @@ impl Qjs {
     }
 
     pub fn eval_module(&mut self, code: &str, name: &str) -> Result<(), String> {
+        self.ensure_ready()?;
         let ctx = self.inner().ctx;
         let cname = CString::new(name.replace('\0', " ")).unwrap_or_default();
         let mut buf = code.as_bytes().to_vec();
@@ -490,6 +673,7 @@ impl Qjs {
 
     /// Drain pending QuickJS jobs until the queue is empty or the deadline passes.
     pub fn drain_jobs(&mut self, deadline: Instant) -> Result<(), String> {
+        self.ensure_ready()?;
         loop {
             let pending = unsafe { qjs::JS_IsJobPending(self.inner().rt) };
             if pending == 0 {
@@ -525,6 +709,7 @@ impl Qjs {
         name: &str,
         timeout_ms: u64,
     ) -> Result<Option<String>, String> {
+        self.ensure_ready()?;
         let deadline = Self::deadline(timeout_ms);
         // The TLS 'current loop' must point at this engine before we ask
         // whether its loop is alive (pooled workers reuse a thread).
@@ -559,6 +744,7 @@ impl Qjs {
     /// installed module map) to portable QuickJS bytecode. Used by
     /// `compile --web` to emit `.bc` server artifacts.
     pub fn compile_module_bc(&mut self, code: &str, name: &str) -> Result<Vec<u8>, String> {
+        self.ensure_ready()?;
         let ctx = self.inner().ctx;
         let cname = CString::new(name.replace('\0', " ")).unwrap_or_default();
         let mut buf = code.as_bytes().to_vec();
@@ -593,6 +779,7 @@ impl Qjs {
     /// `compile_module_bc`). Its imports resolve through the installed
     /// bytecode module map; JS_EvalFunction consumes the module value.
     pub fn eval_module_bc(&mut self, bytes: &[u8], name: &str) -> Result<(), String> {
+        self.ensure_ready()?;
         let ctx = self.inner().ctx;
         let v = unsafe {
             qjs::JS_ReadObject(ctx, bytes.as_ptr(), bytes.len(), qjs::JS_READ_OBJ_BYTECODE)

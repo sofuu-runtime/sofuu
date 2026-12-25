@@ -11,6 +11,7 @@
 //!   __SOFUU_SSR_STREAM_DONE__ -> final marker
 //!   __SOFUU_SSR_RESULT__      -> error/redirect outcome (non-stream fallback)
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -192,12 +193,70 @@ pub fn try_handle_streaming(
         req,
         &eu,
         &m.params,
-        &bootstrap,
+        stream::Bootstrap::Source(&bootstrap),
         &input.to_string(),
     );
     drop(engine);
     qjs::clear_modules();
     handled
+}
+
+/// AOT streaming SSR: evaluate the precompiled bytecode module graph and
+/// stream `Suspense` boundaries exactly like the source path. Returns false
+/// when the request cannot be served this way (caller falls back to AOT
+/// buffered SSR).
+pub fn try_handle_streaming_aot(
+    stream: &mut TcpStream,
+    cfg: &LoadedConfig,
+    req: &Request,
+    entry: &str,
+    params: &std::collections::BTreeMap<String, Value>,
+    bytecodes: HashMap<String, Vec<u8>>,
+) -> bool {
+    if req.method != "GET" || !cfg.ssr_enabled() {
+        return false;
+    }
+    let bootstrap_bc = match bytecodes.get(ssr::SSR_BOOTSTRAP_URL) {
+        Some(b) => b.clone(),
+        None => return false,
+    };
+    let search = match req.target.find('?') {
+        Some(i) => format!("?{}", &req.target[i + 1..]),
+        None => String::new(),
+    };
+    let search_params: Value = serde_json::to_value(&req.query).unwrap_or_else(|_| json!({}));
+    let input = json!({
+        "path": req.path,
+        "search": search,
+        "entry": entry,
+        "stream": true,
+        "data": {
+            "params": Value::Object(params.clone().into_iter().collect()),
+            "searchParams": search_params,
+        }
+    });
+    qjs::install_bytecode_modules(bytecodes);
+    let mut engine = Qjs::new();
+    let handled = run_stream(
+        stream,
+        &mut engine,
+        cfg,
+        req,
+        entry,
+        params,
+        stream::Bootstrap::Bytecode(&bootstrap_bc),
+        &input.to_string(),
+    );
+    drop(engine);
+    qjs::clear_bytecode_modules();
+    handled
+}
+
+mod stream {
+    pub enum Bootstrap<'a> {
+        Source(&'a str),
+        Bytecode(&'a [u8]),
+    }
 }
 
 fn run_stream(
@@ -207,7 +266,7 @@ fn run_stream(
     req: &Request,
     eu: &str,
     params: &std::collections::BTreeMap<String, Value>,
-    bootstrap: &str,
+    bootstrap: stream::Bootstrap<'_>,
     input_text: &str,
 ) -> bool {
     let deadline = Instant::now() + Duration::from_millis(STREAM_TIMEOUT_MS);
@@ -215,7 +274,11 @@ fn run_stream(
         plain_error(stream, 500, &format!("stream input: {e}"));
         return true;
     }
-    if let Err(e) = engine.eval_module(bootstrap, ssr::SSR_BOOTSTRAP_URL) {
+    let boot_res = match bootstrap {
+        stream::Bootstrap::Source(src) => engine.eval_module(src, ssr::SSR_BOOTSTRAP_URL),
+        stream::Bootstrap::Bytecode(bc) => engine.eval_module_bc(bc, ssr::SSR_BOOTSTRAP_URL),
+    };
+    if let Err(e) = boot_res {
         plain_error(stream, 500, &e);
         return true;
     }

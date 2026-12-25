@@ -26,7 +26,8 @@ pub const NO_MODEL_MSG: &str = "No AI model or provider is configured. Pass --mo
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
     pub root: PathBuf,
-    pub port: u16,
+    /// `Some(0)` asks the OS for an ephemeral port; `None` uses sofuu.web.json.
+    pub port: Option<u16>,
     pub host: String,
     pub mock: bool,
     pub model: Option<PathBuf>,
@@ -336,7 +337,7 @@ pub fn handle_dev_request(
     dispatch_dev_request(cfg, routes, req, hub, true)
 }
 
-fn dispatch_dev_request(
+pub(crate) fn dispatch_dev_request(
     cfg: &LoadedConfig,
     routes: &RouteTable,
     req: &Request,
@@ -690,16 +691,18 @@ pub fn try_handle_ai_stream(
 
 pub fn serve_dev(opts: &ServeOptions) -> Result<(), String> {
     let cfg = LoadedConfig::load(&opts.root);
+    // Fail closed on an unreadable/invalid sofuu.web.json policyFile before
+    // any worker or socket exists.
+    crate::qjs::configure_policy_file(cfg.policy_file_path())?;
     let routes = scan_routes(&cfg);
     let host = if opts.host.trim().is_empty() {
         cfg.host().to_string()
     } else {
         opts.host.clone()
     };
-    let port = if opts.port != 0 {
-        opts.port
-    } else {
-        cfg.port()
+    let port = match opts.port {
+        Some(p) => p,
+        None => cfg.port(),
     };
     let listener = TcpListener::bind((host.as_str(), port))
         .map_err(|e| format!("sofuu-web: cannot bind {}:{}: {}", host, port, e))?;
@@ -783,11 +786,45 @@ pub fn serve_dev(opts: &ServeOptions) -> Result<(), String> {
         if try_handle_ai_stream(&mut stream, &req, &routes, &ai, opts.mock) {
             continue;
         }
-        // Streaming short-circuits before request dispatch, so skip it when a
-        // project middleware exists: middleware may block or rewrite the page.
-        if routes.middleware.is_none()
-            && crate::ssr_stream::try_handle_streaming(&mut stream, &cfg, &routes, &req)
+        // Streaming SSR composes with middleware: run middleware first (auth,
+        // redirects, rewrites). On Next or Rewrite, the page route (possibly
+        // rewritten) may still stream a Suspense graph; a Response short-circuits.
+        if req.method.eq_ignore_ascii_case("GET")
+            && routes.middleware.is_some()
+            && !req.path.starts_with("/_sofuu/")
         {
+            match api::run_middleware(&cfg, &routes, &req) {
+                api::MiddlewareOutcome::Next => {
+                    if crate::ssr_stream::try_handle_streaming(&mut stream, &cfg, &routes, &req) {
+                        continue;
+                    }
+                    let resp = dispatch_dev_request(&cfg, &routes, &req, Some(&hub), false);
+                    let _ = resp.write_to(&mut stream, false);
+                    continue;
+                }
+                api::MiddlewareOutcome::Rewrite(url) => {
+                    let rewritten = rewrite_request(&req, &url);
+                    if crate::ssr_stream::try_handle_streaming(
+                        &mut stream,
+                        &cfg,
+                        &routes,
+                        &rewritten,
+                    ) {
+                        continue;
+                    }
+                    let resp =
+                        dispatch_dev_request(&cfg, &routes, &rewritten, Some(&hub), false);
+                    let _ = resp.write_to(&mut stream, false);
+                    continue;
+                }
+                api::MiddlewareOutcome::Response(out) => {
+                    let resp = api_outcome_response(out);
+                    let _ = resp.write_to(&mut stream, false);
+                    continue;
+                }
+            }
+        }
+        if crate::ssr_stream::try_handle_streaming(&mut stream, &cfg, &routes, &req) {
             continue;
         }
         let resp = handle_dev_request(&cfg, &routes, &req, Some(&hub));

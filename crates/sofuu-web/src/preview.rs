@@ -20,7 +20,8 @@ use crate::util;
 #[derive(Debug, Clone)]
 pub struct PreviewOptions {
     pub root: PathBuf,
-    pub port: u16,
+    /// `Some(0)` asks the OS for an ephemeral port; `None` uses sofuu.web.json.
+    pub port: Option<u16>,
     pub host: String,
     pub mock: bool,
     pub model: Option<PathBuf>,
@@ -208,7 +209,7 @@ pub fn handle_preview_request(cfg: &LoadedConfig, routes: &RouteTable, req: &Req
     dispatch_preview_request(cfg, routes, req, true)
 }
 
-fn dispatch_preview_request(
+pub(crate) fn dispatch_preview_request(
     cfg: &LoadedConfig,
     routes: &RouteTable,
     req: &Request,
@@ -316,6 +317,7 @@ fn dispatch_preview_request(
 
 pub fn serve_preview(opts: &PreviewOptions) -> Result<(), String> {
     let mut cfg = LoadedConfig::load(&opts.root);
+    crate::qjs::configure_policy_file(cfg.policy_file_path())?;
     if let Some(o) = &opts.out {
         cfg.out_dir = if o.is_absolute() {
             o.clone()
@@ -335,10 +337,9 @@ pub fn serve_preview(opts: &PreviewOptions) -> Result<(), String> {
     } else {
         opts.host.clone()
     };
-    let port = if opts.port != 0 {
-        opts.port
-    } else {
-        cfg.port()
+    let port = match opts.port {
+        Some(p) => p,
+        None => cfg.port(),
     };
     let listener = TcpListener::bind((host.as_str(), port))
         .map_err(|e| format!("sofuu-web: cannot bind {}:{}: {}", host, port, e))?;
@@ -367,11 +368,9 @@ pub fn serve_preview(opts: &PreviewOptions) -> Result<(), String> {
         None
     };
 
-    for conn in listener.incoming() {
-        let mut stream = match conn {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
+    crate::aot::install_stop_handler();
+    let _ = listener.set_nonblocking(true);
+    while let Some(mut stream) = crate::aot::next_connection(&listener) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
         let req = match http::read_request(&mut stream) {
@@ -380,6 +379,44 @@ pub fn serve_preview(opts: &PreviewOptions) -> Result<(), String> {
         };
         if dev::try_handle_ai_stream(&mut stream, &req, &routes, &ai, opts.mock) {
             continue;
+        }
+        // Streaming SSR + middleware composition (same rules as dev).
+        if req.method.eq_ignore_ascii_case("GET")
+            && !req.path.starts_with("/_sofuu/")
+            && !req.path.starts_with("/api/")
+        {
+            if routes.middleware.is_some() {
+                match crate::api::run_middleware(&cfg, &routes, &req) {
+                    crate::api::MiddlewareOutcome::Next => {
+                        if crate::ssr_stream::try_handle_streaming(
+                            &mut stream, &cfg, &routes, &req,
+                        ) {
+                            continue;
+                        }
+                        let resp = dispatch_preview_request(&cfg, &routes, &req, false);
+                        let _ = resp.write_to(&mut stream, false);
+                        continue;
+                    }
+                    crate::api::MiddlewareOutcome::Rewrite(url) => {
+                        let rewritten = dev::rewrite_request(&req, &url);
+                        if crate::ssr_stream::try_handle_streaming(
+                            &mut stream, &cfg, &routes, &rewritten,
+                        ) {
+                            continue;
+                        }
+                        let resp = dispatch_preview_request(&cfg, &routes, &rewritten, false);
+                        let _ = resp.write_to(&mut stream, false);
+                        continue;
+                    }
+                    crate::api::MiddlewareOutcome::Response(out) => {
+                        let resp = dev::api_outcome_response(out);
+                        let _ = resp.write_to(&mut stream, false);
+                        continue;
+                    }
+                }
+            } else if crate::ssr_stream::try_handle_streaming(&mut stream, &cfg, &routes, &req) {
+                continue;
+            }
         }
         let resp = handle_preview_request(&cfg, &routes, &req);
         let head_only = req.method.eq_ignore_ascii_case("HEAD");

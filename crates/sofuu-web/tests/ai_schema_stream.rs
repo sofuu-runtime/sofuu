@@ -176,9 +176,12 @@ fn schema_validated_chat_streams_over_http_with_json_mode() {
     )
     .unwrap();
     assert_eq!(
-        sent["response_format"],
-        json!({"type":"json_object"}),
-        "schema must enable JSON mode: {sent}"
+        sent["response_format"]["type"], "json_schema",
+        "schema must be sent as a structured-output response_format: {sent}"
+    );
+    assert_eq!(
+        sent["response_format"]["json_schema"]["schema"]["required"][0], "name",
+        "the JSON schema must cross the provider boundary: {sent}"
     );
     assert_eq!(sent["stream"], true);
     assert_eq!(sent["messages"][0]["content"], "make a person");

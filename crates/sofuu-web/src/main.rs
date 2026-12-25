@@ -154,7 +154,7 @@ fn run(args: &[String]) -> i32 {
             };
             let opts = ServeOptions {
                 root: c.root.unwrap_or_else(cwd),
-                port: c.port.unwrap_or(0),
+                port: c.port,
                 host: c.host.unwrap_or_default(),
                 mock: c.mock,
                 model: c.model,
@@ -211,7 +211,7 @@ fn run(args: &[String]) -> i32 {
             };
             let opts = PreviewOptions {
                 root: c.root.unwrap_or_else(cwd),
-                port: c.port.unwrap_or(0),
+                port: c.port,
                 host: c.host.unwrap_or_default(),
                 mock: c.mock,
                 model: c.model,

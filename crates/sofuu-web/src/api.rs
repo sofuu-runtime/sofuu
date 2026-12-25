@@ -10,7 +10,7 @@ use crate::qjs::{self, Qjs};
 use crate::router::{self, ApiRoute, RouteTable};
 use crate::transform;
 
-const API_BOOTSTRAP_URL: &str = "/_sofuu/api-bootstrap.js";
+pub(crate) const API_BOOTSTRAP_URL: &str = "/_sofuu/api-bootstrap.js";
 const API_TIMEOUT_MS: u64 = 12_000;
 
 #[derive(Debug, Clone)]
@@ -98,15 +98,120 @@ fn run_bootstrap(map: HashMap<String, String>, input: &Value) -> Result<Value, S
     }
 }
 
-fn req_url(req: &Request) -> String {
+pub(crate) fn req_url(req: &Request) -> String {
     format!("http://{}{}", req.host(), req.target)
 }
 
-fn req_headers(req: &Request) -> Vec<Vec<String>> {
+pub(crate) fn req_headers(req: &Request) -> Vec<Vec<String>> {
     req.headers
         .iter()
         .map(|(k, v)| vec![k.clone(), v.clone()])
         .collect()
+}
+
+/// Run the API/action/middleware bootstrap from AOT bytecode (no source tree).
+pub(crate) fn run_bootstrap_bytecode(
+    bytecodes: &HashMap<String, Vec<u8>>,
+    bootstrap_name: &str,
+    input: &Value,
+) -> Result<Value, String> {
+    let bootstrap = bytecodes
+        .get(bootstrap_name)
+        .cloned()
+        .ok_or_else(|| format!("missing compiled bootstrap module ({})", bootstrap_name))?;
+    let input_text = input.to_string();
+    qjs::install_bytecode_modules(bytecodes.clone());
+    let mut engine = Qjs::new();
+    let out = (|| {
+        engine.set_global_json("__SOFUU_API_INPUT__", &input_text)?;
+        engine.eval_module_bc(&bootstrap, bootstrap_name)?;
+        engine.drain_until_global("__SOFUU_API_RESULT__", API_TIMEOUT_MS)
+    })();
+    drop(engine);
+    qjs::clear_bytecode_modules();
+    match out? {
+        Some(text) => serde_json::from_str(&text).map_err(|e| {
+            format!(
+                "Invalid API result JSON: {} ({})",
+                e,
+                &text[..text.len().min(200)]
+            )
+        }),
+        None => Err("sofuu-web API runtime produced no result".to_string()),
+    }
+}
+
+/// True when the request may dispatch to an API route handler.
+pub(crate) fn api_result_outcome(result: &Value) -> ApiOutcome {
+    if result["ok"].as_bool() != Some(true) {
+        let code = result["code"]
+            .as_str()
+            .unwrap_or("E_API_HANDLER")
+            .to_string();
+        let message = result["message"]
+            .as_str()
+            .unwrap_or("API route failed")
+            .to_string();
+        return ApiOutcome::json(
+            500,
+            &json!({ "ok": false, "error": { "code": code, "message": message } }),
+        );
+    }
+    let status = result["status"].as_u64().unwrap_or(200) as u16;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(arr) = result["headers"].as_array() {
+        for pair in arr {
+            if let Some(p) = pair.as_array() {
+                if p.len() >= 2 {
+                    headers.push((
+                        p[0].as_str().unwrap_or("").to_string(),
+                        p[1].as_str().unwrap_or("").to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    ApiOutcome {
+        status,
+        headers,
+        body: result["body"].as_str().unwrap_or("").as_bytes().to_vec(),
+    }
+}
+
+/// Interpret a middleware bootstrap result (next / rewrite / response).
+pub(crate) fn middleware_result_outcome(result: &Value) -> MiddlewareOutcome {
+    if result["ok"].as_bool() != Some(true) {
+        let code = result["code"]
+            .as_str()
+            .unwrap_or("E_MIDDLEWARE_FAILED")
+            .to_string();
+        let message = result["message"]
+            .as_str()
+            .unwrap_or("Middleware failed")
+            .to_string();
+        return MiddlewareOutcome::Response(ApiOutcome::error(500, &code, &message));
+    }
+    match result["kind"].as_str().unwrap_or("") {
+        "next" => return MiddlewareOutcome::Next,
+        "rewrite" => {
+            let url = result["url"].as_str().unwrap_or("").trim().to_string();
+            if url.is_empty() {
+                return MiddlewareOutcome::Next;
+            }
+            return MiddlewareOutcome::Rewrite(url);
+        }
+        "response" => return MiddlewareOutcome::Response(api_outcome_from_result(result)),
+        _ => {}
+    }
+    let status = result["status"].as_u64().unwrap_or(200) as u16;
+    let body_empty = result["body"]
+        .as_str()
+        .map(|s| s.is_empty())
+        .unwrap_or(true);
+    if (status == 200 || status == 0) && body_empty {
+        return MiddlewareOutcome::Next;
+    }
+    MiddlewareOutcome::Response(api_outcome_from_result(result))
 }
 
 /// Execute an API route handler.

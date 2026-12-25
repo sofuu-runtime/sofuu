@@ -4,9 +4,12 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod common;
+use common::Server;
 
 fn fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -19,48 +22,10 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_sofuu-web")
 }
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
-struct Server {
-    child: Child,
-    port: u16,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn start(args: Vec<String>, port: u16) -> Server {
-    let mut child = Command::new(bin())
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap_or_else(|e| panic!("cannot spawn {}: {}", bin(), e));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Ok(Some(st)) = child.try_wait() {
-            panic!("server exited before listening ({:?}): {:?}", st, args);
-        }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Server { child, port };
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!(
-                "server did not listen on port {} within 30s: {:?}",
-                port, args
-            );
-        }
-        thread::sleep(Duration::from_millis(40));
-    }
+fn start(args: Vec<String>) -> Server {
+    let mut cmd = Command::new(bin());
+    cmd.args(&args);
+    common::spawn_server(cmd, Duration::from_secs(30))
 }
 
 fn start_dev(extra: &[&str]) -> Server {
@@ -68,19 +33,18 @@ fn start_dev(extra: &[&str]) -> Server {
 }
 
 fn start_dev_at(root: &Path, extra: &[&str]) -> Server {
-    let port = free_port();
     let mut args: Vec<String> = vec![
         "dev".into(),
         root.to_string_lossy().into_owned(),
         "--port".into(),
-        port.to_string(),
+        "0".into(),
         "--host".into(),
         "127.0.0.1".into(),
     ];
     for e in extra {
         args.push((*e).to_string());
     }
-    start(args, port)
+    start(args)
 }
 
 #[derive(Debug, Clone)]
@@ -600,18 +564,15 @@ fn build_then_preview_serves_static_dynamic_api_and_conditional_gets() {
     );
     assert!(out.join(entry_url.trim_start_matches('/')).is_file());
 
-    let port = free_port();
-    let srv = start(
-        vec![
-            "preview".to_string(),
-            root.to_string_lossy().into_owned(),
-            "--port".to_string(),
-            port.to_string(),
-            "--out".to_string(),
-            out.to_string_lossy().into_owned(),
-        ],
-        port,
-    );
+    let srv = start(vec![
+        "preview".to_string(),
+        root.to_string_lossy().into_owned(),
+        "--port".to_string(),
+        "0".to_string(),
+        "--out".to_string(),
+        out.to_string_lossy().into_owned(),
+    ]);
+    let port = srv.port;
 
     // Static page with ETag.
     let r = get(port, "/");
@@ -930,18 +891,15 @@ fn dev_middleware_short_circuit_rewrite_and_redirect() {
         "middleware build failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let p = free_port();
-    let srv = start(
-        vec![
-            "preview".to_string(),
-            root.to_string_lossy().into_owned(),
-            "--port".to_string(),
-            p.to_string(),
-            "--out".to_string(),
-            mw_out.to_string_lossy().into_owned(),
-        ],
-        p,
-    );
+    let srv = start(vec![
+        "preview".to_string(),
+        root.to_string_lossy().into_owned(),
+        "--port".to_string(),
+        "0".to_string(),
+        "--out".to_string(),
+        mw_out.to_string_lossy().into_owned(),
+    ]);
+    let p = srv.port;
     let r = get(p, "/blocked");
     assert_eq!(r.status, 403, "{}", r.text());
     assert_eq!(r.header("x-middleware-hit"), Some("yes"));

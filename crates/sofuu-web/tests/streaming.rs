@@ -5,11 +5,13 @@
 //! resolved boundary patch must arrive as a later chunk.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
+
+mod common;
+use common::Server;
 
 fn fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -22,49 +24,17 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_sofuu-web")
 }
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
-struct Server {
-    child: Child,
-    port: u16,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 fn start_dev() -> Server {
-    let port = free_port();
-    let child = Command::new(bin())
-        .args([
-            "dev",
-            fixture_root().to_str().unwrap(),
-            "--port",
-            &port.to_string(),
-            "--host",
-            "127.0.0.1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn sofuu-web dev");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Server { child, port };
-        }
-        if Instant::now() > deadline {
-            panic!("dev server did not listen on {port}");
-        }
-        thread::sleep(Duration::from_millis(40));
-    }
+    let mut cmd = Command::new(bin());
+    cmd.args([
+        "dev",
+        fixture_root().to_str().unwrap(),
+        "--port",
+        "0",
+        "--host",
+        "127.0.0.1",
+    ]);
+    common::spawn_server(cmd, Duration::from_secs(30))
 }
 
 struct RawResp {
@@ -271,4 +241,101 @@ fn streaming_page_is_repeatable_and_pool_is_reused() {
     let about = raw_request(srv.port, "GET", "/about");
     assert_eq!(about.status, 200);
     assert!(String::from_utf8_lossy(&about.body).contains("About"));
+}
+
+#[test]
+fn streaming_suspense_page_composes_with_middleware_next_and_rewrite() {
+    let root = std::env::temp_dir().join(format!(
+        "sofuu-web-stream-mw-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let files: Vec<(&str, &str)> = vec![
+        (
+            "app/page.tsx",
+            "export default function Home() { return <h1>Stream MW Home</h1>; }",
+        ),
+        (
+            "app/stream/page.tsx",
+            r#"import { Suspense } from "sofuu/ui";
+async function Deferred() { await Promise.resolve(); return <p data-testid="streamed">stream resolved content</p>; }
+export default function StreamingPage() {
+  return <main><h1>Streaming page</h1><Suspense fallback={<p>loading boundary</p>}><Deferred /></Suspense></main>;
+}
+"#,
+        ),
+        (
+            "middleware.js",
+            r#"export function middleware(req) {
+  const p = new URL(req.url).pathname;
+  if (p === "/blocked") {
+    return new Response("blocked by middleware", { status: 403, headers: { "x-middleware-hit": "yes" } });
+  }
+  if (p === "/stream-via-rewrite") return NextResponse.rewrite(new URL("/stream", req.url));
+  return NextResponse.next();
+}
+"#,
+        ),
+    ];
+    for (rel, content) in &files {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, content).unwrap();
+    }
+    let mut cmd = Command::new(bin());
+    cmd.args([
+        "dev",
+        root.to_str().unwrap(),
+        "--port",
+        "0",
+        "--host",
+        "127.0.0.1",
+    ]);
+    let srv = common::spawn_server(cmd, Duration::from_secs(30));
+
+    // Middleware Next → the Suspense page still streams.
+    let r = raw_request(srv.port, "GET", "/stream");
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.header("x-sofuu-stream"),
+        Some("1"),
+        "Suspense page behind middleware Next must stream: {:?}",
+        r.header("content-type")
+    );
+    let chunks = decode_chunks(&r.body);
+    let all = chunks.concat();
+    assert!(all.contains("stream resolved content"), "patch missing");
+    assert!(all.contains("loading boundary"), "shell fallback missing");
+
+    // Middleware Rewrite → the rewritten Suspense page streams too.
+    let r = raw_request(srv.port, "GET", "/stream-via-rewrite");
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.header("x-sofuu-stream"),
+        Some("1"),
+        "rewritten Suspense page must stream"
+    );
+    let all = decode_chunks(&r.body).concat();
+    assert!(all.contains("stream resolved content"), "rewritten patch missing");
+
+    // Middleware Response short-circuits before any page rendering.
+    let r = raw_request(srv.port, "GET", "/blocked");
+    assert_eq!(r.status, 403);
+    assert_eq!(r.header("x-middleware-hit"), Some("yes"));
+    assert!(String::from_utf8_lossy(&r.body).contains("blocked by middleware"));
+
+    // Non-Suspense page behind middleware remains a normal buffered render.
+    let r = raw_request(srv.port, "GET", "/");
+    assert_eq!(r.status, 200);
+    assert!(r.header("x-sofuu-stream").is_none());
+    assert!(String::from_utf8_lossy(&r.body).contains("Stream MW Home"));
+
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&root);
 }

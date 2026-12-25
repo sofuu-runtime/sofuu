@@ -280,6 +280,20 @@ impl LoadedConfig {
         self.cfg.ssr.unwrap_or(true)
     }
 
+    /// Resolved `policyFile` from sofuu.web.json (absolute or root-relative).
+    pub fn policy_file_path(&self) -> Option<PathBuf> {
+        let raw = self.cfg.policy_file.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let p = Path::new(raw);
+        Some(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.root.join(p)
+        })
+    }
+
     /// HMR is on unless `hmr: false` in sofuu.web.json.
     pub fn hmr_enabled(&self) -> bool {
         self.cfg.hmr.unwrap_or(true)

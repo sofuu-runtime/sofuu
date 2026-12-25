@@ -12,12 +12,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use crate::api;
 use crate::build::{self, BuildOptions};
 use crate::config::LoadedConfig;
 use crate::preview::{self, PreviewOptions};
@@ -25,11 +25,7 @@ use crate::qjs::{self, Qjs};
 use crate::router;
 use crate::ssr;
 
-const MAGIC: &[u8; 8] = b"SFUUWEB1";
 const LAUNCHER_NAME: &str = "sofuu-web-server";
-/// How far back from EOF we look for the trailer (codesign appends a blob
-/// after the payload on macOS, so the trailer is not exactly at EOF).
-const TRAILER_WINDOW: usize = 1 << 20;
 
 const HELP: &str = "sofuu-web compile -- AOT web build (bytecode server + standalone launcher)
 
@@ -131,13 +127,19 @@ fn compile_web(root: &Path, out: &Path, brain: Option<&Path>) -> Result<(), Stri
     })?;
     let out_dir = report.out_dir.clone();
     if let Some(b) = brain {
-        let dest = out_dir.join("_sofuu").join("aot").join("brain.qtsq");
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
-        }
+        let aot_dir = out_dir.join("_sofuu").join("aot");
+        fs::create_dir_all(&aot_dir)
+            .map_err(|e| format!("cannot create {}: {}", aot_dir.display(), e))?;
+        let dest = aot_dir.join("brain.qtsq");
         fs::copy(b, &dest)
             .map_err(|e| format!("cannot copy --embed-brain {}: {}", b.display(), e))?;
+        // A segmented .qtsq store keeps its segments in the sibling
+        // `<path>.d/` directory; carry the whole store, not just the manifest.
+        let seg_dir = PathBuf::from(format!("{}.d", b.display()));
+        if seg_dir.is_dir() {
+            let dest_seg = PathBuf::from(format!("{}.d", dest.display()));
+            copy_dir_recursive(&seg_dir, &dest_seg)?;
+        }
     }
     let (pages, modules, bytes) = aot_compile(&out_dir, root)?;
     let launcher = install_launcher(&out_dir)?;
@@ -159,11 +161,15 @@ fn aot_compile(out_dir: &Path, root: &Path) -> Result<(usize, usize, usize), Str
     let cfg = LoadedConfig::load(root);
     let routes = router::scan_routes(&cfg);
     let mut map: BTreeMap<String, String> = BTreeMap::new();
-    let mut page_entries: Vec<(String, String, bool)> = Vec::new();
+    // (pattern, entry_url, ssr, stream)
+    let mut page_entries: Vec<(String, String, bool, bool)> = Vec::new();
     for page in &routes.pages {
         let eu = ssr::entry_url(page);
         let m = ssr::build_module_map(&cfg, &routes, &eu)
             .map_err(|e| format!("{}: {}", page.pattern, e))?;
+        let stream = m
+            .iter()
+            .any(|(url, src)| !url.starts_with("/_sofuu/") && src.contains("Suspense"));
         for (k, v) in m {
             map.entry(k).or_insert(v);
         }
@@ -171,8 +177,71 @@ fn aot_compile(out_dir: &Path, root: &Path) -> Result<(usize, usize, usize), Str
             page.pattern.clone(),
             eu,
             !router::route_ssr_disabled(&cfg, page),
+            stream,
         ));
     }
+
+    // API routes: compile the API bootstrap + each handler graph to bytecode.
+    let mut api_entries: Vec<Value> = Vec::new();
+    for a in &routes.apis {
+        let m = api::build_api_module_map(&cfg, &routes, &a.module)
+            .map_err(|e| format!("api {}: {}", a.pattern, e))?;
+        for (k, v) in m {
+            map.entry(k).or_insert(v);
+        }
+        api_entries.push(json!({
+            "pattern": a.pattern,
+            "module": a.module,
+            "methods": a.methods,
+            "origin": a.origin,
+            "pages_style": a.pages_style,
+        }));
+    }
+
+    // Server actions: every "use server" export plus its module graph.
+    let mut action_entries: Vec<Value> = Vec::new();
+    let mut action_modules: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for a in router::scan_actions(&cfg) {
+        if action_modules.insert(a.module.clone()) {
+            let m = api::build_api_module_map(&cfg, &routes, &a.module)
+                .map_err(|e| format!("action {}: {}", a.id, e))?;
+            for (k, v) in m {
+                map.entry(k).or_insert(v);
+            }
+        }
+        action_entries.push(json!({
+            "id": a.id,
+            "module": a.module,
+            "export": a.export,
+        }));
+    }
+
+    // Project middleware (same api/bootstrap path, middleware:true).
+    let mut middleware_entry: Option<String> = None;
+    if let Some(mw) = &routes.middleware {
+        let m = api::build_api_module_map(&cfg, &routes, mw)
+            .map_err(|e| format!("middleware: {}", e))?;
+        for (k, v) in m {
+            map.entry(k).or_insert(v);
+        }
+        middleware_entry = Some(mw.clone());
+    }
+
+    // Policy document baked into the manifest so the standalone server runs
+    // with the same R7 floor as dev (fail closed at compile time if invalid).
+    let policy_doc: Option<Value> = match cfg.policy_file_path() {
+        Some(p) => {
+            let raw = fs::read_to_string(&p)
+                .map_err(|e| format!("sofuu.web.json policyFile {}: {}", p.display(), e))?;
+            let doc: Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("sofuu.web.json policyFile {}: {}", p.display(), e))?;
+            sofuu_core::rt::policy::validate_policy_document(&doc)
+                .map_err(|e| format!("sofuu.web.json policyFile {}: {}", p.display(), e))?;
+            Some(doc)
+        }
+        None => None,
+    };
+
     let aot_dir = out_dir.join("_sofuu").join("aot");
     let mod_dir = aot_dir.join("modules");
     fs::create_dir_all(&mod_dir)
@@ -214,19 +283,25 @@ fn aot_compile(out_dir: &Path, root: &Path) -> Result<(usize, usize, usize), Str
     };
     let pages_json: Vec<Value> = page_entries
         .iter()
-        .map(|(pattern, eu, ssr)| {
+        .map(|(pattern, eu, ssr, stream)| {
             json!({
                 "pattern": pattern,
                 "entry": eu,
                 "bytecode": modules_manifest.get(eu).cloned().unwrap_or(Value::Null),
                 "ssr": ssr,
+                "stream": stream,
             })
         })
         .collect();
     let manifest = json!({
         "format": "sofuu-web-aot/1",
         "generator": "sofuu-web compile --web",
+        "title": cfg.title,
         "pages": pages_json,
+        "apis": api_entries,
+        "actions": action_entries,
+        "middleware": middleware_entry,
+        "policy": policy_doc,
         "modules": modules_manifest,
         "module_count": map.len(),
         "bytecode_bytes": total,
@@ -236,6 +311,22 @@ fn aot_compile(out_dir: &Path, root: &Path) -> Result<(usize, usize, usize), Str
     fs::write(aot_dir.join("manifest.json"), text)
         .map_err(|e| format!("cannot write AOT manifest: {}", e))?;
     Ok((page_entries.len(), map.len(), total))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {}", dst.display(), e))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("cannot read {}: {}", src.display(), e))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else if p.is_file() {
+            fs::copy(&p, &target)
+                .map_err(|e| format!("cannot copy {}: {}", p.display(), e))?;
+        }
+    }
+    Ok(())
 }
 
 fn collect_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
@@ -317,17 +408,10 @@ fn install_launcher(out_dir: &Path) -> Result<PathBuf, String> {
             .arg(&dest)
             .output();
     }
-    {
-        let mut f = fs::OpenOptions::new()
-            .append(true)
-            .open(&dest)
-            .map_err(|e| e.to_string())?;
-        f.write_all(&archive).map_err(|e| e.to_string())?;
-        f.write_all(&(archive.len() as u64).to_le_bytes())
-            .map_err(|e| e.to_string())?;
-        f.write_all(MAGIC).map_err(|e| e.to_string())?;
-        f.flush().map_err(|e| e.to_string())?;
-    }
+    let mut data = fs::read(&dest).map_err(|e| e.to_string())?;
+    append_web_trailer(&mut data, &archive)?;
+    let macho = extend_linkedit_data(&mut data)?;
+    fs::write(&dest, &data).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -335,49 +419,63 @@ fn install_launcher(out_dir: &Path) -> Result<PathBuf, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        extend_linkedit(&dest)?;
+        let _ = macho;
         sign_adhoc(&dest)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // ELF/PE executables tolerate trailing payload bytes; there is no
+        // platform signature covering them, so nothing else is required here.
+        let _ = macho;
     }
     Ok(dest)
 }
 
+/// Append the checksummed `SFUUWEB2` trailer:
+/// `[archive][archive_len u64][sha256 32][SFUUWEB2]`.
+fn append_web_trailer(data: &mut Vec<u8>, archive: &[u8]) -> Result<(), String> {
+    let hex = sofuu_core::compiler_strict::sha256_hex(archive);
+    let digest = sofuu_core::rt::digest::unhex(&hex)
+        .filter(|d| d.len() == 32)
+        .ok_or_else(|| "sofuu-web compile: could not hash the launcher archive".to_string())?;
+    data.extend_from_slice(archive);
+    data.extend_from_slice(&(archive.len() as u64).to_le_bytes());
+    data.extend_from_slice(&digest);
+    data.extend_from_slice(sofuu_core::compiler::WEB_MAGIC_V2);
+    Ok(())
+}
+
 /// Grow the __LINKEDIT segment's `filesize` to cover the appended payload so
 /// that codesign can produce a valid ad-hoc signature for the whole file.
-#[cfg(target_os = "macos")]
-fn extend_linkedit(path: &Path) -> Result<(), String> {
+/// Pure byte transformation: returns false (no change) when `data` is not a
+/// 64-bit Mach-O (ELF/PE launchers keep their trailing payload as-is).
+fn extend_linkedit_data(data: &mut Vec<u8>) -> Result<bool, String> {
     fn u32_at(b: &[u8], at: usize) -> Result<u32, String> {
-        Ok(u32::from_le_bytes(
-            b.get(at..at + 4)
-                .ok_or("truncated Mach-O")?
-                .try_into()
-                .unwrap(),
-        ))
+        let s = b.get(at..at + 4).ok_or("truncated Mach-O")?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
     fn u64_at(b: &[u8], at: usize) -> Result<u64, String> {
-        Ok(u64::from_le_bytes(
-            b.get(at..at + 8)
-                .ok_or("truncated Mach-O")?
-                .try_into()
-                .unwrap(),
-        ))
+        let s = b.get(at..at + 8).ok_or("truncated Mach-O")?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
     }
-    let mut data = fs::read(path).map_err(|e| e.to_string())?;
-    if data.len() < 32 || u32_at(&data, 0)? != 0xfeed_facf {
-        return Ok(()); // not a 64-bit Mach-O; leave it alone
+    if data.len() < 32 || u32_at(data, 0)? != 0xfeed_facf {
+        return Ok(false); // not a 64-bit Mach-O; leave it alone
     }
-    let ncmds = u32_at(&data, 16)? as usize;
+    let ncmds = u32_at(data, 16)? as usize;
     let mut off = 32usize;
     for _ in 0..ncmds {
-        let cmd = u32_at(&data, off)?;
-        let cmdsize = u32_at(&data, off + 4)? as usize;
+        let cmd = u32_at(data, off)?;
+        let cmdsize = u32_at(data, off + 4)? as usize;
         if cmdsize < 8 {
             break;
         }
         if cmd == 0x19 && data.len() >= off + 72 {
             let name = &data[off + 8..off + 24];
             if name.starts_with(b"__LINKEDIT") {
-                let old_vmsize = u64_at(&data, off + 32)?;
-                let fileoff = u64_at(&data, off + 40)?;
+                let old_vmsize = u64_at(data, off + 32)?;
+                let fileoff = u64_at(data, off + 40)?;
                 let newsize = (data.len() as u64).saturating_sub(fileoff);
                 if newsize == 0 {
                     return Err(
@@ -389,16 +487,12 @@ fn extend_linkedit(path: &Path) -> Result<(), String> {
                     let aligned = (newsize + 0x3fff) & !0x3fff;
                     data[off + 32..off + 40].copy_from_slice(&aligned.to_le_bytes());
                 }
-                fs::write(path, &data).map_err(|e| e.to_string())?;
-                return Ok(());
+                return Ok(true);
             }
         }
         off += cmdsize;
     }
-    Err(format!(
-        "sofuu-web compile: no __LINKEDIT segment in {}",
-        path.display()
-    ))
+    Err("sofuu-web compile: no __LINKEDIT segment in the launcher".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -418,29 +512,29 @@ fn sign_adhoc(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Find the payload trailer in a launcher file (tolerates the codesign blob
-/// that macOS appends after the trailer).
-fn read_payload(exe: &Path) -> Option<Vec<u8>> {
-    let mut f = fs::File::open(exe).ok()?;
-    let len = f.metadata().ok()?.len() as usize;
-    if len < 16 {
-        return None;
+/// Find and verify the payload trailer in a launcher file (tolerates the
+/// codesign blob macOS appends after the trailer). SFUUWEB2 is always
+/// checksum-verified; `SOFUU_AOT_VERIFY=1` also refuses legacy SFUUWEB1.
+fn read_payload(exe: &Path) -> Result<Option<Vec<u8>>, String> {
+    let bytes = fs::read(exe).map_err(|e| format!("cannot read launcher: {e}"))?;
+    let require_v2 = matches!(
+        std::env::var("SOFUU_AOT_VERIFY").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
+    let info = sofuu_core::compiler::web_embedded_payload(&bytes, require_v2)?;
+    Ok(info.map(|i| i.payload))
+}
+
+/// Removes the extracted temp directory when the server returns (normal exit,
+/// error, or SIGINT/SIGTERM-driven loop break).
+struct ExtractGuard {
+    dir: PathBuf,
+}
+
+impl Drop for ExtractGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
     }
-    let win = len.min(TRAILER_WINDOW);
-    f.seek(SeekFrom::Start((len - win) as u64)).ok()?;
-    let mut buf = vec![0u8; win];
-    f.read_exact(&mut buf).ok()?;
-    let pos = buf.windows(8).rposition(|w| w == MAGIC)?;
-    if pos < 8 {
-        return None;
-    }
-    let plen = u64::from_le_bytes(buf[pos - 8..pos].try_into().ok()?) as usize;
-    let abs_magic = (len - win) + pos;
-    let abs_start = abs_magic.checked_sub(8)?.checked_sub(plen)?;
-    let mut payload = vec![0u8; plen];
-    f.seek(SeekFrom::Start(abs_start as u64)).ok()?;
-    f.read_exact(&mut payload).ok()?;
-    Some(payload)
 }
 
 /// Called at the top of main: if this executable carries an AOT payload,
@@ -448,7 +542,14 @@ fn read_payload(exe: &Path) -> Option<Vec<u8>> {
 /// with the preview server as the fallback.
 pub fn try_serve_embedded() -> Option<i32> {
     let exe = std::env::current_exe().ok()?;
-    let payload = read_payload(&exe)?;
+    let payload = match read_payload(&exe) {
+        Ok(Some(p)) => p,
+        Ok(None) => return None,
+        Err(e) => {
+            eprintln!("sofuu-web-server: {}", e);
+            return Some(1);
+        }
+    };
     let files = match decode_archive(&payload) {
         Some(f) => f,
         None => {
@@ -457,7 +558,7 @@ pub fn try_serve_embedded() -> Option<i32> {
         }
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut port = 0u16;
+    let mut port: Option<u16> = None;
     let mut host = String::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -471,7 +572,7 @@ pub fn try_serve_embedded() -> Option<i32> {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     if let Ok(p) = v.parse::<u16>() {
-                        port = p;
+                        port = Some(p);
                     }
                 }
             }
@@ -489,8 +590,15 @@ pub fn try_serve_embedded() -> Option<i32> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    // Install the SIGINT/SIGTERM handler before extraction so a signal that
+    // arrives during startup still runs the ExtractGuard cleanup.
+    crate::aot::install_stop_handler();
     let dir = std::env::temp_dir().join(format!("sofuu-web-aot-{}-{}", std::process::id(), stamp));
+    let _extract_guard = ExtractGuard { dir: dir.clone() };
     for (rel, data) in &files {
+        if crate::aot::stopping() {
+            return Some(0);
+        }
         let dest = dir.join(rel);
         if let Some(parent) = dest.parent() {
             if let Err(e) = fs::create_dir_all(parent) {
@@ -508,6 +616,9 @@ pub fn try_serve_embedded() -> Option<i32> {
         files.len(),
         dir.display()
     );
+    if crate::aot::stopping() {
+        return Some(0);
+    }
     match crate::aot::serve(&dir, &host, port) {
         Ok(()) => Some(0),
         Err(e) => {
@@ -551,20 +662,75 @@ mod tests {
     }
 
     #[test]
-    fn payload_trailer_is_found_given_codesign_padding() {
+    fn payload_trailer_v2_is_found_verified_and_tampering_refused() {
         let dir = std::env::temp_dir().join(format!("sofuu-payload-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let p = dir.join("fake-launcher");
         let files = vec![("x.txt".to_string(), b"x".to_vec())];
         let archive = encode_archive(&files);
-        let mut data = b"ELFJUNK".to_vec();
-        data.extend_from_slice(&archive);
-        data.extend_from_slice(&(archive.len() as u64).to_le_bytes());
-        data.extend_from_slice(MAGIC);
+        let elf_prefix = b"\x7fELF\x02\x01\x01";
+        let mut data = elf_prefix.to_vec();
+        // Non-macOS (ELF/PE) launchers skip Mach-O patching; the payload is
+        // simply appended, then codesign padding may follow the trailer.
+        append_web_trailer(&mut data, &archive).unwrap();
+        assert!(
+            !extend_linkedit_data(&mut data).unwrap(),
+            "ELF bytes are not a Mach-O image; patching must be a no-op"
+        );
         data.extend_from_slice(&[0u8; 33]); // codesign padding after the trailer
         fs::write(&p, &data).unwrap();
-        let payload = read_payload(&p).expect("trailer not found");
+        let payload = read_payload(&p).unwrap().expect("trailer not found");
         assert_eq!(decode_archive(&payload).unwrap(), files);
+
+        // Flip one archive byte: SFUUWEB2 checksum verification must fail.
+        let mut bad = data.clone();
+        bad[elf_prefix.len() + 2] ^= 0xff;
+        fs::write(&p, &bad).unwrap();
+        let err = read_payload(&p).unwrap_err();
+        assert!(err.contains("ERR_WEB_INTEGRITY"), "{err}");
+
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn macho_linkedit_extends_over_appended_payload() {
+        let mut data = vec![0u8; 32 + 72];
+        data[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        data[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
+        let off = 32usize;
+        data[off..off + 4].copy_from_slice(&0x19u32.to_le_bytes());
+        data[off + 4..off + 8].copy_from_slice(&72u32.to_le_bytes());
+        data[off + 8..off + 18].copy_from_slice(b"__LINKEDIT");
+        let old_vmsize: u64 = 0x1000;
+        let fileoff: u64 = 64;
+        data[off + 32..off + 40].copy_from_slice(&old_vmsize.to_le_bytes());
+        data[off + 40..off + 48].copy_from_slice(&fileoff.to_le_bytes());
+        data.extend_from_slice(&[0u8; 4096]);
+        let grew = extend_linkedit_data(&mut data).unwrap();
+        assert!(grew);
+        let new_filesize = u64::from_le_bytes(data[off + 48..off + 56].try_into().unwrap());
+        assert_eq!(new_filesize, data.len() as u64 - fileoff);
+        let new_vmsize = u64::from_le_bytes(data[off + 32..off + 40].try_into().unwrap());
+        assert!(new_vmsize >= new_filesize);
+    }
+
+    #[test]
+    fn extract_guard_removes_directory_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "sofuu-web-guard-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), b"x").unwrap();
+        {
+            let _g = ExtractGuard { dir: dir.clone() };
+            assert!(dir.is_dir());
+        }
+        assert!(!dir.exists(), "ExtractGuard must remove the extracted dir");
     }
 }

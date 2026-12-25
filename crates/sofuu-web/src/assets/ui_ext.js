@@ -440,12 +440,39 @@ export function hydrate(vnode, container) {
 // survive the update without a full page reload.
 // ============================================================================
 
+function __sofuuHmrWalk(node, path, fn) {
+  if (node === null || node === undefined || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (var i = 0; i < node.length; i++) __sofuuHmrWalk(node[i], path + "/" + i, fn);
+    return;
+  }
+  fn(node, path);
+  var props = node.props;
+  if (props && props.children !== undefined) __sofuuHmrWalk(props.children, path + "/c", fn);
+}
+
+// Snapshot hooks for EVERY function-component vnode in the composed tree
+// (root layout, nested layouts, page, Suspense/ErrorBoundary wrappers…), keyed
+// by structural path + component name, so layout-wrapped pages keep their
+// state across a hot module replacement instead of only direct roots.
 export function __sofuu_hmr_snapshot(tree) {
   try {
-    var vnode = tree || rootVNode;
-    if (!vnode || typeof vnode.type !== "function") return null;
-    if (!vnode._hooks || !vnode._hooks.length) return null;
-    return { name: vnode.type.name || "", hooks: vnode._hooks.slice() };
+    var vnode = tree || (typeof rootVNode !== "undefined" ? rootVNode : null);
+    if (!vnode) return null;
+    var entries = [];
+    __sofuuHmrWalk(vnode, "", function (node, path) {
+      if (typeof node.type !== "function") return;
+      var hooks = node._hooks;
+      if (!hooks || !hooks.length) return;
+      entries.push({ path: path, name: node.type.name || "", hooks: hooks.slice() });
+    });
+    if (!entries.length) return null;
+    var root = null;
+    for (var i = 0; i < entries.length; i++) {
+      if (entries[i].path === "") { root = entries[i]; break; }
+    }
+    if (!root) root = entries[0];
+    return { name: root.name || "", hooks: root.hooks, entries: entries };
   } catch (e) {
     return null;
   }
@@ -453,11 +480,23 @@ export function __sofuu_hmr_snapshot(tree) {
 
 export function __sofuu_hmr_restore(tree, snap) {
   try {
-    if (!tree || !snap || !snap.hooks) return false;
-    if (typeof tree.type !== "function") return false;
-    if (snap.name && (tree.type.name || "") !== snap.name) return false;
-    tree._hooks = snap.hooks;
-    return true;
+    if (!tree || !snap) return false;
+    var entries = Array.isArray(snap.entries)
+      ? snap.entries
+      : (snap.hooks ? [{ path: "", name: snap.name || "", hooks: snap.hooks }] : []);
+    if (!entries.length) return false;
+    var byPath = {};
+    for (var i = 0; i < entries.length; i++) byPath[entries[i].path] = entries[i];
+    var restored = 0;
+    __sofuuHmrWalk(tree, "", function (node, path) {
+      var e = byPath[path];
+      if (!e || typeof node.type !== "function" || !e.hooks) return;
+      var name = node.type.name || "";
+      if (e.name && name && e.name !== name) return;
+      node._hooks = e.hooks.slice();
+      restored++;
+    });
+    return restored > 0;
   } catch (e) {
     return false;
   }
@@ -538,6 +577,12 @@ function __sofuuValidateSchema(value, schema, path) {
     for (var ei = 0; ei < schema.length; ei++) if (schema[ei] === value) { allowed = true; break; }
     return allowed ? null : __sofuuSchemaFail(path, "value is not one of the allowed values");
   }
+  if (Object.prototype.hasOwnProperty.call(schema, "const")) {
+    var cv = schema.const;
+    if (value !== cv && JSON.stringify(value) !== JSON.stringify(cv)) {
+      return __sofuuSchemaFail(path, "value does not match const");
+    }
+  }
   if (Array.isArray(schema.enum)) {
     var ok = false;
     for (var i2 = 0; i2 < schema.enum.length; i2++) if (schema.enum[i2] === value) { ok = true; break; }
@@ -559,11 +604,29 @@ function __sofuuValidateSchema(value, schema, path) {
         }
       }
     }
+    var props = schema.properties || {};
+    if (schema.additionalProperties === false) {
+      var vkeys = Object.keys(value);
+      for (var vi = 0; vi < vkeys.length; vi++) {
+        if (!Object.prototype.hasOwnProperty.call(props, vkeys[vi])) {
+          return __sofuuSchemaFail(path + "." + vkeys[vi], "additional property is not allowed");
+        }
+      }
+    } else if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
+      var vkeys2 = Object.keys(value);
+      for (var vj = 0; vj < vkeys2.length; vj++) {
+        if (!Object.prototype.hasOwnProperty.call(props, vkeys2[vj])) {
+          var subX = __sofuuValidateSchema(value[vkeys2[vj]], schema.additionalProperties, path + "." + vkeys2[vj]);
+          if (subX) return subX;
+        }
+      }
+    }
     return null;
   }
   if (t === "array" || schema.items) {
     if (!Array.isArray(value)) return __sofuuSchemaFail(path, "expected array");
     if (typeof schema.minItems === "number" && value.length < schema.minItems) return __sofuuSchemaFail(path, "array is too short");
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) return __sofuuSchemaFail(path, "array is too long");
     if (schema.items) {
       for (var ai = 0; ai < value.length; ai++) {
         var subA = __sofuuValidateSchema(value[ai], schema.items, path + "[" + ai + "]");
@@ -576,6 +639,15 @@ function __sofuuValidateSchema(value, schema, path) {
     if (typeof value !== "string") return __sofuuSchemaFail(path, "expected string");
     if (typeof schema.minLength === "number" && value.length < schema.minLength) return __sofuuSchemaFail(path, "string is too short");
     if (typeof schema.maxLength === "number" && value.length > schema.maxLength) return __sofuuSchemaFail(path, "string is too long");
+    if (typeof schema.pattern === "string") {
+      if (schema.pattern.length > 512) return __sofuuSchemaFail(path, "invalid pattern: pattern is too long");
+      try {
+        var rx = new RegExp(schema.pattern);
+        if (!rx.test(value)) return __sofuuSchemaFail(path, "string does not match pattern");
+      } catch (eRx) {
+        return __sofuuSchemaFail(path, "invalid pattern");
+      }
+    }
     return null;
   }
   if (t === "number" || t === "integer") {
@@ -698,12 +770,19 @@ export function useObject(options) {
     if (options.credentials) init.credentials = options.credentials;
     var payload = __sofuuUseObjectBody(options, input);
     // Carry a JSON-serializable schema to the built-in /api/chat route so
-    // ai_worker.rs can force JSON mode and validate the final object. Function
-    // or microZod schemas cannot cross JSON and stay client-side only.
-    if (schema && payload && typeof payload === "object" && payload.schema === undefined) {
+    // ai_worker.rs can constrain decoding and validate the final object.
+    // Serialization order: explicit options.jsonSchema, a schema object's
+    // own toJSONSchema() (microZod / sofuu.z), a raw .jsonSchema field, then
+    // plain JSON-stringify for JSON-Schema objects. Function/Ajv validators
+    // cannot cross JSON and stay client-side only.
+    var wireSchema = options.jsonSchema !== undefined ? options.jsonSchema : schema;
+    if (wireSchema && typeof wireSchema !== "function" && payload && typeof payload === "object" && payload.schema === undefined) {
       try {
-        var schemaJson = JSON.stringify(schema);
-        if (schemaJson) payload.schema = JSON.parse(schemaJson);
+        var rawSchema = (typeof wireSchema.toJSONSchema === "function") ? wireSchema.toJSONSchema()
+          : (wireSchema.jsonSchema && typeof wireSchema.jsonSchema === "object") ? wireSchema.jsonSchema
+          : wireSchema;
+        var schemaJson = JSON.stringify(rawSchema);
+        if (schemaJson && schemaJson !== "{}" && schemaJson !== "null") payload.schema = JSON.parse(schemaJson);
       } catch (e) {}
     }
     init.body = JSON.stringify(payload);

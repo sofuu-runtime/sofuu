@@ -4,9 +4,12 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod common;
+use common::Server;
 
 fn fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -19,50 +22,18 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_sofuu-web")
 }
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
-struct Server {
-    child: Child,
-    port: u16,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 fn start_dev_with_env() -> Server {
-    let port = free_port();
-    let child = Command::new(bin())
-        .args([
-            "dev",
-            fixture_root().to_str().unwrap(),
-            "--port",
-            &port.to_string(),
-            "--host",
-            "127.0.0.1",
-        ])
-        .env("SOFUU_ALLOW_LOOPBACK", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn sofuu-web dev");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Server { child, port };
-        }
-        if Instant::now() > deadline {
-            panic!("dev server did not listen on {port}");
-        }
-        thread::sleep(Duration::from_millis(40));
-    }
+    let mut cmd = Command::new(bin());
+    cmd.args([
+        "dev",
+        fixture_root().to_str().unwrap(),
+        "--port",
+        "0",
+        "--host",
+        "127.0.0.1",
+    ])
+    .env("SOFUU_ALLOW_LOOPBACK", "1");
+    common::spawn_server(cmd, Duration::from_secs(30))
 }
 
 fn get_json(port: u16, path: &str) -> (u16, String) {

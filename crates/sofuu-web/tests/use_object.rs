@@ -195,3 +195,59 @@ fn use_object_does_not_send_unserializable_function_schemas() {
         "function schema is not JSON and must not be sent: {body}"
     );
 }
+
+#[test]
+fn use_object_enforces_pattern_and_additional_properties() {
+    let schema = r#"{"type":"object","properties":{"code":{"type":"string","pattern":"^[A-Z]+$"}},"required":["code"],"additionalProperties":false}"#;
+
+    let port = start_sse_server(vec!["{\"code\":\"bad\"}".into()]);
+    let r = run_module(port, schema);
+    let err = r["error"].as_str().unwrap_or("");
+    assert!(err.contains("pattern"), "pattern mismatch must surface: {r}");
+
+    let port = start_sse_server(vec!["{\"code\":\"OK\",\"extra\":1}".into()]);
+    let r = run_module(port, schema);
+    let err = r["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("additional property"),
+        "additionalProperties:false must refuse unknown keys: {r}"
+    );
+
+    let port = start_sse_server(vec!["{\"code\":\"OK\",\"extra\":1}".into()]);
+    let r = run_module(port, schema);
+    assert!(r["object"]["code"].is_null() || r["object"]["code"] == "OK");
+}
+
+#[test]
+fn use_object_serializes_to_json_schema_schemas_for_the_server() {
+    let (tx, rx) = mpsc::channel();
+    let port = start_sse_server_capture(vec!["{\"name\":\"Ada\"}".into()], Some(tx));
+    std::env::set_var("SOFUU_ALLOW_LOOPBACK", "1");
+    let entry = format!(
+        "import {{ useObject }} from \"/ui_ext.js\";\n\
+         const schema = {{\n\
+           toJSONSchema: function () {{ return {{ type: \"object\", properties: {{ name: {{ type: \"string\" }} }}, required: [\"name\"] }}; }},\n\
+           safeParse: function (v) {{ return {{ success: !!(v && typeof v.name === \"string\") }}; }}\n\
+         }};\n\
+         const h = useObject({{ api: \"http://127.0.0.1:{port}/object\", schema: schema }});\n\
+         await h.submit(\"go\");\n\
+         globalThis.__SOFUU_ZOD_SCHEMA_RESULT__ = JSON.stringify({{ ok: h.object && h.object.name === \"Ada\", error: h.error }});\n"
+    );
+    let mut map = HashMap::new();
+    map.insert("/ui_ext.js".to_string(), UI_EXT.to_string());
+    qjs::install_modules(map);
+    let mut e = Qjs::new();
+    e.eval_module(&entry, "/test-useobject-zod.js")
+        .expect("eval zod-schema useObject");
+    let v = e
+        .drain_until_global("__SOFUU_ZOD_SCHEMA_RESULT__", 15_000)
+        .expect("drain")
+        .expect("result missing");
+    qjs::clear_modules();
+    let r: serde_json::Value = serde_json::from_str(&v).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let (_, body) = captured_request(&rx);
+    assert_eq!(body["schema"]["type"], "object", "{body}");
+    assert_eq!(body["schema"]["properties"]["name"]["type"], "string", "{body}");
+    assert_eq!(body["schema"]["required"][0], "name", "{body}");
+}

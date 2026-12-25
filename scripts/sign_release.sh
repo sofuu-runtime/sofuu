@@ -50,6 +50,41 @@ pqc_bin() {
     fi
 }
 
+if [ "${1:-}" = "--sign-artifact" ]; then
+    [ $# -eq 2 ] || usage
+    ART="$2"
+    [ -f "$ART" ] || { echo "✗ artifact not found: $ART" >&2; exit 1; }
+    SEED_FILE="${SOFUU_PQC_SEED_FILE:-}"
+    [ -n "$SEED_FILE" ] && [ -f "$SEED_FILE" ] || {
+        echo "✗ SOFUU_PQC_SEED_FILE must name the 64-byte dual signing seed file" >&2
+        exit 1
+    }
+    PQC_BIN="$(pqc_bin)"
+    [ -n "$PQC_BIN" ] && [ -x "$PQC_BIN" ] || {
+        echo "✗ pqc-artifact helper not found" >&2
+        exit 1
+    }
+    SEED="$(tr -d '[:space:]' < "$SEED_FILE")"
+    "$PQC_BIN" sign --artifact "$ART" --seed "$SEED" --params "${SOFUU_PQC_PARAMS:-65}" \
+        --out "${ART}.sig.pqc.json"
+    echo "✓ wrote ${ART}.sig.pqc.json (Ed25519 + ML-DSA-${SOFUU_PQC_PARAMS:-65})"
+    exit 0
+fi
+
+if [ "${1:-}" = "--verify-artifact" ]; then
+    [ $# -eq 3 ] || usage
+    ART="$2"
+    PUB="${3:-${SOFUU_PQC_PUBKEY:-}}"
+    [ -f "$ART" ] || { echo "✗ artifact not found: $ART" >&2; exit 1; }
+    [ -f "${ART}.sig.pqc.json" ] || { echo "✗ signature not found: ${ART}.sig.pqc.json" >&2; exit 1; }
+    [ -n "$PUB" ] || { echo "✗ public key required" >&2; exit 1; }
+    PQC_BIN="$(pqc_bin)"
+    [ -n "$PQC_BIN" ] && [ -x "$PQC_BIN" ] || { echo "✗ pqc-artifact helper not found" >&2; exit 1; }
+    "$PQC_BIN" verify --artifact "$ART" --params "${SOFUU_PQC_PARAMS:-65}" \
+        --manifest "${ART}.sig.pqc.json" --pubkey "$PUB"
+    exit 0
+fi
+
 if [ "${1:-}" = "--verify" ]; then
     [ $# -eq 3 ] || usage
     MANIFEST="$2"

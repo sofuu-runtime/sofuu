@@ -1,0 +1,54 @@
+name: Sofuu Landing Preview
+
+on:
+  pull_request:
+    paths:
+      - "sofuu-landing/**"
+      - ".github/workflows/pages-preview.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: sofuu-landing-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sofuu-landing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: sofuu-landing/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Build static preview
+        run: npx @cloudflare/next-on-pages
+      - name: Check Cloudflare credentials
+        id: cfcreds
+        run: |
+          if [ -z "${{ secrets.CLOUDFLARE_API_TOKEN }}" ] || [ -z "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Cloudflare credentials not configured; preview deployment skipped." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Deploy preview branch
+        if: steps.cfcreds.outputs.ready == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy .vercel/output/static --project-name=sofuu-landing --branch=preview-${{ github.event.number || github.run_number }}
+      - name: Publish preview summary
+        if: steps.cfcreds.outputs.ready == 'true'
+        run: |
+          echo "Preview deployed for branch prefix \`preview-${{ github.event.number || github.run_number }}\`." >> "$GITHUB_STEP_SUMMARY"

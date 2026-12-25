@@ -39,7 +39,7 @@ QTSQ_LIB_GUARD = $(firstword $(wildcard $(SOFUU_QTSQ_DIR)/libqtsq.a $(SOFUU_QTSQ
 # Targets
 # ──────────────────────────────────────────────────────────────────
 
-.PHONY: real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check release-pqc sdk-verify real-world-gates docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
+.PHONY: dist-dmg dist-deb public-surface-check real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check release-pqc sdk-verify real-world-gates docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
 	kaze-drift-check kaze-drift-strict kaze-embed embedded-kaze-gates clippy-ratchet panic-ratchet agent-size-report agent-overhead-check \
 	observability-stress asan fuzz-simd policy-dx modern-npm sbom sign-dist \
         deps scoreboard scoreboard-check cuda-check \
@@ -385,6 +385,17 @@ heavy-gates:
 docs-lint:
 	@./scripts/check-doc-metrics.sh
 
+# M7.2 (2026-12-21): desktop/CLI installer packaging.
+dist-dmg:
+	@bash scripts/dist/macos-dmg.sh
+
+dist-deb:
+	@bash scripts/dist/linux-deb.sh
+
+# M7.5 (2026-12-21): audit npm/landing/typings/capability-register surface.
+public-surface-check:
+	@bash scripts/check-public-surface.sh
+
 # ── Sofuu Desktop (PLAN-DESKTOP) ─────────────────────────────────
 # Tauri v2 macOS app: Rust backend links sofuu-core in-process, the
 # React/TS frontend is strictly UI. The 5 MB cap above is CLI-only —
@@ -650,7 +661,8 @@ kaze-embed: kaze-dist
 	@cp $(KAZE_DIR)/dist/kaze_rt.c $(KAZE_DIR)/dist/kaze_rt.h \
 	    $(KAZE_DIR)/dist/kaze_vm.c $(KAZE_DIR)/dist/kaze_vm.h \
 	    $(KAZE_DIR)/dist/kaze_embed.c $(KAZE_DIR)/dist/kaze_embed.h deps/kaze/
-	@echo "kaze-embed: dist/kaze_embed.c and deps/kaze/ refreshed"
+	@(cd deps/kaze && shasum -a 256 kaze_embed.c kaze_embed.h kaze_rt.c kaze_rt.h kaze_vm.c kaze_vm.h > VERSION.sha256)
+	@echo "kaze-embed: dist/kaze_embed.c and deps/kaze/ refreshed (VERSION.sha256 updated)"
 
 embedded-kaze-gates:
 	@scripts/embedded-kaze-c-gates.sh

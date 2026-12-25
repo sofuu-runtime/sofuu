@@ -30,12 +30,13 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASELINE = os.path.join(ROOT, ".ci", "panic-baseline.tsv")
 
-SCOPED = [
-    "crates/sofuu-core/src/rt/ai.rs",
-    "crates/sofuu-core/src/rt/policy.rs",
-    "crates/sofuu-core/src/rt/mcp.rs",
+SCOPED = []
+SCOPED_DIRS = [
+    "crates/sofuu-core/src/rt",
+    "crates/sofuu-core/src/domains/memory",
+    "crates/sofuu-core/src/domains/infer",
+    "crates/sofuu-ffi/src",
 ]
-SCOPED_DIRS = ["crates/sofuu-core/src/domains/infer"]
 
 TEST_MARK = re.compile(r"\s*#\[cfg\((all\()?test\b")
 TEST_MOD = re.compile(r"\s*mod tests\b")
@@ -57,6 +58,11 @@ def scoped_files() -> list[str]:
 
 
 def count_file(rel: str) -> tuple[int, list[tuple[int, str]]]:
+    # Test-only modules extracted beside their subject (rt/ai_tests.rs, loaded
+    # through #[cfg(test)] #[path = "ai_tests.rs"] mod tests) are test modules
+    # even though the #[cfg(test)] attribute lives on the including file.
+    if rel.endswith("_tests.rs"):
+        return 0, []
     path = os.path.join(ROOT, rel)
     with open(path, encoding="utf-8", errors="replace") as fh:
         lines = fh.read().splitlines()

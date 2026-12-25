@@ -25,6 +25,9 @@ for js in src/js/*.js; do
     name="$(basename "$js" .js)"
     "$SOFUU" compile-bc "$js" "src/js/$name.bc" >/dev/null
     gzip -9 -n -k -f "src/js/$name.bc"
+    if command -v advdef > /dev/null 2>&1; then
+        advdef -z -4 "src/js/$name.bc.gz" > /dev/null 2>&1 || true
+    fi
     echo "  compiled $name.js -> src/js/$name.bc ($(wc -c < "src/js/$name.bc" | tr -d ' ') B, gz: $(wc -c < "src/js/$name.bc.gz" | tr -d ' ') B)"
 done
 # The worker-backed memory shim is embedded gzipped beside its Rust binding;

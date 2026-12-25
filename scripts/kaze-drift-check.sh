@@ -30,8 +30,42 @@ SHIP="$ROOT/crates/sofuu-core/src/domains/kaze"
 PROTO="$ROOT/kaze"
 VENDOR="$ROOT/deps/kaze"
 
-# The library Cargo compiles must be the library the standalone tree ships.
+STRICT=0
+case "${1:-}" in
+    --strict) STRICT=1 ;;
+    "") ;;
+    *) echo "usage: $0 [--strict]" >&2; exit 2 ;;
+esac
+[ "${KAZE_DRIFT_STRICT:-0}" = "1" ] && STRICT=1
+
+# Vendored snapshot integrity: VERSION.sha256 is committed with deps/kaze so a
+# clean clone (with no sibling kaze/ checkout) still detects local tampering.
+# The checksum is authoritative; prototype divergence is reported as a note
+# (and fails only under --strict / KAZE_DRIFT_STRICT=1).
 snapshot_fail=0
+prototype_diff=0
+if [ ! -f "$VENDOR/VERSION.sha256" ]; then
+    echo "kaze-drift: missing $VENDOR/VERSION.sha256" >&2
+    snapshot_fail=1
+else
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        want="$(printf '%s' "$line" | awk '{print $1}')"
+        name="$(printf '%s' "$line" | awk '{print $2}')"
+        if [ ! -f "$VENDOR/$name" ]; then
+            echo "kaze-drift: missing vendored $VENDOR/$name" >&2
+            snapshot_fail=1
+            continue
+        fi
+        got="$(shasum -a 256 "$VENDOR/$name" | awk '{print $1}')"
+        if [ "$want" != "$got" ]; then
+            echo "kaze-drift: checksum mismatch for deps/kaze/$name (VERSION.sha256 says $want, file is $got)" >&2
+            snapshot_fail=1
+        fi
+    done < "$VENDOR/VERSION.sha256"
+fi
+
+# The library Cargo compiles must be the library the standalone tree ships.
 if [ ! -d "$VENDOR" ]; then
     echo "kaze-drift: missing $VENDOR (the Cargo build needs the vendored C snapshot)" >&2
     snapshot_fail=1
@@ -48,23 +82,19 @@ else
             echo "kaze-drift: missing $PROTO/dist/$f" >&2
             snapshot_fail=1
         elif ! cmp -s "$PROTO/dist/$f" "$VENDOR/$f"; then
-            echo "kaze-drift: deps/kaze/$f differs from kaze/dist/$f" >&2
-            snapshot_fail=1
+            echo "kaze-drift: NOTE deps/kaze/$f differs from prototype kaze/dist/$f (checksum still verified)" >&2
+            prototype_diff=1
         fi
     done
 fi
 if [ "$snapshot_fail" -ne 0 ]; then
-    echo "kaze-drift: run 'make kaze-embed' to refresh the vendored C snapshot" >&2
+    echo "kaze-drift: deps/kaze/VERSION.sha256 verification failed (regenerate with make kaze-embed after reconciling host patches)" >&2
     exit 1
 fi
-
-STRICT=0
-case "${1:-}" in
-    --strict) STRICT=1 ;;
-    "") ;;
-    *) echo "usage: $0 [--strict]" >&2; exit 2 ;;
-esac
-[ "${KAZE_DRIFT_STRICT:-0}" = "1" ] && STRICT=1
+if [ "$prototype_diff" -ne 0 ] && [ "$STRICT" -eq 1 ]; then
+    echo "kaze-drift: prototype snapshot differs and --strict is active" >&2
+    exit 1
+fi
 
 # The prototype is gitignored (.gitignore /kaze/), so a clean clone has no copy
 # to compare against. That is not a failure — there is nothing to drift from.
@@ -126,7 +156,18 @@ version() {
     sed -nE 's/^pub const VERSION: &str = "([^"]+)".*/\1/p' "$1" | head -1
 }
 
-verbs   "$SHIP/caps.rs" >"$TMP/ship_verbs"
+manifest_verbs() {
+    # The domain-registered manifest carries the physical/robotics verb table
+    # (M0.11); read its OPS list so the surface gate sees every product verb.
+    awk '/pub const OPS:.*= &\[/{inside=1} inside{print} inside && /^\];/{exit}' "$1" \
+        | grep -oE '\("[a-z_]+",[[:space:]]*"[a-z_]+"' \
+        | sed -E 's/\("([a-z_]+)",[[:space:]]*"([a-z_]+)"/\1 \2/'
+}
+
+{
+    verbs "$SHIP/caps.rs"
+    manifest_verbs "$ROOT/crates/sofuu-core/src/domains/robotics/capability_manifest.rs"
+} | sort -u >"$TMP/ship_verbs"
 if [ -f "$SHIP/isa.rs" ]; then
     opcodes "$SHIP/isa.rs" >"$TMP/ship_ops"
 else

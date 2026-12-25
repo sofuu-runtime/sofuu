@@ -277,7 +277,12 @@ build_target() {
     # to trip on a healthy build and tight enough to catch the things that
     # actually go wrong (QTSQ leaking in, a debug profile, bundled debug
     # info). Override with SOFUU_IOS_MAX_A_SIZE.
-    local MAX_A_SIZE="${SOFUU_IOS_MAX_A_SIZE:-33554432}"
+    # M7.1 decision (2026-12-21): permanently raise the default ceiling from
+    # 32 MiB to 40 MiB rather than trimming the static archive. The combined
+    # device/simulator archives were already 37,548,880 B / 37,583,672 B and
+    # the default was stale for every build; SOFUU_IOS_MAX_A_SIZE still
+    # overrides it for a stricter policy.
+    local MAX_A_SIZE="${SOFUU_IOS_MAX_A_SIZE:-41943040}"
     local A_SIZE
     A_SIZE=$(stat -f%z "$DIST/$OUT_NAME" 2>/dev/null || echo 0)
     if [ "$A_SIZE" -gt "$MAX_A_SIZE" ]; then

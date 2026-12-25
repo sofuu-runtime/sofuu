@@ -57,7 +57,23 @@ function done(name) {
   ]), "E_CAPABILITY", "a run with an image part on a text-only model is refused");
   await acode(() => A.run("parts-refusal", [
     { type: "audio", mime: "audio/wav", data: new Uint8Array([1, 2]) },
-  ]), "E_CAP_MISSING", "an audio part is refused: the chat wire cannot encode it");
+  ]), "E_CAPABILITY", "an audio part on a non-audio model is refused by capability");
+  A.define({ name: "parts-audio-wire", model: "whatever", provider: "anthropic",
+             baseUrl: "http://127.0.0.1:1/v1", apiKey: "x",
+             budget: { maxSteps: 1, maxDepth: 0, maxTokens: 1000 } });
+  await acode(() => A.run("parts-audio-wire", [
+    { type: "audio", mime: "audio/wav", data: new Uint8Array([1, 2]) },
+  ]), "E_CAP_MISSING", "an audio part on the Anthropic wire is refused: no audio part encoding");
+  /* AGP-030: multimodal history is validated before the provider is called. */
+  await acode(() => A.run("parts-refusal", "hi", {
+    history: [{ role: "user", content: [
+      { type: "text", text: "look" },
+      { type: "image", mime: "image/png", data: new Uint8Array([1, 2, 3]) },
+    ] }],
+  }), "E_CAPABILITY", "an image in history on a text-only model is refused");
+  await acode(() => A.run("parts-refusal", "hi", {
+    history: [{ role: "user", content: "earlier", images: ["data:image/png;base64,AAAA"] }],
+  }), "E_CAPABILITY", "an image already in wire shape is re-validated on resume");
   done("T8.11 content parts");
 })().catch(function (e) {
   console.error("T8.11 content parts: FAILED — " + String((e && e.stack) || e));

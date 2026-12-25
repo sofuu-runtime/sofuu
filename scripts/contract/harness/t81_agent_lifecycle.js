@@ -32,7 +32,8 @@ function done(name) {
   const d = { name: "life", system: "v1", tools: [], memory: "off" };
   const r1 = await sofuu.agent.register(d, { dir: dir });
   ok("register reports a version", r1.name === "life" && typeof r1.version === "string" && r1.version.length > 0);
-  ok("register without source is memory-only and says so", r1.persisted === false && r1.reason.length > 10);
+  ok("register without source persists a declarative document",
+     r1.persisted === true && r1.declarative === true);
   ok("the agent is listed", sofuu.agent.list().some((a) => a.name === "life"));
   await acode(function () { return sofuu.agent.register(d, { dir: dir }); }, "E_DUPLICATE_NAME", "a duplicate register is refused");
   const desc1 = sofuu.agent.describe("life");
@@ -42,6 +43,22 @@ function done(name) {
   ok("update bumps the version", u.version !== r1.version);
   ok("update applies the patch", sofuu.agent.describe("life").guard === "mask");
   ok("update keeps the name", sofuu.agent.describe("life").name === "life");
+  ok("update persists declaratively when no source is supplied",
+     u.persisted === true && u.declarative === true);
+  /* AGP-011: the declarative document is on disk and loadDir restores one. */
+  let docText = "";
+  try { docText = String(await sofuu.fs.readFile(dir + "/life.agent.json")); } catch (_) {}
+  ok("the declarative document persisted on disk",
+     docText.indexOf('"life"') >= 0 && docText.indexOf('"mask"') >= 0);
+  const docObj = JSON.parse(docText);
+  docObj.name = "life_reloaded";
+  try { await sofuu.fs.writeFile(dir + "/life_reloaded.agent.json", JSON.stringify(docObj)); } catch (_) {}
+  const loaded = await sofuu.agent.loadDir(dir);
+  ok("loadDir restores a declarative agent", loaded.loaded.indexOf("life_reloaded") >= 0);
+  ok("the reloaded agent keeps its updated definition",
+     sofuu.agent.describe("life_reloaded").guard === "mask" &&
+     sofuu.agent.describe("life_reloaded").systemBytes === 9);
+  await sofuu.agent.remove("life_reloaded", { dir: dir });
   code(function () { sofuu.agent.describe("nope"); }, "E_AGENT_NOT_FOUND", "describe refuses an unknown name");
   await acode(function () { return sofuu.agent.update("nope", {}); }, "E_AGENT_NOT_FOUND", "update refuses an unknown name");
   const rm = await sofuu.agent.remove("life", { dir: dir });

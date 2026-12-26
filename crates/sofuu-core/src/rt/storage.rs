@@ -612,10 +612,54 @@ impl Drop for StorageManager {
 // Registry & QuickJS Native Bridge Functions
 // ══════════════════════════════════════════════════════════════════════
 
-static STORAGE_REGISTRY: OnceLock<Mutex<HashMap<u64, StorageManager>>> = OnceLock::new();
+enum StorageEntry {
+    Qtsq(StorageManager),
+    #[cfg(has_sqlite)]
+    Sqlite(crate::rt::storage_sqlite::SqliteStorageManager),
+}
+
+#[cfg(has_sqlite)]
+fn prefer_sqlite_storage(base_path: &Path) -> bool {
+    if let Ok(raw) = std::env::var("SOFUU_STORAGE_BACKEND") {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "qtsq" {
+            return false;
+        }
+        if matches!(lower.as_str(), "sqlite" | "sqlite3" | "sqlite-wal") {
+            return true;
+        }
+    }
+    if base_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "db" | "sqlite" | "sqlite3"))
+    {
+        return true;
+    }
+    let dir = if base_path.extension().is_some() {
+        base_path.parent().unwrap_or(Path::new("."))
+    } else {
+        base_path
+    };
+    if dir.join("storage.db").exists() {
+        return true;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("storage_") && s.ends_with(".qtsq") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+static STORAGE_REGISTRY: OnceLock<Mutex<HashMap<u64, StorageEntry>>> = OnceLock::new();
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
-fn get_registry() -> &'static Mutex<HashMap<u64, StorageManager>> {
+fn get_registry() -> &'static Mutex<HashMap<u64, StorageEntry>> {
     STORAGE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -641,7 +685,15 @@ unsafe extern "C" fn js_storage_open(
     };
 
     let path = Path::new(&path_str);
-    match StorageManager::open(path, password.as_deref()) {
+    #[cfg(has_sqlite)]
+    let opened = if prefer_sqlite_storage(path) {
+        crate::rt::storage_sqlite::SqliteStorageManager::open(path).map(StorageEntry::Sqlite)
+    } else {
+        StorageManager::open(path, password.as_deref()).map(StorageEntry::Qtsq)
+    };
+    #[cfg(not(has_sqlite))]
+    let opened = StorageManager::open(path, password.as_deref()).map(StorageEntry::Qtsq);
+    match opened {
         Ok(mgr) => {
             let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
             let mut reg = match get_registry().lock() {
@@ -699,7 +751,12 @@ unsafe extern "C" fn js_storage_insert(
         None => return qjs::JS_ThrowTypeError(ctx, c"Invalid storage handle".as_ptr()),
     };
 
-    match mgr.insert(&table_name, &obj) {
+    let inserted = match mgr {
+        StorageEntry::Qtsq(m) => m.insert(&table_name, &obj),
+        #[cfg(has_sqlite)]
+        StorageEntry::Sqlite(m) => m.insert(&table_name, &obj),
+    };
+    match inserted {
         Ok(id) => qjs::sofuu_js_new_int64(ctx, id),
         Err(e) => {
             let err_c = CString::new(format!("Insert failed: {e}")).unwrap_or_default();
@@ -731,14 +788,6 @@ unsafe extern "C" fn js_storage_query(
         None => return qjs::JS_ThrowTypeError(ctx, c"Invalid query json".as_ptr()),
     };
 
-    let q = match parse_query(&query_json) {
-        Ok(q) => q,
-        Err(e) => {
-            let err_c = CString::new(e).unwrap_or_default();
-            return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), err_c.as_ptr());
-        }
-    };
-
     let reg = match get_registry().lock() {
         Ok(r) => r,
         Err(_) => return qjs::JS_ThrowTypeError(ctx, c"Lock poison".as_ptr()),
@@ -749,7 +798,19 @@ unsafe extern "C" fn js_storage_query(
         None => return qjs::JS_ThrowTypeError(ctx, c"Invalid storage handle".as_ptr()),
     };
 
-    match mgr.query(&table_name, &q) {
+    let queried = match mgr {
+        StorageEntry::Qtsq(m) => match parse_query(&query_json) {
+            Ok(q) => m.query(&table_name, &q),
+            Err(e) => Err(e),
+        },
+        #[cfg(has_sqlite)]
+        StorageEntry::Sqlite(m) => match serde_json::from_str::<serde_json::Value>(&query_json) {
+            Ok(v) if v.is_object() => m.query(&table_name, &v),
+            Ok(_) => Err("E_STORAGE: the query must be a JSON object".to_string()),
+            Err(e) => Err(format!("E_STORAGE: the query is not valid JSON: {e}")),
+        },
+    };
+    match queried {
         Ok(rows) => {
             /* A row set that cannot be serialized is a FAILED read, not an
              * empty one: answering `[]` would present the serialization
@@ -857,9 +918,19 @@ unsafe extern "C" fn js_storage_count(
         Some(m) => m,
         None => return qjs::JS_ThrowTypeError(ctx, c"Invalid storage handle".as_ptr()),
     };
-    match mgr.count(&table_name) {
-        Some(count) => qjs::sofuu_js_new_int64(ctx, count as i64),
-        None => qjs::JS_ThrowTypeError(ctx, c"Unknown table".as_ptr()),
+    match mgr {
+        StorageEntry::Qtsq(m) => match m.count(&table_name) {
+            Some(count) => qjs::sofuu_js_new_int64(ctx, count as i64),
+            None => qjs::JS_ThrowTypeError(ctx, c"Unknown table".as_ptr()),
+        },
+        #[cfg(has_sqlite)]
+        StorageEntry::Sqlite(m) => match m.count(&table_name) {
+            Ok(count) => qjs::sofuu_js_new_int64(ctx, count as i64),
+            Err(e) => {
+                let err_c = CString::new(e).unwrap_or_default();
+                qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), err_c.as_ptr())
+            }
+        },
     }
 }
 
@@ -882,7 +953,12 @@ unsafe extern "C" fn js_storage_flush(
     };
 
     if let Some(mgr) = reg.get_mut(&(handle as u64)) {
-        match mgr.flush() {
+        let flushed = match mgr {
+            StorageEntry::Qtsq(m) => m.flush(),
+            #[cfg(has_sqlite)]
+            StorageEntry::Sqlite(m) => m.flush(),
+        };
+        match flushed {
             Ok(()) => js_new_bool(ctx, true),
             Err(e) => {
                 /* The caller's only signal is the boolean, so the reason is
@@ -912,12 +988,17 @@ unsafe extern "C" fn js_storage_close(
 
     if let Ok(mut reg) = get_registry().lock() {
         if let Some(mut mgr) = reg.remove(&(handle as u64)) {
+            let flushed = match &mut mgr {
+                StorageEntry::Qtsq(m) => m.flush(),
+                #[cfg(has_sqlite)]
+                StorageEntry::Sqlite(m) => m.flush(),
+            };
             /* A close that could not persist the pending rows is NOT a
              * successful close: those rows would be lost, so the close
              * reports the failure instead of claiming success. The boolean
              * is the caller's only signal, so the reason goes to the log
              * as well — a close that failed must not vanish. */
-            return match mgr.flush() {
+            return match flushed {
                 Ok(()) => js_new_bool(ctx, true),
                 Err(e) => {
                     eprintln!("[sofuu/storage] the close could not persist the pending rows: {e}");
@@ -948,7 +1029,11 @@ unsafe extern "C" fn js_storage_active_segment(
     };
 
     if let Some(mgr) = reg.get(&(handle as u64)) {
-        js_new_string(ctx, &mgr.manifest.active_segment)
+        match mgr {
+            StorageEntry::Qtsq(m) => js_new_string(ctx, &m.manifest.active_segment),
+            #[cfg(has_sqlite)]
+            StorageEntry::Sqlite(_) => js_new_string(ctx, "sqlite-wal"),
+        }
     } else {
         qjs::sofuu_js_undefined()
     }

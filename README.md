@@ -25,7 +25,7 @@ Sofuu unifies the AI application substrate inside a single native runtime (Rust,
 * **Autonomous Agent Runtime (`sofuu.agent`, `sofuu.ai`):** Multi-step agent loops, cooperative scheduling, sub-agents, deterministic step/token budgets, prompt-cache prefix support, declared failover model routing, multimodal image/audio history, declarative `.agent.json` persistence, explicit event-sink backpressure modes, and native streaming across OpenAI, Anthropic, and compatible endpoints (`vLLM`, `llama.cpp`, Ollama, OpenRouter).
 * **Kaze Language & Standalone Compilation (`sofuu compile`):** Compile JavaScript, TypeScript, or pure `.kaze` AI routines ([example-agents](example-agents/README.md)) into single executables across profile sizes (`micro`, `lean`, `full`).
 * **Model Context Protocol (`sofuu.mcp`):** Native MCP client and server (`stdio`, Streamable HTTP, SSE, and zero-spawn `direct` in-process transport) with bidirectional `sampling`/`elicitation`/`roots` requests, namespaced approval receipts, multi-MB result streaming, configurable tool policies, and standalone MCP server binaries (`sofuu mcp build`).
-* **On-Device Cognitive Memory (`sofuu.memory`):** Built-in encrypted QTSQ local vector storage, decay/consolidation, offline 768-dim trigram embeddings (`sofuu.ai.embedLocal`), and portable `.qtsq` containers with SIMD search.
+* **On-Device Cognitive Memory (`sofuu.memory`):** Built-in **SQLite WAL** local vector & structured storage (`sofuu.memory`, `W_BRAIN`, `sofuu.storage`) by default, with decay/consolidation, offline 768-dim trigram embeddings (`sofuu.ai.embedLocal`), SIMD search, and optional legacy `.qtsq` read-compat/migration (`sofuu brain migrate --from qtsq --to sqlite`).
 * **Serving & SDKs:** `sofuu serve` multi-tenant isolation (sessions, logs, memory brains, policies, quotas) with fail-closed management scopes and short-lived EdDSA/JWKS scoped bearer tokens; lossless `tool_use`/`tool_result` session export/import/resume; typed Swift and Kotlin session/memory/model/tool inspection APIs sharing one canonical usage envelope.
 * **Safety, Diagnostics & Observability:** Policy/sandbox isolation (`sofuu.sandbox`, SSRF/path/secret guards), unified `v1` error envelopes, Scouter mathematical context/memory health checks (`sofuu.scouter`), JSONL run traces (`sofuu runs`, `sofuu resume`), plus built-in `sofuu lint` and isolated `sofuu test`. Network and filesystem containment are enforced at the syscall boundary — DNS-pinned `fetch` (`CURLOPT_RESOLVE` per redirect hop), `openat`/`O_NOFOLLOW` opens under policy roots, optional signed plugin manifests, pinned MCP server binaries, and `sofuu doctor` TLS/PQC posture reporting (`SOFUU_REQUIRE_PQC_TLS=1` fails closed).
 * **Built-In Web & Full-Stack Engine (`sofuu dev` / `sofuu-web`):** Pure-Rust App/Pages filesystem router, QuickJS SSR & streaming `Suspense`, pooled runtime workers with `fetch()`, policy-file enforcement, native HMR/layout-aware Fast Refresh, server actions with CSRF guards, inline V3 source maps, `sofuu compile --web` full AOT runtime (pages, API routes, actions, middleware, streaming) with integrity-checked `SFUUWEB2` trailer, and schema-constrained `useObject` AI streaming.
@@ -48,7 +48,7 @@ npm install -g sofuu
 
 ```javascript
 // quickstart.js — local vector memory + tool execution + agent definition
-const brain = sofuu.memory.open("./brain.qtsq", 768);
+const brain = sofuu.memory.open("./brain.db", 768);
 brain.remember(sofuu.ai.embedLocal("runtime"), "Sofuu single-binary AI runtime.");
 
 const [hit] = brain.recall(sofuu.ai.embedLocal("speed"), 1);
@@ -69,7 +69,7 @@ Run it directly, serve an HTTP API, or compile into a native binary:
 sofuu run quickstart.js
 sofuu compile quickstart.js -o my-agent
 sofuu agent run assistant "Summarize this workspace"
-sofuu serve --brain ./brain.qtsq
+sofuu serve --brain ./brain.db
 ```
 
 ---
@@ -104,18 +104,16 @@ sofuu test --strict        # Isolated per-file test runner
 
 ## Building from Source
 
-Requires **Rust 1.80+**, `clang`/`gcc`, `cmake`, `make`, and the [QTSQ](https://github.com/haruhito2666/qtsq) static library (`libqtsq.a`):
+Requires **Rust 1.80+**, `clang`/`gcc`, `cmake`, `make`, and system `libsqlite3` (preinstalled on macOS; `libsqlite3-dev` on Debian/Ubuntu). The [QTSQ](https://github.com/haruhito2666/qtsq) static library (`libqtsq.a`) is **optional** (only needed for legacy `.qtsq` read/migrate/export):
 
 ```bash
-# 1. Build libqtsq.a
-git clone https://github.com/haruhito2666/qtsq ~/projects/qtsq
-make -C ~/projects/qtsq
-export SOFUU_QTSQ_DIR=~/projects/qtsq
-
-# 2. Build Sofuu
+# 1. Build Sofuu (SQLite WAL default — no external QTSQ checkout required)
 git clone https://github.com/sofuu-runtime/sofuu && cd sofuu
 make deps
-SOFUU_QTSQ_DIR=$SOFUU_QTSQ_DIR make
+make
+
+# Optional: link legacy QTSQ codec support for reading/migrating .qtsq stores
+# export SOFUU_QTSQ_DIR=~/projects/qtsq && make -C "$SOFUU_QTSQ_DIR" && SOFUU_QTSQ_DIR="$SOFUU_QTSQ_DIR" make
 
 # 3. Verify locally
 ./sofuu doctor

@@ -8,20 +8,27 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::collections::HashMap;
+#[cfg(not(has_qtsq))]
 use std::ffi::CString;
+#[cfg(not(has_qtsq))]
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
+#[cfg(not(has_qtsq))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(has_qtsq))]
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(not(has_qtsq))]
 use sofuu_ffi::bridge::{
     js_new_bool, js_new_string, js_to_string, register_global_fn, JSContext, JSValue, JSValueConst,
 };
+#[cfg(not(has_qtsq))]
 use sofuu_ffi::qjs;
 
 use crate::rt::sqlite_store::{SqliteStore, SqliteStoreConfig};
 use crate::rt::storage_backend::{KvTableRow, StorageBackend};
 
+#[cfg(not(has_qtsq))]
 const ACTIVE_BACKEND_LABEL: &str = "sqlite-wal";
 const DEFAULT_TABLES: [&str; 3] = ["messages", "traces", "_kv_store"];
 
@@ -61,6 +68,7 @@ impl SqliteStorageManager {
             space: String::new(),
             strict_durability: false,
             busy_timeout_ms: 5000,
+            require_encrypted: false,
         };
         let store = SqliteStore::open_rw(&db_path, &cfg)
             .map_err(|e| format!("E_STORAGE: open sqlite {}: {e}", db_path.display()))?;
@@ -239,13 +247,17 @@ impl Drop for SqliteStorageManager {
     }
 }
 
+#[cfg(not(has_qtsq))]
 static REGISTRY: OnceLock<Mutex<HashMap<u64, SqliteStorageManager>>> = OnceLock::new();
+#[cfg(not(has_qtsq))]
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(has_qtsq))]
 fn registry() -> &'static Mutex<HashMap<u64, SqliteStorageManager>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(not(has_qtsq))]
 unsafe extern "C" fn js_storage_open(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -274,6 +286,7 @@ unsafe extern "C" fn js_storage_open(
     }
 }
 
+#[cfg(not(has_qtsq))]
 unsafe extern "C" fn js_storage_insert(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -313,6 +326,7 @@ unsafe extern "C" fn js_storage_insert(
     }
 }
 
+#[cfg(not(has_qtsq))]
 unsafe extern "C" fn js_storage_query(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -359,6 +373,7 @@ unsafe extern "C" fn js_storage_query(
     }
 }
 
+#[cfg(not(has_qtsq))]
 unsafe extern "C" fn js_storage_count(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -388,6 +403,7 @@ unsafe extern "C" fn js_storage_count(
     }
 }
 
+#[cfg(not(has_qtsq))]
 unsafe extern "C" fn js_storage_flush(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -414,6 +430,7 @@ unsafe extern "C" fn js_storage_flush(
     }
 }
 
+#[cfg(not(has_qtsq))]
 unsafe extern "C" fn js_storage_close(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -439,6 +456,7 @@ unsafe extern "C" fn js_storage_close(
     js_new_bool(ctx, false)
 }
 
+#[cfg(not(has_qtsq))]
 unsafe extern "C" fn js_storage_active_segment(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -460,6 +478,7 @@ unsafe extern "C" fn js_storage_active_segment(
     }
 }
 
+#[cfg(not(has_qtsq))]
 pub unsafe fn mod_storage_register(ctx: *mut JSContext) {
     register_global_fn(ctx, "__sofuu_storage_open", js_storage_open);
     register_global_fn(ctx, "__sofuu_storage_insert", js_storage_insert);

@@ -253,7 +253,19 @@ fn dispatch(shared: &SharedBrainWorker, op: &str, payload: &Value) -> Result<Val
             let vec = floats(payload, "vec")?;
             let text = text_field(payload, "text", "");
             let role = text_field(payload, "role", "user");
-            let id = shared.remember(&vec, &text, &role)?;
+            let kv = payload.get("kv_page_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let id = if kv > 0 {
+                let data = shared.call_op(
+                    "brain_remember",
+                    json!({ "vec": vec, "text": text, "role": role, "kv_page_id": kv }),
+                )?;
+                data.get("id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| format!("{E_WORKER_OP}: remember returned no id"))?
+                    as u32
+            } else {
+                shared.remember(&vec, &text, &role)?
+            };
             Ok(json!({ "id": id }))
         }
         "remember_entity" | "remember_entity_turn" => {
@@ -282,6 +294,11 @@ fn dispatch(shared: &SharedBrainWorker, op: &str, payload: &Value) -> Result<Val
         }
         "stats" => shared.stats(),
         "flush" => shared.flush(),
+        "forget" | "pin" | "unpin" | "mark_positive" | "decay_tick" | "consolidate"
+        | "kv_hints" | "list" => {
+            let rpc = format!("brain_{op}");
+            shared.call_op(&rpc, payload.clone())
+        }
         other => Err(format!("{E_WORKER_OP}: unknown brain op {other}")),
     }
 }
@@ -350,6 +367,21 @@ fn open(path: &str, dim: usize, space: &str) -> Result<u32, (String, String)> {
     }
     if REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_ACTIVE_STORES {
         evict_lru();
+    }
+    if cfg!(has_qtsq)
+        && crate::rt::storage_backend::is_existing_qtsq_store(std::path::Path::new(path))
+    {
+        use std::sync::atomic::AtomicBool;
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "[sofuu/memory] legacy QTSQ store detected at {path}; opening via native QTSQ to avoid split-brain. Migrate with: sofuu brain migrate --from qtsq --to sqlite --in {path} --out <new.db>"
+            );
+        }
+        return Err((
+            "E_USE_NATIVE_QTSQ".to_string(),
+            format!("existing QTSQ store at {path}; delegating to native QTSQ"),
+        ));
     }
     let program = worker_program().map_err(|e| (E_WORKER_SPAWN.to_string(), e))?;
     let shared = SharedBrainWorker::respawnable(&program, path, dim)
@@ -544,6 +576,13 @@ pub unsafe fn install(ctx: *mut JSContext) {
     let forced = match std::env::var("SOFUU_BRAIN_WORKER").ok().as_deref() {
         Some("0") => return,
         Some("1") => true,
+        _ if std::env::var("SOFUU_STORAGE_BACKEND")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("qtsq")) =>
+        {
+            return;
+        }
+        _ if cfg!(has_sqlite) => cfg!(has_qtsq),
         _ if cfg!(has_qtsq) => return,
         _ => false,
     };

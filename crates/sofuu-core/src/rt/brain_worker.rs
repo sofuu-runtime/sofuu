@@ -224,20 +224,10 @@ fn should_use_sqlite_worker(store_path: &str, dir: &Path) -> bool {
         // Existing legacy worker store: never silently split-brain.
         return false;
     }
-    if path_is_sqlite_ext(store_path) {
-        return true;
-    }
-    if dir.join(SQLITE_WORKER_FILE).exists() {
-        return true;
-    }
-    if !cfg!(has_qtsq) {
-        // Option A: without QTSQ linked, default new worker stores to SQLite WAL.
-        return true;
-    }
-    matches!(
-        crate::rt::storage_backend::env_backend_pref(),
-        Ok(Some(crate::rt::storage_backend::BackendKind::Sqlite))
-    )
+    // Retire legacy `.worker/` JSON+gzip writes for all new stores when
+    // SQLite WAL is linked (both with and without QTSQ).
+    let _ = store_path;
+    true
 }
 
 impl BrainStore {
@@ -259,7 +249,6 @@ impl BrainStore {
         #[cfg(has_sqlite)]
         let (sqlite_opt, ops, manifest, records) = if use_sqlite {
             use crate::rt::sqlite_store::{SqliteStore, SqliteStoreConfig};
-            use crate::rt::storage_backend::StorageBackend;
 
             let db_path = if path_is_sqlite_ext(store_path) {
                 PathBuf::from(store_path)
@@ -271,6 +260,7 @@ impl BrainStore {
                 space: String::new(),
                 strict_durability: false,
                 busy_timeout_ms: 5000,
+                require_encrypted: false,
             };
             let store = SqliteStore::open_rw(&db_path, &cfg)
                 .map_err(|e| format!("{E_WORKER_STORE}: open sqlite {db_path:?}: {e}"))?;
@@ -636,6 +626,19 @@ impl BrainStore {
         Ok(())
     }
 
+    fn queue_dirty_from_cma(&mut self) {
+        let dirty = self.cma.take_dirty();
+        for id in dirty {
+            let vec = self.cma.index.vector(id);
+            if vec.len() == self.dim {
+                self.queue_record(id, vec);
+            }
+        }
+        if self.pending.len() >= 128 {
+            let _ = self.dispatch_pending();
+        }
+    }
+
     fn recall(
         &mut self,
         vec: &[f32],
@@ -951,11 +954,17 @@ fn gzip_bound(len: usize) -> usize {
     len.saturating_add(len / 16_384 * 5 + 1024)
 }
 
+type LegacyWorkerStore = (
+    BTreeMap<String, OpCommit>,
+    StoreManifest,
+    BTreeMap<u32, StoredRecord>,
+);
+
 fn load_legacy_worker_store(
     dir: &Path,
     ops_path: &Path,
     requested_dim: usize,
-) -> Result<(BTreeMap<String, OpCommit>, StoreManifest, BTreeMap<u32, StoredRecord>), String> {
+) -> Result<LegacyWorkerStore, String> {
     let ops = if ops_path.exists() {
         let body = std::fs::read(ops_path)
             .map_err(|e| format!("{E_WORKER_STORE}: read {OPS_FILE}: {e}"))?;
@@ -1322,7 +1331,7 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
         let mut gid: libc::gid_t = 0;
         // SAFETY: fd is an open socket; getpeereid writes both out params.
         let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
-        return (rc == 0).then_some(uid as u32);
+        (rc == 0).then_some(uid as u32)
     }
     #[cfg(target_os = "linux")]
     {
@@ -1614,6 +1623,101 @@ fn serve_loop(
                     }
                     store.check_committed(probe)
                 }
+                "brain_forget" => {
+                    let id = payload.get("id").and_then(|v| v.as_u64()).ok_or_else(|| {
+                        format!("{E_WORKER_PROTOCOL}: brain_forget requires integer id")
+                    })? as u32;
+                    let ok = store.cma.forget(id);
+                    if ok {
+                        store.queue_dirty_from_cma();
+                    }
+                    serde_json::json!({ "ok": ok })
+                }
+                "brain_pin" => {
+                    let id = payload.get("id").and_then(|v| v.as_u64()).ok_or_else(|| {
+                        format!("{E_WORKER_PROTOCOL}: brain_pin requires integer id")
+                    })? as u32;
+                    let ok = store.cma.pin(id);
+                    if ok {
+                        store.queue_dirty_from_cma();
+                    }
+                    serde_json::json!({ "ok": ok })
+                }
+                "brain_unpin" => {
+                    let id = payload.get("id").and_then(|v| v.as_u64()).ok_or_else(|| {
+                        format!("{E_WORKER_PROTOCOL}: brain_unpin requires integer id")
+                    })? as u32;
+                    let ok = store.cma.unpin(id);
+                    if ok {
+                        store.queue_dirty_from_cma();
+                    }
+                    serde_json::json!({ "ok": ok })
+                }
+                "brain_mark_positive" => {
+                    let ids: Vec<u32> = if let Some(arr) = payload.get("ids").and_then(|v| v.as_array()) {
+                        arr.iter().filter_map(|v| v.as_u64().map(|x| x as u32)).collect()
+                    } else if let Some(one) = payload.get("id").and_then(|v| v.as_u64()) {
+                        vec![one as u32]
+                    } else {
+                        Vec::new()
+                    };
+                    let marked = store.cma.mark_positive(&ids);
+                    store.queue_dirty_from_cma();
+                    serde_json::json!({ "marked": marked })
+                }
+                "brain_decay_tick" => {
+                    let raw = payload.get("dt_seconds").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                    if !raw.is_finite() || raw < 0.0 {
+                        return Err(format!(
+                            "{E_WORKER_PROTOCOL}: brain_decay_tick requires finite non-negative dt_seconds"
+                        ));
+                    }
+                    let dt = raw.min(u32::MAX as f64) as u32;
+                    store.cma.decay_tick(dt);
+                    store.queue_dirty_from_cma();
+                    serde_json::json!({ "ok": true, "dt_seconds": dt })
+                }
+                "brain_consolidate" => {
+                    let before = store.cma.len();
+                    let count = store.cma.consolidate();
+                    let after = store.cma.len();
+                    store.queue_dirty_from_cma();
+                    for id in before..after {
+                        let vec = store.cma.index.vector(id as u32);
+                        if vec.len() == store.dim {
+                            store.queue_record(id as u32, vec);
+                        }
+                    }
+                    serde_json::json!({ "consolidated": count })
+                }
+                "brain_kv_hints" => {
+                    let vec = float_vec(&payload, "vec")?;
+                    if vec.len() != store.dim {
+                        return Err(format!(
+                            "{E_WORKER_STORE}: query length {} != dim {}",
+                            vec.len(),
+                            store.dim
+                        ));
+                    }
+                    let n = payload.get("n").and_then(|v| v.as_u64()).unwrap_or(5).clamp(1, 256) as usize;
+                    let hints = store.cma.kv_hints(&vec, n);
+                    store.queue_dirty_from_cma();
+                    serde_json::json!({ "hints": hints })
+                }
+                "brain_list" => {
+                    let filter = crate::domains::memory::cma::ListFilter {
+                        tier: payload.get("tier").and_then(|v| v.as_u64()).map(|t| t as u8),
+                        role: payload.get("role").and_then(|v| v.as_str()).map(str::to_string),
+                        entity: payload.get("entity").and_then(|v| v.as_str()).map(str::to_string),
+                        text: payload.get("text").and_then(|v| v.as_str()).map(str::to_string),
+                        min_strength: payload.get("min_strength").and_then(|v| v.as_f64()).map(|f| f as f32),
+                        offset: payload.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                        limit: payload.get("limit").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                    };
+                    let raw = store.cma.list_json(&filter);
+                    serde_json::from_str::<serde_json::Value>(&raw)
+                        .unwrap_or_else(|_| serde_json::json!({ "total": 0, "offset": 0, "limit": 0, "records": [] }))
+                }
                 "brain_stats" => store.stats(),
                 "brain_flush" => {
                     let ok = store.flush_sync(Duration::from_secs(10));
@@ -1705,9 +1809,16 @@ fn default_class(op: &str) -> IdempotencyClass {
 
 fn required_class(op: &str) -> Option<IdempotencyClass> {
     match op {
-        "brain_remember" => Some(IdempotencyClass::IdempotentKeyedWrite),
-        "ping" | "lease_acquire" | "lease_release" | "brain_recall" | "brain_stats"
-        | "brain_flush" | "brain_check_committed" => Some(IdempotencyClass::IdempotentRead),
+        "brain_remember" | "brain_forget" | "brain_pin" | "brain_unpin" => {
+            Some(IdempotencyClass::IdempotentKeyedWrite)
+        }
+        "brain_mark_positive" | "brain_decay_tick" | "brain_consolidate" | "brain_kv_hints" => {
+            Some(IdempotencyClass::NonIdempotentSideEffect)
+        }
+        "ping" | "lease_acquire" | "lease_release" | "brain_recall" | "brain_list"
+        | "brain_stats" | "brain_flush" | "brain_check_committed" => {
+            Some(IdempotencyClass::IdempotentRead)
+        }
         _ => None,
     }
 }
@@ -2356,6 +2467,15 @@ impl BrainWorker {
         Ok(reply.get("data").cloned().unwrap_or_default())
     }
 
+    pub fn call_op(
+        &mut self,
+        op: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let reply = self.call_raw(op, payload)?;
+        Ok(reply.get("data").cloned().unwrap_or_default())
+    }
+
     fn close_stream(&mut self) {
         self.stream = None;
     }
@@ -2739,6 +2859,18 @@ impl SharedBrainWorker {
         self.read_with_replay("brain_flush", |worker| worker.flush())
     }
 
+    pub fn call_op(
+        &self,
+        op: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        if default_class(op) == IdempotencyClass::IdempotentRead {
+            self.read_with_replay(op, |worker| worker.call_op(op, payload.clone()))
+        } else {
+            self.lock().call_op(op, payload)
+        }
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid.load(Ordering::SeqCst)
     }
@@ -2944,7 +3076,11 @@ mod tests {
         // The ACK did not fsync; the op is pending until the flusher lands.
         assert!(store.committed_op("op-alpha").is_none());
         assert!(store.flush_sync(Duration::from_secs(5)));
-        assert!(store.ops_path.exists(), "the op ledger is durable after flush");
+        #[cfg(has_sqlite)]
+        let durable = store.ops_path.exists() || store.shared.sqlite.is_some();
+        #[cfg(not(has_sqlite))]
+        let durable = store.ops_path.exists();
+        assert!(durable, "the op ledger is durable after flush");
         let committed = store.committed_op("op-alpha").expect("committed").clone();
         assert_eq!(committed.result["id"], 0);
         assert_eq!(store.stats()["count"].as_u64(), Some(1));

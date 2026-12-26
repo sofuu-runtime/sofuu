@@ -374,16 +374,25 @@ def gate_mid_write_crash(binary, tmp):
         worker.kill()
 
     manifest = store + ".worker/manifest.json"
+    sqlite_db = store + ".worker/brain.db"
     if os.path.exists(manifest):
         with open(manifest, "r", encoding="utf-8") as f:
             doc = json.load(f)
         assert doc["schema"] == "sofuu.worker.brain/1", doc
+    elif os.path.exists(sqlite_db):
+        import sqlite3
+        con = sqlite3.connect(sqlite_db)
+        try:
+            chk = con.execute("PRAGMA integrity_check").fetchone()[0]
+            assert chk == "ok", chk
+        finally:
+            con.close()
     recovered = Worker(binary, tmp, store)
     try:
         stats = call(recovered.sock, 1, "brain_stats")["data"]
         count = stats["count"]
         assert count <= 1, stats
-        if not os.path.exists(manifest):
+        if not os.path.exists(manifest) and not os.path.exists(sqlite_db):
             assert count == 0, stats
         hits = call(recovered.sock, 2, "brain_recall",
                     {"vec": [1.0, 0.0, 0.0, 0.0], "k": 4})["data"]["hits"]
@@ -398,6 +407,7 @@ def gate_mid_write_crash(binary, tmp):
         "gate": "mid_write_crash",
         "pass": True,
         "manifest_present": os.path.exists(manifest),
+        "sqlite_present": os.path.exists(sqlite_db),
         "records_after_recovery": count,
     }
 

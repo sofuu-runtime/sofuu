@@ -1174,7 +1174,7 @@ fn cmd_migrate_format(
     }
     #[cfg(all(has_qtsq, has_sqlite))]
     {
-        return migrate_qtsq_to_sqlite(src, dst, salvage, do_verify, json);
+        migrate_qtsq_to_sqlite(src, dst, salvage, do_verify, json)
     }
     #[cfg(not(all(has_qtsq, has_sqlite)))]
     {
@@ -1422,6 +1422,7 @@ fn migrate_qtsq_to_sqlite(
         space: space.clone(),
         strict_durability: true,
         busy_timeout_ms: 5000,
+        require_encrypted: false,
     };
     let batch: Vec<MemoryRecord> = records.into_values().collect();
     let imported = batch.len();
@@ -1452,6 +1453,35 @@ fn migrate_qtsq_to_sqlite(
             for (want, got) in batch.iter().zip(reloaded.iter()) {
                 if want.id != got.id || want.text != got.text || want.vec != got.vec {
                     return Err(format!("parity mismatch on record id {}", want.id));
+                }
+            }
+            // Top-K cosine recall parity check on up to 5 live seed queries.
+            let cosine = |a: &[f32], b: &[f32]| -> f32 {
+                let mut dot = 0.0f32;
+                let mut na = 0.0f32;
+                let mut nb = 0.0f32;
+                for (x, y) in a.iter().zip(b.iter()) {
+                    dot += x * y;
+                    na += x * x;
+                    nb += y * y;
+                }
+                let denom = na.sqrt() * nb.sqrt();
+                if denom > 0.0 { dot / denom } else { 0.0 }
+            };
+            let top_k = |recs: &[MemoryRecord], q: &[f32], k: usize| -> Vec<u64> {
+                let mut scored: Vec<(u64, f32)> = recs
+                    .iter()
+                    .filter(|r| !r.tombstone)
+                    .map(|r| (r.id, cosine(q, &r.vec)))
+                    .collect();
+                scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+                scored.into_iter().take(k).map(|(id, _)| id).collect()
+            };
+            let live_probes: Vec<&MemoryRecord> = batch.iter().filter(|r| !r.tombstone).take(5).collect();
+            let k = 5.min(batch.iter().filter(|r| !r.tombstone).count());
+            for probe in live_probes {
+                if top_k(&batch, &probe.vec, k) != top_k(&reloaded, &probe.vec, k) {
+                    return Err(format!("top-K recall parity mismatch for probe id {}", probe.id));
                 }
             }
             Some(v)
@@ -1691,7 +1721,135 @@ pub fn verify_deep(path: &str) -> Result<VerifyReport, BrainError> {
     ))
 }
 
+#[cfg(has_sqlite)]
+fn sqlite_repair_outcome(path: &str) -> Result<RepairOutcome, BrainError> {
+    use crate::rt::sqlite_store::SqliteStore;
+    use crate::rt::storage_backend::StorageBackend;
+
+    let p = Path::new(path);
+    if !p.exists() {
+        return Err(BrainError::missing(path));
+    }
+    let st = SqliteStore::open_ro(p).map_err(|e| BrainError::io(path, "open sqlite", e))?;
+    let rep = st.verify().map_err(|e| BrainError::io(path, "verify sqlite", e))?;
+    let corrupt = rep.corrupt_records.len();
+    Ok(RepairOutcome {
+        path: path.to_string(),
+        ok: rep.ok,
+        lost: !rep.ok,
+        segmented: false,
+        records: rep.records,
+        records_dropped: corrupt,
+        errors: rep.errors,
+        message: if rep.ok {
+            "SQLite WAL store is healthy; no repair needed".to_string()
+        } else {
+            format!("{corrupt} corrupt record(s) found; left untouched for inspection")
+        },
+        ..Default::default()
+    })
+}
+
+#[cfg(has_sqlite)]
+fn sqlite_snapshot(
+    src: &str,
+    dst: &str,
+    allow_damaged: bool,
+    is_backup: bool,
+) -> Result<SnapshotReport, BrainError> {
+    use crate::rt::sqlite_store::{SqliteStore, SqliteStoreConfig};
+    use crate::rt::storage_backend::StorageBackend;
+    use std::io::Write;
+
+    let sp = Path::new(src);
+    let dp = Path::new(dst);
+    let cmd = if is_backup { "backup" } else { "restore" };
+    if !sp.exists() {
+        return Err(BrainError::missing(src));
+    }
+    if dp.exists() {
+        return Err(BrainError::usage(format!("{dst}: destination already exists")));
+    }
+    let src_ro = SqliteStore::open_ro(sp).map_err(|e| BrainError::io(src, "open sqlite", e))?;
+    let src_rep = src_ro.verify().map_err(|e| BrainError::io(src, "verify sqlite", e))?;
+    drop(src_ro);
+    if !src_rep.ok && !allow_damaged {
+        return Err(BrainError::new(
+            "sofuu.brain.damaged",
+            format!("{src}: source failed verify ({} error(s))", src_rep.errors.len()),
+            EXIT_DAMAGE,
+        ));
+    }
+    // Fold any non-empty WAL sidecar into the main DB so the copy is self-contained.
+    let wal_sidecar = std::path::PathBuf::from(format!("{src}-wal"));
+    if wal_sidecar.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        let cfg = SqliteStoreConfig::default();
+        if let Ok(rw) = SqliteStore::open_rw(sp, &cfg) {
+            let _ = rw.checkpoint_truncate();
+        }
+    }
+    if let Some(parent) = dp.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| BrainError::io(dst, "create parent dir", e))?;
+        }
+    }
+    let tmp = std::path::PathBuf::from(format!("{dst}.tmp.{}", std::process::id()));
+    let bytes = std::fs::copy(sp, &tmp).map_err(|e| BrainError::io(dst, "copy sqlite", e))?;
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&tmp) {
+        let _ = f.flush();
+        let _ = f.sync_all();
+    }
+    let dst_rep = SqliteStore::open_ro(&tmp)
+        .and_then(|st| st.verify())
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            BrainError::io(dst, "verify snapshot", e)
+        })?;
+    if !dst_rep.ok && !allow_damaged {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(BrainError::new(
+            "sofuu.brain.damaged",
+            format!("{dst}: snapshot verification failed"),
+            EXIT_DAMAGE,
+        ));
+    }
+    std::fs::rename(&tmp, dp).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        BrainError::io(dst, "publish snapshot", e)
+    })?;
+    Ok(SnapshotReport {
+        command: cmd.to_string(),
+        ok: src_rep.ok && dst_rep.ok,
+        src: src.to_string(),
+        dst: dst.to_string(),
+        format: "sqlite-wal".to_string(),
+        files: 1,
+        copied: 1,
+        bytes,
+        manifest_published: true,
+        source_ok: src_rep.ok,
+        destination_ok: dst_rep.ok,
+        destination_records: dst_rep.records,
+        ..Default::default()
+    })
+}
+
 fn repair_outcome(path: &str) -> Result<RepairOutcome, BrainError> {
+    if crate::rt::storage_backend::is_sqlite_file(Path::new(path)) {
+        #[cfg(has_sqlite)]
+        {
+            return sqlite_repair_outcome(path);
+        }
+        #[cfg(not(has_sqlite))]
+        {
+            return Err(BrainError::new(
+                "sofuu.brain.codec_missing",
+                "this build has no SQLite backend linked (libsqlite3 absent)",
+                EXIT_DAMAGE,
+            ));
+        }
+    }
     #[cfg(has_qtsq)]
     {
         store::repair(path)
@@ -1735,6 +1893,20 @@ fn snapshot(
     allow_damaged: bool,
     link: bool,
 ) -> Result<SnapshotReport, BrainError> {
+    if crate::rt::storage_backend::is_sqlite_file(Path::new(src)) {
+        #[cfg(has_sqlite)]
+        {
+            return sqlite_snapshot(src, dst, allow_damaged, link);
+        }
+        #[cfg(not(has_sqlite))]
+        {
+            return Err(BrainError::new(
+                "sofuu.brain.codec_missing",
+                "this build has no SQLite backend linked (libsqlite3 absent)",
+                EXIT_DAMAGE,
+            ));
+        }
+    }
     #[cfg(has_qtsq)]
     {
         store::snapshot(src, dst, allow_damaged, link)
@@ -1750,6 +1922,17 @@ fn migrate_store(
     path: &str,
     eval: &mut dyn FnMut(&str) -> Result<String, String>,
 ) -> Result<MigrateReport, BrainError> {
+    if crate::rt::storage_backend::is_sqlite_file(Path::new(path)) {
+        return Ok(MigrateReport {
+            ok: true,
+            migrated: false,
+            src: path.to_string(),
+            from_format: "sqlite-wal".to_string(),
+            to_format: "sqlite-wal".to_string(),
+            message: "already in SQLite WAL format".to_string(),
+            ..Default::default()
+        });
+    }
     #[cfg(has_qtsq)]
     {
         store::migrate(path, eval)
@@ -1765,6 +1948,13 @@ fn rekey_store(
     path: &str,
     eval: &mut dyn FnMut(&str) -> Result<String, String>,
 ) -> Result<RekeyReport, BrainError> {
+    if crate::rt::storage_backend::is_sqlite_file(Path::new(path)) {
+        return Err(BrainError::new(
+            "sofuu.brain.capability",
+            "encrypted SQLite WAL rekey requires an audited AEAD backend (enterprise/pqc profile)",
+            EXIT_DAMAGE,
+        ));
+    }
     #[cfg(has_qtsq)]
     {
         store::rekey(path, eval)
@@ -2836,12 +3026,13 @@ const HELP_TEXT: &str = concat!(
     "  sofuu brain backup <src> <dst> [--json] [--allow-damaged]\n",
     "  sofuu brain restore <backup> <dst> [--json] [--allow-damaged]\n",
     "  sofuu brain migrate <path> [--json]\n",
+    "  sofuu brain migrate --from qtsq|sqlite --to sqlite|qtsq --in <src> --out <dst> [--salvage] [--verify] [--json]\n",
     "  sofuu brain rekey <path> [--json]\n",
     "  sofuu brain <command> --help\n",
     "\n",
-    "\x1b[1mWhat it operates on\x1b[0m — this runtime's brain store
-  <path>                          manifest container (committed generation)
-  <path>.d/seg-<gen>-<seq>.qtsq   immutable sealed segments, digest-pinned
+    "\x1b[1mWhat it operates on\x1b[0m — SQLite WAL (default) or legacy QTSQ brain stores
+  <path>.db                       SQLite WAL store (default for new stores)
+  <path> + <path>.d/              legacy segmented QTSQ store
   A brain written before the segmented store (the \x1b[1mv1\x1b[0m format) is ONE
   flat QTSQ container; `migrate` converts it. The sfb tool's SFB2/SFS2 files
   are a DIFFERENT format: they are refused with sofuu.brain.foreign, never
@@ -3705,6 +3896,139 @@ mod tests {
         assert!(v.ok, "exported qtsq failed verify: {:?}", v.errors);
         assert_eq!(v.format, "segmented");
         assert_eq!(v.records, 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(has_qtsq, has_sqlite))]
+    #[test]
+    fn migrate_qtsq_to_sqlite_enospc_rolls_back_atomically() {
+        if std::env::var("SOFUU_MIG_ENOSPC_CHILD").as_deref() == Ok("1") {
+            let src_s = std::env::var("SOFUU_MIG_ENOSPC_SRC").unwrap();
+            let dst_s = std::env::var("SOFUU_MIG_ENOSPC_DST").unwrap();
+            let argv = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let mut eval = no_engine;
+            let rc = run(
+                &argv(&[
+                    "sofuu", "brain", "migrate", "--from", "qtsq", "--to", "sqlite",
+                    "--in", &src_s, "--out", &dst_s, "--verify", "--json",
+                ]),
+                &mut eval,
+            );
+            assert_ne!(rc, EXIT_OK, "ENOSPC migration must fail closed");
+            assert!(!std::path::Path::new(&dst_s).exists(), "dst.db must not exist after rollback");
+            let tmp_prefix = format!("{dst_s}.tmp.");
+            if let Some(parent) = std::path::Path::new(&dst_s).parent() {
+                for entry in std::fs::read_dir(parent).unwrap().flatten() {
+                    let p = entry.path().to_string_lossy().to_string();
+                    assert!(!p.starts_with(&tmp_prefix), "leftover temp file: {p}");
+                }
+            }
+            return;
+        }
+        let dir = tmpdir("mig-enospc");
+        let src = dir.join("src.qtsq");
+        two_segments(&src);
+        let dst = dir.join("dst.db");
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "brain_cmd::tests::migrate_qtsq_to_sqlite_enospc_rolls_back_atomically",
+                "--nocapture",
+            ])
+            .env("SOFUU_MIG_ENOSPC_CHILD", "1")
+            .env("SOFUU_MIG_ENOSPC_SRC", src.to_string_lossy().to_string())
+            .env("SOFUU_MIG_ENOSPC_DST", dst.to_string_lossy().to_string())
+            .env("SOFUU_FAULT_INJECT", "wal.commit=ENOSPC")
+            .status()
+            .unwrap();
+        assert!(status.success(), "child ENOSPC rollback test failed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(has_qtsq, has_sqlite))]
+    #[test]
+    fn migrate_qtsq_wrong_key_refused_without_creating_dst() {
+        let mode = std::env::var("SOFUU_MIG_KEY_ROLE").unwrap_or_default();
+        if mode == "create" {
+            let src = std::path::PathBuf::from(std::env::var("SOFUU_MIG_KEY_SRC").unwrap());
+            two_segments(&src);
+            return;
+        }
+        if mode == "migrate" {
+            let src_s = std::env::var("SOFUU_MIG_KEY_SRC").unwrap();
+            let dst_s = std::env::var("SOFUU_MIG_KEY_DST").unwrap();
+            let argv = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let mut eval = no_engine;
+            let rc = run(
+                &argv(&[
+                    "sofuu", "brain", "migrate", "--from", "qtsq", "--to", "sqlite",
+                    "--in", &src_s, "--out", &dst_s, "--json",
+                ]),
+                &mut eval,
+            );
+            assert_eq!(rc, EXIT_DAMAGE, "wrong key must refuse with EXIT_DAMAGE");
+            assert!(!std::path::Path::new(&dst_s).exists(), "dst.db must not be created");
+            return;
+        }
+        let dir = tmpdir("mig-wrongkey");
+        let src = dir.join("secret.qtsq");
+        let dst = dir.join("dst.db");
+        let exe = std::env::current_exe().unwrap();
+        assert!(std::process::Command::new(&exe)
+            .args(["--exact", "brain_cmd::tests::migrate_qtsq_wrong_key_refused_without_creating_dst"])
+            .env("SOFUU_MIG_KEY_ROLE", "create")
+            .env("SOFUU_MIG_KEY_SRC", &src)
+            .env("SOFUU_BRAIN_KEY", "key-alpha-secret-material-1")
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new(&exe)
+            .args(["--exact", "brain_cmd::tests::migrate_qtsq_wrong_key_refused_without_creating_dst"])
+            .env("SOFUU_MIG_KEY_ROLE", "migrate")
+            .env("SOFUU_MIG_KEY_SRC", &src)
+            .env("SOFUU_MIG_KEY_DST", &dst)
+            .env("SOFUU_BRAIN_KEY", "key-beta-wrong-material-2")
+            .status()
+            .unwrap()
+            .success());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(has_sqlite)]
+    #[test]
+    fn sqlite_cli_backup_restore_repair_migrate_and_rekey() {
+        use crate::rt::sqlite_store::{SqliteStore, SqliteStoreConfig};
+        use crate::rt::storage_backend::{MemoryRecord, StorageBackend};
+
+        let dir = tmpdir("sqlite-cli-ops");
+        let src = dir.join("brain.db");
+        let bak = dir.join("backup.db");
+        let res = dir.join("restored.db");
+        let cfg = SqliteStoreConfig { dim: 4, space: "hash".into(), ..Default::default() };
+        let mut st = SqliteStore::open_rw(&src, &cfg).unwrap();
+        st.put_batch(&[MemoryRecord {
+            id: 0, epoch: 1, text: "hello".into(), metadata: "{}".into(),
+            vec: vec![1.0, 0.0, 0.0, 0.0], tombstone: false, updated_ms: 1,
+        }]).unwrap();
+        st.flush().unwrap();
+        drop(st);
+
+        let src_s = src.to_string_lossy().to_string();
+        let bak_s = bak.to_string_lossy().to_string();
+        let res_s = res.to_string_lossy().to_string();
+        let argv = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut eval = no_engine;
+
+        assert_eq!(run(&argv(&["sofuu", "brain", "backup", &src_s, &bak_s, "--json"]), &mut eval), EXIT_OK);
+        assert_eq!(run(&argv(&["sofuu", "brain", "backup", &src_s, &bak_s, "--json"]), &mut eval), EXIT_USAGE);
+        assert_eq!(run(&argv(&["sofuu", "brain", "restore", &bak_s, &res_s, "--json"]), &mut eval), EXIT_OK);
+        assert_eq!(run(&argv(&["sofuu", "brain", "repair", &res_s, "--json"]), &mut eval), EXIT_OK);
+        assert_eq!(run(&argv(&["sofuu", "brain", "migrate", &res_s, "--json"]), &mut eval), EXIT_OK);
+        let rekey_rc = run(&argv(&["sofuu", "brain", "rekey", &res_s, "--json"]), &mut eval);
+        assert_eq!(rekey_rc, EXIT_DAMAGE);
+        let r = rekey_store(&res_s, &mut eval);
+        assert_eq!(r.unwrap_err().code, "sofuu.brain.capability");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

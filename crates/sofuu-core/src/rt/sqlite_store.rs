@@ -93,6 +93,9 @@ pub struct SqliteStoreConfig {
     pub space: String,
     pub strict_durability: bool,
     pub busy_timeout_ms: i32,
+    /// When true, refuse opening/creating a plaintext SQLite store until an
+    /// audited AEAD backend is linked (never silently downgrade to plaintext).
+    pub require_encrypted: bool,
 }
 
 impl Default for SqliteStoreConfig {
@@ -102,6 +105,7 @@ impl Default for SqliteStoreConfig {
             space: String::new(),
             strict_durability: false,
             busy_timeout_ms: 5000,
+            require_encrypted: false,
         }
     }
 }
@@ -132,6 +136,11 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Open or create a read-write SQLite WAL store.
     pub fn open_rw(path: &Path, cfg: &SqliteStoreConfig) -> Result<Self, StorageError> {
+        if cfg.require_encrypted {
+            return Err(StorageError::capability(
+                "encrypted SQLite WAL requires an audited AEAD backend (enterprise/pqc profile); refusing silent plaintext downgrade",
+            ));
+        }
         check_fault("fs.write")?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -747,6 +756,7 @@ mod tests {
             space: "hash-4".into(),
             strict_durability: true,
             busy_timeout_ms: 5000,
+            require_encrypted: false,
         };
         let mut store = SqliteStore::open_rw(&path, &cfg).unwrap();
         let batch = vec![
@@ -892,6 +902,7 @@ mod tests {
             space: "hash-2".into(),
             strict_durability: false,
             busy_timeout_ms: 5000,
+            require_encrypted: false,
         };
         let mut init = SqliteStore::open_rw(&path, &cfg).unwrap();
         init.put_record(&MemoryRecord {
@@ -988,5 +999,337 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "child fault-injection test failed");
+    }
+
+    #[test]
+    fn require_encrypted_fails_closed_instead_of_plaintext() {
+        let dir = tmp_dir("reqenc");
+        let path = dir.join("secret.db");
+        let err = SqliteStore::open_rw(
+            &path,
+            &SqliteStoreConfig {
+                dim: 2,
+                space: "hash-2".into(),
+                strict_durability: false,
+                busy_timeout_ms: 5000,
+                require_encrypted: true,
+            },
+        )
+        .err()
+        .expect("must refuse plaintext downgrade");
+        assert_eq!(err.code, "E_CAPABILITY");
+        assert!(!path.exists(), "must not create unencrypted file on refusal");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_inject_wal_commit_eio_fails_closed() {
+        if std::env::var("SOFUU_SQLITE_EIO_CHILD").as_deref() == Ok("1") {
+            let dir = tmp_dir("eio");
+            let path = dir.join("brain.db");
+            let mut st = SqliteStore::open_rw(
+                &path,
+                &SqliteStoreConfig {
+                    dim: 2,
+                    space: "hash-2".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let err = st
+                .put_batch(&[MemoryRecord {
+                    id: 0,
+                    epoch: 1,
+                    text: "must-fail-eio".into(),
+                    metadata: "{}".into(),
+                    vec: vec![1.0, 2.0],
+                    tombstone: false,
+                    updated_ms: 1,
+                }])
+                .unwrap_err();
+            assert_eq!(err.code, "E_IO", "got {err}");
+            assert_eq!(st.verify().unwrap().records, 0);
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "rt::sqlite_store::tests::fault_inject_wal_commit_eio_fails_closed",
+                "--nocapture",
+            ])
+            .env("SOFUU_SQLITE_EIO_CHILD", "1")
+            .env("SOFUU_FAULT_INJECT", "wal.commit=EIO")
+            .status()
+            .unwrap();
+        assert!(status.success(), "child EIO fault-injection test failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigkill_mid_batch_recovers_consistent_wal() {
+        if std::env::var("SOFUU_SQLITE_KILL_CHILD").as_deref() == Ok("1") {
+            let path = PathBuf::from(std::env::var("SOFUU_SQLITE_KILL_PATH").unwrap());
+            let mut st = SqliteStore::open_rw(
+                &path,
+                &SqliteStoreConfig {
+                    dim: 4,
+                    space: "hash-4".into(),
+                    strict_durability: false,
+                    busy_timeout_ms: 5000,
+                    require_encrypted: false,
+                },
+            )
+            .unwrap();
+            for ep in 1u64..=5000 {
+                let recs: Vec<MemoryRecord> = (0..10u64)
+                    .map(|j| MemoryRecord {
+                        id: (ep - 1) * 10 + j,
+                        epoch: ep,
+                        text: format!("batch-{ep}-{j}"),
+                        metadata: "{}".into(),
+                        vec: vec![ep as f32, j as f32, 1.0, 0.0],
+                        tombstone: false,
+                        updated_ms: ep as i64,
+                    })
+                    .collect();
+                let _ = st.put_batch(&recs);
+                if ep == 1 {
+                    println!("READY");
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                }
+            }
+            return;
+        }
+        let dir = tmp_dir("sigkill");
+        let path = dir.join("brain.db");
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "rt::sqlite_store::tests::sigkill_mid_batch_recovers_consistent_wal",
+                "--nocapture",
+            ])
+            .env("SOFUU_SQLITE_KILL_CHILD", "1")
+            .env("SOFUU_SQLITE_KILL_PATH", &path)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Wait for at least batch 1, then SIGKILL mid-flight.
+        if let Some(stdout) = child.stdout.take() {
+            use std::io::{BufRead, BufReader};
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line.contains("READY") {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+        let _ = child.wait();
+
+        let ro = SqliteStore::open_rw(
+            &path,
+            &SqliteStoreConfig {
+                dim: 4,
+                space: "hash-4".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rep = ro.verify().unwrap();
+        assert!(rep.ok, "WAL verify after SIGKILL failed: {:?}", rep.errors);
+        assert!(rep.records >= 10, "expected >=10 committed records, got {}", rep.records);
+        assert_eq!(rep.records % 10, 0, "atomic batch boundary violated: {}", rep.records);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_process_concurrent_wal_read_write_stays_consistent() {
+        let mode = std::env::var("SOFUU_SQLITE_MP_ROLE").unwrap_or_default();
+        if mode == "writer" || mode == "reader" {
+            let path = PathBuf::from(std::env::var("SOFUU_SQLITE_MP_PATH").unwrap());
+            if mode == "writer" {
+                let mut st = SqliteStore::open_rw(
+                    &path,
+                    &SqliteStoreConfig {
+                        dim: 2,
+                        space: "hash-2".into(),
+                        strict_durability: false,
+                        busy_timeout_ms: 5000,
+                        require_encrypted: false,
+                    },
+                )
+                .unwrap();
+                for i in 1u64..=60 {
+                    st.put_batch(&[MemoryRecord {
+                        id: i,
+                        epoch: i + 1,
+                        text: format!("mp-{i}"),
+                        metadata: "{}".into(),
+                        vec: vec![i as f32, 2.0],
+                        tombstone: false,
+                        updated_ms: i as i64,
+                    }])
+                    .unwrap();
+                }
+                st.flush().unwrap();
+            } else {
+                let st = SqliteStore::open_ro(&path).unwrap();
+                let mut prev = 0usize;
+                for _ in 0..80 {
+                    let recs = st.load_all_records().unwrap();
+                    assert!(recs.len() >= prev, "record count went backwards across processes");
+                    prev = recs.len();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            return;
+        }
+        let dir = tmp_dir("mp");
+        let path = dir.join("brain.db");
+        let mut init = SqliteStore::open_rw(
+            &path,
+            &SqliteStoreConfig {
+                dim: 2,
+                space: "hash-2".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        init.put_record(&MemoryRecord {
+            id: 0,
+            epoch: 1,
+            text: "seed".into(),
+            metadata: "{}".into(),
+            vec: vec![1.0, 0.0],
+            tombstone: false,
+            updated_ms: 1,
+        })
+        .unwrap();
+        init.flush().unwrap();
+        drop(init);
+
+        let exe = std::env::current_exe().unwrap();
+        let mut w = std::process::Command::new(&exe)
+            .args(["--exact", "rt::sqlite_store::tests::two_process_concurrent_wal_read_write_stays_consistent"])
+            .env("SOFUU_SQLITE_MP_ROLE", "writer")
+            .env("SOFUU_SQLITE_MP_PATH", &path)
+            .spawn()
+            .unwrap();
+        let mut r = std::process::Command::new(&exe)
+            .args(["--exact", "rt::sqlite_store::tests::two_process_concurrent_wal_read_write_stays_consistent"])
+            .env("SOFUU_SQLITE_MP_ROLE", "reader")
+            .env("SOFUU_SQLITE_MP_PATH", &path)
+            .spawn()
+            .unwrap();
+        assert!(w.wait().unwrap().success(), "writer subprocess failed");
+        assert!(r.wait().unwrap().success(), "reader subprocess failed");
+
+        let ro = SqliteStore::open_ro(&path).unwrap();
+        let rep = ro.verify().unwrap();
+        assert!(rep.ok, "verify failed: {:?}", rep.errors);
+        assert_eq!(rep.records, 61);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[ignore]
+    #[test]
+    fn bench_sqlite_and_qtsq_flush_2k_10k_50k() {
+        use std::time::Instant;
+        fn pct(xs: &[f64], p: f64) -> f64 {
+            let mut s = xs.to_vec();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = ((s.len().saturating_sub(1)) as f64 * p).round() as usize;
+            s[idx.min(s.len().saturating_sub(1))]
+        }
+        let dim = 64usize;
+        for n in [2_000usize, 10_000, 50_000] {
+            let batch = 250usize;
+            for strict in [false, true] {
+                let dir = tmp_dir(&format!("bench_sq_{n}_{strict}"));
+                let path = dir.join("brain.db");
+                let mut st = SqliteStore::open_rw(
+                    &path,
+                    &SqliteStoreConfig {
+                        dim,
+                        space: "bench".into(),
+                        strict_durability: strict,
+                        busy_timeout_ms: 5000,
+                        require_encrypted: false,
+                    },
+                )
+                .unwrap();
+                let mut lats = Vec::new();
+                for start in (0..n).step_by(batch) {
+                    let end = (start + batch).min(n);
+                    let recs: Vec<MemoryRecord> = (start..end)
+                        .map(|i| MemoryRecord {
+                            id: i as u64,
+                            epoch: (start / batch + 1) as u64,
+                            text: format!("fact-{i}"),
+                            metadata: r#"{"role":"memory"}"#.into(),
+                            vec: (0..dim).map(|d| ((i + d) as f32) * 0.001).collect(),
+                            tombstone: false,
+                            updated_ms: i as i64,
+                        })
+                        .collect();
+                    let t0 = Instant::now();
+                    st.put_batch(&recs).unwrap();
+                    lats.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                let t_chk = Instant::now();
+                st.checkpoint_truncate().unwrap();
+                let chk_ms = t_chk.elapsed().as_secs_f64() * 1000.0;
+                drop(st);
+                let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let t_open = Instant::now();
+                let ro = SqliteStore::open_ro(&path).unwrap();
+                let _ = ro.verify().unwrap();
+                let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "BENCH sqlite sync={} n={n} dim={dim} p50={:.2}ms p99={:.2}ms chk={:.2}ms open+verify={:.2}ms bytes={bytes}",
+                    if strict { "FULL" } else { "NORMAL" },
+                    pct(&lats, 0.50),
+                    pct(&lats, 0.99),
+                    chk_ms,
+                    open_ms,
+                );
+                let _ = fs::remove_dir_all(&dir);
+            }
+            #[cfg(has_qtsq)]
+            if n <= 10_000 {
+                use crate::rt::qtsq_store::QtsqStore;
+                let dir = tmp_dir(&format!("bench_qtsq_{n}"));
+                let path = dir.join("brain.qtsq");
+                let mut st = QtsqStore::open(&path, dim, "bench", true).unwrap();
+                let recs: Vec<MemoryRecord> = (0..n)
+                    .map(|i| MemoryRecord {
+                        id: i as u64,
+                        epoch: 1,
+                        text: format!("fact-{i}"),
+                        metadata: r#"{"role":"memory"}"#.into(),
+                        vec: (0..dim).map(|d| ((i + d) as f32) * 0.001).collect(),
+                        tombstone: false,
+                        updated_ms: i as i64,
+                    })
+                    .collect();
+                st.put_batch(&recs).unwrap();
+                let t0 = Instant::now();
+                st.flush().unwrap();
+                let flush_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                drop(st);
+                let t_open = Instant::now();
+                let ro = QtsqStore::open(&path, dim, "bench", true).unwrap();
+                let _ = ro.verify().unwrap();
+                let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "BENCH qtsq n={n} dim={dim} flush={flush_ms:.2}ms open+verify={open_ms:.2}ms"
+                );
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
     }
 }

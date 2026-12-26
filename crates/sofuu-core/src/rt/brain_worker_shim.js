@@ -8,18 +8,32 @@
   'use strict';
   var S = globalThis.sofuu;
   if (!S || typeof __sofuu_brain_open !== 'function') return;
-  if (S.memory && S.memory.__workerBacked) return;
+  var prevDesc = null;
+  try { prevDesc = Object.getOwnPropertyDescriptor(S, 'memory'); } catch (e) {}
+  if (prevDesc && prevDesc.value && prevDesc.value.__workerBacked) return;
   var FORCED = globalThis.__sofuu_brain_forced === true;
-  /* A QTSQ build reaches this shim only when forced, and keeps its native
-   * surface under `sofuu.nativeMemory`. A codec-less build reaches it by
-   * default: `memory.rs` has installed a typed-refusal stub, which the
-   * worker must REPLACE, not defer to. */
-  if (S.memory && FORCED) {
-    try { S.nativeMemory = S.memory; } catch (e) {}
+  var C = globalThis.Sofuu;
+  if (FORCED && prevDesc && prevDesc.value && !prevDesc.get) {
+    try { S.nativeMemory = prevDesc.value; } catch (e) {}
   }
   var M = {};
   try { S.memory = M; } catch (e) { M = S.memory; }
   var handles = Object.create(null);
+
+  function loadNative() {
+    if (S.nativeMemory) return S.nativeMemory;
+    if (!FORCED || typeof __sofuu_native_load !== 'function') return null;
+    try { delete S.memory; delete S.brain; } catch (e) {}
+    if (C && C !== S) { try { delete C.memory; delete C.brain; } catch (e) {} }
+    try { __sofuu_native_load('memory'); } catch (e) {}
+    var nat = S.memory;
+    if (nat && !nat.__workerBacked) {
+      try { S.nativeMemory = nat; } catch (e) {}
+    }
+    try { S.memory = M; S.brain = M; } catch (e) {}
+    if (C && C !== S) { try { C.memory = M; C.brain = M; } catch (e) {} }
+    return S.nativeMemory || null;
+  }
 
   function fail(code, message) {
     var e = new Error(message);
@@ -78,6 +92,32 @@
         entity_type: etype == null ? 'unknown' : String(etype)
       }).id;
     };
+    h.forget = function (idx) { return !!call(h, 'forget', { id: idx | 0 }).ok; };
+    h.pin = function (idx) { return !!call(h, 'pin', { id: idx | 0 }).ok; };
+    h.unpin = function (idx) { return !!call(h, 'unpin', { id: idx | 0 }).ok; };
+    h.markPositive = function (ids) {
+      return call(h, 'mark_positive', Array.isArray(ids) ? { ids: ids } : { id: ids | 0 }).marked | 0;
+    };
+    h.decayTick = function (dt) {
+      call(h, 'decay_tick', { dt_seconds: +dt });
+      return true;
+    };
+    h.consolidate = function () { return call(h, 'consolidate', {}).consolidated | 0; };
+    h.kvHints = function (vec, n) {
+      return call(h, 'kv_hints', { vec: vecOf(vec), n: n === undefined ? 5 : (n | 0) }).hints || [];
+    };
+    h.list = function (opts) {
+      var o = opts && typeof opts === 'object' ? opts : {};
+      return JSON.stringify(call(h, 'list', {
+        tier: o.tier,
+        role: o.role,
+        entity: o.entity,
+        text: o.text,
+        min_strength: o.minStrength !== undefined ? o.minStrength : o.min_strength,
+        offset: o.offset | 0,
+        limit: o.limit | 0
+      }));
+    };
     h.flush = function () {
       var v = call(h, 'flush', {});
       return !!(v && v.flushed);
@@ -103,9 +143,19 @@
       d = a.dim;
       sid = a.embed_id !== undefined ? a.embed_id : a.space;
     }
-    var id = reply(__sofuu_brain_open(String(path == null ? '' : path), d | 0,
-                                      sid == null ? '' : String(sid)), 'open');
-    return wrap(id, String(path == null ? '' : path), d | 0, sid == null ? '' : String(sid));
+    var p = String(path == null ? '' : path);
+    try {
+      var id = reply(__sofuu_brain_open(p, d | 0, sid == null ? '' : String(sid)), 'open');
+      return wrap(id, p, d | 0, sid == null ? '' : String(sid));
+    } catch (e) {
+      if (e && e.code === 'E_USE_NATIVE_QTSQ') {
+        var nat = loadNative();
+        if (nat && typeof nat.open === 'function') {
+          return nat.open(a, dim, spaceId);
+        }
+      }
+      throw e;
+    }
   };
   M.__workerBacked = true;
   if (typeof __sofuu_brain_info === 'function') {
@@ -126,7 +176,6 @@
     });
   }
   S.brain = M;
-  var C = globalThis.Sofuu;
   if (C && C !== S) {
     try { C.memory = M; C.brain = M; } catch (e) {}
   }

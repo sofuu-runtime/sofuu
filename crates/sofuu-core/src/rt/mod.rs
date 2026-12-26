@@ -54,10 +54,12 @@ pub mod storage_backend; // PLAN-FIX-QTSQ-AND-SQLITE-FALLBACK Q1: unified Storag
 pub mod sqlite_store; // PLAN-FIX-QTSQ-AND-SQLITE-FALLBACK Q1: mature SQLite WAL store
 #[cfg(has_qtsq)]
 pub mod storage; // Phase 3: Native QTSQ Structured Storage Driver (sofuu.storage)
-#[cfg(all(not(has_qtsq), has_sqlite))]
-pub mod storage_sqlite; // Option A: SQLite WAL fallback for `sofuu.storage` without QTSQ
+#[cfg(has_sqlite)]
+pub mod storage_sqlite; // SQLite WAL backend for `sofuu.storage` (default when linked)
 #[cfg(has_qtsq)]
 pub mod brain_store; // B3: segmented brain storage (manifest + bounded segments)
+#[cfg(has_qtsq)]
+pub mod qtsq_store; // PLAN-FIX-QTSQ-AND-SQLITE-FALLBACK Q1: BackendKind::Qtsq trait adapter
 pub mod brain_key; // B4: the machine-local brain key (key file + legacy fallback)
 pub mod model_caps; // per-model capability registry (ctx/max-output/thinking)
 pub mod model_caps_discovered; // caps harvested from endpoint model listings (provider-agnostic)

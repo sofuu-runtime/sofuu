@@ -204,7 +204,7 @@ pub fn is_sqlite_file(path: &Path) -> bool {
     &head == SQLITE_MAGIC
 }
 
-/// Read-only check for QTSQ magic header (`"QTSQ"`).
+/// Read-only check for QTSQ magic header (`"QTSQ"` or `"QTS\x01"`).
 pub fn is_qtsq_file(path: &Path) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;
@@ -213,7 +213,18 @@ pub fn is_qtsq_file(path: &Path) -> bool {
     if f.read_exact(&mut head).is_err() {
         return false;
     }
-    &head == b"QTSQ"
+    &head == b"QTSQ" || &head == b"QTS\x01"
+}
+
+/// True when `path` is an existing legacy QTSQ brain store (container magic
+/// or `<path>.d/` segmented directory).
+pub fn is_existing_qtsq_store(path: &Path) -> bool {
+    if is_qtsq_file(path) {
+        return true;
+    }
+    let mut seg_dir = path.as_os_str().to_os_string();
+    seg_dir.push(".d");
+    Path::new(&seg_dir).is_dir()
 }
 
 fn has_ext(path: &Path, exts: &[&str]) -> bool {
@@ -371,7 +382,7 @@ pub fn encode_vec_le(vec: &[f32]) -> Vec<u8> {
 
 /// Decode little-endian bytes back into f32 slice. Fails closed on short/misaligned length.
 pub fn decode_vec_le(bytes: &[u8], expected_dim: usize) -> Result<Vec<f32>, StorageError> {
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(StorageError::corrupt(format!(
             "vector blob length {} is not a multiple of 4",
             bytes.len()

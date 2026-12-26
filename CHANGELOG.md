@@ -4,6 +4,15 @@ All notable changes to the `sofuu` runtime are documented here.
 Versions follow the Cargo crate (`0.3.0-beta` line); npm and the CLI banner
 carry the same version (checked by `scripts/verify-dist.sh`).
 
+## Storage — SQLite WAL complete default (`W_BRAIN`, `sofuu.memory`, `sofuu.storage`, CLI) — 2026-12-26
+
+Completes Track 3 (`PLAN-FIX-QTSQ-AND-SQLITE-FALLBACK.md`) on top of `dbf176d70` so SQLite WAL is the default backend even on QTSQ-linked builds, with zero split-brain on existing `.qtsq` stores. Receipt: `docs/plans/receipts/qtsq-sqlite-fallback-2026-12-25.md` (2026-12-26 addendum).
+
+- **`sofuu.memory` / `W_BRAIN` (`rt/brain_binding.rs`, `rt/brain_worker.rs`, `rt/brain_worker_shim.js{,.gz}`):** defaults to SQLite WAL worker whenever `has_sqlite` is linked (`SOFUU_BRAIN_WORKER=0` or `SOFUU_STORAGE_BACKEND=qtsq` opts out). Existing `.qtsq` stores (`QTSQ`/`QTS\x01` magic or `<path>.d/`) delegate lazily via `__sofuu_native_load('memory')` with a one-time `sofuu brain migrate --from qtsq --to sqlite` notice. Added `forget`, `pin`, `unpin`, `markPositive`, `decayTick`, `consolidate`, `kvHints`, and `list` (with explicit `IdempotencyClass` rules and `queue_dirty_from_cma` persistence), plus `kv_page_id` forwarding on `remember`.
+- **`sofuu.storage` (`rt/storage.rs`, `rt/storage_sqlite.rs`, `rt/mod.rs`):** defaults new dirs and `.db`/`.sqlite`/`.sqlite3` paths to `storage.db` (`StorageEntry::Sqlite`) while leaving existing `storage_*.qtsq` directories on QTSQ. Added `rt/qtsq_store.rs` (`BackendKind::Qtsq` adapter) and `SqliteStoreConfig::require_encrypted` fail-closed guard (`E_CAPABILITY`).
+- **`sofuu brain` CLI (`brain_cmd.rs`):** added SQLite WAL handlers for `backup`, `restore`, `repair`, `rekey` (`sofuu.brain.capability`), and bare `migrate <db>` (`migrated: false, format: "sqlite-wal"`), updated `--help`, and added top-K cosine recall parity inside `migrate --from qtsq --to sqlite --verify` plus `ENOSPC` rollback and wrong-key refusal tests.
+- **Verification:** `sofuu-core` targeted unit tests **41 passed, 0 failed, 1 ignored** (2k/10k/50k Rust bench), `brain_binding` **1/1**, `lifecycle_coordinator` **1/1**, `sqlite_store` subprocess `SIGKILL`/`EIO`/`ENOSPC`/2-process tests green, live `/tmp` audit verified all paths and left `.sofuu/brain/brain.qtsq` untouched (`6` records, `ok: true`). Stripped `./sofuu` (`-p sofuu-core --bin sofuu`, SHA-1 `--pagesize 16384`) **6,288,016 B ≤ 6,291,456 B** (**3,440 B** headroom); `panic-ratchet`, `bc-check` (22/22), and `docs-lint` clean.
+
 ## Kaze Plans 25, 26 & 28 — compiler hardening, reliability & verification matrix — 2026-12-24 (`kaze/`, uncommitted)
 
 Plans 25, 26 and 28 of the Kaze plan series are implemented and verified in the nested `kaze/` working tree (Plan 27 remains unstarted; Plans 29–30 remain proposed). `kaze/scripts/gates.sh --strict` now covers 81 gates; the last full run passed 80/81 (the sole miss was a host-load `perf-envelope` flake, since hardened and passing consecutively). Plan records: `kaze/docs/kaze-plan/{25,26,28}-*.md`, snapshot: `kaze-map.md` §5, roadmap: `kaze/docs/ROADMAP.md`.

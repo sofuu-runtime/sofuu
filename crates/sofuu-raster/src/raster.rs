@@ -238,76 +238,109 @@ fn draw_quad(img: &mut RgbaImage, dl: &DrawList, q: &QuadInstance, xf: Transform
     let shadow_a = shadow[3] as f32 / 255.0;
     let border_a = border[3] as f32 / 255.0;
 
-    /* Interior fast path. A pixel this far inside every edge cannot see the
-     * rounded corner, the AA band or the border, so its coverage is exactly 1
-     * and the SDF (sqrt + two smoothsteps) is pure overhead. The theme
-     * background spans the whole device and is responsible for most of a
-     * headless frame's pixels; skipping the SDF there is what keeps a warm
-     * software capture in the single-digit-millisecond range. */
     let mut r_max = 0.0f32;
     for r in q.radii.iter() {
         r_max = r_max.max(*r);
     }
-    let inset = r_max + aa + border_w + 1.0;
-    let ix0 = center[0] - half[0] + inset;
-    let ix1 = center[0] + half[0] - inset;
-    let iy0 = center[1] - half[1] + inset;
-    let iy1 = center[1] + half[1] - inset;
-    let interior_ok = blur <= 0.01 && shadow_a <= 0.001 && ix0 < ix1 && iy0 < iy1;
-    let clip = dl.clips.get(q.clip_id as usize);
+    let interior_ok = blur <= 0.01 && shadow_a <= 0.001 && half[0] > 0.0 && half[1] > 0.0;
+    let inset = aa + border_w;
+    let clip = dl.clips.get(q.clip_id as usize).copied();
+    let width = img.width as usize;
+    let scale = xf.scale;
+    let off_x = xf.offset[0];
+    let off_y = xf.offset[1];
 
     for py in y0..y1 {
-        let ly = xf.logical(py as f32 + 0.5, 1);
-        let inside_row = interior_ok && ly > iy0 && ly < iy1;
-        /* The gradient is constant across a row, so compute it once. */
-        let mut row_rgba = [0u8; 4];
+        let ly = (py as f32 + 0.5) / scale - off_y;
         let mut span0 = x0;
         let mut span1 = x0;
-        if inside_row {
-            let t = ((ly - q.rect[1]) / grad_h).clamp(0.0, 1.0);
-            let a = (full[3] as f32 * (1.0 - t) + full_b[3] as f32 * t) / 255.0 * opacity;
-            if a <= 0.001 {
-                continue;
+
+        if interior_ok {
+            /* Full-coverage interior span for this row: the pixel is at least
+             * `aa + border_w` inside the rounded box, so fill coverage is
+             * exactly 1 and no border/shadow can reach it. The rounded box is
+             * inset by `inset`: on straight edges xlim = half.x - inset; inside
+             * a corner circle of radius `r_max` xlim follows the circle. Using
+             * `r_max` for every corner stays conservative when radii differ. */
+            let rel_y = ly - center[1];
+            let y_inside = rel_y.abs() <= half[1] - inset;
+            let mut xlim = 0.0f32;
+            if y_inside {
+                let edge_y = half[1] - rel_y.abs();
+                if r_max <= 0.0 || edge_y >= r_max {
+                    xlim = half[0] - inset;
+                } else {
+                    let dy = r_max - edge_y;
+                    let rr = r_max - inset;
+                    if dy < rr {
+                        xlim = (half[0] - r_max) + (rr * rr - dy * dy).sqrt();
+                    }
+                }
             }
-            row_rgba = [
-                (full[0] as f32 * (1.0 - t) + full_b[0] as f32 * t).round() as u8,
-                (full[1] as f32 * (1.0 - t) + full_b[1] as f32 * t).round() as u8,
-                (full[2] as f32 * (1.0 - t) + full_b[2] as f32 * t).round() as u8,
-                (a * 255.0).round() as u8,
-            ];
-            span0 = (xf.px(ix0, 0).max(0.0) as u32).max(x0);
-            span1 = (xf.px(ix1, 0).min(img.width as f32) as u32).min(x1);
-            if let Some(c) = clip {
-                let cx0 = xf.px(c.x, 0).max(0.0) as u32;
-                let cx1 = xf.px(c.x + c.w, 0).min(img.width as f32) as u32;
-                span0 = span0.max(cx0);
-                span1 = span1.min(cx1);
-            }
-            if span0 > span1 {
-                span0 = x0;
-                span1 = x0;
+            if xlim > 0.0 {
+                let t = ((ly - q.rect[1]) / grad_h).clamp(0.0, 1.0);
+                let alpha = (full[3] as f32 * (1.0 - t) + full_b[3] as f32 * t) / 255.0 * opacity;
+                if alpha <= 0.001 {
+                    continue;
+                }
+                let row_rgba = [
+                    (full[0] as f32 * (1.0 - t) + full_b[0] as f32 * t).round() as u8,
+                    (full[1] as f32 * (1.0 - t) + full_b[1] as f32 * t).round() as u8,
+                    (full[2] as f32 * (1.0 - t) + full_b[2] as f32 * t).round() as u8,
+                    (alpha * 255.0).round() as u8,
+                ];
+                /* Logical interior is [center.x - xlim, center.x + xlim]; the
+                 * pixel centre is (px + 0.5) / scale - off_x. Keep a tiny epsilon
+                 * so floating-point rounding never steps outside the safe span. */
+                let lx0 = (center[0] - xlim + off_x) * scale - 0.5;
+                let lx1 = (center[0] + xlim + off_x) * scale - 0.5;
+                let mut s0 = (lx0 + 1e-3).floor() as i64 + 1;
+                let mut s1 = (lx1 - 1e-3).ceil() as i64;
+                s0 = s0.max(x0 as i64);
+                s1 = s1.min(x1 as i64);
+                if let Some(c) = clip {
+                    if ly < c.y || ly > c.y + c.h {
+                        s0 = x0 as i64;
+                        s1 = x0 as i64;
+                    } else {
+                        let cx0 = xf.px(c.x, 0).max(0.0) as i64;
+                        let cx1 = xf.px(c.x + c.w, 0).min(img.width as f32) as i64;
+                        s0 = s0.max(cx0);
+                        s1 = s1.min(cx1);
+                    }
+                }
+                if s1 > s0 && s0 >= 0 && s1 as usize <= width {
+                    span0 = s0 as u32;
+                    span1 = s1 as u32;
+                    let start = py as usize * width * 4 + s0 as usize * 4;
+                    let end = py as usize * width * 4 + s1 as usize * 4;
+                    let row = &mut img.pixels[start..end];
+                    if row_rgba[3] == 255 {
+                        fill_pattern(row, row_rgba);
+                    } else {
+                        let sa = row_rgba[3] as u32;
+                        let ia = 255 - sa;
+                        let (r, g, b) =
+                            (row_rgba[0] as u32, row_rgba[1] as u32, row_rgba[2] as u32);
+                        for dst in row.chunks_exact_mut(4) {
+                            dst[0] = ((r * sa + dst[0] as u32 * ia + 127) / 255) as u8;
+                            dst[1] = ((g * sa + dst[1] as u32 * ia + 127) / 255) as u8;
+                            dst[2] = ((b * sa + dst[2] as u32 * ia + 127) / 255) as u8;
+                            dst[3] = ((sa * 255 + dst[3] as u32 * ia + 127) / 255) as u8;
+                        }
+                    }
+                }
             }
         }
-        for px in x0..x1 {
-            if px >= span0 && px < span1 {
-                let i = img.idx(px, py);
-                let dst = &mut img.pixels[i..i + 4];
-                if row_rgba[3] == 255 {
-                    dst.copy_from_slice(&row_rgba);
-                } else {
-                    let sa = row_rgba[3] as u32;
-                    let ia = 255 - sa;
-                    for ch in 0..3 {
-                        dst[ch] =
-                            ((row_rgba[ch] as u32 * sa + dst[ch] as u32 * ia + 127) / 255) as u8;
-                    }
-                    dst[3] = ((sa * 255 + dst[3] as u32 * ia + 127) / 255) as u8;
-                }
-                continue;
-            }
+
+        /* Pixels outside the fast interior span keep the exact SDF / shadow /
+         * border math. */
+        let paint_edge = |img: &mut RgbaImage, px: u32| {
             let lx = xf.logical(px as f32 + 0.5, 0);
-            if !clip_ok(dl, q.clip_id, lx, ly) {
-                continue;
+            if let Some(c) = clip {
+                if lx < c.x || lx > c.x + c.w || ly < c.y || ly > c.y + c.h {
+                    return;
+                }
             }
             let p = [lx - center[0], ly - center[1]];
             let dist = sd_rounded_box(p, half, q.radii);
@@ -332,7 +365,7 @@ fn draw_quad(img: &mut RgbaImage, dl: &DrawList, q: &QuadInstance, xf: Transform
 
             let fill_cov = 1.0 - smoothstep(-aa, aa, dist);
             if fill_cov <= 0.001 {
-                continue;
+                return;
             }
             let t = ((ly - q.rect[1]) / grad_h).clamp(0.0, 1.0);
             let mut rgb = [
@@ -355,7 +388,37 @@ fn draw_quad(img: &mut RgbaImage, dl: &DrawList, q: &QuadInstance, xf: Transform
                 }
             }
             img.blend(px, py, rgb, a * opacity);
+        };
+
+        if span0 < span1 {
+            for px in x0..span0 {
+                paint_edge(img, px);
+            }
+            for px in span1..x1 {
+                paint_edge(img, px);
+            }
+        } else {
+            for px in x0..x1 {
+                paint_edge(img, px);
+            }
         }
+    }
+}
+
+/// Fill a byte row with a repeating 4-byte pixel pattern using doubling
+/// `copy_within` (memmove) calls instead of a scalar per-pixel loop.
+#[inline]
+fn fill_pattern(row: &mut [u8], pixel: [u8; 4]) {
+    let len = row.len();
+    if len < 4 {
+        return;
+    }
+    row[0..4].copy_from_slice(&pixel);
+    let mut filled = 4usize;
+    while filled < len {
+        let copy = filled.min(len - filled);
+        row.copy_within(0..copy, filled);
+        filled += copy;
     }
 }
 
@@ -484,25 +547,46 @@ fn draw_glyph(
         * ((g.px_range / atlas.width.max(1) as f32) / du
             + (g.px_range / atlas.height.max(1) as f32) / dv);
     let range = range.max(1.0);
+    let clip = dl.clips.get(g.clip_id as usize).copied();
+    let ca = c[3] as f32 / 255.0;
+    let rgb = [
+        c[0] as f32 / 255.0,
+        c[1] as f32 / 255.0,
+        c[2] as f32 / 255.0,
+    ];
+    let inv_w = 1.0 / g.size[0];
+    let inv_h = 1.0 / g.size[1];
+    let uv_du = g.uv[2] - g.uv[0];
+    let uv_dv = g.uv[3] - g.uv[1];
+    let width = img.width as usize;
     for py in py0..py1 {
         let ly = xf.logical(py as f32 + 0.5, 1);
-        for px in px0..px1 {
-            let lx = xf.logical(px as f32 + 0.5, 0);
-            if !clip_ok(dl, g.clip_id, lx, ly) {
+        if let Some(cl) = clip {
+            if ly < cl.y || ly > cl.y + cl.h {
                 continue;
             }
-            let u = g.uv[0] + (g.uv[2] - g.uv[0]) * ((lx - g.pos[0]) / g.size[0]).clamp(0.0, 1.0);
-            let v = g.uv[1] + (g.uv[3] - g.uv[1]) * ((ly - g.pos[1]) / g.size[1]).clamp(0.0, 1.0);
+        }
+        let v = g.uv[1] + uv_dv * ((ly - g.pos[1]) * inv_h).clamp(0.0, 1.0);
+        let row_base = py as usize * width * 4;
+        for px in px0..px1 {
+            let lx = xf.logical(px as f32 + 0.5, 0);
+            if let Some(cl) = clip {
+                if lx < cl.x || lx > cl.x + cl.w {
+                    continue;
+                }
+            }
+            let u = g.uv[0] + uv_du * ((lx - g.pos[0]) * inv_w).clamp(0.0, 1.0);
+            let at = row_base + px as usize * 4;
             if colour {
                 // The emoji atlas is premultiplied RGBA8; `blend` takes straight
                 // colours, so un-premultiply before compositing.
                 let [r, gch, b, ea] = sample_emoji(atlas, u, v, page);
-                let a = ea * c[3] as f32 / 255.0;
+                let a = ea * ca;
                 if a > 0.002 {
                     let inv = 1.0 / ea.max(1e-6);
-                    img.blend(
-                        px,
-                        py,
+                    blend_unchecked(
+                        &mut img.pixels,
+                        at,
                         [(r * inv).min(1.0), (gch * inv).min(1.0), (b * inv).min(1.0)],
                         a,
                     );
@@ -511,21 +595,27 @@ fn draw_glyph(
             }
             let sd = sample_atlas(atlas, u, v) / 255.0 - 0.5;
             let cov = smoothstep(-0.48, 0.44, sd * range);
-            let a = c[3] as f32 / 255.0 * cov;
+            let a = ca * cov;
             if a > 0.002 {
-                img.blend(
-                    px,
-                    py,
-                    [
-                        c[0] as f32 / 255.0,
-                        c[1] as f32 / 255.0,
-                        c[2] as f32 / 255.0,
-                    ],
-                    a,
-                );
+                blend_unchecked(&mut img.pixels, at, rgb, a);
             }
         }
     }
+}
+
+/// Straight-alpha blend at a pre-validated byte offset (no bounds checks).
+#[inline]
+fn blend_unchecked(pixels: &mut [u8], i: usize, rgb: [f32; 3], alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let dst = &mut pixels[i..i + 4];
+    for (ch, src) in rgb.iter().enumerate() {
+        let d = dst[ch] as f32 / 255.0;
+        let s = src.clamp(0.0, 1.0);
+        dst[ch] = ((s * a + d * inv) * 255.0).round() as u8;
+    }
+    let da = dst[3] as f32 / 255.0;
+    dst[3] = ((a + da * inv) * 255.0).round() as u8;
 }
 
 /// Bilinear sample of premultiplied `RGBA8` colour-emoji pages.
@@ -1020,4 +1110,54 @@ mod tests {
         assert!(inside[0] > 200 && inside[1] < 40);
         assert!(outside[0] < 40 && outside[1] < 40);
     }
+
+    #[test]
+    fn interior_fast_path_respects_clip_y() {
+        let atlas = GlyphAtlas::builtin();
+        let mut dl = DrawList::new();
+        dl.reset([160.0, 120.0]);
+        dl.push_quad(QuadInstance {
+            rect: [0.0, 0.0, 160.0, 120.0],
+            radii: [0.0; 4],
+            color_top: hex_rgba(0xF5F7FA, 255),
+            color_bottom: hex_rgba(0xF5F7FA, 255),
+            border_color: 0,
+            shadow_color: 0,
+            params: [0.0, 0.0, 0.0, 1.0],
+            clip_id: 0,
+            _pad: [0; 3],
+        });
+        // Clip covers x 20..80, y 40..70; the orange quad covers a larger area
+        // and its interior fast path must still honour the clip vertically.
+        dl.push_clip(ClipRect::new(20.0, 40.0, 60.0, 30.0));
+        dl.push_quad(QuadInstance {
+            rect: [0.0, 30.0, 160.0, 60.0],
+            radii: [4.0; 4],
+            color_top: hex_rgba(0xFF8800, 128),
+            color_bottom: hex_rgba(0xFF8800, 128),
+            border_color: 0,
+            shadow_color: 0,
+            params: [0.0, 0.0, 0.0, 1.0],
+            clip_id: 0,
+            _pad: [0; 3],
+        });
+        dl.pop_clip();
+        let bg = [255, 255, 255, 255];
+        let (img, _) = rasterize(&dl, &atlas, [160.0, 120.0], 1.0, bg);
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * img.width + x) * 4) as usize;
+            [img.pixels[i], img.pixels[i + 1], img.pixels[i + 2], img.pixels[i + 3]]
+        };
+        let background = px(4, 4);
+        // Interior of the quad's bounding box, but above the clip rect: must stay background.
+        assert_eq!(px(30, 36), background, "row above the clip must not be painted");
+        // Interior rows below the clip rect must also stay background.
+        assert_eq!(px(30, 80), background, "row below the clip must not be painted");
+        // Inside the clip rect the orange quad is composited.
+        let inside = px(30, 50);
+        assert!(inside[0] != background[0] || inside[1] != background[1], "inside clip: {inside:?}");
+        // Outside the quad's x range is also untouched.
+        assert_eq!(px(10, 50), background);
+    }
+
 }

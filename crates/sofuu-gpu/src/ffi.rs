@@ -1004,7 +1004,7 @@ mod tests {
         };
         assert!(n > 0);
         let v: serde_json::Value = serde_json::from_slice(&buf[..n as usize]).unwrap();
-        assert_eq!(v["error"]["code"], "E_KIT_UNKNOWN");
+        assert_eq!(v["error"]["code"], "E_UI_UNKNOWN_COMPONENT");
     }
 
     #[test]

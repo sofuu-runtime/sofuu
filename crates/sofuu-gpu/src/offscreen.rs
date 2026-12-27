@@ -13,6 +13,8 @@
 
 use sofuu_ui::{DrawList, FrameUniforms, GlyphAtlas};
 
+use crate::contract::{BackendError, GpuDiagnostic};
+
 /// Stable error prefix for platforms without an offscreen GPU path.
 pub const OFFSCREEN_UNSUPPORTED: &str = "E_UI_OFFSCREEN_UNSUPPORTED";
 
@@ -177,7 +179,9 @@ mod gl {
                 });
             }
 
-            let target = self.target.as_ref().expect("target created above");
+            let Some(target) = self.target.as_ref() else {
+                return Err("E_UI_GL_INIT: offscreen target missing".to_string());
+            };
             let gles = self
                 .gles
                 .as_mut()
@@ -292,6 +296,9 @@ enum Inner {
 
 pub struct OffscreenRenderer {
     inner: Inner,
+    /// `ui-contract-v1` diagnostics from the last render call
+    /// (`W_GPU_UNSUPPORTED_PRIMITIVE`, `E_GPU_*`, ...).
+    last_diagnostics: Vec<GpuDiagnostic>,
 }
 
 impl OffscreenRenderer {
@@ -302,6 +309,7 @@ impl OffscreenRenderer {
         {
             Ok(Self {
                 inner: Inner::Metal(macos::Renderer::new(atlas)?),
+                last_diagnostics: Vec::new(),
             })
         }
         #[cfg(any(
@@ -313,6 +321,7 @@ impl OffscreenRenderer {
         {
             Ok(Self {
                 inner: Inner::Gl(gl::Renderer::new(gl::platform_sys(), atlas)?),
+                last_diagnostics: Vec::new(),
             })
         }
         #[cfg(not(any(
@@ -334,7 +343,8 @@ impl OffscreenRenderer {
     ///
     /// `auto` keeps the platform default. An explicit name must match a
     /// backend compiled into this build; anything else is a structured
-    /// `E_UI_OFFSCREEN_UNSUPPORTED` error rather than a silent fallback.
+    /// `E_UI_OFFSCREEN_UNSUPPORTED` / `E_GPU_UNSUPPORTED_BACKEND` error
+    /// rather than a silent fallback.
     pub fn new_for(atlas: &GlyphAtlas, requested: &str) -> Result<Self, String> {
         match requested {
             "auto" => Self::new(atlas),
@@ -349,21 +359,26 @@ impl OffscreenRenderer {
                 inner: Inner::Vulkan(
                     unsafe { crate::backend::vulkan::VulkanRenderer::new_offscreen(atlas) }?,
                 ),
+                last_diagnostics: Vec::new(),
             }),
             #[cfg(target_os = "macos")]
             "metal" => Ok(Self {
                 inner: Inner::Metal(macos::Renderer::new(atlas)?),
+                last_diagnostics: Vec::new(),
             }),
             #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
             "egl" => Ok(Self {
                 inner: Inner::Gl(gl::Renderer::new(gl::platform_sys(), atlas)?),
+                last_diagnostics: Vec::new(),
             }),
             #[cfg(target_os = "windows")]
             "wgl" => Ok(Self {
                 inner: Inner::Gl(gl::Renderer::new(gl::platform_sys(), atlas)?),
+                last_diagnostics: Vec::new(),
             }),
             _ => Err(format!(
-                "{OFFSCREEN_UNSUPPORTED}: requested renderer '{requested}' is not compiled into this build"
+                "{OFFSCREEN_UNSUPPORTED} ({}): requested renderer '{requested}' is not compiled into this build",
+                crate::contract::gpu_codes::E_GPU_UNSUPPORTED_BACKEND
             )),
         }
     }
@@ -399,6 +414,12 @@ impl OffscreenRenderer {
         }
     }
 
+    /// Certification tier of the active offscreen backend (`Tier1` on macOS
+    /// Metal / GL 3.3 / MoltenVK, `Tier2` on Linux/Win32/Android GL).
+    pub fn backend_tier(&self) -> crate::contract::BackendTier {
+        crate::contract::backend_tier(self.backend_name())
+    }
+
     /// Cache `(hits, misses)` for static-background backdrop blur reuse.
     pub fn blur_cache_stats(&self) -> (u64, u64) {
         match &self.inner {
@@ -418,7 +439,7 @@ impl OffscreenRenderer {
                 target_os = "openbsd",
                 target_os = "windows"
             ))]
-            Inner::Vulkan(_) => (0, 0),
+            Inner::Vulkan(r) => r.blur_cache_stats(),
             #[cfg(not(any(
                 target_os = "macos",
                 target_os = "linux",
@@ -437,10 +458,30 @@ impl OffscreenRenderer {
         dl: &DrawList,
         width: u32,
         height: u32,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, BackendError> {
+        self.last_diagnostics.clear();
+        if let Some(diag) = crate::backend::validate_draw_list(dl) {
+            self.last_diagnostics.push(diag.clone());
+            return Err(BackendError::Fatal(diag.detail));
+        }
+        if let Some(diag) = crate::backend::unsupported_sprite_diagnostic(dl) {
+            self.last_diagnostics.push(diag);
+        }
+        // Offscreen is the emulator / verification path, so non-icon sprites get
+        // the magenta dev placeholder quad instead of a silent hole (window apps
+        // opt in through `SOFUU_UI_DEV_PLACEHOLDERS=1`).
+        let placeholder_dl;
+        let dl = if crate::backend::count_unsupported_sprites(dl) > 0 {
+            let mut patched = dl.clone();
+            crate::backend::append_unsupported_sprite_placeholders(&mut patched, true);
+            placeholder_dl = patched;
+            &placeholder_dl
+        } else {
+            dl
+        };
         // iOS and other host-drawn targets have no offscreen arm below.
         let _ = (uniforms, dl, width, height);
-        match &mut self.inner {
+        let result = match &mut self.inner {
             #[cfg(target_os = "macos")]
             Inner::Metal(r) => r.render(uniforms, dl, width, height),
             #[cfg(any(
@@ -468,7 +509,22 @@ impl OffscreenRenderer {
             Inner::Unsupported => Err(format!(
                 "{OFFSCREEN_UNSUPPORTED}: no offscreen GPU backend on this platform"
             )),
-        }
+        };
+        result.map_err(|msg| {
+            let err = BackendError::classify(msg);
+            self.last_diagnostics.push(err.to_diagnostic());
+            err
+        })
+    }
+
+    /// `ui-contract-v1` diagnostics from the last [`Self::render`] call.
+    pub fn last_diagnostics(&self) -> &[GpuDiagnostic] {
+        &self.last_diagnostics
+    }
+
+    /// JSON array of the last render's diagnostics (empty array when clean).
+    pub fn last_diagnostics_json(&self) -> String {
+        serde_json::to_string(&self.last_diagnostics).unwrap_or_else(|_| "[]".to_string())
     }
 }
 
@@ -708,6 +764,56 @@ pub unsafe extern "C" fn sofuu_gpu_offscreen_backend(
     }
 }
 
+/// Certification tier for the offscreen backend (`tier1` / `tier2`).
+///
+/// Returns a static NUL-terminated string, or null for a null handle.
+///
+/// # Safety
+/// `handle` must come from `sofuu_gpu_offscreen_create*` and stay live.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_gpu_offscreen_backend_tier(
+    handle: *mut std::ffi::c_void,
+) -> *const std::os::raw::c_char {
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    let renderer = &*(handle as *mut OffscreenRenderer);
+    match renderer.backend_tier() {
+        crate::contract::BackendTier::Tier1 => c"tier1".as_ptr(),
+        crate::contract::BackendTier::Tier2 => c"tier2".as_ptr(),
+    }
+}
+
+/// JSON array of the last frame's `ui-contract-v1` GPU diagnostics
+/// (`W_GPU_UNSUPPORTED_PRIMITIVE`, `E_GPU_*`, ...).
+///
+/// Returns the number of bytes written (`> 0`), or the negated required length
+/// when `out_buf` is null or `out_len` is too small; `-1` on a null/invalid
+/// handle. An empty array is `[]` (2 bytes).
+///
+/// # Safety
+/// `handle` must come from [`sofuu_gpu_offscreen_create`]; `out_buf` must be
+/// writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_gpu_offscreen_last_diagnostics_json(
+    handle: *mut std::ffi::c_void,
+    out_buf: *mut u8,
+    out_len: usize,
+) -> i64 {
+    if handle.is_null() {
+        return -1;
+    }
+    let renderer = &*(handle as *mut OffscreenRenderer);
+    let Ok(json) = serde_json::to_vec(&renderer.last_diagnostics) else {
+        return -1;
+    };
+    if out_buf.is_null() || json.len() > out_len {
+        return -(json.len() as i64);
+    }
+    std::ptr::copy_nonoverlapping(json.as_ptr(), out_buf, json.len());
+    json.len() as i64
+}
+
 /// Render one frame into `out_rgba` (`out_len` bytes). Returns `0` on success.
 ///
 /// # Safety
@@ -922,5 +1028,101 @@ mod tests {
             px3[idx], px2[idx],
             "recomputed blur must reflect new backdrop"
         );
+    }
+
+    #[test]
+    fn non_icon_sprite_emits_unsupported_primitive_diagnostic() {
+        use sofuu_ui::draw::SpriteInstance;
+
+        let atlas = GlyphAtlas::builtin();
+        let mut renderer = match OffscreenRenderer::new(&atlas) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let uniforms = FrameUniforms {
+            viewport_size: [64.0, 64.0],
+            atlas_size: [atlas.width as f32, atlas.height as f32],
+            scale_factor: 1.0,
+            time_sec: 0.0,
+            _pad: [0.0; 2],
+        };
+        let mut dl = DrawList::new();
+        dl.reset([64.0, 64.0]);
+        dl.push_sprite(SpriteInstance::new(
+            [8.0, 8.0, 32.0, 32.0],
+            [0.0, 0.0, 0.5, 0.5],
+        ));
+        let px = renderer
+            .render(&uniforms, &dl, 64, 64)
+            .expect("offscreen render with unsupported sprite");
+        assert_eq!(renderer.last_diagnostics().len(), 1);
+        let d = &renderer.last_diagnostics()[0];
+        assert_eq!(d.code, "W_GPU_UNSUPPORTED_PRIMITIVE");
+        assert_eq!(d.stage, sofuu_ui::diagnostic::DiagnosticStage::Gpu);
+        assert_eq!(d.severity, sofuu_ui::audit::Severity::Warning);
+        assert_eq!(d.rect, [8.0, 8.0, 32.0, 32.0]);
+        assert_eq!(d.viewport, [64.0, 64.0]);
+        // The emulator/offscreen path paints the magenta placeholder box.
+        let i = (24 * 64 + 24) * 4;
+        assert!(
+            px[i] > 0 || px[i + 2] > 0,
+            "placeholder quad must paint at the sprite rect, got {:?}",
+            &px[i..i + 4]
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&renderer.last_diagnostics_json()).expect("diagnostics json");
+        assert_eq!(json[0]["contract"], "ui-contract-v1");
+        assert_eq!(json[0]["code"], "W_GPU_UNSUPPORTED_PRIMITIVE");
+
+        // A clean frame clears the previous diagnostics.
+        let mut clean = DrawList::new();
+        clean.reset([64.0, 64.0]);
+        let _ = renderer.render(&uniforms, &clean, 64, 64);
+        assert!(renderer.last_diagnostics().is_empty());
+    }
+
+    #[test]
+    fn unsupported_backend_request_reports_the_gpu_contract_code() {
+        let atlas = GlyphAtlas::builtin();
+        let err = OffscreenRenderer::new_for(&atlas, "not-a-real-backend")
+            .err()
+            .expect("an unknown backend must fail closed");
+        assert!(
+            err.contains(crate::contract::gpu_codes::E_GPU_UNSUPPORTED_BACKEND),
+            "expected E_GPU_UNSUPPORTED_BACKEND in error, got: {err}"
+        );
+        assert!(err.contains("not-a-real-backend"), "{err}");
+    }
+
+    #[test]
+    fn offscreen_diagnostics_c_abi_round_trips() {
+        let mut buf = [0u8; 256];
+        let rc = unsafe {
+            sofuu_gpu_offscreen_last_diagnostics_json(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert_eq!(rc, -1, "null handle must fail closed");
+
+        let atlas = GlyphAtlas::builtin();
+        let mut renderer = match OffscreenRenderer::new(&atlas) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let handle = (&mut renderer as *mut OffscreenRenderer).cast();
+        let written = unsafe {
+            sofuu_gpu_offscreen_last_diagnostics_json(handle, buf.as_mut_ptr(), buf.len())
+        };
+        assert!(written > 0);
+        let json = std::str::from_utf8(&buf[..written as usize]).expect("utf8");
+        assert_eq!(json, "[]");
+        // Too-small buffer reports the required length as a negative value.
+        let mut tiny = [0u8; 1];
+        let rc = unsafe {
+            sofuu_gpu_offscreen_last_diagnostics_json(handle, tiny.as_mut_ptr(), tiny.len())
+        };
+        assert_eq!(rc, -(written as i64));
     }
 }

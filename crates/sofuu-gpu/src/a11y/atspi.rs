@@ -19,8 +19,7 @@ use sofuu_ui::a11y::FlatNode;
 
 use super::dbus::{
     self, Message, Value, ERROR, FIELD_DESTINATION, FIELD_ERROR_NAME, FIELD_INTERFACE,
-    FIELD_MEMBER, FIELD_PATH, FIELD_REPLY_SERIAL, FIELD_SENDER, METHOD_CALL,
-    METHOD_RETURN,
+    FIELD_MEMBER, FIELD_PATH, FIELD_REPLY_SERIAL, FIELD_SENDER, METHOD_CALL, METHOD_RETURN,
 };
 
 const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
@@ -814,10 +813,7 @@ impl Bus {
     fn connect(address: &str) -> std::io::Result<Self> {
         let stream = connect_address(address)?;
         stream.set_read_timeout(Some(Duration::from_millis(500)))?;
-        let mut bus = Self {
-            stream,
-            serial: 1,
-        };
+        let mut bus = Self { stream, serial: 1 };
         bus.authenticate()?;
         Ok(bus)
     }

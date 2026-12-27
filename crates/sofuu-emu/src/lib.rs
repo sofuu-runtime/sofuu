@@ -22,6 +22,18 @@ pub mod host;
 pub mod profiles;
 pub mod scenarios;
 pub mod screenshot;
+pub mod verify;
+
+/// `ui-contract-v1` emulator code namespace (single source of truth).
+pub mod codes {
+    pub use crate::gpu::{E_EMU_LIBGPU_LOAD, W_EMU_SOFTWARE_FALLBACK};
+    pub use crate::verify::{E_EMU_REPAIR_CYCLE, E_EMU_RETRY_EXHAUSTED};
+
+    /// Writing / producing the audit artifact failed.
+    pub const E_EMU_AUDIT_FAILED: &str = "E_EMU_AUDIT_FAILED";
+    /// A capture reported stale hit-test regions (frame id mismatch).
+    pub const E_EMU_FRAME_STALE: &str = "E_EMU_FRAME_STALE";
+}
 
 // The software rasterizer is shared with `sofuu-gpu`'s headless fallback.
 pub use sofuu_raster::{image, raster};
@@ -38,6 +50,10 @@ pub use screenshot::{
     capture, capture_filmstrip, capture_patched, render_frame, render_frame_patched, run_job,
     CaptureMode, Captured, FilmstripTile, FrameShot, RenderJob, RenderTileJob, ScrollAction,
     ShotOptions,
+};
+pub use verify::{
+    run_repair_loop, verify_contract, verify_job_json, AttemptEvaluation, AttemptTrace, LoopOutcome,
+    VerifyJob, VerifyReport,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

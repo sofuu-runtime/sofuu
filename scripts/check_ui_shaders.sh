@@ -12,9 +12,10 @@
 #   shaders/glsl/ui_shaders_450.glsl  Vulkan / GLSL 4.5 (glslangValidator -V)
 #
 # Committed Vulkan SPIR-V is additionally checked with `spirv-val` when it is
-# installed. Missing toolchains skip their family with a note (the plan's gate
-# says "when installed"), so a Linux CI box without Xcode still runs the GLSL
-# half and a Mac without glslang still runs Metal.
+# installed, and (GPU-REL-4) must be byte-identical to a fresh glslang compile
+# of ui_shaders_450.glsl. Missing toolchains skip their family with a note
+# (the plan's gate says "when installed"), so a Linux CI box without Xcode
+# still runs the GLSL half and a Mac without glslang still runs Metal.
 #
 # Usage: bash scripts/check_ui_shaders.sh
 set -euo pipefail
@@ -104,6 +105,27 @@ if command -v glslangValidator >/dev/null 2>&1; then
 
     compile_glsl 450 "$SHADERS/glsl/ui_shaders_450.glsl" -V
 
+    # Drift check (GPU-REL-4): the committed Vulkan SPIR-V modules must be
+    # byte-identical to a fresh glslang compile of ui_shaders_450.glsl.
+    drift=0
+    for p in "${PIPELINES_450[@]}"; do
+        name=$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')
+        for stage in vert frag; do
+            fresh="$TMP/450.$p.$stage.spv"
+            committed="$SPIRV/$name.$stage.spv"
+            if [ ! -f "$committed" ]; then
+                echo "  ✗ SPIR-V drift: missing committed module $name.$stage.spv" >&2
+                drift=$((drift + 1))
+            elif ! cmp -s "$fresh" "$committed"; then
+                echo "  ✗ SPIR-V drift: $name.$stage.spv differs from ui_shaders_450.glsl" >&2
+                drift=$((drift + 1))
+            fi
+        done
+    done
+    if [ "$drift" -gt 0 ]; then
+        fail "$drift committed SPIR-V module(s) drifted; regenerate with crates/sofuu-gpu/src/shaders/generate_spirv.sh"
+    fi
+    echo "  ✓ SPIR-V drift: 450 × ${#PIPELINES_450[@]} pipelines × 2 stages match committed .spv"
     echo "  ✓ GLSL: 330/ES3 × ${#PIPELINES[@]} + 450 × ${#PIPELINES_450[@]} pipelines × 2 stages"
     checked=$((checked + 1))
 else

@@ -154,12 +154,7 @@ mod imp {
             cmds: *const c_void,
             cmds_count: u32,
         ) -> c_int;
-        fn sofuu_macos_update_atlas(
-            win: *mut c_void,
-            pixels: *const u8,
-            width: u32,
-            height: u32,
-        );
+        fn sofuu_macos_update_atlas(win: *mut c_void, pixels: *const u8, width: u32, height: u32);
         fn sofuu_macos_update_emoji(
             win: *mut c_void,
             pixels: *const u8,
@@ -206,10 +201,7 @@ mod imp {
                 )
             };
             if ptr.is_null() {
-                return Err(
-                    "metal: surface init failed"
-                        .to_string(),
-                );
+                return Err("metal: surface init failed".to_string());
             }
             if atlas.emoji_page_count() > 0 {
                 unsafe {
@@ -253,11 +245,7 @@ mod imp {
             Ok(())
         }
 
-        pub fn render(
-            &mut self,
-            uniforms: &FrameUniforms,
-            dl: &DrawList,
-        ) -> Result<(), String> {
+        pub fn render(&mut self, uniforms: &FrameUniforms, dl: &DrawList) -> Result<(), String> {
             let icons = crate::backend::sdf_icon_instances(dl);
             let rc = unsafe {
                 sofuu_macos_surface_render(
@@ -288,9 +276,7 @@ mod imp {
             match rc {
                 0 => Ok(()),
                 -3 => Err("metal: no drawable".to_string()),
-                other => Err(format!(
-                    "metal: render rc={other}"
-                )),
+                other => Err(format!("metal: render rc={other}")),
             }
         }
     }
@@ -367,15 +353,11 @@ mod imp {
             }
             let shim = unsafe { sofuu_egl_surface_create(display, surface, context) };
             if shim.is_null() {
-                return Err(
-                    "egl: loader init failed".to_string(),
-                );
+                return Err("egl: loader init failed".to_string());
             }
             if unsafe { sofuu_egl_surface_make_current(shim) } == 0 {
                 unsafe { sofuu_egl_surface_destroy(shim) };
-                return Err(
-                    "egl: makeCurrent failed".to_string(),
-                );
+                return Err("egl: makeCurrent failed".to_string());
             }
             let is_gles = unsafe { sofuu_egl_surface_is_gles(shim) } != 0;
             let flavor = if is_gles {
@@ -404,9 +386,7 @@ mod imp {
             let bind_framebuffer = if bind_ptr.is_null() {
                 None
             } else {
-                Some(unsafe {
-                    std::mem::transmute::<*const c_void, GlBindFramebuffer>(bind_ptr)
-                })
+                Some(unsafe { std::mem::transmute::<*const c_void, GlBindFramebuffer>(bind_ptr) })
             };
             Ok(Self {
                 shim,
@@ -430,15 +410,9 @@ mod imp {
             }
         }
 
-        pub fn render(
-            &mut self,
-            uniforms: &FrameUniforms,
-            dl: &DrawList,
-        ) -> Result<(), String> {
+        pub fn render(&mut self, uniforms: &FrameUniforms, dl: &DrawList) -> Result<(), String> {
             if unsafe { sofuu_egl_surface_make_current(self.shim) } == 0 {
-                return Err(
-                    "egl: makeCurrent failed".to_string(),
-                );
+                return Err("egl: makeCurrent failed".to_string());
             }
             // `GlesRenderer::render` documents that the caller binds the native
             // default framebuffer; everything else (viewport, clear, uploads) is

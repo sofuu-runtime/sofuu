@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Panic-site ratchet for the agent/AI input paths (AGP-007).
+"""Panic-site ratchet for scoped agent/AI and UI/GPU/EMU paths (AGP-007).
 
 `unwrap()` and `expect(` abort the process under `panic = "abort"`. A site on
 a path reachable from model weights, network input, user input, file content
@@ -36,6 +36,12 @@ SCOPED_DIRS = [
     "crates/sofuu-core/src/domains/memory",
     "crates/sofuu-core/src/domains/infer",
     "crates/sofuu-ffi/src",
+    # UI/GPU/EMU reliability contract (PLAN-MASTER-UI-GPU-EMU-RELIABILITY-AND-AI-CONTRACT):
+    # sofuu-gpu and sofuu-emu are at 0 sites; sofuu-ui keeps only its 2 baked-constant
+    # invariants (icons.rs BUILTIN, text.rs DEFAULT_FONT_SFDF).
+    "crates/sofuu-gpu/src",
+    "crates/sofuu-emu/src",
+    "sofuu-ui/src",
 ]
 
 TEST_MARK = re.compile(r"\s*#\[cfg\((all\()?test\b")
@@ -144,7 +150,7 @@ def main(argv: list[str]) -> int:
             failures.append(f"{rel}: {counts[rel]} site(s), baseline {allowed}")
     grew_by_total = total - sum(base.values())
     if failures:
-        print("panic-ratchet: FAILED — new unwrap()/expect() on the agent/AI paths", file=sys.stderr)
+        print("panic-ratchet: FAILED — new unwrap()/expect() in scoped paths", file=sys.stderr)
         for line in failures:
             print(f"  {line}", file=sys.stderr)
         print("  Convert the site to a typed error, or justify it and re-baseline.", file=sys.stderr)

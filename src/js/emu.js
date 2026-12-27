@@ -74,8 +74,10 @@
     return null;
   }
 
-  /** Run the `sofuu` binary once and resolve the JSON payload of the last line. */
-  function runCli(args) {
+  /** Run the `sofuu` binary once and resolve the JSON payload of the last line.
+   *  With `allowNonZero`, a non-zero exit whose stdout still carries a JSON
+   *  payload (e.g. `verify` exit 2 on a failed repair contract) resolves. */
+  function runCli(args, allowNonZero) {
     return new Promise(function (resolve, reject) {
       if (typeof sofuu.spawn !== 'function') {
         reject(new Error('sofuu.emu: sofuu.spawn is unavailable in this runtime'));
@@ -91,7 +93,7 @@
           onStdout: function (chunk) { out += String(chunk); },
           onStderr: function (chunk) { err += String(chunk); },
           onExit: function (code) {
-            if (code !== 0) {
+            if (code !== 0 && !allowNonZero) {
               var detail = err.trim() || out.trim();
               reject(new Error('sofuu ' + args.slice(0, 2).join(' ') +
                 ' exited with ' + code + (detail ? ': ' + detail : '')));
@@ -733,6 +735,34 @@
     });
   };
 
+  /**
+   * Run the bounded AI repair loop (`sofuu ui verify`, `EMU-REL-3`).
+   *
+   * `job` is a `VerifyJob`: `{ app: <Scene>, config, patches: ScenePatch[],
+   * max_attempts, auto_fix, out, annotated_out, scale_limit }`. Resolves with
+   * the `ui-contract-v1` VerifyReport even when verification fails (the CLI
+   * exits 2 but still prints the JSON report).
+   */
+  emu.verify = function (job, opts) {
+    if (!job || typeof job !== 'object') {
+      throw new Error('sofuu.emu.verify(job, opts): job object is required');
+    }
+    if (!sofuu.fs || typeof sofuu.fs.writeFileSync !== 'function') {
+      throw new Error('sofuu.emu.verify: sofuu.fs.writeFileSync is unavailable in this runtime');
+    }
+    opts = opts || {};
+    var path = tmpPath('verify') + '.json';
+    sofuu.fs.writeFileSync(path, JSON.stringify(job), 'utf8');
+    var args = ['ui', 'verify', '--job', path];
+    if (opts.autoFix || job.auto_fix) args.push('--auto-fix');
+    var attempts = opts.maxAttempts || job.max_attempts;
+    if (attempts) args.push('--max-attempts', String(attempts));
+    if (opts.backend) args.push('--backend', String(opts.backend));
+    if (opts.out) args.push('--out', String(opts.out));
+    if (opts.annotatedOut) args.push('--annotated-out', String(opts.annotatedOut));
+    return runCli(args, true);
+  };
+
   /** Platform/device manifest from `sofuu ui profiles`. */
   emu.profiles = function () {
     return runCli(['ui', 'profiles']).then(function (manifest) {
@@ -945,9 +975,11 @@
    * Built-in MCP tool server (`sofuu ui mcp`).
    *
    * Tools: ui_emu_open, ui_emu_interact, ui_emu_screenshot, ui_emu_set_env,
-   * ui_emu_design, ui_emu_close, ui_emu_profiles. Every open/interact/
-   * screenshot returns the full AuditReport so an agent can gate on
-   * `audit.summary.errors`; `ui_emu_design` returns `state_json.design`.
+   * ui_emu_design, ui_emu_verify, ui_emu_close, ui_emu_profiles. Every open/
+   * interact/screenshot returns the full AuditReport so an agent can gate on
+   * `audit.summary.errors`; `ui_emu_design` returns `state_json.design`;
+   * `ui_emu_verify` runs the bounded repair loop and returns the
+   * `ui-contract-v1` VerifyReport.
    */
   emu.mcp = function (opts) {
     if (!sofuu.mcp || typeof sofuu.mcp.serve !== 'function') {
@@ -1078,6 +1110,27 @@
           state: (reply && reply.state) ? reply.state : null,
         };
       });
+    });
+
+    server.tool('ui_emu_verify', {
+      description: 'Run the bounded AI repair loop (ui-contract-v1) on a scene + candidate patches; returns diagnostics, attempt history and validated suggested patches.',
+      schema: {
+        type: 'object',
+        properties: {
+          app: { type: 'object', description: 'Scene IR (the last-known-good scene)' },
+          config: { type: 'object', description: 'EmulatorConfig (platform, device, theme, ...)' },
+          patches: { type: 'array', items: { type: 'object' }, description: 'Candidate ScenePatch[] to apply' },
+          max_attempts: { type: 'number', description: 'Attempt budget 1..=5 (default 3)' },
+          auto_fix: { type: 'boolean', description: 'Apply auto-fixable suggested patches automatically' },
+          out: { type: 'string', description: 'Clean PNG output path' },
+          annotated_out: { type: 'string', description: 'Annotated PNG output path' },
+          scale_limit: { type: 'number' },
+        },
+        required: ['app'],
+      },
+    }, function (args) {
+      args = args || {};
+      return emu.verify(args, args);
     });
 
     server.tool('ui_emu_close', {

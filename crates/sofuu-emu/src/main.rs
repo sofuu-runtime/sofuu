@@ -55,6 +55,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "render" | "snapshot" | "audit" => render(args),
+        "verify" => verify(args),
         "serve" => serve(),
         "--help" | "-h" | "help" => {
             print_help();
@@ -65,8 +66,106 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         other => Err(format!(
-            "unknown command `{other}` (try `profiles`, `render`, `serve`)"
+            "unknown command `{other}` (try `profiles`, `render`, `verify`, `serve`)"
         )),
+    }
+}
+
+fn verify(args: &[String]) -> Result<ExitCode, String> {
+    let mut job_path: Option<String> = None;
+    let mut auto_fix = false;
+    let mut max_attempts: Option<u32> = None;
+    let mut out: Option<String> = None;
+    let mut annotated_out: Option<String> = None;
+    let mut backend_req: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--job" | "--input" | "-j" => {
+                i += 1;
+                job_path = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "--job needs a path (or `-`)".to_string())?,
+                );
+            }
+            "--auto-fix" => auto_fix = true,
+            "--repair-contract" => {}
+            "--max-attempts" | "--attempts" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--max-attempts needs a number".to_string())?;
+                max_attempts = Some(value.parse::<u32>().map_err(|_| {
+                    format!("invalid --max-attempts `{value}` (expected 1..=5)")
+                })?);
+            }
+            "--out" | "-o" => {
+                i += 1;
+                out = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "--out needs a path".to_string())?,
+                );
+            }
+            "--annotated-out" => {
+                i += 1;
+                annotated_out = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "--annotated-out needs a path".to_string())?,
+                );
+            }
+            "--backend" | "-b" => {
+                i += 1;
+                backend_req = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| {
+                            "--backend needs auto|software|metal|egl|wgl|vulkan".to_string()
+                        })?,
+                );
+            }
+            "--help" | "-h" => {
+                print_help();
+                return Ok(ExitCode::SUCCESS);
+            }
+            other => return Err(format!("unknown verify flag `{other}`")),
+        }
+        i += 1;
+    }
+    let Some(job_path) = job_path else {
+        return Err("verify needs --job <path|->".to_string());
+    };
+    let text = if job_path == "-" {
+        std::io::read_to_string(std::io::stdin()).map_err(|e| format!("read stdin: {e}"))?
+    } else {
+        std::fs::read_to_string(&job_path).map_err(|e| format!("{job_path}: {e}"))?
+    };
+    let mut job: sofuu_emu::VerifyJob =
+        serde_json::from_str(&text).map_err(|e| format!("verify job: {e}"))?;
+    if auto_fix {
+        job.auto_fix = true;
+    }
+    if max_attempts.is_some() {
+        job.max_attempts = max_attempts;
+    }
+    if out.is_some() {
+        job.out = out;
+    }
+    if annotated_out.is_some() {
+        job.annotated_out = annotated_out;
+    }
+    if let Some(req) = backend_req {
+        sofuu_emu::gpu::set_requested(&req)?;
+    }
+    let report = sofuu_emu::verify_contract(job)?;
+    sofuu_emu::reset_job_arena();
+    println!("{}", report.to_json());
+    if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(2))
     }
 }
 
@@ -76,6 +175,8 @@ fn render(args: &[String]) -> Result<ExitCode, String> {
     let mut audit_json: Option<PathBuf> = None;
     let mut mode: Option<CaptureMode> = None;
     let mut fail_on_error = false;
+    let mut strict = false;
+    let mut backend_req: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -111,6 +212,18 @@ fn render(args: &[String]) -> Result<ExitCode, String> {
                 mode = Some(CaptureMode::parse(value)?);
             }
             "--fail-on-error" => fail_on_error = true,
+            "--strict" => {
+                strict = true;
+                fail_on_error = true;
+            }
+            "--backend" | "-b" => {
+                i += 1;
+                backend_req = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "--backend needs auto|software|metal|egl|wgl|vulkan".to_string())?,
+                );
+            }
             "--help" | "-h" => {
                 print_help();
                 return Ok(ExitCode::SUCCESS);
@@ -139,12 +252,16 @@ fn render(args: &[String]) -> Result<ExitCode, String> {
         job.audit_json = audit_json.map(|p| p.display().to_string());
     }
     job.fail_on_error |= fail_on_error;
+    job.strict |= strict;
+    if let Some(req) = backend_req {
+        job.backend = Some(req);
+    }
 
     let errors = job.fail_on_error;
     let captured = run_job(job)?;
     sofuu_emu::reset_job_arena();
     println!("{}", captured.to_json());
-    if errors && captured.audit.has_errors() {
+    if (errors && captured.audit.has_errors()) || captured.strict_failed() {
         Ok(ExitCode::from(2))
     } else {
         Ok(ExitCode::SUCCESS)
@@ -299,13 +416,18 @@ fn print_help() {
          \x20 sofuu-emu profiles [--json]\n\
          \x20 sofuu-emu render --job <job.json|-> [--mode clean|annotated|filmstrip]\n\
          \x20                    [--out shot.png] [--audit-json audit.json] [--fail-on-error]\n\
+         \x20                    [--strict] [--backend auto|software|metal|egl|wgl|vulkan]\n\
+         \x20 sofuu-emu verify --job <job.json|-> [--auto-fix] [--max-attempts 1..5]\n\
+         \x20                    [--repair-contract] [--out shot.png]\n\
+         \x20                    [--annotated-out shot.annotated.png]\n\
+         \x20                    [--backend auto|software|metal|egl|wgl|vulkan]\n\
          \x20 sofuu-emu serve\n\
          \n\
          A render job is JSON:\n\
          \x20 {{ \"config\": {{ \"platform\": \"ios\", \"device\": \"iphone-16-pro\" }},\n\
          \x20   \"app\": <Scene>, \"mode\": \"annotated\", \"out\": \"/tmp/shot.png\" }}\n\
          \n\
-         Exit codes: 0 success, 1 bad job/IO, 2 audit errors with --fail-on-error.",
+         Exit codes: 0 success, 1 bad job/IO, 2 audit errors with --fail-on-error/--strict or failed verify contract.",
         version = sofuu_emu::VERSION
     );
 }

@@ -9,7 +9,7 @@ use std::ffi::{c_void, CString};
 
 use sofuu_ui::{DrawList, FrameUniforms, GlyphAtlas, InputEvent};
 
-use crate::backend::{NativeWindowBackend, WindowGeometry, WindowRect};
+use crate::backend::{BackendError, FrameOutcome, NativeWindowBackend, WindowGeometry, WindowRect};
 use crate::WindowConfig;
 
 pub(crate) const MSL_SOURCE: &str = sofuu_ui::shaders::METAL_SRC_NUL;
@@ -149,12 +149,7 @@ extern "C" {
         cmds_count: u32,
     );
     fn sofuu_macos_reduce_motion() -> libc::c_int;
-    fn sofuu_macos_update_atlas(
-        win: *mut c_void,
-        pixels: *const u8,
-        width: u32,
-        height: u32,
-    );
+    fn sofuu_macos_update_atlas(win: *mut c_void, pixels: *const u8, width: u32, height: u32);
     fn sofuu_macos_update_emoji(
         win: *mut c_void,
         pixels: *const u8,
@@ -167,6 +162,8 @@ extern "C" {
         hits_out: *mut u64,
         misses_out: *mut u64,
     );
+    fn sofuu_macos_purge_blur_cache(win: *mut SofuuMacWindow);
+    fn sofuu_macos_take_effect_bypass(win: *mut SofuuMacWindow) -> libc::c_int;
     fn sofuu_macos_strip_set_collapsed(collapsed: libc::c_int);
     fn sofuu_macos_strip_set_design(json_utf8: *const libc::c_char);
     fn sofuu_macos_window_activate(win: *mut SofuuMacWindow);
@@ -257,8 +254,7 @@ unsafe impl Send for MacosMetalBackend {}
 
 impl MacosMetalBackend {
     pub fn new(config: &WindowConfig, atlas: &GlyphAtlas) -> Result<Self, String> {
-        let title_c =
-            CString::new(config.title.as_str()).unwrap_or_else(|_| CString::new("Sofuu").unwrap());
+        let title_c = CString::new(config.title.as_str()).unwrap_or_else(|_| c"Sofuu".to_owned());
         let platform_c = config
             .emulator
             .as_ref()
@@ -364,7 +360,23 @@ impl NativeWindowBackend for MacosMetalBackend {
         alive != 0 && !self.collector.closed
     }
 
-    fn render(&mut self, uniforms: &FrameUniforms, dl: &DrawList) {
+    fn render(
+        &mut self,
+        uniforms: &FrameUniforms,
+        dl: &DrawList,
+    ) -> Result<FrameOutcome, BackendError> {
+        if uniforms.viewport_size[0] < 1.0 || uniforms.viewport_size[1] < 1.0 {
+            return Ok(FrameOutcome::SkippedUnchanged);
+        }
+        if self.win.is_null() {
+            return Err(BackendError::Fatal(
+                "Metal window is not initialized".into(),
+            ));
+        }
+        if let Some(diag) = crate::backend::validate_draw_list(dl) {
+            return Err(BackendError::Fatal(diag.detail));
+        }
+        let started = std::time::Instant::now();
         let icons = crate::backend::sdf_icon_instances(dl);
         unsafe {
             sofuu_macos_render(
@@ -392,6 +404,17 @@ impl NativeWindowBackend for MacosMetalBackend {
                 dl.cmds.len() as u32,
             );
         }
+        if unsafe { sofuu_macos_take_effect_bypass(self.win) } != 0 {
+            return Ok(FrameOutcome::Recovered {
+                warnings: vec![crate::contract::gpu_warning(
+                    crate::contract::gpu_codes::W_GPU_EFFECT_BYPASSED,
+                    "effect/particle shader failed to compile; base UI rendered without that pass",
+                )],
+            });
+        }
+        Ok(FrameOutcome::Presented {
+            frame_ms: started.elapsed().as_secs_f32() * 1000.0,
+        })
     }
 
     fn top_inset(&self) -> f32 {
@@ -482,19 +505,39 @@ impl NativeWindowBackend for MacosMetalBackend {
         unsafe { sofuu_macos_reduce_motion() != 0 }
     }
 
-    fn update_atlas(&mut self, atlas: &GlyphAtlas) {
+    fn update_atlas(&mut self, atlas: &GlyphAtlas) -> Result<(), BackendError> {
         if atlas.width == 0 || atlas.height == 0 || atlas.pixels.is_empty() {
-            return;
+            return Err(BackendError::AtlasUploadFailed(
+                "empty glyph atlas".to_string(),
+            ));
+        }
+        if self.win.is_null() {
+            return Err(BackendError::AtlasUploadFailed(
+                "Metal window is not initialized".to_string(),
+            ));
         }
         unsafe {
-            sofuu_macos_update_atlas(self.win.cast(), atlas.pixels.as_ptr(), atlas.width, atlas.height);
+            sofuu_macos_update_atlas(
+                self.win.cast(),
+                atlas.pixels.as_ptr(),
+                atlas.width,
+                atlas.height,
+            );
         }
+        Ok(())
     }
 
-    fn update_emoji(&mut self, atlas: &GlyphAtlas) {
+    fn update_emoji(&mut self, atlas: &GlyphAtlas) -> Result<(), BackendError> {
         let layers = atlas.emoji_page_count();
         if layers == 0 || atlas.emoji_pixels().is_empty() {
-            return;
+            return Err(BackendError::AtlasUploadFailed(
+                "empty emoji atlas".to_string(),
+            ));
+        }
+        if self.win.is_null() {
+            return Err(BackendError::AtlasUploadFailed(
+                "Metal window is not initialized".to_string(),
+            ));
         }
         unsafe {
             sofuu_macos_update_emoji(
@@ -504,6 +547,13 @@ impl NativeWindowBackend for MacosMetalBackend {
                 sofuu_ui::text::EMOJI_PAGE_SIZE,
                 layers,
             );
+        }
+        Ok(())
+    }
+
+    fn purge_blur_cache(&mut self) {
+        if !self.win.is_null() {
+            unsafe { sofuu_macos_purge_blur_cache(self.win); }
         }
     }
 

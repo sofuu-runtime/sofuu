@@ -2,8 +2,11 @@
 //!
 //! `sofuu-emu` never links `sofuu-gpu`; it loads `libsofuu_gpu` at runtime and
 //! calls the stable `sofuu_gpu_offscreen_*` C ABI. When the library or a GPU
-//! backend is unavailable the caller keeps the software rasterizer and reports
-//! `renderer: "software"` honestly.
+//! backend is unavailable in auto mode the caller keeps the software
+//! rasterizer and reports `renderer: "software"` plus `W_EMU_SOFTWARE_FALLBACK`
+//! honestly. An explicit backend request (`SOFUU_EMU_RENDERER=metal|egl|wgl|vulkan`
+//! or `--backend`) that cannot load fails with `E_EMU_LIBGPU_LOAD` instead of
+//! silently downgrading.
 
 use std::ffi::{c_void, CString};
 use std::path::PathBuf;
@@ -13,9 +16,18 @@ use sofuu_ui::{DrawList, FrameUniforms, GlyphAtlas};
 
 use crate::image::PixelBuf;
 
+/// `E_EMU_LIBGPU_LOAD`: an explicit backend request could not load
+/// `libsofuu_gpu` or the requested backend is unavailable. Never silently downgraded.
+pub const E_EMU_LIBGPU_LOAD: &str = "E_EMU_LIBGPU_LOAD";
+/// `W_EMU_SOFTWARE_FALLBACK`: auto mode fell back to the software rasterizer.
+pub const W_EMU_SOFTWARE_FALLBACK: &str = "W_EMU_SOFTWARE_FALLBACK";
+
 type CreateFn = unsafe extern "C" fn() -> *mut c_void;
 type CreateWithFn = unsafe extern "C" fn(*const std::ffi::c_char) -> *mut c_void;
 type BackendFn = unsafe extern "C" fn(*mut c_void) -> *const std::ffi::c_char;
+type BackendTierFn = unsafe extern "C" fn(*mut c_void) -> *const std::ffi::c_char;
+type DiagnosticsJsonFn =
+    unsafe extern "C" fn(handle: *mut c_void, out_buf: *mut u8, out_len: usize) -> i64;
 type DestroyFn = unsafe extern "C" fn(*mut c_void);
 type RenderFn = unsafe extern "C" fn(
     handle: *mut c_void,
@@ -54,6 +66,10 @@ struct GpuLib {
     create_with: Option<CreateWithFn>,
     /// Optional actual-backend name for requested-vs-actual metadata.
     backend_name: Option<BackendFn>,
+    /// Optional `sofuu_gpu_offscreen_backend_tier` (`tier1` / `tier2`).
+    backend_tier: Option<BackendTierFn>,
+    /// Optional `sofuu_gpu_offscreen_last_diagnostics_json` (ui-contract-v1 array).
+    last_diagnostics_json: Option<DiagnosticsJsonFn>,
     render: RenderFn,
     destroy: DestroyFn,
 }
@@ -79,6 +95,33 @@ struct GpuRenderer {
     handle: *mut c_void,
     /// Backend that actually produced the pixels (`metal`, `egl`, `wgl`, `vulkan`).
     actual: &'static str,
+    /// Certification tier reported by the offscreen library (`tier1` / `tier2`).
+    tier: &'static str,
+}
+
+impl GpuRenderer {
+    /// Pull the `ui-contract-v1` GPU diagnostics array from the loaded library.
+    /// Returns an empty list when the library predates the symbol.
+    fn diagnostics(&self) -> Vec<serde_json::Value> {
+        let Some(f) = self.lib.last_diagnostics_json else {
+            return Vec::new();
+        };
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut rc = unsafe { f(self.handle, buf.as_mut_ptr(), buf.len()) };
+        if rc < 0 {
+            let need = (-rc) as usize;
+            if need == 0 || need > 16 * 1024 * 1024 {
+                return Vec::new();
+            }
+            buf.resize(need, 0);
+            rc = unsafe { f(self.handle, buf.as_mut_ptr(), buf.len()) };
+        }
+        if rc <= 0 || rc as usize > buf.len() {
+            return Vec::new();
+        }
+        buf.truncate(rc as usize);
+        serde_json::from_slice::<Vec<serde_json::Value>>(&buf).unwrap_or_default()
+    }
 }
 
 unsafe impl Send for GpuRenderer {}
@@ -112,6 +155,20 @@ pub fn requested() -> &'static str {
         "wgl" => "wgl",
         "vulkan" => "vulkan",
         _ => "auto",
+    }
+}
+
+/// Set the requested renderer for this process (`--backend` / `RenderJob.backend`).
+pub fn set_requested(name: &str) -> Result<(), String> {
+    let normalized = name.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "auto" | "software" | "cpu" | "metal" | "egl" | "wgl" | "vulkan" => {
+            std::env::set_var("SOFUU_EMU_RENDERER", normalized);
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown backend '{other}' (valid: auto, software, metal, egl, wgl, vulkan)"
+        )),
     }
 }
 
@@ -193,6 +250,15 @@ fn load_lib() -> Option<GpuLib> {
         let create = unsafe { sym::<CreateFn>(handle, &CString::new("sofuu_gpu_offscreen_create").ok()?) };
         let create_with = unsafe { sym::<CreateWithFn>(handle, &CString::new("sofuu_gpu_offscreen_create_with").ok()?) };
         let backend_name = unsafe { sym::<BackendFn>(handle, &CString::new("sofuu_gpu_offscreen_backend").ok()?) };
+        let backend_tier = unsafe {
+            sym::<BackendTierFn>(handle, &CString::new("sofuu_gpu_offscreen_backend_tier").ok()?)
+        };
+        let last_diagnostics_json = unsafe {
+            sym::<DiagnosticsJsonFn>(
+                handle,
+                &CString::new("sofuu_gpu_offscreen_last_diagnostics_json").ok()?,
+            )
+        };
         let render = unsafe { sym::<RenderFn>(handle, &CString::new("sofuu_gpu_offscreen_render").ok()?) };
         let destroy = unsafe { sym::<DestroyFn>(handle, &CString::new("sofuu_gpu_offscreen_destroy").ok()?) };
         match (create, render, destroy) {
@@ -202,6 +268,8 @@ fn load_lib() -> Option<GpuLib> {
                     create,
                     create_with,
                     backend_name,
+                    backend_tier,
+                    last_diagnostics_json,
                     render,
                     destroy,
                 });
@@ -253,6 +321,10 @@ fn load_lib() -> Option<GpuLib> {
         let create = unsafe { sym::<CreateFn>(handle, "sofuu_gpu_offscreen_create") };
         let create_with = unsafe { sym::<CreateWithFn>(handle, "sofuu_gpu_offscreen_create_with") };
         let backend_name = unsafe { sym::<BackendFn>(handle, "sofuu_gpu_offscreen_backend") };
+        let backend_tier =
+            unsafe { sym::<BackendTierFn>(handle, "sofuu_gpu_offscreen_backend_tier") };
+        let last_diagnostics_json =
+            unsafe { sym::<DiagnosticsJsonFn>(handle, "sofuu_gpu_offscreen_last_diagnostics_json") };
         let render = unsafe { sym::<RenderFn>(handle, "sofuu_gpu_offscreen_render") };
         let destroy = unsafe { sym::<DestroyFn>(handle, "sofuu_gpu_offscreen_destroy") };
         match (create, render, destroy) {
@@ -262,6 +334,8 @@ fn load_lib() -> Option<GpuLib> {
                     create,
                     create_with,
                     backend_name,
+                    backend_tier,
+                    last_diagnostics_json,
                     render,
                     destroy,
                 });
@@ -277,6 +351,13 @@ fn load_lib() -> Option<GpuLib> {
 #[cfg(not(any(unix, windows)))]
 fn load_lib() -> Option<GpuLib> {
     None
+}
+
+fn static_tier(name: &str) -> &'static str {
+    match name {
+        "tier1" => "tier1",
+        _ => "tier2",
+    }
 }
 
 fn default_backend() -> &'static str {
@@ -339,31 +420,86 @@ fn renderer(
                     requested
                 }),
         );
+        let tier_name = lib.backend_tier.map(|f| unsafe {
+            let p = f(handle);
+            if p.is_null() {
+                None
+            } else {
+                Some(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+            }
+        });
+        let tier = static_tier(tier_name.flatten().as_deref().unwrap_or("tier2"));
         *guard = Some(GpuRenderer {
             lib,
             handle,
             actual,
+            tier,
         });
     }
     Some(guard)
 }
 
+/// Pixels + metadata from one GPU offscreen frame.
+#[derive(Clone, Debug)]
+pub struct GpuFrame {
+    pub pixels: PixelBuf,
+    pub render_ms: f64,
+    /// Backend that actually produced the pixels.
+    pub backend: &'static str,
+    /// Certification tier reported by the offscreen library (`tier1`/`tier2`).
+    pub backend_tier: &'static str,
+    /// Backend the caller requested (`auto` or an explicit name).
+    pub requested: &'static str,
+    /// `ui-contract-v1` GPU diagnostics reported through the C ABI.
+    pub diagnostics: Vec<serde_json::Value>,
+}
+
+/// Outcome of [`render`].
+#[derive(Clone, Debug)]
+pub enum RenderOutcome {
+    /// A GPU backend rendered the frame.
+    Gpu(GpuFrame),
+    /// Auto mode could not use the GPU; the software rasterizer should run and
+    /// the caller records `W_EMU_SOFTWARE_FALLBACK`.
+    SoftwareFallback {
+        reason: String,
+        diagnostics: Vec<serde_json::Value>,
+    },
+    /// The caller explicitly asked for the software renderer (not a degradation).
+    SoftwareRequested,
+}
+
 /// Render `dl` with the GPU offscreen backend.
 ///
-/// `Ok(None)` means the deterministic software rasterizer should run (auto
-/// mode with no GPU). An explicit `SOFUU_EMU_RENDERER=metal|egl|wgl|vulkan`
-/// that cannot run returns `Err`, so a requested backend never silently
-/// degrades to a different one.
-#[allow(clippy::type_complexity)]
+/// - `Ok(RenderOutcome::Gpu(frame))` — GPU rendered the frame; `frame.diagnostics`
+///   carries the `ui-contract-v1` GPU diagnostics from the C ABI.
+/// - `Ok(RenderOutcome::SoftwareFallback { reason, diagnostics })` — auto mode
+///   fell back to the software rasterizer.
+/// - `Ok(RenderOutcome::SoftwareRequested)` — `SOFUU_EMU_RENDERER=software`.
+/// - `Err(E_EMU_LIBGPU_LOAD...)` — an explicit backend request
+///   (`metal|egl|wgl|vulkan`) could not be loaded/created. It never silently
+///   degrades to software.
+/// - `Err(E_UI_OFFSCREEN_RENDER...)` — an explicit backend failed to render.
 pub fn render(
     dl: &DrawList,
     atlas: &GlyphAtlas,
     logical: [f32; 2],
     scale: f32,
-) -> Result<Option<(PixelBuf, f64, &'static str)>, String> {
-    let requested = requested();
+) -> Result<RenderOutcome, String> {
+    render_for(requested(), dl, atlas, logical, scale)
+}
+
+/// [`render`] with an explicit requested backend (`auto`, `software`, `metal`,
+/// `egl`, `wgl`, `vulkan`). Used by tests and by the `--backend` CLI flag.
+pub fn render_for(
+    requested: &'static str,
+    dl: &DrawList,
+    atlas: &GlyphAtlas,
+    logical: [f32; 2],
+    scale: f32,
+) -> Result<RenderOutcome, String> {
     if requested == "software" {
-        return Ok(None);
+        return Ok(RenderOutcome::SoftwareRequested);
     }
     let width = (logical[0] * scale).round().max(1.0) as u32;
     let height = (logical[1] * scale).round().max(1.0) as u32;
@@ -376,23 +512,41 @@ pub fn render(
     };
     let mut guard = match renderer(requested) {
         Some(g) => g,
-        None if requested == "auto" => return Ok(None),
+        None if requested == "auto" => {
+            return Ok(RenderOutcome::SoftwareFallback {
+                reason: format!(
+                    "libsofuu_gpu / a GPU offscreen backend is unavailable on this host ({})",
+                    lib_filename()
+                ),
+                diagnostics: Vec::new(),
+            })
+        }
         None => {
             return Err(format!(
-                "E_UI_NO_GPU: requested renderer '{requested}' is unavailable on this host"
+                "{E_EMU_LIBGPU_LOAD}: requested backend '{requested}' could not be loaded (libsofuu_gpu or the backend is unavailable)"
             ))
         }
     };
     let r = match guard.as_mut() {
         Some(r) => r,
-        None if requested == "auto" => return Ok(None),
+        None if requested == "auto" => {
+            return Ok(RenderOutcome::SoftwareFallback {
+                reason: "no live GPU offscreen context".to_string(),
+                diagnostics: Vec::new(),
+            })
+        }
         None => {
             return Err(format!(
-                "E_UI_NO_GPU: requested renderer '{requested}' has no live context"
+                "{E_EMU_LIBGPU_LOAD}: requested backend '{requested}' has no live context"
             ))
         }
     };
     let actual = r.actual;
+    if requested != "auto" && actual != requested {
+        return Err(format!(
+            "{E_EMU_LIBGPU_LOAD}: requested backend '{requested}' but libsofuu_gpu produced '{actual}'"
+        ));
+    }
     let mut out = PixelBuf::zeroed(width as usize * height as usize * 4);
     let start = std::time::Instant::now();
     let rc = unsafe {
@@ -425,19 +579,26 @@ pub fn render(
             out.len(),
         )
     };
+    let diagnostics = r.diagnostics();
     if rc != 0 {
         if requested == "auto" {
-            return Ok(None);
+            return Ok(RenderOutcome::SoftwareFallback {
+                reason: format!("GPU offscreen render returned {rc}"),
+                diagnostics,
+            });
         }
         return Err(format!(
             "E_UI_OFFSCREEN_RENDER: requested renderer '{requested}' returned {rc}"
         ));
     }
-    Ok(Some((
-        out,
-        start.elapsed().as_secs_f64() * 1000.0,
-        actual,
-    )))
+    Ok(RenderOutcome::Gpu(GpuFrame {
+        pixels: out,
+        render_ms: start.elapsed().as_secs_f64() * 1000.0,
+        backend: actual,
+        backend_tier: r.tier,
+        requested,
+        diagnostics,
+    }))
 }
 
 #[cfg(test)]
@@ -464,9 +625,11 @@ mod tests {
             ..Default::default()
         });
         let gpu = match render(&dl, &atlas, [120.0, 80.0], 2.0) {
-            Ok(Some((pixels, _ms, _renderer))) => pixels,
+            Ok(RenderOutcome::Gpu(frame)) => frame.pixels,
             // no GPU library on this machine — software fallback is the contract
-            Ok(None) => return,
+            Ok(RenderOutcome::SoftwareFallback { .. }) | Ok(RenderOutcome::SoftwareRequested) => {
+                return
+            }
             Err(err) => panic!("GPU render failed: {err}"),
         };
         let (sw, _) = crate::raster::rasterize(
@@ -484,5 +647,50 @@ mod tests {
             .sum();
         let mae = total as f64 / gpu.len() as f64;
         assert!(mae < 8.0, "GPU/software MAE {mae:.2} exceeds AA tolerance");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn explicit_unavailable_backend_fails_with_libgpu_load() {
+        let atlas = GlyphAtlas::builtin();
+        let dl = DrawList::new();
+        let err = render_for("egl", &dl, &atlas, [64.0, 64.0], 1.0)
+            .expect_err("EGL is not compiled into the macOS offscreen renderer");
+        assert!(err.starts_with(E_EMU_LIBGPU_LOAD), "{err}");
+    }
+
+    #[test]
+    fn software_requested_is_not_a_degradation() {
+        let atlas = GlyphAtlas::builtin();
+        let dl = DrawList::new();
+        let out = render_for("software", &dl, &atlas, [64.0, 64.0], 1.0).expect("software");
+        assert!(matches!(out, RenderOutcome::SoftwareRequested));
+    }
+
+    #[test]
+    fn gpu_frame_carries_contract_diagnostics_from_c_abi() {
+        let atlas = GlyphAtlas::builtin();
+        let mut dl = DrawList::new();
+        dl.reset([64.0, 64.0]);
+        // A non-icon sprite produces W_GPU_UNSUPPORTED_PRIMITIVE in last_diagnostics.
+        dl.push_sprite(sofuu_ui::draw::SpriteInstance::new(
+            [8.0, 8.0, 32.0, 32.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ));
+        match render_for("auto", &dl, &atlas, [64.0, 64.0], 1.0).expect("auto render") {
+            RenderOutcome::Gpu(frame) => {
+                assert!(
+                    frame
+                        .diagnostics
+                        .iter()
+                        .any(|d| d["code"] == "W_GPU_UNSUPPORTED_PRIMITIVE"
+                            && d["contract"] == "ui-contract-v1"),
+                    "diagnostics: {:?}",
+                    frame.diagnostics
+                );
+            }
+            // No GPU on this host: software fallback is the documented contract.
+            _ => return,
+        }
     }
 }

@@ -25,6 +25,7 @@ use crate::ui_bridge;
 pub const USAGE: &str = "\
 Usage: sofuu ui snapshot <app.js> [options]
        sofuu ui emu <app.js> [options]
+       sofuu ui verify --job <job.json|-> [--auto-fix] [--max-attempts 1..5] [options]
        sofuu ui profiles [--json]
        sofuu ui mcp [--name <server>]
 
@@ -216,6 +217,13 @@ pub fn cmd_ui(rt: &SofuuRuntime, args: &[String]) -> i32 {
                 return run_snapshot(rt, &shot);
             }
             run_interactive(rt, &opts)
+        }
+        "verify" => {
+            // Passthrough to the normative bounded repair loop (`sofuu-emu verify`).
+            let mut owned: Vec<String> = vec!["verify".to_string()];
+            owned.extend(args.iter().skip(3).cloned());
+            let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+            run_emu_binary(&refs)
         }
         "profiles" | "devices" => run_emu_binary(&["profiles", "--json"]),
         "mcp" => run_mcp(rt, &args[2..]),

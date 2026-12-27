@@ -16,7 +16,7 @@ use sofuu_ui::{DrawList, FrameUniforms, GlyphAtlas, InputEvent};
 
 use super::gles::{GlesRenderer, GlslFlavor};
 use super::vulkan::{NativeSurface, SurfaceKind};
-use super::{key_name, NativeWindowBackend};
+use super::{key_name, BackendError, FrameOutcome, NativeWindowBackend};
 use crate::WindowConfig;
 
 const EV_POINTER_MOVE: u32 = 1;
@@ -150,6 +150,9 @@ pub struct LinuxBackend {
     win: *mut SofuuLinuxWindow,
     collector: Box<EventCollector>,
     presenter: Option<Presenter>,
+    /// Set when a requested Vulkan presenter failed to initialize and the GL/GLES
+    /// fallback is in use; reported once as `W_GPU_BACKEND_DOWNGRADED`.
+    downgraded: bool,
     surface_kind: SurfaceKind,
     /// Exact simulated-screen size in logical points. With an E6 GPU strip this
     /// is smaller than the native client area; without one they are equal.
@@ -169,8 +172,7 @@ unsafe impl Send for LinuxBackend {}
 
 impl LinuxBackend {
     pub fn new(config: &WindowConfig, atlas: &GlyphAtlas) -> Result<Self, String> {
-        let title_c =
-            CString::new(config.title.as_str()).unwrap_or_else(|_| CString::new("Sofuu").unwrap());
+        let title_c = CString::new(config.title.as_str()).unwrap_or_else(|_| c"Sofuu".to_owned());
         let collector = Box::new(EventCollector {
             raw_events: Vec::with_capacity(32),
             scale_factor: 1.0,
@@ -225,6 +227,7 @@ impl LinuxBackend {
             .unwrap_or(false);
 
         let mut presenter = None;
+        let mut downgraded = false;
         if want_vulkan {
             let surface = NativeSurface {
                 kind: surface_kind,
@@ -235,6 +238,7 @@ impl LinuxBackend {
                 Ok(vk) => presenter = Some(Presenter::Vulkan(vk)),
                 Err(err) => {
                     eprintln!("sofuu-gpu: Vulkan unavailable ({err}); falling back to GL/GLES");
+                    downgraded = true;
                 }
             }
         }
@@ -271,6 +275,7 @@ impl LinuxBackend {
             win,
             collector,
             presenter: Some(presenter),
+            downgraded,
             surface_kind,
             screen,
             surface,
@@ -345,63 +350,112 @@ impl NativeWindowBackend for LinuxBackend {
         alive != 0 && !self.collector.closed
     }
 
-    fn render(&mut self, uniforms: &FrameUniforms, dl: &DrawList) {
-        match self.presenter.as_mut().unwrap() {
+    fn render(
+        &mut self,
+        uniforms: &FrameUniforms,
+        dl: &DrawList,
+    ) -> Result<FrameOutcome, BackendError> {
+        if uniforms.viewport_size[0] < 1.0 || uniforms.viewport_size[1] < 1.0 {
+            return Ok(FrameOutcome::SkippedUnchanged);
+        }
+        let Some(presenter) = self.presenter.as_mut() else {
+            return Err(BackendError::Fatal(
+                "no GPU presenter initialized".to_string(),
+            ));
+        };
+        let started = std::time::Instant::now();
+        match presenter {
             Presenter::Gles(renderer) => {
                 // EGL/WGL may have lost the surface/context; recover before issuing GL calls
                 // against a dead context.
                 if unsafe { sofuu_linux_context_lost(self.win) } != 0 {
-                    return;
+                    return Err(BackendError::DeviceLost("EGL context lost".to_string()));
                 }
-                let _ = unsafe { sofuu_linux_make_current(self.win) };
-                if let Err(err) = renderer.render(uniforms, dl) {
-                    eprintln!("sofuu-gpu: GL render error: {err}");
+                if unsafe { sofuu_linux_make_current(self.win) } == 0 {
+                    return Err(BackendError::DeviceLost(
+                        "EGL context is not current".to_string(),
+                    ));
                 }
+                renderer
+                    .render(uniforms, dl)
+                    .map_err(BackendError::classify)?;
                 unsafe { sofuu_linux_swap_buffers(self.win) };
-            }
-            Presenter::Vulkan(vk) => {
-                if let Err(err) = vk.render(uniforms, dl) {
-                    eprintln!("sofuu-gpu: Vulkan render error: {err}");
+                if renderer.take_effects_bypassed() {
+                    return Ok(FrameOutcome::Recovered {
+                        warnings: vec![crate::contract::gpu_warning(
+                            crate::contract::gpu_codes::W_GPU_EFFECT_BYPASSED,
+                            "effect/particle shader failed to compile; base UI rendered without that pass",
+                        )],
+                    });
                 }
             }
+            Presenter::Vulkan(vk) => {
+                vk.render(uniforms, dl).map_err(BackendError::classify)?;
+            }
+        }
+        if self.downgraded {
+            self.downgraded = false;
+            return Ok(FrameOutcome::Recovered {
+                warnings: vec![crate::contract::gpu_warning(
+                    crate::contract::gpu_codes::W_GPU_BACKEND_DOWNGRADED,
+                    "Vulkan requested via SOFUU_UI_BACKEND but unavailable; using GL/GLES fallback",
+                )],
+            });
+        }
+        Ok(FrameOutcome::Presented {
+            frame_ms: started.elapsed().as_secs_f32() * 1000.0,
+        })
+    }
+
+    fn update_atlas(&mut self, atlas: &GlyphAtlas) -> Result<(), BackendError> {
+        let Some(presenter) = self.presenter.as_mut() else {
+            return Err(BackendError::AtlasUploadFailed(
+                "no GPU presenter initialized".to_string(),
+            ));
+        };
+        match presenter {
+            Presenter::Gles(renderer) => {
+                if unsafe { sofuu_linux_context_lost(self.win) } != 0 {
+                    return Err(BackendError::DeviceLost("EGL context lost".to_string()));
+                }
+                if unsafe { sofuu_linux_make_current(self.win) } == 0 {
+                    return Err(BackendError::DeviceLost(
+                        "EGL context is not current".to_string(),
+                    ));
+                }
+                renderer
+                    .update_atlas(atlas)
+                    .map_err(BackendError::AtlasUploadFailed)
+            }
+            Presenter::Vulkan(vk) => vk
+                .update_atlas(atlas)
+                .map_err(BackendError::AtlasUploadFailed),
         }
     }
 
-    fn update_atlas(&mut self, atlas: &GlyphAtlas) {
-        match self.presenter.as_mut().unwrap() {
+    fn update_emoji(&mut self, atlas: &GlyphAtlas) -> Result<(), BackendError> {
+        let Some(presenter) = self.presenter.as_mut() else {
+            return Err(BackendError::AtlasUploadFailed(
+                "no GPU presenter initialized".to_string(),
+            ));
+        };
+        match presenter {
             Presenter::Gles(renderer) => {
                 if unsafe { sofuu_linux_context_lost(self.win) } != 0 {
-                    return;
+                    return Err(BackendError::DeviceLost("EGL context lost".to_string()));
                 }
-                let _ = unsafe { sofuu_linux_make_current(self.win) };
-                if let Err(err) = renderer.update_atlas(atlas) {
-                    eprintln!("sofuu-gpu: GL atlas upload error: {err}");
+                if unsafe { sofuu_linux_make_current(self.win) } == 0 {
+                    return Err(BackendError::DeviceLost(
+                        "EGL context is not current".to_string(),
+                    ));
                 }
+                renderer
+                    .update_emoji(atlas)
+                    .map_err(BackendError::AtlasUploadFailed)
             }
-            Presenter::Vulkan(vk) => {
-                if let Err(err) = vk.update_atlas(atlas) {
-                    eprintln!("sofuu-gpu: Vulkan atlas upload error: {err}");
-                }
-            }
-        }
-    }
-
-    fn update_emoji(&mut self, atlas: &GlyphAtlas) {
-        match self.presenter.as_mut().unwrap() {
-            Presenter::Gles(renderer) => {
-                if unsafe { sofuu_linux_context_lost(self.win) } != 0 {
-                    return;
-                }
-                let _ = unsafe { sofuu_linux_make_current(self.win) };
-                if let Err(err) = renderer.update_emoji(atlas) {
-                    eprintln!("sofuu-gpu: GL emoji atlas upload error: {err}");
-                }
-            }
-            Presenter::Vulkan(vk) => {
-                if let Err(err) = vk.update_emoji(atlas) {
-                    eprintln!("sofuu-gpu: Vulkan emoji atlas upload error: {err}");
-                }
-            }
+            Presenter::Vulkan(vk) => vk
+                .update_emoji(atlas)
+                .map_err(BackendError::AtlasUploadFailed),
         }
     }
 
@@ -448,23 +502,38 @@ impl NativeWindowBackend for LinuxBackend {
         Some([w.max(1.0), h.max(1.0)])
     }
 
-    fn render_layers(&mut self, surface: [f32; 2], layers: &[super::RenderLayer<'_>]) {
-        match self.presenter.as_mut().unwrap() {
+    fn render_layers(
+        &mut self,
+        surface: [f32; 2],
+        layers: &[super::RenderLayer<'_>],
+    ) -> Result<(), BackendError> {
+        if surface[0] < 1.0 || surface[1] < 1.0 {
+            return Ok(());
+        }
+        let Some(presenter) = self.presenter.as_mut() else {
+            return Err(BackendError::Fatal(
+                "no GPU presenter initialized".to_string(),
+            ));
+        };
+        match presenter {
             Presenter::Gles(renderer) => {
                 if unsafe { sofuu_linux_context_lost(self.win) } != 0 {
-                    return;
+                    return Err(BackendError::DeviceLost("EGL context lost".to_string()));
                 }
-                let _ = unsafe { sofuu_linux_make_current(self.win) };
-                if let Err(err) = renderer.render_layers(surface, layers) {
-                    eprintln!("sofuu-gpu: EGL layered render error: {err}");
+                if unsafe { sofuu_linux_make_current(self.win) } == 0 {
+                    return Err(BackendError::DeviceLost(
+                        "EGL context is not current".to_string(),
+                    ));
                 }
+                renderer
+                    .render_layers(surface, layers)
+                    .map_err(BackendError::classify)?;
                 unsafe { sofuu_linux_swap_buffers(self.win) };
+                Ok(())
             }
-            Presenter::Vulkan(vk) => {
-                if let Err(err) = vk.render_layers(surface, layers) {
-                    eprintln!("sofuu-gpu: Vulkan layered render error: {err}");
-                }
-            }
+            Presenter::Vulkan(vk) => vk
+                .render_layers(surface, layers)
+                .map_err(BackendError::classify),
         }
     }
 
@@ -509,7 +578,10 @@ impl NativeWindowBackend for LinuxBackend {
     }
 
     fn backend_name(&self) -> &'static str {
-        match self.presenter.as_ref().unwrap() {
+        let Some(presenter) = self.presenter.as_ref() else {
+            return "none";
+        };
+        match presenter {
             Presenter::Gles(renderer) => match renderer.flavor() {
                 GlslFlavor::Desktop330 => "gl",
                 GlslFlavor::Es300 => "gles",
@@ -518,20 +590,45 @@ impl NativeWindowBackend for LinuxBackend {
         }
     }
 
+    fn purge_blur_cache(&mut self) {
+        let Some(presenter) = self.presenter.as_mut() else {
+            return;
+        };
+        match presenter {
+            Presenter::Gles(renderer) => renderer.purge_blur_cache(),
+            Presenter::Vulkan(vk) => vk.purge_blur_cache(),
+        }
+    }
+
     fn context_lost(&self) -> bool {
-        match self.presenter.as_ref().unwrap() {
+        let Some(presenter) = self.presenter.as_ref() else {
+            return true;
+        };
+        match presenter {
             Presenter::Gles(_) => unsafe { sofuu_linux_context_lost(self.win) != 0 },
             Presenter::Vulkan(vk) => vk.context_lost(),
         }
     }
 
     fn recover_context(&mut self) {
-        match self.presenter.as_mut().unwrap() {
+        let Some(presenter) = self.presenter.as_mut() else {
+            return;
+        };
+        match presenter {
             Presenter::Gles(renderer) => {
                 let recreated = unsafe { sofuu_linux_recover(self.win) != 0 };
-                let _ = unsafe { sofuu_linux_make_current(self.win) };
-                if recreated {
-                    let _ = renderer.rebuild_after_loss();
+                let current = unsafe { sofuu_linux_make_current(self.win) != 0 };
+                if !current {
+                    super::log_diagnostic(
+                        &BackendError::DeviceLost(
+                            "EGL/GL make_current failed after context recovery".to_string(),
+                        )
+                        .to_diagnostic(),
+                    );
+                } else if recreated {
+                    if let Err(msg) = renderer.rebuild_after_loss() {
+                        super::log_diagnostic(&BackendError::classify(msg).to_diagnostic());
+                    }
                 }
             }
             Presenter::Vulkan(vk) => vk.recover_context(),

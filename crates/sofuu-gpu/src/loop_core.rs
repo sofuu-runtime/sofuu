@@ -336,6 +336,200 @@ fn pointer_position(event: &InputEvent) -> Option<(f32, f32)> {
     }
 }
 
+/// Upload the glyph atlas, retrying a retryable failure once. Returns whether
+/// the upload succeeded; a final failure is logged as a `ui-contract-v1`
+/// diagnostic and the previous GPU texture stays valid (last-known-good).
+fn upload_glyph_atlas(
+    backend: &mut dyn backend::NativeWindowBackend,
+    atlas: &sofuu_ui::GlyphAtlas,
+) -> bool {
+    for attempt in 0..2 {
+        match backend.update_atlas(atlas) {
+            Ok(()) => return true,
+            Err(err) if attempt == 0 && err.retryable() => continue,
+            Err(err) => {
+                backend::log_diagnostic(&err.to_diagnostic());
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Emoji-atlas counterpart of [`upload_glyph_atlas`].
+fn upload_emoji_atlas(
+    backend: &mut dyn backend::NativeWindowBackend,
+    atlas: &sofuu_ui::GlyphAtlas,
+) -> bool {
+    for attempt in 0..2 {
+        match backend.update_emoji(atlas) {
+            Ok(()) => return true,
+            Err(err) if attempt == 0 && err.retryable() => continue,
+            Err(err) => {
+                backend::log_diagnostic(&err.to_diagnostic());
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Upload the glyph atlas when `force` is true or its revision changed, and
+/// advance `uploaded_rev` only when the upload succeeds so a failed upload is
+/// retried on the next frame instead of being silently skipped.
+fn sync_glyph_atlas(
+    backend: &mut dyn backend::NativeWindowBackend,
+    atlas: &sofuu_ui::GlyphAtlas,
+    uploaded_rev: &mut u64,
+    force: bool,
+) -> bool {
+    let rev = atlas.atlas_revision();
+    if !force && rev == *uploaded_rev {
+        return false;
+    }
+    if upload_glyph_atlas(backend, atlas) {
+        *uploaded_rev = rev;
+        true
+    } else {
+        false
+    }
+}
+
+/// Emoji-atlas counterpart of [`sync_glyph_atlas`].
+fn sync_emoji_atlas(
+    backend: &mut dyn backend::NativeWindowBackend,
+    atlas: &sofuu_ui::GlyphAtlas,
+    uploaded_rev: &mut u64,
+    force: bool,
+) -> bool {
+    let rev = atlas.emoji_revision();
+    if !force && rev == *uploaded_rev {
+        return false;
+    }
+    if upload_emoji_atlas(backend, atlas) {
+        *uploaded_rev = rev;
+        true
+    } else {
+        false
+    }
+}
+
+/// Present one frame through `backend`, applying the GPU-REL-3 degradation
+/// ladder and logging typed `ui-contract-v1` diagnostics.
+///
+/// - `SwapchainOutOfDate`: rebuild the swapchain and retry up to 2 times.
+/// - `DeviceLost`: recreate the context and retry once.
+/// - `ResourceExhausted`: retry once.
+/// - `UnsupportedPrimitive`: log `W_GPU_UNSUPPORTED_PRIMITIVE` (non-fatal).
+/// - `ShaderCompile` / `AtlasUploadFailed` / `Fatal`: log and return the error.
+fn present_frame_checked(
+    backend: &mut dyn backend::NativeWindowBackend,
+    uniforms: &FrameUniforms,
+    dl: &DrawList,
+) -> Result<(), backend::BackendError> {
+    use backend::{BackendError, FrameOutcome};
+    let mut retries_used = 0u32;
+    loop {
+        match backend.render(uniforms, dl) {
+            Ok(FrameOutcome::Presented { .. }) | Ok(FrameOutcome::SkippedUnchanged) => {
+                return Ok(());
+            }
+            Ok(FrameOutcome::Recovered { warnings }) => {
+                for w in &warnings {
+                    backend::log_diagnostic(w);
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                if err.retryable() && retries_used < err.max_retries() {
+                    retries_used += 1;
+                    match &err {
+                        BackendError::SwapchainOutOfDate | BackendError::DeviceLost(_) => {
+                            backend.recover_context();
+                        }
+                        BackendError::ResourceExhausted(_) => {
+                            backend.purge_blur_cache();
+                            backend::log_diagnostic(&backend::gpu_warning(
+                                backend::gpu_codes::W_GPU_BLUR_CACHE_PURGED,
+                                "static blur cache purged after GPU resource exhaustion; retrying frame",
+                            ));
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                backend::log_diagnostic(&err.to_diagnostic());
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Layered counterpart of [`present_frame_checked`].
+fn present_layers_checked(
+    backend: &mut dyn backend::NativeWindowBackend,
+    surface: [f32; 2],
+    layers: &[backend::RenderLayer<'_>],
+) -> Result<(), backend::BackendError> {
+    use backend::BackendError;
+    let mut retries_used = 0u32;
+    loop {
+        match backend.render_layers(surface, layers) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if err.retryable() && retries_used < err.max_retries() {
+                    retries_used += 1;
+                    match &err {
+                        BackendError::SwapchainOutOfDate | BackendError::DeviceLost(_) => {
+                            backend.recover_context();
+                        }
+                        BackendError::ResourceExhausted(_) => {
+                            backend.purge_blur_cache();
+                            backend::log_diagnostic(&backend::gpu_warning(
+                                backend::gpu_codes::W_GPU_BLUR_CACHE_PURGED,
+                                "static blur cache purged after GPU resource exhaustion; retrying frame",
+                            ));
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                backend::log_diagnostic(&err.to_diagnostic());
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Whether dev/emu placeholder overlays for unsupported primitives are enabled.
+/// Emulator/design sessions always show them; plain apps opt in with
+/// `SOFUU_UI_DEV_PLACEHOLDERS=1`.
+fn dev_placeholders_enabled(config: &WindowConfig) -> bool {
+    if config.emulator.is_some() || config.design.is_some() {
+        return true;
+    }
+    matches!(
+        std::env::var("SOFUU_UI_DEV_PLACEHOLDERS")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+/// Append the dev/emu placeholder overlays for unsupported sprites to a freshly
+/// compiled draw list and log the typed `W_GPU_UNSUPPORTED_PRIMITIVE` diagnostics.
+fn decorate_dev_frame(draw_list: &mut DrawList, config: &WindowConfig) {
+    let warnings = backend::append_unsupported_sprite_placeholders(
+        draw_list,
+        dev_placeholders_enabled(config),
+    );
+    for w in &warnings {
+        backend::log_diagnostic(w);
+    }
+}
+
 /// Compile and present frames until the native window closes.
 pub fn run<F>(config: WindowConfig, initial_scene: Scene, on_ready: F) -> Result<(), String>
 where
@@ -665,11 +859,10 @@ where
                 continue;
             }
             // A rebuilt context loses GPU-side textures; re-upload even when the
-            // atlas revision itself did not change.
-            backend.update_atlas(&engine.atlas);
-            atlas_rev = engine.atlas.atlas_revision();
-            backend.update_emoji(&engine.atlas);
-            emoji_rev = engine.atlas.emoji_revision();
+            // atlas revision itself did not change, advancing only on success so
+            // a transient failure retries on the next frame.
+            sync_glyph_atlas(&mut *backend, &engine.atlas, &mut atlas_rev, true);
+            sync_emoji_atlas(&mut *backend, &engine.atlas, &mut emoji_rev, true);
             engine.mark_dirty();
         }
 
@@ -701,23 +894,19 @@ where
         engine.set_show_bounds(BOUNDS.load(Ordering::Acquire));
         let status = engine.tick_with_elapsed(dt, elapsed, &mut draw_list);
         if status.compiled {
+            decorate_dev_frame(&mut draw_list, &config);
+        }
+        if status.compiled {
             let tree =
                 sofuu_ui::a11y::scene_tree(&engine.scene, &engine.layout, &engine.interaction);
             backend.a11y_update(&tree);
         }
 
         // Fallback packing can grow (and rescale UVs in) the atlas during compile.
-        // Upload it before the draw list that references the new texels is rendered.
-        let rev = engine.atlas.atlas_revision();
-        if rev != atlas_rev {
-            backend.update_atlas(&engine.atlas);
-            atlas_rev = rev;
-        }
-        let emoji = engine.atlas.emoji_revision();
-        if emoji != emoji_rev {
-            backend.update_emoji(&engine.atlas);
-            emoji_rev = emoji;
-        }
+        // Upload it before the draw list that references the new texels is rendered;
+        // only advance the stored revision when the upload succeeds.
+        sync_glyph_atlas(&mut *backend, &engine.atlas, &mut atlas_rev, false);
+        sync_emoji_atlas(&mut *backend, &engine.atlas, &mut emoji_rev, false);
 
         let dark = matches!(engine.theme.mode, ThemeMode::Dark);
         /* A strip-only change (keyboard toggle, collapse tab) must repaint even
@@ -790,9 +979,21 @@ where
                         dl: &strip_dl,
                     },
                 ];
-                backend.render_layers(surface, &layers);
+                match present_layers_checked(&mut *backend, surface, &layers) {
+                    Ok(()) => {}
+                    Err(err) if err.is_fatal() || err.retryable() => {
+                        return Err(format!("{}: {}", err.code(), err.detail()));
+                    }
+                    Err(_) => {}
+                }
             } else {
-                backend.render(&uniforms, app_dl);
+                match present_frame_checked(&mut *backend, &uniforms, app_dl) {
+                    Ok(()) => {}
+                    Err(err) if err.is_fatal() || err.retryable() => {
+                        return Err(format!("{}: {}", err.code(), err.detail()));
+                    }
+                    Err(_) => {}
+                }
 
                 /* D5: the GPU design panel is a second surface. It reuses the app
                  * pipelines but never enters the app draw list, audit or capture. */
@@ -815,10 +1016,8 @@ where
             if backend.context_lost() {
                 backend.recover_context();
                 if !backend.context_lost() {
-                    backend.update_atlas(&engine.atlas);
-                    atlas_rev = engine.atlas.atlas_revision();
-                    backend.update_emoji(&engine.atlas);
-                    emoji_rev = engine.atlas.emoji_revision();
+                    sync_glyph_atlas(&mut *backend, &engine.atlas, &mut atlas_rev, true);
+                    sync_emoji_atlas(&mut *backend, &engine.atlas, &mut emoji_rev, true);
                 }
                 // A surface/context rebuild invalidates GPU-side text/layout uploads.
                 engine.mark_dirty();
@@ -837,7 +1036,9 @@ where
             };
             let timed_out = Instant::now() >= *deadline;
             if due || timed_out {
-                let (spec, _, _, reply) = pending_wait.take().unwrap();
+                let Some((spec, _, _, reply)) = pending_wait.take() else {
+                    continue;
+                };
                 let ok = match spec {
                     crate::WaitSpec::Settled => settled,
                     crate::WaitSpec::Ms(_) => clock_due,
@@ -1082,7 +1283,10 @@ where
         /* Commands observe a compiled frame even when the patch and the
          * command arrived in the same wake. */
         if work {
-            core.engine.tick_with_elapsed(0.0, 0.0, core.draw_list);
+            let status = core.engine.tick_with_elapsed(0.0, 0.0, core.draw_list);
+            if status.compiled {
+                decorate_dev_frame(&mut *core.draw_list, core.config);
+            }
         }
 
         while let Ok(cmd) = command_rx.try_recv() {
@@ -1127,7 +1331,10 @@ where
             || work
             || core.engine.is_dirty_or_animating();
         if animating {
-            core.engine.tick_with_elapsed(dt, elapsed, core.draw_list);
+            let status = core.engine.tick_with_elapsed(dt, elapsed, core.draw_list);
+            if status.compiled {
+                decorate_dev_frame(&mut *core.draw_list, core.config);
+            }
         }
 
         if let Some((spec, target, deadline, _)) = &*core.pending_wait {
@@ -1139,7 +1346,9 @@ where
             };
             let timed_out = Instant::now() >= *deadline;
             if due || timed_out {
-                let (spec, _, _, reply) = core.pending_wait.take().unwrap();
+                let Some((spec, _, _, reply)) = core.pending_wait.take() else {
+                    return Ok(());
+                };
                 let ok = match spec {
                     crate::WaitSpec::Settled => settled,
                     crate::WaitSpec::Ms(_) => clock_due,
@@ -1234,7 +1443,10 @@ fn capture_frame(
         let mut merged = annotated.clone().unwrap_or_else(|| draw_list.clone());
         merged.append(engine.design_overlay_list());
         composed = Some(merged);
-        composed.as_ref().unwrap()
+        match composed.as_ref() {
+            Some(c) => c,
+            None => draw_list,
+        }
     } else {
         annotated.as_ref().unwrap_or(draw_list)
     };
@@ -1248,8 +1460,13 @@ fn capture_frame(
         (img.pixels, "software".to_string())
     } else {
         let mut renderer = crate::offscreen::OffscreenRenderer::new(&engine.atlas)?;
-        let rgba = renderer.render(&uniforms, frame, physical_w, physical_h)?;
-        (sofuu_raster::image::PixelBuf::from_vec(rgba), renderer.backend_name().to_string())
+        let rgba = renderer
+            .render(&uniforms, frame, physical_w, physical_h)
+            .map_err(|err| format!("{}: {}", err.code(), err.detail()))?;
+        (
+            sofuu_raster::image::PixelBuf::from_vec(rgba),
+            renderer.backend_name().to_string(),
+        )
     };
     write_png(&request.path, physical_w, physical_h, &rgba)?;
 
@@ -1395,5 +1612,256 @@ mod tests {
         assert_eq!(resize_viewport(0.0, 0.0), ([1.0, 1.0], false));
         assert_eq!(resize_viewport(0.0, 720.0), ([1.0, 720.0], false));
         assert_eq!(resize_viewport(800.0, 600.0), ([800.0, 600.0], true));
+    }
+
+    struct MockBackend {
+        results: VecDeque<Result<backend::FrameOutcome, backend::BackendError>>,
+        recoveries: u32,
+        purges: u32,
+    }
+
+    impl MockBackend {
+        fn new(
+            results: impl IntoIterator<Item = Result<backend::FrameOutcome, backend::BackendError>>,
+        ) -> Self {
+            Self {
+                results: results.into_iter().collect(),
+                recoveries: 0,
+                purges: 0,
+            }
+        }
+    }
+
+    impl NativeWindowBackend for MockBackend {
+        fn metrics(&self) -> (f32, f32, f32) {
+            (100.0, 100.0, 1.0)
+        }
+
+        fn poll_or_wait(
+            &mut self,
+            _wait_forever: bool,
+            _timeout_sec: f64,
+            _out_events: &mut Vec<InputEvent>,
+        ) -> bool {
+            false
+        }
+
+        fn render(
+            &mut self,
+            _uniforms: &FrameUniforms,
+            _dl: &DrawList,
+        ) -> Result<backend::FrameOutcome, backend::BackendError> {
+            self.results
+                .pop_front()
+                .unwrap_or(Ok(backend::FrameOutcome::SkippedUnchanged))
+        }
+
+        fn recover_context(&mut self) {
+            self.recoveries += 1;
+        }
+
+        fn purge_blur_cache(&mut self) {
+            self.purges += 1;
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "mock"
+        }
+    }
+
+    fn mock_uniforms() -> FrameUniforms {
+        FrameUniforms {
+            viewport_size: [100.0, 100.0],
+            atlas_size: [1440.0, 4096.0],
+            scale_factor: 1.0,
+            time_sec: 0.0,
+            _pad: [0.0; 2],
+        }
+    }
+
+    #[test]
+    fn present_frame_retries_swapchain_twice_then_succeeds() {
+        use backend::{BackendError, FrameOutcome};
+        let mut mock = MockBackend::new([
+            Err(BackendError::SwapchainOutOfDate),
+            Err(BackendError::SwapchainOutOfDate),
+            Ok(FrameOutcome::Presented { frame_ms: 1.0 }),
+        ]);
+        let dl = DrawList::new();
+        let res = present_frame_checked(&mut mock, &mock_uniforms(), &dl);
+        assert!(res.is_ok(), "3rd attempt must succeed: {res:?}");
+        assert_eq!(mock.recoveries, 2, "one recover_context per retry");
+    }
+
+    #[test]
+    fn present_frame_fails_after_swapchain_retry_budget() {
+        use backend::{BackendError, FrameOutcome};
+        let mut mock = MockBackend::new([
+            Err(BackendError::SwapchainOutOfDate),
+            Err(BackendError::SwapchainOutOfDate),
+            Err(BackendError::SwapchainOutOfDate),
+        ]);
+        let dl = DrawList::new();
+        let err = present_frame_checked(&mut mock, &mock_uniforms(), &dl)
+            .expect_err("retry budget exhausted");
+        assert_eq!(err, BackendError::SwapchainOutOfDate);
+        assert_eq!(mock.recoveries, 2);
+        let _ = FrameOutcome::SkippedUnchanged;
+    }
+
+    #[test]
+    fn present_frame_recovers_device_lost_once() {
+        use backend::{BackendError, FrameOutcome};
+        let mut mock = MockBackend::new([
+            Err(BackendError::DeviceLost("lost".into())),
+            Err(BackendError::DeviceLost("still lost".into())),
+        ]);
+        let dl = DrawList::new();
+        let err = present_frame_checked(&mut mock, &mock_uniforms(), &dl)
+            .expect_err("device lost after one retry");
+        assert_eq!(err, BackendError::DeviceLost("still lost".into()));
+        assert_eq!(mock.recoveries, 1);
+        let _ = FrameOutcome::Presented { frame_ms: 0.0 };
+    }
+
+    #[test]
+    fn present_frame_purges_blur_cache_on_resource_exhausted() {
+        use backend::{BackendError, FrameOutcome};
+        let mut mock = MockBackend::new([
+            Err(BackendError::ResourceExhausted("vram".into())),
+            Ok(FrameOutcome::Presented { frame_ms: 1.0 }),
+        ]);
+        let dl = DrawList::new();
+        let res = present_frame_checked(&mut mock, &mock_uniforms(), &dl);
+        assert!(res.is_ok());
+        assert_eq!(mock.purges, 1);
+        assert_eq!(mock.recoveries, 0);
+    }
+
+    #[test]
+    fn present_frame_handles_outcomes_and_non_retryable_errors() {
+        use backend::{BackendError, FrameOutcome};
+        let dl = DrawList::new();
+        let uniforms = mock_uniforms();
+
+        // SkippedUnchanged and Presented are both Ok.
+        let mut mock = MockBackend::new([
+            Ok(FrameOutcome::SkippedUnchanged),
+            Ok(FrameOutcome::Presented { frame_ms: 0.5 }),
+        ]);
+        assert!(present_frame_checked(&mut mock, &uniforms, &dl).is_ok());
+        assert!(present_frame_checked(&mut mock, &uniforms, &dl).is_ok());
+
+        // Recovered carries warnings and is Ok.
+        let mut mock = MockBackend::new([Ok(FrameOutcome::Recovered {
+            warnings: vec![crate::contract::gpu_warning(
+                crate::contract::gpu_codes::W_GPU_BACKEND_DOWNGRADED,
+                "downgraded",
+            )],
+        })]);
+        assert!(present_frame_checked(&mut mock, &uniforms, &dl).is_ok());
+
+        // UnsupportedPrimitive is not retried.
+        let mut mock = MockBackend::new([Err(BackendError::UnsupportedPrimitive {
+            kind: "sprite",
+            detail: "no atlas".into(),
+        })]);
+        let err = present_frame_checked(&mut mock, &uniforms, &dl).expect_err("non-fatal warning");
+        assert_eq!(err.code(), "W_GPU_UNSUPPORTED_PRIMITIVE");
+        assert_eq!(mock.recoveries, 0);
+
+        // Fatal is not retried.
+        let mut mock = MockBackend::new([Err(BackendError::Fatal("boom".into()))]);
+        let err = present_frame_checked(&mut mock, &uniforms, &dl).expect_err("fatal");
+        assert!(err.is_fatal());
+        assert_eq!(mock.recoveries, 0);
+    }
+
+    struct FailingAtlasBackend {
+        glyph_results: VecDeque<Result<(), backend::BackendError>>,
+        emoji_results: VecDeque<Result<(), backend::BackendError>>,
+        glyph_calls: u32,
+        emoji_calls: u32,
+    }
+
+    impl NativeWindowBackend for FailingAtlasBackend {
+        fn metrics(&self) -> (f32, f32, f32) {
+            (100.0, 100.0, 1.0)
+        }
+
+        fn poll_or_wait(
+            &mut self,
+            _wait_forever: bool,
+            _timeout_sec: f64,
+            _out_events: &mut Vec<InputEvent>,
+        ) -> bool {
+            false
+        }
+
+        fn render(
+            &mut self,
+            _uniforms: &FrameUniforms,
+            _dl: &DrawList,
+        ) -> Result<backend::FrameOutcome, backend::BackendError> {
+            Ok(backend::FrameOutcome::SkippedUnchanged)
+        }
+
+        fn update_atlas(&mut self, _atlas: &sofuu_ui::GlyphAtlas) -> Result<(), backend::BackendError> {
+            self.glyph_calls += 1;
+            self.glyph_results.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn update_emoji(&mut self, _atlas: &sofuu_ui::GlyphAtlas) -> Result<(), backend::BackendError> {
+            self.emoji_calls += 1;
+            self.emoji_results.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "failing-atlas-mock"
+        }
+    }
+
+    #[test]
+    fn failed_atlas_upload_keeps_previous_revision_for_retry() {
+        use backend::BackendError;
+        let atlas = sofuu_ui::GlyphAtlas::builtin();
+        let mut uploaded_glyph_rev = atlas.atlas_revision().wrapping_add(1);
+        let mut uploaded_emoji_rev = atlas.emoji_revision().wrapping_add(1);
+        let mut mock = FailingAtlasBackend {
+            glyph_results: VecDeque::from([
+                Err(BackendError::AtlasUploadFailed("fail 1".into())),
+                Err(BackendError::AtlasUploadFailed("fail 2".into())),
+                Ok(()),
+            ]),
+            emoji_results: VecDeque::from([
+                Err(BackendError::AtlasUploadFailed("emoji fail 1".into())),
+                Err(BackendError::AtlasUploadFailed("emoji fail 2".into())),
+                Ok(()),
+            ]),
+            glyph_calls: 0,
+            emoji_calls: 0,
+        };
+
+        // First sync exhausts the 1-retry budget and leaves the old revision intact.
+        assert!(!sync_glyph_atlas(&mut mock, &atlas, &mut uploaded_glyph_rev, false));
+        assert_eq!(mock.glyph_calls, 2);
+        assert_ne!(uploaded_glyph_rev, atlas.atlas_revision());
+
+        assert!(!sync_emoji_atlas(&mut mock, &atlas, &mut uploaded_emoji_rev, false));
+        assert_eq!(mock.emoji_calls, 2);
+        assert_ne!(uploaded_emoji_rev, atlas.emoji_revision());
+
+        // Subsequent sync retries automatically and advances the revision on success.
+        assert!(sync_glyph_atlas(&mut mock, &atlas, &mut uploaded_glyph_rev, false));
+        assert_eq!(mock.glyph_calls, 3);
+        assert_eq!(uploaded_glyph_rev, atlas.atlas_revision());
+
+        assert!(sync_emoji_atlas(&mut mock, &atlas, &mut uploaded_emoji_rev, false));
+        assert_eq!(mock.emoji_calls, 3);
+        assert_eq!(uploaded_emoji_rev, atlas.emoji_revision());
+
+        // Once current, non-forced sync is a no-op.
+        assert!(!sync_glyph_atlas(&mut mock, &atlas, &mut uploaded_glyph_rev, false));
+        assert_eq!(mock.glyph_calls, 3);
     }
 }

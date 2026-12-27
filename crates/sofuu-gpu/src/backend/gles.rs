@@ -271,6 +271,9 @@ pub struct GlesRenderer {
     atlas_revision: u64,
     blur_cache_hits: u64,
     blur_cache_misses: u64,
+    /// True when the effect/particle shader failed to compile and those passes
+    /// are bypassed (GPU-REL-3 degradation ladder).
+    effects_bypassed: bool,
     clip_ubo: GLuint,
     atlas_tex: GLuint,
     atlas_w: u32,
@@ -345,6 +348,7 @@ impl GlesRenderer {
             atlas_revision: 0,
             blur_cache_hits: 0,
             blur_cache_misses: 0,
+            effects_bypassed: false,
             clip_ubo: 0,
             atlas_tex: 0,
             atlas_w: atlas.width,
@@ -412,7 +416,23 @@ impl GlesRenderer {
                 self.programs[i] = self.make_program(name)?;
             }
             for (i, name) in ["EFFECT", "PARTICLE", "BACKDROP"].iter().enumerate() {
-                self.fx_programs[i] = self.make_program(name)?;
+                match self.make_program(name) {
+                    Ok(program) => self.fx_programs[i] = program,
+                    Err(err) => {
+                        // Degradation ladder (GPU-REL-3): a failed effect /
+                        // particle shader disables only that pass; the base
+                        // quad/border/text pipeline still renders.
+                        if i <= 1 {
+                            eprintln!(
+                                "sofuu-gpu: [W_GPU_EFFECT_BYPASSED] {name} shader failed ({err}); bypassing this pass"
+                            );
+                            self.fx_programs[i].id = 0;
+                            self.effects_bypassed = true;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
             }
             self.blur_program = self.make_program("BLUR")?;
 
@@ -990,6 +1010,9 @@ impl GlesRenderer {
         fb_h: GLsizei,
     ) -> Result<(), String> {
         let api = self.api;
+        if let Some(diag) = crate::backend::validate_draw_list(dl) {
+            return Err(format!("{}: {}", diag.code, diag.detail));
+        }
         if dl.cmds.is_empty() {
             return Ok(());
         }
@@ -1061,6 +1084,10 @@ impl GlesRenderer {
                         continue;
                     }
                     if kind > 7 {
+                        continue;
+                    }
+                    if (5..=6).contains(&kind) && self.fx_programs[kind - 5].id == 0 {
+                        // Shader failed to compile at init; this pass is bypassed.
                         continue;
                     }
                     let stride = match kind {
@@ -1588,6 +1615,22 @@ impl GlesRenderer {
     /// Cache hits vs. misses for static-background backdrop blur reuse.
     pub fn blur_cache_stats(&self) -> (u64, u64) {
         (self.blur_cache_hits, self.blur_cache_misses)
+    }
+
+    /// True once when an effect/particle shader was bypassed after a compile failure.
+    pub fn take_effects_bypassed(&mut self) -> bool {
+        let was = self.effects_bypassed;
+        self.effects_bypassed = false;
+        was
+    }
+
+    /// Drop every cached static backdrop blur result (VRAM pressure retry).
+    pub fn purge_blur_cache(&mut self) {
+        if let Some(scratch) = self.blur_scratch.as_mut() {
+            for slot in &mut scratch.slots {
+                slot.key = None;
+            }
+        }
     }
 
     /// Thin wrapper over the backend-shared key so the GL and Vulkan caches hit

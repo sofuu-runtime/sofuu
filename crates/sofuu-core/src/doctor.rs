@@ -1048,6 +1048,36 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
         unavailable("PQC LAN tunnel: not built in this binary (feature pqc-lan; routes return pqc_disabled)");
     }
 
+    // ── 6c. GPU UI backend tiers (GPU-REL-4) ────────────────────────
+    // Mirrors `sofuu_gpu::contract::backend_tier`: Tier 1 is certified locally /
+    // in CI; Tier 2 is code-complete and awaits hardware certification (REM5).
+    section("ui-gpu");
+    let ui_tiers: &[(&str, bool)] = if cfg!(target_os = "macos") {
+        &[
+            ("macos metal", true),
+            ("macos cgl gl 3.3", true),
+            ("headless offscreen (libsofuu_gpu)", true),
+            ("vulkan (MoltenVK, when installed)", true),
+        ]
+    } else if cfg!(target_os = "windows") {
+        &[("windows win32/wgl", false), ("windows vulkan", false)]
+    } else if cfg!(target_os = "android") {
+        &[("android arm64 egl", false), ("android vulkan", false)]
+    } else {
+        &[("linux wayland/x11 egl", false), ("linux vulkan", false)]
+    };
+    for (name, tier1) in ui_tiers {
+        if *tier1 {
+            ok(&format!(
+                "GPU UI backend {name}: tier1 (certified locally / CI)"
+            ));
+        } else {
+            info(&format!(
+                "GPU UI backend {name}: tier2 (code-complete, awaiting hardware certification under REM5)"
+            ));
+        }
+    }
+
     // ── 7. Capability manifest (R1, T1.4) ──────────────────────────
     // Doctor asserts the build's own claims: a declared feature that fails
     // its probe, or a build compiled without a core feature, is a failure —

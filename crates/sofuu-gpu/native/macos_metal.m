@@ -1436,6 +1436,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLRenderPipelineState> effectPipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> particlePipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> backdropPipeline;
+@property (nonatomic, assign) BOOL effectsBypassed;
 @property (nonatomic, strong) id<MTLComputePipelineState> blurDownPipeline;
 @property (nonatomic, strong) id<MTLComputePipelineState> blurKawasePipeline;
 @property (nonatomic, strong) id<MTLTexture> atlasTexture;
@@ -1793,10 +1794,12 @@ static SofuuMacWindow* create_renderer_on_device(
         id<MTLComputePipelineState> blurDownPipe = make_compute_pipeline(device, lib, @"blur_downsample", &err);
         id<MTLComputePipelineState> blurKawasePipe = make_compute_pipeline(device, lib, @"blur_kawase", &err);
         if (!quadPipe || !ribbonPipe || !strokePipe || !glyphPipe ||
-            !effectPipe || !particlePipe || !backdropPipe ||
-            !blurDownPipe || !blurKawasePipe) {
+            !backdropPipe || !blurDownPipe || !blurKawasePipe) {
             NSLog(@"[sofuu-gpu] pipeline creation failed: %@", err);
             return NULL;
+        }
+        if (!effectPipe || !particlePipe) {
+            NSLog(@"[sofuu-gpu] [W_GPU_EFFECT_BYPASSED] effect/particle pipeline unavailable; those passes are bypassed");
         }
 
         MTLTextureDescriptor* texDesc = [MTLTextureDescriptor
@@ -1860,6 +1863,7 @@ static SofuuMacWindow* create_renderer_on_device(
         r.effectPipeline = effectPipe;
         r.particlePipeline = particlePipe;
         r.backdropPipeline = backdropPipe;
+        r.effectsBypassed = (effectPipe == nil || particlePipe == nil);
         r.blurDownPipeline = blurDownPipe;
         r.blurKawasePipeline = blurKawasePipe;
         r.atlasTexture = atlasTex;
@@ -2271,6 +2275,22 @@ void sofuu_macos_blur_cache_stats(void* winPtr, uint64_t* hitsOut, uint64_t* mis
     if (missesOut) *missesOut = win.blurCacheMisses;
 }
 
+/* Returns 1 once when effect/particle passes were bypassed after a shader failure. */
+int sofuu_macos_take_effect_bypass(void* winPtr) {
+    if (!winPtr) return 0;
+    SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
+    int was = win.effectsBypassed ? 1 : 0;
+    win.effectsBypassed = NO;
+    return was;
+}
+
+/* Drop the cached static backdrop blur textures (VRAM pressure retry path). */
+void sofuu_macos_purge_blur_cache(void* winPtr) {
+    if (!winPtr) return;
+    SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
+    invalidate_blur_cache(win);
+}
+
 static int render_drawlist(
     SofuuMacWindow* win,
     id<MTLTexture> target,
@@ -2482,13 +2502,13 @@ static int render_drawlist(
                 continue;
             }
 
-            if (dc.kind == 5 && effectB) {
+            if (dc.kind == 5 && effectB && win.effectPipeline) {
                 if (last_kind != 5) {
                     [enc setRenderPipelineState:win.effectPipeline];
                     last_kind = 5;
                 }
                 [enc setVertexBuffer:effectB offset:effectOff + (NSUInteger)dc.start * 80 atIndex:1];
-            } else if (dc.kind == 6 && particleB) {
+            } else if (dc.kind == 6 && particleB && win.particlePipeline) {
                 if (last_kind != 6) {
                     [enc setRenderPipelineState:win.particlePipeline];
                     last_kind = 6;

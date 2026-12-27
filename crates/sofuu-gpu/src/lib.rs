@@ -21,11 +21,16 @@ const _: () = assert!(sofuu_ui::draw::SOFUU_DRAW_ABI_VERSION == EXPECTED_GPU_DRA
 
 pub mod a11y;
 pub mod backend;
+pub mod contract;
 pub mod ffi;
-pub mod offscreen;
-pub mod surface;
-pub mod strip;
 mod loop_core;
+pub mod offscreen;
+pub mod strip;
+pub mod surface;
+
+pub use contract::{
+    backend_tier, gpu_codes, BackendError, BackendTier, FrameOutcome, GpuDiagnostic,
+};
 
 #[derive(Clone, Debug)]
 pub struct EmulatorWindow {

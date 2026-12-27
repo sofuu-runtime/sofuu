@@ -6,6 +6,9 @@
 
 use sofuu_ui::{DrawList, FrameUniforms, GlyphAtlas, InputEvent};
 
+pub use crate::contract::{
+    backend_tier, gpu_codes, gpu_warning, BackendError, BackendTier, FrameOutcome, GpuDiagnostic,
+};
 use crate::WindowConfig;
 
 #[cfg(target_os = "macos")]
@@ -22,13 +25,182 @@ pub mod android;
 
 pub mod gles;
 
-/// Convert SDF icon sprites into glyph instances 1:1 so draw-command sprite
-/// ranges keep their indices. The glyph shader is the same analytic-coverage
-/// SDF path, so icons stay crisp; non-icon sprites become zero-sized glyph
-/// instances until an image-atlas pass exists.
-pub(crate) fn sdf_icon_instances(dl: &sofuu_ui::DrawList) -> Vec<sofuu_ui::GlyphInstance> {
+/// Validate a [`DrawList`] before GPU upload: every command range must lie
+/// inside its target array and every vertex float must be finite.
+///
+/// Returns a typed `ui-contract-v1` diagnostic (`E_GPU_FATAL`) for the first
+/// violation, or `None` when the list is safe to upload.
+pub fn validate_draw_list(dl: &DrawList) -> Option<GpuDiagnostic> {
+    fn finite(values: &[f32]) -> bool {
+        values.iter().all(|v| v.is_finite())
+    }
+    let fatal = |detail: String| {
+        Some(
+            BackendError::Fatal(detail)
+                .to_diagnostic()
+                .with_retryable(false),
+        )
+    };
+    for (idx, cmd) in dl.cmds.iter().enumerate() {
+        let kind = cmd.kind as usize;
+        let len = match kind {
+            0 => dl.quads.len(),
+            1 => dl.ribbons.len(),
+            2 => dl.strokes.len(),
+            3 => dl.glyphs.len(),
+            // kind 4 indexes the derived icon instance list, one per sprite.
+            4 => dl.sprites.len(),
+            5 => dl.effects.len(),
+            6 => dl.particles.len(),
+            7 => dl.backdrops.len(),
+            _ => {
+                return fatal(format!(
+                    "DrawCmd[{idx}] has unknown kind {} (valid: 0..=7)",
+                    cmd.kind
+                ));
+            }
+        };
+        if cmd.count == 0 {
+            continue;
+        }
+        let start = cmd.start as usize;
+        let end = start.saturating_add(cmd.count as usize);
+        if end > len || start >= len {
+            return fatal(format!(
+                "DrawCmd[{idx}] kind {} range {start}..{end} is out of bounds (len {len})",
+                cmd.kind
+            ));
+        }
+    }
+    for (i, q) in dl.quads.iter().enumerate() {
+        if !finite(&q.rect) || !finite(&q.radii) || !finite(&q.params) {
+            return fatal(format!("QuadInstance[{i}] contains a non-finite value"));
+        }
+    }
+    for (i, r) in dl.ribbons.iter().enumerate() {
+        if ![
+            r.x0,
+            r.y0_top,
+            r.y0_bot,
+            r.x1,
+            r.y1_top,
+            r.y1_bot,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        {
+            return fatal(format!("RibbonInstance[{i}] contains a non-finite value"));
+        }
+    }
+    for (i, st) in dl.strokes.iter().enumerate() {
+        if !finite(&st.p0)
+            || !finite(&st.p1)
+            || ![
+                st.width,
+                st.feather,
+                st.dash_len,
+                st.gap_len,
+            ]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return fatal(format!("StrokeInstance[{i}] contains a non-finite value"));
+        }
+    }
+    for (i, g) in dl.glyphs.iter().enumerate() {
+        if !finite(&g.pos)
+            || !finite(&g.size)
+            || !finite(&g.uv)
+            || !g.px_range.is_finite()
+        {
+            return fatal(format!("GlyphInstance[{i}] contains a non-finite value"));
+        }
+    }
+    for (i, s) in dl.sprites.iter().enumerate() {
+        if !finite(&s.rect) || !finite(&s.uv) || !finite(&s.radii) {
+            return fatal(format!("SpriteInstance[{i}] contains a non-finite value"));
+        }
+    }
+    for (i, e) in dl.effects.iter().enumerate() {
+        if !finite(&e.rect) || !finite(&e.radii) || !finite(&e.params0) || !finite(&e.params1) {
+            return fatal(format!("EffectQuadInstance[{i}] contains a non-finite value"));
+        }
+    }
+    for (i, p) in dl.particles.iter().enumerate() {
+        if !finite(&p.pos) || !finite(&p.size) || !p.angle_rad.is_finite() {
+            return fatal(format!("ParticleInstance[{i}] contains a non-finite value"));
+        }
+    }
+    for (i, b) in dl.backdrops.iter().enumerate() {
+        if !finite(&b.rect) || !finite(&b.radii) || !finite(&b.params) {
+            return fatal(format!("BackdropRegion[{i}] contains a non-finite value"));
+        }
+    }
+    None
+}
+
+/// Count sprites that are not SDF icons (no image-atlas pass exists yet).
+pub(crate) fn count_unsupported_sprites(dl: &sofuu_ui::DrawList) -> usize {
     use sofuu_ui::draw::{SPRITE_FLAG_PREMULTIPLIED, SPRITE_FLAG_SDF};
     dl.sprites
+        .iter()
+        .filter(|s| {
+            !(s.tex_id == sofuu_ui::images::ICON_TEX_ID
+                && s.flags & SPRITE_FLAG_SDF != 0
+                && s.flags & SPRITE_FLAG_PREMULTIPLIED == 0)
+        })
+        .count()
+}
+
+/// `W_GPU_UNSUPPORTED_PRIMITIVE` diagnostic when the draw list contains
+/// non-icon sprites that must be skipped until the image-atlas pass exists.
+/// The diagnostic carries the first unsupported sprite's rect and the draw
+/// list viewport so annotations can box the exact primitive.
+pub(crate) fn unsupported_sprite_diagnostic(dl: &sofuu_ui::DrawList) -> Option<GpuDiagnostic> {
+    use sofuu_ui::draw::{SPRITE_FLAG_PREMULTIPLIED, SPRITE_FLAG_SDF};
+    let mut skipped = 0usize;
+    let mut first: Option<[f32; 4]> = None;
+    for s in &dl.sprites {
+        if !(s.tex_id == sofuu_ui::images::ICON_TEX_ID
+            && s.flags & SPRITE_FLAG_SDF != 0
+            && s.flags & SPRITE_FLAG_PREMULTIPLIED == 0)
+        {
+            skipped += 1;
+            if first.is_none() {
+                first = Some(s.rect);
+            }
+        }
+    }
+    if skipped == 0 {
+        return None;
+    }
+    let mut diag = BackendError::UnsupportedPrimitive {
+        kind: "sprite",
+        detail: format!(
+            "{skipped} non-icon sprite(s) skipped (image atlas pass not yet implemented)"
+        ),
+    }
+    .to_diagnostic();
+    if let Some(rect) = first {
+        diag = diag.with_rect(rect);
+    }
+    if let Some(clip) = dl.clips.first() {
+        diag = diag.with_viewport([clip.w, clip.h]);
+    }
+    Some(diag)
+}
+
+/// Convert SDF icon sprites into glyph instances 1:1 so draw-command sprite
+/// ranges keep their indices, and return a `W_GPU_UNSUPPORTED_PRIMITIVE`
+/// diagnostic for every non-icon sprite that must be skipped until the image
+/// atlas pass exists.
+pub(crate) fn sdf_icon_instances_with_diagnostics(
+    dl: &sofuu_ui::DrawList,
+) -> (Vec<sofuu_ui::GlyphInstance>, Vec<GpuDiagnostic>) {
+    let diagnostics: Vec<GpuDiagnostic> = unsupported_sprite_diagnostic(dl).into_iter().collect();
+    use sofuu_ui::draw::{SPRITE_FLAG_PREMULTIPLIED, SPRITE_FLAG_SDF};
+    let icons = dl
+        .sprites
         .iter()
         .map(|s| {
             let is_sdf_icon = s.tex_id == sofuu_ui::images::ICON_TEX_ID
@@ -48,7 +220,66 @@ pub(crate) fn sdf_icon_instances(dl: &sofuu_ui::DrawList) -> Vec<sofuu_ui::Glyph
                 flags: 0,
             }
         })
-        .collect()
+        .collect();
+    (icons, diagnostics)
+}
+
+/// Convenience wrapper that logs the unsupported-sprite diagnostics and
+/// returns only the glyph instances.
+pub(crate) fn sdf_icon_instances(dl: &sofuu_ui::DrawList) -> Vec<sofuu_ui::GlyphInstance> {
+    let (icons, diagnostics) = sdf_icon_instances_with_diagnostics(dl);
+    for d in &diagnostics {
+        eprintln!("sofuu-gpu: [{}] {}", d.code, d.detail);
+    }
+    icons
+}
+
+/// Log one `ui-contract-v1` diagnostic to stderr with its code.
+pub fn log_diagnostic(d: &GpuDiagnostic) {
+    eprintln!("sofuu-gpu: [{}] {}", d.code, d.detail);
+}
+
+/// For every non-icon sprite, emit a `W_GPU_UNSUPPORTED_PRIMITIVE`
+/// diagnostic. In dev/emu mode also append a magenta outlined placeholder
+/// quad at the sprite's rect so unsupported primitives stay visible instead
+/// of silently disappearing; production skips only the sprite and keeps the
+/// diagnostic.
+pub fn append_unsupported_sprite_placeholders(
+    dl: &mut sofuu_ui::DrawList,
+    dev_mode: bool,
+) -> Vec<GpuDiagnostic> {
+    use sofuu_ui::draw::{rgba8, QuadInstance, SPRITE_FLAG_PREMULTIPLIED, SPRITE_FLAG_SDF};
+    let unsupported: Vec<[f32; 4]> = dl
+        .sprites
+        .iter()
+        .filter(|s| {
+            !(s.tex_id == sofuu_ui::images::ICON_TEX_ID
+                && s.flags & SPRITE_FLAG_SDF != 0
+                && s.flags & SPRITE_FLAG_PREMULTIPLIED == 0)
+        })
+        .map(|s| s.rect)
+        .collect();
+    if unsupported.is_empty() {
+        return Vec::new();
+    }
+    if dev_mode {
+        let fill = rgba8(255, 0, 255, 48);
+        let border = rgba8(255, 0, 255, 255);
+        for rect in &unsupported {
+            dl.push_quad(QuadInstance {
+                rect: *rect,
+                radii: [2.0; 4],
+                color_top: fill,
+                color_bottom: fill,
+                border_color: border,
+                shadow_color: 0,
+                params: [1.5, 0.0, 0.0, 1.0],
+                clip_id: 0,
+                _pad: [0; 3],
+            });
+        }
+    }
+    unsupported_sprite_diagnostic(dl).into_iter().collect()
 }
 
 /// How many independent static backdrop blur results the GPU backends keep.
@@ -314,18 +545,30 @@ pub trait NativeWindowBackend {
     ) -> bool;
 
     /// Upload the frame's [`DrawList`] slices and present the swapchain frame.
-    fn render(&mut self, uniforms: &FrameUniforms, dl: &DrawList);
+    ///
+    /// Backends report a typed [`FrameOutcome`] or [`BackendError`]; the
+    /// scheduler in `loop_core` handles every outcome (retry, degrade, keep
+    /// the last-known-good frame, or exit with a typed error).
+    fn render(
+        &mut self,
+        uniforms: &FrameUniforms,
+        dl: &DrawList,
+    ) -> Result<FrameOutcome, BackendError>;
 
     /// Re-upload the CPU glyph atlas after runtime fallback packing changed it.
     ///
     /// [`GlyphAtlas::atlas_revision`] is monotonic, so the loop only calls this
     /// when the pixels (and possibly the texture height) actually changed. The
     /// default is a no-op for backends that own no glyph texture.
-    fn update_atlas(&mut self, _atlas: &GlyphAtlas) {}
+    fn update_atlas(&mut self, _atlas: &GlyphAtlas) -> Result<(), BackendError> {
+        Ok(())
+    }
 
     /// Re-upload the paged RGBA8 colour-emoji atlas after new pages were packed.
     /// The default is a no-op for backends without an emoji texture.
-    fn update_emoji(&mut self, _atlas: &GlyphAtlas) {}
+    fn update_emoji(&mut self, _atlas: &GlyphAtlas) -> Result<(), BackendError> {
+        Ok(())
+    }
 
     /// Reserved top safe-area inset (macOS frameless traffic lights); `0.0` elsewhere.
     fn top_inset(&self) -> f32 {
@@ -404,9 +647,15 @@ pub trait NativeWindowBackend {
     /// Android) and simply renders the first layer into the app viewport.
     /// GL/GLES/Vulkan hosts override it with viewport + scissor passes so the
     /// app pixels stay byte-identical to a screen-only window.
-    fn render_layers(&mut self, _surface: [f32; 2], layers: &[RenderLayer<'_>]) {
+    fn render_layers(
+        &mut self,
+        _surface: [f32; 2],
+        layers: &[RenderLayer<'_>],
+    ) -> Result<(), BackendError> {
         if let Some(first) = layers.first() {
-            self.render(&first.uniforms, first.dl);
+            self.render(&first.uniforms, first.dl).map(|_| ())
+        } else {
+            Ok(())
         }
     }
 
@@ -423,6 +672,10 @@ pub trait NativeWindowBackend {
 
     /// Rebuild swapchain/surface resources after [`Self::context_lost`].
     fn recover_context(&mut self) {}
+
+    /// Drop cached static backdrop blur results (VRAM pressure). Called by the
+    /// scheduler before retrying a `ResourceExhausted` frame.
+    fn purge_blur_cache(&mut self) {}
 }
 
 #[cfg(test)]
@@ -650,5 +903,115 @@ pub const fn compiled_backend_family() -> &'static str {
     )))]
     {
         "unsupported"
+    }
+}
+
+#[cfg(test)]
+mod degradation_tests {
+    use super::*;
+    use sofuu_ui::draw::{rgba8, SpriteInstance, SPRITE_FLAG_SDF};
+
+    fn sprite(tex_id: u32, flags: u32) -> SpriteInstance {
+        SpriteInstance::new([10.0, 20.0, 30.0, 40.0], [0.0, 0.0, 1.0, 1.0])
+            .with_tex(tex_id)
+            .with_flags(flags)
+    }
+
+    #[test]
+    fn non_icon_sprite_emits_diagnostic_and_dev_placeholder() {
+        let mut dl = DrawList::new();
+        dl.reset([100.0, 100.0]);
+        dl.push_sprite(sprite(1, 0)); // bound image texture, not the icon atlas
+        let quads_before = dl.quads.len();
+        let diags = append_unsupported_sprite_placeholders(&mut dl, true);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code, "W_GPU_UNSUPPORTED_PRIMITIVE");
+        assert_eq!(diags[0].stage, sofuu_ui::diagnostic::DiagnosticStage::Gpu);
+        assert_eq!(dl.quads.len(), quads_before + 1);
+        let q = dl.quads.last().expect("placeholder quad");
+        assert_eq!(q.rect, [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(q.border_color, rgba8(255, 0, 255, 255));
+        assert_eq!(q.color_top, rgba8(255, 0, 255, 48));
+        assert_eq!(q.params[0], 1.5);
+
+        // Production mode: diagnostic only, no placeholder quad.
+        let mut dl = DrawList::new();
+        dl.reset([100.0, 100.0]);
+        dl.push_sprite(sprite(1, 0));
+        let quads_before = dl.quads.len();
+        let diags = append_unsupported_sprite_placeholders(&mut dl, false);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(dl.quads.len(), quads_before);
+    }
+
+    #[test]
+    fn sdf_icon_sprite_has_no_diagnostic_and_no_placeholder() {
+        let mut dl = DrawList::new();
+        dl.reset([100.0, 100.0]);
+        dl.push_sprite(sprite(sofuu_ui::images::ICON_TEX_ID, SPRITE_FLAG_SDF));
+        let quads_before = dl.quads.len();
+        let diags = append_unsupported_sprite_placeholders(&mut dl, true);
+        assert!(diags.is_empty());
+        assert_eq!(dl.quads.len(), quads_before);
+    }
+
+    #[test]
+    fn validate_draw_list_rejects_bad_ranges_and_non_finite_vertices() {
+        use sofuu_ui::draw::{DrawCmd, GlyphInstance, QuadInstance};
+        let mut dl = DrawList::new();
+        dl.reset([100.0, 100.0]);
+        dl.push_quad(QuadInstance::default());
+        assert!(validate_draw_list(&dl).is_none());
+
+        // Out-of-bounds command range.
+        let mut bad = dl.clone();
+        bad.cmds.push(DrawCmd {
+            kind: 0,
+            start: 5,
+            count: 1,
+            _pad: 0,
+        });
+        let d = validate_draw_list(&bad).expect("out-of-bounds diagnostic");
+        assert_eq!(d.code, "E_GPU_FATAL");
+        assert_eq!(d.stage, sofuu_ui::diagnostic::DiagnosticStage::Gpu);
+        assert!(d.detail.contains("out of bounds"), "{}", d.detail);
+
+        // Unknown draw kind.
+        let mut bad = dl.clone();
+        bad.cmds.push(DrawCmd {
+            kind: 99,
+            start: 0,
+            count: 1,
+            _pad: 0,
+        });
+        let d = validate_draw_list(&bad).expect("unknown kind diagnostic");
+        assert!(d.detail.contains("unknown kind"), "{}", d.detail);
+
+        // Non-finite quad vertex.
+        let mut bad = dl.clone();
+        bad.quads[0].rect[2] = f32::NAN;
+        let d = validate_draw_list(&bad).expect("non-finite quad diagnostic");
+        assert!(d.detail.contains("QuadInstance[0]"), "{}", d.detail);
+
+        // Non-finite glyph.
+        let mut bad = DrawList::new();
+        bad.reset([100.0, 100.0]);
+        bad.glyphs.push(GlyphInstance {
+            pos: [f32::INFINITY, 0.0],
+            size: [1.0, 1.0],
+            uv: [0.0; 4],
+            color: 0,
+            px_range: 1.0,
+            clip_id: 0,
+            flags: 0,
+        });
+        bad.cmds.push(DrawCmd {
+            kind: 3,
+            start: 0,
+            count: 1,
+            _pad: 0,
+        });
+        let d = validate_draw_list(&bad).expect("non-finite glyph diagnostic");
+        assert!(d.detail.contains("GlyphInstance[0]"), "{}", d.detail);
     }
 }

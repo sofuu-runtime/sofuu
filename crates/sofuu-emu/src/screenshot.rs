@@ -86,6 +86,9 @@ pub struct ShotOptions {
     pub max_tiles: usize,
     /// Scroll gestures replayed after the patch stream.
     pub scrolls: Vec<ScrollAction>,
+    /// Strict verification: fail on any Error issue or GPU unsupported-primitive /
+    /// effect-bypass diagnostic, and write an annotated companion PNG.
+    pub strict: bool,
 }
 
 impl ShotOptions {
@@ -124,6 +127,15 @@ pub struct RenderJob {
     pub scrolls: Vec<ScrollAction>,
     #[serde(default)]
     pub fail_on_error: bool,
+    /// Optional backend request (`auto`, `software`, `metal`, `egl`, `wgl`, `vulkan`);
+    /// equivalent to `SOFUU_EMU_RENDERER` for this job.
+    #[serde(default)]
+    pub backend: Option<String>,
+    /// Strict verification mode (non-zero exit on Error issues or GPU
+    /// unsupported-primitive / effect-bypass diagnostics, plus an annotated
+    /// companion PNG).
+    #[serde(default)]
+    pub strict: bool,
     /// Optional multi-state filmstrip. Each tile carries its own config and
     /// app scene so callers can drive different scenarios/keyboards.
     #[serde(default)]
@@ -165,6 +177,8 @@ pub struct TileCapture {
 /// serialized (agents read paths instead of base64).
 #[derive(Clone, Debug, Serialize)]
 pub struct Captured {
+    /// Contract version of this report (`ui-contract-v1`).
+    pub contract: String,
     pub ok: bool,
     pub capture_png: Option<String>,
     pub mode: String,
@@ -177,6 +191,55 @@ pub struct Captured {
     /// Requested backend (`auto` unless `SOFUU_EMU_RENDERER` says otherwise).
     #[serde(default)]
     pub renderer_requested: String,
+    /// Backend the caller asked for (`auto`, `metal`, `egl`, `wgl`, `vulkan`, `software`).
+    #[serde(default)]
+    pub requested_backend: String,
+    /// Backend that actually produced the pixels.
+    #[serde(default)]
+    pub actual_backend: String,
+    /// Certification tier of the active backend (`tier1` / `tier2`).
+    #[serde(default)]
+    pub backend_tier: String,
+    /// True when auto mode fell back to the software rasterizer.
+    #[serde(default)]
+    pub degraded: bool,
+    /// Why the renderer degraded (`None` when not degraded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degrade_reason: Option<String>,
+    /// `ui-contract-v1` GPU diagnostics from offscreen rendering and fallbacks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<serde_json::Value>,
+    /// Strict verification mode was requested.
+    #[serde(default)]
+    pub strict: bool,
+    /// Frame id of the layout solve that produced the pixels.
+    #[serde(default)]
+    pub frame_id: u64,
+    /// Platform profile id (`android`, `ios`, `macos`, `windows`, `linux`).
+    #[serde(default)]
+    pub profile: String,
+    /// Logical app viewport `[w, h]`.
+    #[serde(default)]
+    pub viewport: [f32; 2],
+    /// Device pixel ratio (`physical / logical`).
+    #[serde(default)]
+    pub dpr: f32,
+    /// Canonical audit summary (errors/warnings/interactive nodes).
+    #[serde(default)]
+    pub audit_summary: sofuu_ui::AuditSummary,
+    /// Render performance counters for the frame.
+    #[serde(default)]
+    pub perf: sofuu_ui::AuditPerf,
+    /// Clean screenshot path (same as `capture_png`).
+    #[serde(default)]
+    pub screenshot_path: Option<String>,
+    /// Annotated screenshot path (annotated mode or the strict companion image).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotated_path: Option<String>,
+    /// Hit-test regions belong to the compiled frame (no stale rects after
+    /// resize/patch).
+    #[serde(default)]
+    pub hits_current: bool,
     pub capture_ms: f64,
     pub audit: sofuu_ui::AuditReport,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -192,6 +255,20 @@ impl Captured {
 
     pub fn to_json_pretty(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    /// True when strict verification failed: any Error issue, or any
+    /// `W_GPU_UNSUPPORTED_PRIMITIVE` / `W_GPU_EFFECT_BYPASSED` diagnostic.
+    pub fn strict_failed(&self) -> bool {
+        self.strict
+            && (self.audit.has_errors()
+                || self.diagnostics.iter().any(|d| {
+                    matches!(d["severity"].as_str(), Some("error"))
+                        || matches!(
+                            d["code"].as_str(),
+                            Some("W_GPU_UNSUPPORTED_PRIMITIVE") | Some("W_GPU_EFFECT_BYPASSED")
+                        )
+                }))
     }
 
     pub fn write_audit_json(&self, path: &Path) -> Result<(), String> {
@@ -219,6 +296,26 @@ pub struct FrameShot {
     pub renderer: &'static str,
     /// Requested backend from `SOFUU_EMU_RENDERER` (`auto` by default).
     pub renderer_requested: &'static str,
+    /// Requested backend (`auto` or an explicit name).
+    pub requested_backend: &'static str,
+    /// Backend that actually produced the pixels.
+    pub actual_backend: &'static str,
+    /// Certification tier of the active backend (`tier1` / `tier2`).
+    pub backend_tier: &'static str,
+    /// True when auto mode fell back to the software rasterizer.
+    pub degraded: bool,
+    /// Why the renderer degraded (`None` when not degraded).
+    pub degrade_reason: Option<String>,
+    /// `ui-contract-v1` GPU diagnostics from offscreen rendering and fallbacks.
+    pub diagnostics: Vec<serde_json::Value>,
+    /// Frame id of the layout solve that produced the pixels.
+    pub frame_id: u64,
+    /// Logical app viewport `[w, h]`.
+    pub viewport: [f32; 2],
+    /// Pixel scale factor.
+    pub dpr: f32,
+    /// Hit-test regions belong to the compiled frame (no stale rects).
+    pub hits_current: bool,
 }
 
 /// Compile a frame and audit it. `mode` only affects metadata (annotation is
@@ -309,16 +406,28 @@ pub fn render_frame_actions(
     let scale = pick_scale([g.width, g.height], g.scale, scale_limit);
     let bg = device_engine.theme.bg;
     let renderer_requested = crate::gpu::requested();
-    let (mut img, stats, renderer) =
+    let mut diagnostics: Vec<serde_json::Value> = Vec::new();
+    for d in app_engine
+        .sanitize_diagnostics()
+        .iter()
+        .chain(app_engine.layout_diagnostics().iter())
+        .chain(app_engine.text_diagnostics().iter())
+    {
+        if let Ok(v) = serde_json::to_value(d) {
+            diagnostics.push(v);
+        }
+    }
+    let (mut img, stats, renderer, backend_tier, degraded, degrade_reason) =
         match crate::gpu::render(&dl, &device_engine.atlas, [g.width, g.height], scale)? {
-            Some((pixels, render_ms, actual)) => {
+            crate::gpu::RenderOutcome::Gpu(frame) => {
+                diagnostics.extend(frame.diagnostics);
                 let width = (g.width * scale).round().max(1.0) as u32;
                 let height = (g.height * scale).round().max(1.0) as u32;
                 (
                     RgbaImage {
                         width,
                         height,
-                        pixels,
+                        pixels: frame.pixels,
                     },
                     RasterStats {
                         quads: dl.quads.len(),
@@ -327,12 +436,20 @@ pub fn render_frame_actions(
                         glyphs: dl.glyphs.len(),
                         sprites: dl.sprites.len(),
                         backdrops: dl.backdrops.len(),
-                        render_ms,
+                        render_ms: frame.render_ms,
                     },
-                    actual,
+                    frame.backend,
+                    frame.backend_tier,
+                    false,
+                    None,
                 )
             }
-            None => {
+            crate::gpu::RenderOutcome::SoftwareFallback {
+                reason,
+                diagnostics: gpu_diags,
+            } => {
+                diagnostics.extend(gpu_diags);
+                diagnostics.push(software_fallback_diagnostic(&reason));
                 let (img, stats) = rasterize(
                     &dl,
                     &device_engine.atlas,
@@ -340,7 +457,17 @@ pub fn render_frame_actions(
                     scale,
                     unpack(bg),
                 );
-                (img, stats, "software")
+                (img, stats, "software", "tier1", true, Some(reason))
+            }
+            crate::gpu::RenderOutcome::SoftwareRequested => {
+                let (img, stats) = rasterize(
+                    &dl,
+                    &device_engine.atlas,
+                    [g.width, g.height],
+                    scale,
+                    unpack(bg),
+                );
+                (img, stats, "software", "tier1", false, None)
             }
         };
 
@@ -372,6 +499,26 @@ pub fn render_frame_actions(
     audit.scale_factor = scale;
     audit.renderer = renderer.to_string();
     audit.renderer_requested = renderer_requested.to_string();
+    let hits_current = app_engine
+        .interaction
+        .hits_are_current(app_engine.frame_id());
+    if !hits_current {
+        if let Ok(v) = serde_json::to_value(
+            sofuu_ui::UiDiagnostic::error(
+                sofuu_ui::DiagnosticStage::Emu,
+                crate::codes::E_EMU_FRAME_STALE,
+                String::new(),
+                "hit-test regions are stale after settle (frame id mismatch)",
+            )
+            .with_retryable(true),
+        ) {
+            diagnostics.push(v);
+        }
+    }
+    audit.diagnostics = diagnostics
+        .iter()
+        .filter_map(|v| serde_json::from_value::<sofuu_ui::UiDiagnostic>(v.clone()).ok())
+        .collect();
     audit.frames_stepped = audit.frames_stepped.max(device_frames);
     audit.settled = audit.settled && device_settled;
     audit.perf = sofuu_ui::AuditPerf {
@@ -392,7 +539,60 @@ pub fn render_frame_actions(
         settled: device_settled,
         renderer,
         renderer_requested,
+        requested_backend: renderer_requested,
+        actual_backend: renderer,
+        backend_tier,
+        degraded,
+        degrade_reason,
+        diagnostics,
+        frame_id: app_engine.frame_id(),
+        viewport: app_size,
+        dpr: scale,
+        hits_current,
     })
+}
+
+/// Build the `W_EMU_SOFTWARE_FALLBACK` diagnostic recorded when auto mode uses
+/// the software rasterizer.
+fn software_fallback_ui_diagnostic(reason: &str) -> sofuu_ui::UiDiagnostic {
+    sofuu_ui::UiDiagnostic::warning(
+        sofuu_ui::DiagnosticStage::Emu,
+        crate::gpu::W_EMU_SOFTWARE_FALLBACK,
+        String::new(),
+        reason.to_string(),
+    )
+    .with_retryable(false)
+}
+
+/// JSON form of the `W_EMU_SOFTWARE_FALLBACK` diagnostic.
+fn software_fallback_diagnostic(reason: &str) -> serde_json::Value {
+    let diag = software_fallback_ui_diagnostic(reason);
+    serde_json::to_value(&diag).unwrap_or_else(|_| {
+        serde_json::json!({
+            "contract": "ui-contract-v1",
+            "stage": "emu",
+            "code": crate::gpu::W_EMU_SOFTWARE_FALLBACK,
+            "severity": "warning",
+            "detail": reason,
+        })
+    })
+}
+
+/// Path of the strict-mode companion annotated PNG beside `out`.
+pub(crate) fn annotated_out_path(out: &Path) -> PathBuf {
+    let stem = out
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "capture".to_string());
+    let ext = out
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "png".to_string());
+    let name = format!("{stem}.annotated.{ext}");
+    match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
 }
 
 /// Capture a single device frame (clean or annotated).
@@ -433,6 +633,7 @@ pub fn capture_patched(
         .out
         .clone()
         .unwrap_or_else(|| default_out(host, opts.mode));
+    let mut annotated_path: Option<String> = None;
     if opts.mode == CaptureMode::Annotated {
         annotate_audit(
             &mut shot.image,
@@ -442,11 +643,37 @@ pub fn capture_patched(
             host.app_size(false),
             shot.scale,
         );
+        annotated_path = Some(absolute(&out));
+    } else if opts.strict {
+        // Strict mode always leaves an annotated companion image so a visual
+        // model can see exactly where each diagnostic points.
+        let mut annotated = shot.image.clone();
+        annotate_audit(
+            &mut annotated,
+            &shot.audit,
+            &host.audit_rules(host.keyboard_open),
+            host.app_origin(),
+            host.app_size(false),
+            shot.scale,
+        );
+        let annotated_out = annotated_out_path(&out);
+        annotated.save_png(&annotated_out)?;
+        annotated_path = Some(absolute(&annotated_out));
     }
     shot.image.save_png(&out)?;
     shot.audit.capture_png = Some(absolute(&out));
+    let strict_failed = opts.strict
+        && (shot.audit.has_errors()
+            || shot.diagnostics.iter().any(|d| {
+                matches!(d["severity"].as_str(), Some("error"))
+                    || matches!(
+                        d["code"].as_str(),
+                        Some("W_GPU_UNSUPPORTED_PRIMITIVE") | Some("W_GPU_EFFECT_BYPASSED")
+                    )
+            }));
     let captured = Captured {
-        ok: !shot.audit.has_errors(),
+        contract: sofuu_ui::UI_CONTRACT_VERSION.to_string(),
+        ok: !shot.audit.has_errors() && !strict_failed,
         capture_png: Some(absolute(&out)),
         mode: opts.mode.as_str().to_string(),
         platform: host.profile.id.clone(),
@@ -455,13 +682,31 @@ pub fn capture_patched(
         height: shot.image.height,
         renderer: shot.renderer.to_string(),
         renderer_requested: shot.renderer_requested.to_string(),
+        requested_backend: shot.requested_backend.to_string(),
+        actual_backend: shot.actual_backend.to_string(),
+        backend_tier: shot.backend_tier.to_string(),
+        degraded: shot.degraded,
+        degrade_reason: shot.degrade_reason.clone(),
+        diagnostics: shot.diagnostics.clone(),
+        strict: opts.strict,
+        frame_id: shot.frame_id,
+        profile: host.profile.id.clone(),
+        viewport: shot.viewport,
+        dpr: shot.dpr,
+        audit_summary: shot.audit.summary.clone(),
+        perf: shot.audit.perf.clone(),
+        screenshot_path: Some(absolute(&out)),
+        annotated_path,
+        hits_current: shot.hits_current,
         capture_ms: start.elapsed().as_secs_f64() * 1000.0,
         audit: shot.audit,
         tiles: Vec::new(),
         image: shot.image,
     };
     if let Some(path) = &opts.audit_json {
-        captured.write_audit_json(path)?;
+        captured
+            .write_audit_json(path)
+            .map_err(|e| format!("{}: {e}", crate::codes::E_EMU_AUDIT_FAILED))?;
     }
     Ok(captured)
 }
@@ -602,6 +847,7 @@ pub fn capture_filmstrip(
     merged.capture_png = Some(absolute(&out));
     merged.viewport_px = [width as f32, height as f32];
     let captured = Captured {
+        contract: sofuu_ui::UI_CONTRACT_VERSION.to_string(),
         ok: !merged.has_errors(),
         capture_png: Some(absolute(&out)),
         mode: CaptureMode::Filmstrip.as_str().to_string(),
@@ -619,24 +865,70 @@ pub fn capture_filmstrip(
             .map(|(_, s)| s.renderer_requested)
             .unwrap_or("auto")
             .to_string(),
+        strict: opts.strict,
+        frame_id: rendered.first().map(|(_, s)| s.frame_id).unwrap_or(0),
+        profile: rendered
+            .first()
+            .map(|(t, _)| t.host.profile.id.clone())
+            .unwrap_or_else(|| "filmstrip".to_string()),
+        viewport: [width as f32, height as f32],
+        dpr: rendered.first().map(|(_, s)| s.dpr).unwrap_or(1.0),
+        audit_summary: rendered
+            .first()
+            .map(|(_, s)| s.audit.summary.clone())
+            .unwrap_or_default(),
+        perf: rendered
+            .first()
+            .map(|(_, s)| s.audit.perf.clone())
+            .unwrap_or_default(),
+        screenshot_path: Some(absolute(&out)),
+        annotated_path: None,
+        hits_current: rendered.iter().all(|(_, s)| s.hits_current),
+        requested_backend: rendered
+            .first()
+            .map(|(_, s)| s.requested_backend)
+            .unwrap_or("auto")
+            .to_string(),
+        actual_backend: rendered
+            .first()
+            .map(|(_, s)| s.actual_backend)
+            .unwrap_or("software")
+            .to_string(),
+        backend_tier: rendered
+            .first()
+            .map(|(_, s)| s.backend_tier)
+            .unwrap_or("tier1")
+            .to_string(),
+        degraded: rendered.iter().any(|(_, s)| s.degraded),
+        degrade_reason: rendered.iter().find_map(|(_, s)| s.degrade_reason.clone()),
+        diagnostics: rendered
+            .iter()
+            .flat_map(|(_, s)| s.diagnostics.iter().cloned())
+            .collect(),
         capture_ms: start.elapsed().as_secs_f64() * 1000.0,
         audit: merged,
         tiles: tile_captures,
         image: sheet,
     };
     if let Some(path) = &opts.audit_json {
-        captured.write_audit_json(path)?;
+        captured
+            .write_audit_json(path)
+            .map_err(|e| format!("{}: {e}", crate::codes::E_EMU_AUDIT_FAILED))?;
     }
     Ok(captured)
 }
 
 /// Execute a serialized render job (used by the CLI and the core bridge).
 pub fn run_job(job: RenderJob) -> Result<Captured, String> {
+    if let Some(requested) = job.backend.as_deref() {
+        crate::gpu::set_requested(requested)?;
+    }
     let mut opts = ShotOptions::new(job.mode);
     opts.out = job.out.as_ref().map(PathBuf::from);
     opts.audit_json = job.audit_json.as_ref().map(PathBuf::from);
     opts.scale_limit = job.scale_limit;
     opts.scrolls = job.scrolls.clone();
+    opts.strict = job.strict;
     if job.mode == CaptureMode::Filmstrip {
         if job.tiles.is_empty() {
             // A filmstrip with one implicit tile is still useful (labeled
@@ -877,6 +1169,194 @@ mod tests {
     }
 
     #[test]
+    fn capture_json_reports_requested_vs_actual_backend_and_diagnostics() {
+        let dir = tempdir();
+        let host = EmulatorHost::new(EmulatorConfig {
+            platform: "android".to_string(),
+            theme: ThemeMode::Light,
+            ..EmulatorConfig::default()
+        })
+        .unwrap();
+        let mut opts = ShotOptions::new(CaptureMode::Clean);
+        opts.out = Some(dir.join("diag.png"));
+        opts.scale_limit = Some(1.0);
+        let cap = capture(&host, app_scene(), &opts).expect("capture");
+        let v = serde_json::from_str::<serde_json::Value>(&cap.to_json()).expect("captured json");
+        assert_eq!(v["requested_backend"], crate::gpu::requested());
+        assert_eq!(v["actual_backend"], cap.renderer);
+        assert_eq!(v["degraded"], cap.degraded);
+        if cap.renderer == "software" && crate::gpu::requested() == "auto" {
+            assert_eq!(v["degraded"], true);
+            assert!(v["degrade_reason"].as_str().is_some());
+            assert!(
+                v["diagnostics"]
+                    .as_array()
+                    .map(|a| a.iter().any(|d| d["code"] == "W_EMU_SOFTWARE_FALLBACK"))
+                    .unwrap_or(false),
+                "software fallback must emit W_EMU_SOFTWARE_FALLBACK: {v}"
+            );
+        } else {
+            assert_eq!(v["degraded"], false);
+        }
+        // The software fallback diagnostic carries the ui-contract-v1 envelope.
+        let diag = software_fallback_diagnostic("no gpu");
+        assert_eq!(diag["contract"], "ui-contract-v1");
+        assert_eq!(diag["stage"], "emu");
+        assert_eq!(diag["code"], "W_EMU_SOFTWARE_FALLBACK");
+        assert_eq!(diag["severity"], "warning");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn annotate_audit_draws_contract_diagnostics() {
+        let rules = sofuu_ui::AuditRules {
+            platform: "android".into(),
+            viewport: [200.0, 200.0],
+            ..sofuu_ui::AuditRules::default()
+        };
+        let mut report = sofuu_ui::AuditReport::default();
+        report.diagnostics.push(
+            sofuu_ui::UiDiagnostic::error(
+                sofuu_ui::DiagnosticStage::Layout,
+                "E_UI_OVERFLOW",
+                "card",
+                "bottom edge exceeds parent",
+            )
+            .with_rect([10.0, 10.0, 100.0, 40.0]),
+        );
+        let mut with_diag = crate::image::RgbaImage::new(200, 200, [0, 0, 0, 255]);
+        annotate_audit(
+            &mut with_diag,
+            &report,
+            &rules,
+            [0.0, 0.0],
+            [200.0, 200.0],
+            1.0,
+        );
+        let mut without = crate::image::RgbaImage::new(200, 200, [0, 0, 0, 255]);
+        let empty = sofuu_ui::AuditReport::default();
+        annotate_audit(
+            &mut without,
+            &empty,
+            &rules,
+            [0.0, 0.0],
+            [200.0, 200.0],
+            1.0,
+        );
+        assert_ne!(
+            with_diag.pixels, without.pixels,
+            "diagnostic overlay must draw pixels"
+        );
+        assert!(
+            with_diag
+                .pixels
+                .chunks_exact(4)
+                .any(|p| p[0] > 150 && p[1] < 120),
+            "expected a red error box/label"
+        );
+    }
+
+    #[test]
+    fn strict_mode_surfaces_layout_error_and_writes_annotated_companion() {
+        use sofuu_ui::{Align, Axis, BoxStyle, NodeKind};
+        let dir = tempdir();
+        let host = EmulatorHost::new(EmulatorConfig {
+            platform: "android".to_string(),
+            theme: ThemeMode::Light,
+            ..EmulatorConfig::default()
+        })
+        .unwrap();
+        // Two children in a column with negative gap → E_UI_OVERLAP_SIBLINGS (Error).
+        let child = |id: &str| {
+            Node::new(
+                id,
+                NodeKind::Surface {
+                    style: BoxStyle {
+                        bg: Some(0xFF336699),
+                        radius: [4.0; 4],
+                        ..BoxStyle::default()
+                    },
+                    interactive: false,
+                    child: None,
+                },
+            )
+            .with_size(SizeSpec::Fill(1.0), SizeSpec::Px(30.0))
+        };
+        let root = Node::new(
+            "root",
+            NodeKind::Container {
+                axis: Axis::Column,
+                align: Align::Stretch,
+                gap: -10.0,
+                fold_width: None,
+                scrollable: false,
+                interactive: false,
+                style: None,
+                children: vec![child("a"), child("b")],
+            },
+        );
+        let scene = Scene::new("strict", ThemeMode::Light, root);
+        let mut opts = ShotOptions::new(CaptureMode::Clean);
+        opts.out = Some(dir.join("strict.png"));
+        opts.scale_limit = Some(1.0);
+        opts.strict = true;
+        let cap = capture(&host, scene, &opts).expect("strict capture");
+        assert!(cap.strict);
+        assert!(!cap.ok);
+        assert!(cap.strict_failed());
+        assert!(
+            cap.diagnostics
+                .iter()
+                .any(|d| d["code"] == "E_UI_OVERLAP_SIBLINGS"),
+            "diagnostics: {:?}",
+            cap.diagnostics
+        );
+        assert!(cap
+            .audit
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_UI_OVERLAP_SIBLINGS"));
+        let annotated = cap
+            .annotated_path
+            .clone()
+            .expect("strict annotated companion");
+        assert!(std::path::Path::new(&annotated).exists());
+        assert_ne!(cap.capture_png, Some(annotated));
+        assert_eq!(cap.screenshot_path, cap.capture_png);
+        assert_eq!(cap.profile, "android");
+        assert!(cap.viewport[0] > 0.0);
+        assert_eq!(cap.dpr, 1.0);
+        assert!(cap.frame_id > 0);
+        assert_eq!(cap.audit_summary.errors, cap.audit.summary.errors);
+
+        // JSON carries every cohesive ui-contract-v1 report field.
+        let v: serde_json::Value = serde_json::from_str(&cap.to_json()).expect("json");
+        for key in [
+            "ok",
+            "frame_id",
+            "renderer",
+            "profile",
+            "viewport",
+            "dpr",
+            "diagnostics",
+            "audit_summary",
+            "perf",
+            "screenshot_path",
+            "annotated_path",
+        ] {
+            assert!(v.get(key).is_some(), "missing cohesive report key `{key}`");
+        }
+        assert_eq!(v["strict"], true);
+        assert_eq!(v["contract"], "ui-contract-v1");
+        assert!(
+            matches!(v["backend_tier"].as_str(), Some("tier1") | Some("tier2")),
+            "backend_tier: {}",
+            v["backend_tier"]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn annotated_capture_draws_overlay_pixels() {
         let dir = tempdir();
         let host = EmulatorHost::new(EmulatorConfig {
@@ -1094,6 +1574,106 @@ mod tests {
     }
 
     #[test]
+    fn software_and_gpu_renderers_agree_on_core_primitives() {
+        use sofuu_ui::draw::{rgba8, QuadInstance, SpriteInstance, SPRITE_FLAG_SDF};
+        use sofuu_ui::icons::IconAtlas;
+
+        let host = EmulatorHost::new(EmulatorConfig {
+            platform: "android".to_string(),
+            device: Some("sofuu-phone-411".to_string()),
+            theme: ThemeMode::Light,
+            ..EmulatorConfig::default()
+        })
+        .unwrap();
+        let g = host.geometry();
+        let mut engine = UiEngine::new(
+            host.wrap_device_scene(app_scene(), false),
+            [g.width, g.height],
+        );
+        let mut dl = DrawList::new();
+        let _ = settle(&mut engine, &mut dl);
+
+        // Core primitives: quads + text + button are in `app_scene`; add an SDF
+        // icon sprite and a magenta placeholder fault box (the dev/emu overlay
+        // for unsupported primitives).
+        let icons = IconAtlas::builtin();
+        let uv = icons.uv("sparkles").expect("sparkles icon");
+        dl.push_sprite(
+            SpriteInstance::new([20.0, 360.0, 32.0, 32.0], uv)
+                .with_tint(rgba8(0, 0, 0, 255))
+                .with_flags(SPRITE_FLAG_SDF),
+        );
+        dl.push_quad(QuadInstance {
+            rect: [20.0, 400.0, 60.0, 40.0],
+            radii: [4.0; 4],
+            color_top: rgba8(255, 0, 255, 48),
+            color_bottom: rgba8(255, 0, 255, 48),
+            border_color: rgba8(255, 0, 255, 255),
+            shadow_color: 0,
+            params: [1.5, 0.0, 0.0, 1.0],
+            clip_id: 0,
+            _pad: [0; 3],
+        });
+
+        let bg = unpack(engine.theme.bg);
+        let (sw, _) = crate::raster::rasterize(&dl, &engine.atlas, [g.width, g.height], 1.0, bg);
+        let frame = match crate::gpu::render_for("auto", &dl, &engine.atlas, [g.width, g.height], 1.0)
+            .expect("gpu render outcome")
+        {
+            crate::gpu::RenderOutcome::Gpu(frame) => frame,
+            // No GPU on this host: the software path is the documented contract.
+            _ => return,
+        };
+        assert_eq!(sw.pixels.len(), frame.pixels.len());
+        let pixels = (sw.pixels.len() / 4).max(1);
+        let mut sum = 0u64;
+        let mut over32 = 0usize;
+        for (a, b) in sw.pixels.chunks_exact(4).zip(frame.pixels.chunks_exact(4)) {
+            let d = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+            sum += d as u64;
+            if d > 32 {
+                over32 += 1;
+            }
+        }
+        let mae = sum as f64 / sw.pixels.len() as f64;
+        let over32_pct = over32 as f64 * 100.0 / pixels as f64;
+        eprintln!(
+            "software<->gpu parity: pixels={pixels} mae={mae:.3} over32={over32} ({over32_pct:.2}%)"
+        );
+        assert!(
+            mae <= 1.0,
+            "software/gpu MAE {mae:.3} LSB exceeds 1.0 LSB"
+        );
+        assert!(
+            over32_pct <= 1.0,
+            "{over32_pct:.2}% of pixels differ by >32 LSB (expected only glyph AA edges)"
+        );
+
+        // Flat regions must agree closely: the root background and the centre of
+        // the placeholder fault box (quads are not AA-ambiguous there).
+        let at = |img: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * sw.width + x) * 4) as usize;
+            [img[i], img[i + 1], img[i + 2], img[i + 3]]
+        };
+        let center = at(&sw.pixels, 50, 420);
+        let center_gpu = at(&frame.pixels, 50, 420);
+        for c in 0..4 {
+            assert!(
+                center[c].abs_diff(center_gpu[c]) <= 4,
+                "placeholder box centre differs: sw={center:?} gpu={center_gpu:?}"
+            );
+        }
+        let bg_px = at(&sw.pixels, 200, 600);
+        let bg_gpu = at(&frame.pixels, 200, 620);
+        for c in 0..4 {
+            assert!(
+                bg_px[c].abs_diff(bg_gpu[c]) <= 2,
+                "background differs: sw={bg_px:?} gpu={bg_gpu:?}"
+            );
+        }
+    }
+
+    #[test]
     fn job_roundtrips_json() {
         let job = RenderJob {
             app: Some(app_scene()),
@@ -1105,11 +1685,15 @@ mod tests {
             patches: Vec::new(),
             scrolls: Vec::new(),
             fail_on_error: false,
+            backend: Some("auto".to_string()),
+            strict: true,
             tiles: Vec::new(),
         };
         let json = job.to_json();
         let back = RenderJob::from_json(&json).unwrap();
         assert_eq!(back.mode, CaptureMode::Filmstrip);
+        assert_eq!(back.backend.as_deref(), Some("auto"));
+        assert!(back.strict);
         assert!(back.app.is_some());
     }
 

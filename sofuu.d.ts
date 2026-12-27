@@ -2825,6 +2825,8 @@ export interface SofuuRuntime {
   fx?: SofuuFx;
   /** Tier-2 composable app kit (`sofuu.uiKit`), loaded with `sofuu.ui`. */
   uiKit?: SofuuUiKit;
+  /** Headless emulator verification & bounded AI repair surface (`sofuu.emu`). */
+  emu?: SofuuEmu;
   /**
    * The manifest's `build` block, registered at startup: exactly
    * `capabilities().build`, without building the whole manifest (which probes
@@ -4581,6 +4583,78 @@ export interface UiKitCatalogOptions {
 
 /** Body argument accepted by catalog widgets with a primary content slot. */
 export type UiKitBody = string | UiNode | UiNode[] | UiKitCatalogOptions;
+
+/** Job payload accepted by `sofuu.emu.verify` (`ui-contract-v1`). */
+export interface EmuVerifyJob {
+  app: Record<string, unknown>;
+  config?: Record<string, unknown>;
+  patches?: Array<Record<string, unknown>>;
+  max_attempts?: number;
+  auto_fix?: boolean;
+  out?: string;
+  annotated_out?: string;
+  backend?: 'auto' | 'software' | 'metal' | 'egl' | 'wgl' | 'vulkan';
+}
+
+/** Optional CLI overrides for `sofuu.emu.verify(job, opts)`. */
+export interface EmuVerifyOptions {
+  autoFix?: boolean;
+  maxAttempts?: number;
+  backend?: 'auto' | 'software' | 'metal' | 'egl' | 'wgl' | 'vulkan';
+  out?: string;
+  annotatedOut?: string;
+}
+
+/** Per-attempt trace recorded inside `EmuVerifyReport.history`. */
+export interface EmuVerifyAttemptTrace {
+  attempt: number;
+  ok: boolean;
+  code?: string;
+  errors: number;
+  warnings: number;
+  audit_errors: number;
+  audit_warnings: number;
+  signatures?: string[];
+  diagnostics?: Array<Record<string, unknown>>;
+  suggested_patches?: Array<Record<string, unknown>>;
+}
+
+/** Structured report returned by `sofuu.emu.verify` (`ui-contract-v1`). */
+export interface EmuVerifyReport {
+  contract: 'ui-contract-v1' | string;
+  ok: boolean;
+  outcome: 'clean' | 'fixed' | 'non_retryable' | 'cycle' | 'exhausted' | string;
+  code?: string;
+  attempt: number;
+  attempts: number;
+  max_attempts: number;
+  restored_lkg: boolean;
+  committed: boolean;
+  frame_id: number;
+  renderer: string;
+  requested_backend: string;
+  degraded: boolean;
+  profile: string;
+  viewport: [number, number];
+  dpr: number;
+  diagnostics: Array<Record<string, unknown>>;
+  errors: number;
+  warnings: number;
+  audit_errors: number;
+  audit_warnings: number;
+  history: EmuVerifyAttemptTrace[];
+  suggested_patches?: Array<Record<string, unknown>>;
+  screenshot_path?: string;
+  annotated_path?: string;
+  hits_current: boolean;
+}
+
+/** Headless UI emulator verification surface (`src/js/emu.js`). */
+export interface SofuuEmu {
+  /** Run the bounded AI repair loop (`sofuu ui verify`, `ui-contract-v1`). */
+  verify(job: EmuVerifyJob, opts?: EmuVerifyOptions): Promise<EmuVerifyReport>;
+  [key: string]: unknown;
+}
 
 export interface SofuuUiKit {
   tokens: {

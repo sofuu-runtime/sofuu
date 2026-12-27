@@ -337,12 +337,14 @@ fn annotate_audit_inner(
         /* Tag + severity + kind + node id: the same triple an agent reads in
          * audit.json, so the PNG alone is sufficient to name the failing
          * node without guessing coordinates from pixels. */
+        let issue_kind = if issue.code.is_empty() {
+            issue.kind.as_str().to_uppercase()
+        } else {
+            issue.code.clone()
+        };
         let text = format!(
             "[{}] {} {} - {}",
-            issue.tag,
-            label,
-            issue.kind.as_str().to_uppercase(),
-            issue.node_id
+            issue.tag, label, issue_kind, issue.node_id
         );
         let (tw, th) = ov.atlas.measure(&text, 8.0, true);
         let bx = (x + 2.0).min((app_size[0] - tw - 10.0).max(0.0));
@@ -354,6 +356,58 @@ fn annotate_audit_inner(
         let (lx, ly) = claim(placed, &mut placed_len, bx, preferred, tw + 6.0, th + 2.0, app_size);
         ov.quad(lx, ly, tw + 6.0, th + 2.0, rgba8(0, 0, 0, 205));
         ov.label(&text, lx, ly, 8.0, color, None);
+    }
+
+    // `ui-contract-v1` diagnostics (layout / text / GPU / emulator): a
+    // high-contrast tagged box matching the diagnostic tag and code. Tags
+    // continue after the audit's own tags so a PNG alone names every fault.
+    let mut next_tag = report
+        .issues
+        .iter()
+        .map(|i| i.tag)
+        .chain(report.nodes.iter().map(|n| n.tag))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    for diag in &report.diagnostics {
+        let (color, label) = match diag.severity {
+            Severity::Error => (RED, "ERROR"),
+            Severity::Warning => (AMBER, "WARN"),
+            Severity::Info => (BLUE, "INFO"),
+        };
+        let [x, y, w, h] = diag.rect;
+        let has_rect = x.is_finite()
+            && y.is_finite()
+            && w.is_finite()
+            && h.is_finite()
+            && w > 0.5
+            && h > 0.5;
+        if has_rect {
+            ov.box_rect(x, y, w, h, scale_alpha(color, 245.0), 2.0);
+        }
+        let node = if diag.node_id.is_empty() {
+            String::new()
+        } else {
+            format!(" - {}", diag.node_id)
+        };
+        let text = format!("[{next_tag}] {} {}{}", label, diag.code, node);
+        let (tw, th) = ov.atlas.measure(&text, 8.0, true);
+        let bx = if has_rect {
+            (x + 2.0).min((app_size[0] - tw - 10.0).max(0.0))
+        } else {
+            4.0
+        };
+        let preferred = if has_rect && y >= th + 5.0 {
+            y - th - 4.0
+        } else if has_rect {
+            (y + h + 2.0).min(app_size[1] - th - 2.0)
+        } else {
+            4.0
+        };
+        let (lx, ly) = claim(placed, &mut placed_len, bx, preferred, tw + 6.0, th + 2.0, app_size);
+        ov.quad(lx, ly, tw + 6.0, th + 2.0, rgba8(0, 0, 0, 215));
+        ov.label(&text, lx, ly, 8.0, color, None);
+        next_tag += 1;
     }
 
     let _ = rasterize_into(

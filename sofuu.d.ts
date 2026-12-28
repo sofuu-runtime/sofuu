@@ -580,6 +580,10 @@ export interface ProviderContext {
   readonly env: Record<string, string | undefined>;
   readonly cwd: string;
   readonly signal?: AbortSignal;
+  /** Endpoint override handed to the adapter (completeVia/streamVia opts). */
+  readonly baseUrl?: string;
+  /** API key handed to the adapter; adapters never read host secrets directly. */
+  readonly apiKey?: string;
   log(...parts: unknown[]): void;
   error(...parts: unknown[]): void;
 }

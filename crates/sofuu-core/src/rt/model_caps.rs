@@ -461,6 +461,12 @@ static TABLE: &[(&str, i32, i32, Thinking)] = &[
     ("bodybuilder", 128_000, 4_096, Thinking::None),
 ];
 
+#[cfg(not(feature = "infer"))]
+fn inspect_gguf_caps(_path: &str) -> Option<ModelCaps> {
+    None
+}
+
+#[cfg(feature = "infer")]
 fn inspect_gguf_caps(path: &str) -> Option<ModelCaps> {
     let clean = crate::infer::clean_model_path(path);
     let clean_str = clean.to_string_lossy().into_owned();

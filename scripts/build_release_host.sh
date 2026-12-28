@@ -29,13 +29,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-# Stage the companion dev/build/preview server beside ./sofuu. A plain
-# `cargo build --release` builds the workspace default-members, which
-# include crates/sofuu-web, so the binary is an output of the same build.
+# Stage the optional companion `sofuu-web` server when built (it is excluded
+# from workspace default-members so the core CLI build stays isolated; build
+# explicitly with `make web` or `cargo build --release -p sofuu-web`).
 stage_sofuu_web() {
     if [ ! -f target/release/sofuu-web ]; then
-        echo "ERROR: target/release/sofuu-web missing (workspace default-members include crates/sofuu-web)" >&2
-        return 1
+        echo "  (sofuu-web not built — excluded from default build; run 'make web' when needed)"
+        return 0
     fi
     rm -f sofuu-web && cp target/release/sofuu-web sofuu-web
     if [ "$(uname -s)" = "Darwin" ]; then

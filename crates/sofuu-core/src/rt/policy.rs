@@ -563,6 +563,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 /// same way `norm_host` is exported for the fetch path. A policy rule must not
 /// mean one thing to `evaluate` and another to the gate that enforces it —
 /// a spelling difference would be an allow the evaluator reports as a deny.
+#[cfg(feature = "robotics")]
 pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
     glob_match(pattern, text)
 }
@@ -1019,54 +1020,66 @@ pub fn evaluate(req: &serde_json::Value, policy: &serde_json::Value) -> serde_js
      * no telemetry yet — pass `state` in the request to ask about a specific
      * live situation instead of guessing at one. */
     if op == "hardware.send" {
-        let hp = crate::rt::mavlink_gate::HardwarePolicy::from_policy(policy);
-        let device = req.get("device").and_then(|v| v.as_str()).unwrap_or("");
-        let mut core = crate::rt::mavlink_link::LinkCore::new(device, hp);
-        if let Some(st) = req.get("state") {
-            if let Some(fix) = st.get("gps_fix_type").and_then(|v| v.as_u64()) {
-                core.state.gps_fix_type = fix as u8;
-            }
-            if let Some(hdop) = st.get("gps_hdop").and_then(|v| v.as_f64()) {
-                core.state.gps_hdop = Some(hdop as f32);
-            }
-            if st.get("gps_age_ms").and_then(|v| v.as_u64()).is_some() {
-                core.state.last_gps_ms = Some(0);
-            }
-            if let Some(home) = st.get("home").and_then(|v| v.as_array()) {
-                if home.len() == 2 {
-                    if let (Some(la), Some(lo)) = (home[0].as_f64(), home[1].as_f64()) {
-                        core.state.home = Some((la, lo));
+        #[cfg(not(feature = "robotics"))]
+        {
+            let _ = (policy, req);
+            return decision(
+                "deny",
+                "E_CAPABILITY",
+                "preview robotics module is not compiled into this build; rebuild with --features robotics",
+            );
+        }
+        #[cfg(feature = "robotics")]
+        {
+            let hp = crate::rt::mavlink_gate::HardwarePolicy::from_policy(policy);
+            let device = req.get("device").and_then(|v| v.as_str()).unwrap_or("");
+            let mut core = crate::rt::mavlink_link::LinkCore::new(device, hp);
+            if let Some(st) = req.get("state") {
+                if let Some(fix) = st.get("gps_fix_type").and_then(|v| v.as_u64()) {
+                    core.state.gps_fix_type = fix as u8;
+                }
+                if let Some(hdop) = st.get("gps_hdop").and_then(|v| v.as_f64()) {
+                    core.state.gps_hdop = Some(hdop as f32);
+                }
+                if st.get("gps_age_ms").and_then(|v| v.as_u64()).is_some() {
+                    core.state.last_gps_ms = Some(0);
+                }
+                if let Some(home) = st.get("home").and_then(|v| v.as_array()) {
+                    if home.len() == 2 {
+                        if let (Some(la), Some(lo)) = (home[0].as_f64(), home[1].as_f64()) {
+                            core.state.home = Some((la, lo));
+                        }
                     }
                 }
             }
+            let built = if let Some(msg) = req.get("message").and_then(|v| v.as_str()) {
+                let mut obj = req.clone();
+                if let Some(o) = obj.as_object_mut() {
+                    o.insert("type".into(), serde_json::Value::String(msg.to_string()));
+                }
+                crate::rt::mavlink_link::frame_from_json(&core, &obj)
+            } else {
+                Err("hardware.send needs a `message`".to_string())
+            };
+            return match built {
+                Ok(frame) => {
+                    let v = crate::rt::mavlink_gate::gate_send(
+                        &core.policy,
+                        &mut core.state,
+                        &crate::rt::mavlink_gate::SendRequest { device, frame: &frame },
+                        0,
+                        req.get("approved").and_then(|x| x.as_bool()).unwrap_or(false),
+                    );
+                    let reason: &str = if v.allowed {
+                        "the hardware gate allows this frame"
+                    } else {
+                        v.reason.as_str()
+                    };
+                    decision(if v.allowed { "allow" } else { "deny" }, v.rule, reason)
+                }
+                Err(e) => decision("deny", "R-HW/badRequest", &e),
+            };
         }
-        let built = if let Some(msg) = req.get("message").and_then(|v| v.as_str()) {
-            let mut obj = req.clone();
-            if let Some(o) = obj.as_object_mut() {
-                o.insert("type".into(), serde_json::Value::String(msg.to_string()));
-            }
-            crate::rt::mavlink_link::frame_from_json(&core, &obj)
-        } else {
-            Err("hardware.send needs a `message`".to_string())
-        };
-        return match built {
-            Ok(frame) => {
-                let v = crate::rt::mavlink_gate::gate_send(
-                    &core.policy,
-                    &mut core.state,
-                    &crate::rt::mavlink_gate::SendRequest { device, frame: &frame },
-                    0,
-                    req.get("approved").and_then(|x| x.as_bool()).unwrap_or(false),
-                );
-                let reason: &str = if v.allowed {
-                    "the hardware gate allows this frame"
-                } else {
-                    v.reason.as_str()
-                };
-                decision(if v.allowed { "allow" } else { "deny" }, v.rule, reason)
-            }
-            Err(e) => decision("deny", "R-HW/badRequest", &e),
-        };
     }
 
     let mut out = decision("allow", "R7/default", "no policy rule denies this operation");

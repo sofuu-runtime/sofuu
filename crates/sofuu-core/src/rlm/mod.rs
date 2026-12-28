@@ -15,7 +15,7 @@ pub mod sandbox;
 /// `episode`/`js_api` are pure state-machine checks over fixed inputs, while
 /// this module drives the same loop with replies from the shipped inference
 /// engine. Test-only, so the release binary is unchanged.
-#[cfg(test)]
+#[cfg(all(test, feature = "infer"))]
 mod real_model;
 
 use serde::{Deserialize, Serialize};

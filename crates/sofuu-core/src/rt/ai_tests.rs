@@ -1846,6 +1846,7 @@ use super::*;
 
     /// A local stream that ends without a completion signal is a LOST
     /// result: an unknown completion, never a silent success.
+    #[cfg(feature = "infer")]
     #[test]
     fn local_stream_without_a_completion_signal_is_lost() {
         let mut o = LocalStreamOutcome::default();
@@ -2001,9 +2002,11 @@ use super::*;
         // MS1.4 JS binding (`sofuu.ai.unloadModel`) exposes.
         assert_eq!(unload_model(None), 0);
         assert_eq!(unload_model(Some("/nonexistent/never-loaded.gguf")), 0);
+        #[cfg(feature = "infer")]
         assert_eq!(model_cache_max(), model_cache_max().max(1));
     }
 
+    #[cfg(feature = "infer")]
     #[test]
     fn lock_free_local_abort_tokens_cancel_and_release() {
         use std::sync::atomic::{AtomicBool, Ordering};

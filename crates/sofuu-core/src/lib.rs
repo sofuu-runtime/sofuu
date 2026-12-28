@@ -179,6 +179,7 @@ pub mod rlm;
 pub mod domains;
 pub use domains::kaze as sfs; // PLAN-KAZE-LANGUAGE: encapsulated under domains::kaze
 pub mod script_cmd; // PLAN-KAZE §3.4: `sofuu script run|check|compile|repl`
+#[cfg(feature = "robotics")]
 pub mod drone_cmd; // PLAN-DRONES §4.6: `sofuu drone observe|status|send|why|init`
 pub mod rt; // M1: event loop + promise bridge (replaces src/io/loop.c + promises.c)
 pub mod shipped; // shipped JS drivers beyond RLM: agent.js + web.js (PLAN-AGENTS)

@@ -1359,6 +1359,7 @@ if (globalThis.__kazeAsyncArena.code !== 'E_KAZE_MEMORY') throw new Error('wrong
     /// `--cap drone=udp:... --cap memory=ephemeral` pair builds a LiveHost over
     /// the silent link and the memory wrapper is applied above it, so save and
     /// recall still work (and are still traced).
+    #[cfg(feature = "robotics")]
     #[test]
     fn a_live_drone_host_keeps_an_ephemeral_memory_store() {
         use crate::domains::robotics::kaze_live::LiveHost;

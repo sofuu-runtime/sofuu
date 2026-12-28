@@ -24,8 +24,8 @@
 | **D03** | Autonomous AI Agents | Multi-step agent loops, turn-block context retention, hierarchical sub-agents, reactive triggers/evaluators, daemon & messaging channels | `src/js/{agent,agent_extras,triggers,evaluators,extractor,channels}.js`, `crates/sofuu-core/src/{agent_main,daemon_cmd,channel_config,chat}.rs` | Core |
 | **D04** | Tool Belt & Protocol Gates | Sandboxed built-in tools, OpenAPI bridge, keyless web search, SSRF/path firewall, native MCP client/server, hardened WASM sandbox | `crates/sofuu-core/src/mcp/`, `crates/sofuu-core/src/rt/{policy,mcp,wasm_plugin}.rs`, `src/js/{tools,plugins,web}.js` | Core (WASM hardened) |
 | **D05** | Kaze Language & Compiler | Dual human/machine `.kaze` parser, C99 emitter, arena bytecode VM, capability gates, standalone AOT executable packaging | `crates/sofuu-core/src/domains/kaze/`, `crates/sofuu-core/src/{compiler,micro_main,script_cmd}.rs`, `example-agents/` | Core |
-| **D06** | Hardware Inference Engine | Local GGUF/SafeTensors execution, Metal/CUDA kernels, `sofuu swarm` LAN layer pipelining, TinyMLP gates | `crates/sofuu-core/src/domains/infer/`, `crates/sofuu-core/src/ml/`, `crates/ml-train/` | Experimental Preview (Frozen) |
-| **D07** | Robotics & Edge Telemetry | MAVLink 2.0 protocol codec, Linux sysfs & v2 chardev GPIO, geofence/freshness safety gates, hardware actuation policy | `crates/sofuu-core/src/domains/robotics/`, `crates/sofuu-core/src/drone_cmd.rs` | Preview (live hardware unverified) |
+| **D06** | Hardware Inference Engine | Local GGUF/SafeTensors execution, Metal/CUDA kernels, `sofuu swarm` LAN layer pipelining, TinyMLP gates | `crates/sofuu-core/src/domains/infer/` (`--features infer`), `crates/sofuu-core/src/ml/`, `crates/ml-train/` | Frozen (opt-in feature, off by default) |
+| **D07** | Robotics & Edge Telemetry | MAVLink 2.0 protocol codec, Linux sysfs & v2 chardev GPIO, geofence/freshness safety gates, hardware actuation policy | `crates/sofuu-core/src/domains/robotics/` (`--features robotics`), `crates/sofuu-core/src/drone_cmd.rs` | Preview (opt-in feature, off by default) |
 | **D08** | CLI, Interactive TUI, Web Dev & REPL | Command dispatcher, interactive `chat` TUI, `serve`/`host`/`gateway`, `sofuu dev`/`web` JSX/TSX engine & `crates/sofuu-web/` SSR/router/HMR/AOT, `lint`/`test`/`doctor` | `src/js/{chat_tui,serve,test_runner}.js`, `crates/sofuu-core/src/{main,bundler,lint_cmd,test_cmd}.rs`, `crates/sofuu-core/src/frontend/`, `crates/sofuu-web/` | Core (`sofuu-web` parity wave) |
 | **D09** | Mobile & Native Embeddings | Android JNI/AAR bindings, GPU Android app shell, iOS/macOS Swift Package Manager bindings, C headers | `bindings/`, `sofuu-android/`, `sofuu-android-v-2/`, `sofuu-ios/`, `include/sofuu_embed.h` | Core / Edge |
 | **D10** | Desktop Presentation | Native `sofuu_ui_*` desktop shell and optional isolated GTK/WebKit Tauri companion | `sofuu-desktop/` (`native-shell/`, `src-tauri/`) | Experimental Preview |
@@ -75,6 +75,9 @@
 Standard repository verification checks across divisions:
 
 ```bash
+make gate-fast     # Tier 0 unified gate (scripts/sofuu_gate.py): static, size, ABI, sync, docs
+make gate          # + Tier 1 suites + Tier 2 runtime/resource invariants I1–I6
+make gate-full     # + Tier 3 heavy suites (lifecycle, stability, sanitizers, cross-OS)
 make bc-check      # Embedded bytecode snapshots match src/js/*.js sources
 make size-check    # Stripped release binary stays within 6.0 MiB ceiling
 make abi-check     # Exported C-ABI symbols match scripts/abi_symbols.txt
@@ -141,6 +144,16 @@ Master-plan phases M4 (agents, MCP, serving & multi-tenant parity) and M5 (`sofu
 - **D09 / D10 / D11 desktop, mobile & distribution:** desktop profile selection also persists to `~/.sofuu/config.json`; `make dist-dmg` builds a macOS `.dmg` (`make dist-deb` needs a dpkg host); public-surface audit script and Cloudflare Pages preview workflow added; iOS static archive default ceiling is 40 MiB.
 - **D08 / JS surface:** WinterCG `Headers`/`Request`/`Response`/`Blob`/`File`/`FormData` expanded and `fetch` accepts `Request`; `sofuu compile --target` can select a prebuilt foreign base binary without Mach-O patching/signing.
 
+## 10. Unified Gate & Tier-2 Runtime Delta — 2026-12-25
+
+Track 1 of the master plan landed on macOS arm64 (uncommitted; receipt [unified-gate-2026-12-25](docs/plans/receipts/unified-gate-2026-12-25.md)). `domains/infer/` stayed frozen; no model weights were downloaded.
+
+- **Verification entrypoint:** `scripts/sofuu_gate.py` (`make gate-fast` / `make gate` / `make gate-full`) orchestrates the existing scripts into tiers 0–3, writes one JSON receipt per run (`docs/plans/receipts/gate-<tier>-<UTC>.json`), and reports `PASS`/`FAIL`/`BLOCKED(reason)` only. Tier 0 **15 PASS**, Tier 1 **12 PASS · 0 FAIL · 2 BLOCKED**, Tier 2 **9 PASS**.
+- **D01 / D12 / D08 runtime invariants:** `scripts/gate_tier2_runtime.py` exercises `run`, `serve` (incl. host-mode SSE mid-stream disconnects), `chat` pty, `agent run` + stdio MCP, `mcp`, `ui emu --headless`, `daemon run`, `compile`, and `sofuu dev` in an isolated HOME/TMPDIR, enforcing I1–I6 against `scripts/gate-baseline.json` (`cold_start_ms 7.59`, `idle_rss_kb 18,368`, `peak_rss_kb 21,968`, `cpu_ms_per_op 21.58`, `qtsq_flush_p99_ms 36` with a 50 ms cap).
+- **Defects fixed while making the invariants hold:** UI idle poll loops removed (`UiChild::wait_event` condvar, `__worker ui` blocking pump → idle CPU ~0 %); `CURLOPT_RESOLVE` pin slist lifetime now owned by `FetchReq` (no use-after-free in `Curl_loadhostpairs`); 45 s MCP idle timer no longer armed with an empty pool and released by one-shot `agent run` (`disconnectMcp`); `web_embedded_payload` skips rodata `SFUUWEB2` literals; `sofuu dev` `exec`s the companion (one visible PID); `__orphan-guard` registered as an ephemeral tracked child; coordinator registry/socket/runtime-dir cleaned by `runtime_control::shutdown()` (engine teardown, `process.exit`, SIGINT/SIGTERM flag dispatch) and dead entries pruned on `install()`; `serve` fails closed when its configured brain cannot open (`E_CORRUPT`/`E_CAPABILITY`); `SOFUU_FAULT_INJECT @0` maps to unlimited.
+- **D04 / D08 JS surface fixes:** chunked `TextDecoder.decode` (removes O(n²) on large bodies), `ProviderContext.baseUrl`/`apiKey` typings, `plugin validate` rejects load-time unhandled rejections itself, cookbook discovery asserts every `plugins/*.ts`.
+- **CI (G4, wired):** `.github/workflows/gate.yml` runs Tier 0 + Tier 1 + a Tier 2 subset on macOS arm64 and static Tier 0 subsets on Linux x86_64/arm64 and Windows x86_64 (fix-forward). Heavy Tier 3 suites are wired into `sofuu_gate.py` but were not run end-to-end in this pass.
+
 ## 11. Storage — SQLite WAL Complete Default — 2026-12-26
 
 Builds on `dbf176d70` (Track 3 of the master plan) so **SQLite WAL** is the complete default across `sofuu.memory`, `W_BRAIN`, `sofuu.storage`, and the `sofuu brain` CLI even on QTSQ-linked builds (receipt: [qtsq-sqlite-fallback-2026-12-25](docs/plans/receipts/qtsq-sqlite-fallback-2026-12-25.md)).
@@ -149,3 +162,16 @@ Builds on `dbf176d70` (Track 3 of the master plan) so **SQLite WAL** is the comp
 - **D02 / `sofuu.storage` & `StorageBackend`:** `rt/storage.rs` now routes new directories and `.db`/`.sqlite`/`.sqlite3` paths to `rt/storage_sqlite.rs` (`storage.db`) via `StorageEntry`, leaving existing `storage_*.qtsq` directories on QTSQ. Added `rt/qtsq_store.rs` (`BackendKind::Qtsq` adapter) and `SqliteStoreConfig::require_encrypted` fail-closed guard (`E_CAPABILITY`).
 - **D02 / `sofuu brain` CLI:** added SQLite WAL handlers for `backup`, `restore` (checkpoint-truncate → copy → fsync → verify → atomic rename), `repair` (non-destructive verify/report), `rekey` (`sofuu.brain.capability` until audited AEAD is linked), and bare `migrate <db>` (`migrated: false, format: "sqlite-wal"`), plus top-K recall parity on `migrate --from qtsq --to sqlite --verify`.
 - **Verified (`2026-12-26`):** `sofuu-core` targeted unit tests **41 passed, 0 failed, 1 ignored** (2k/10k/50k Rust bench); `brain_binding` and `lifecycle_coordinator` integration tests **1/1** each; stripped `./sofuu` (`-p sofuu-core --bin sofuu`, SHA-1 `--pagesize 16384`) **6,288,016 B ≤ 6,291,456 B** (**3,440 B** headroom); `panic-ratchet`, `bc-check` (22/22), and `docs-lint` (732 files) clean. Full `make` stops early in unrelated `sofuu-ui` edits (`sofuu-ui/src/ir.rs`).
+
+## 12. Lean Core Separation & Opt-In Feature Gates — 2026-12-27
+
+Default workspace and `./sofuu` builds now carry only the core runtime — excluding standalone companion binaries (`sofuu-web`, `sofuu-emu`) from `default-members` and gating frozen/preview/legacy in-core modules behind opt-in Cargo features (off by default):
+
+- **Workspace `default-members` (`Cargo.toml`):** `sofuu-alloc`, `sofuu-core`, `sofuu-ffi`, `sofuu-capi` only (`sofuu-web` and `sofuu-emu` stay in `members` for isolated `cargo build/test -p <crate>`). Default core builds are fully decoupled from sibling `sofuu-ui/`.
+- **Opt-in `sofuu-core` features (all off by default, fail-closed `[E_CAPABILITY]` stubs):**
+  - `infer` (`infer-tests = ["infer"]`): gates frozen `domains/infer/` (**57,665 LOC**), `rt/model_caps.rs` GGUF probe, `rlm/real_model.rs`, `rt/ai.rs` local-engine paths, and `main.rs` `infer`/`swarm` commands via a minimal stub in `domains/mod.rs`.
+  - `robotics`: gates preview `domains/robotics/` (**8,614 LOC**), `drone_cmd`, `rt/mod.rs` re-exports, `domains/kaze/caps.rs` manifest, `rt/policy.rs` `hardware.send`, and `main.rs` `drone` command via a fail-closed `hardware` stub in `rt/mod.rs`.
+  - `web-legacy`: gates `frontend/{ai_worker,build,dev_server,runtime}` while keeping `frontend::transpile` always compiled for `.jsx`/`.tsx` script support.
+  - `pqc-lan`: already opt-in.
+- **Capability discovery:** `sofuu capabilities` (`capabilities.rs`) now reports `pqcLan`, `infer`, `robotics`, and `webLegacy` booleans matching the compiled feature set exactly.
+- **Verified (`2026-12-27`):** stripped lean `./sofuu` dropped from `6,288,016 B` (`3,440 B` headroom) to **`5,211,360 B` (`4.97 MiB`)** — **`1,080,096 B` (`+1.03 MiB`) headroom** with **0 warnings** in `sofuu-core`. `cargo check --bins`, `cargo check -p sofuu-core --bins --features infer,robotics,web-legacy`, `capabilities::` **6/6**, `panic-ratchet`, `bc-check` (22/22), and `docs-lint` all pass; live smoke test verified SQLite WAL `memory`/`kvHints` and `[E_CAPABILITY]` refusals on `infer`, `swarm`, `drone`, and `build`.

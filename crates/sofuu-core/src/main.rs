@@ -365,7 +365,12 @@ fn print_subcommand_help(cmd: &str) -> bool {
         "gateway" => print_gateway_help(),
         "infer" => print_infer_help(),
         "dev" | "web" => print_dev_help(),
-        "build" => sofuu_core::frontend::build::print_build_help(),
+        "build" => {
+            #[cfg(feature = "web-legacy")]
+            sofuu_core::frontend::build::print_build_help();
+            #[cfg(not(feature = "web-legacy"))]
+            println!("Usage: sofuu build [dir]\n\nRequires the sofuu-web companion (`cargo build -p sofuu-web`) or --features web-legacy.");
+        }
         "preview" => println!("Usage: sofuu preview [dir] [-p <port>] [--host <addr>] [--model <gguf>] [--mock]\n\nServe a `sofuu build` output without file-watch polling."),
         "chat" => print_chat_help(),
         "run" | "eval" => print_run_help(cmd),
@@ -503,7 +508,12 @@ fn print_subcommand_help(cmd: &str) -> bool {
         /* W7: `sofuu brain --help` — the module owns the page so the
          * subcommand list can never drift from the parser. */
         "brain" => sofuu_core::brain_cmd::print_help(),
-        "drone" => sofuu_core::drone_cmd::print_help(),
+        "drone" => {
+            #[cfg(feature = "robotics")]
+            sofuu_core::drone_cmd::print_help();
+            #[cfg(not(feature = "robotics"))]
+            println!("Usage: sofuu drone <subcommand>\n\nPreview robotics module is not compiled into this build; rebuild with --features robotics.");
+        }
         "version" | "licenses" | "help" => print_help(),
         _ => return false,
     }
@@ -1660,9 +1670,14 @@ fn cmd_agent(rt: &SofuuRuntime, args: &[String], on_error: Option<&str>) -> i32 
                    {{ headless: true, error_code: 'empty_response' }});
     }}
     {print}
+    /* One-shot CLI: drop pooled MCP clients and cancel the 45 s idle-grace
+     * timer, or it holds the event loop open for the full TTL after the
+     * answer was already printed. */
+    try {{ if (sofuu.agent && typeof sofuu.agent.disconnectMcp === 'function') sofuu.agent.disconnectMcp(); }} catch (eDm) {{}}
   }} catch (e) {{
     archiveAgent('error', 'failed', 'runtime', String((e && e.message) || e),
                  {{ headless: true, error_code: 'runtime' }});
+    try {{ if (sofuu.agent && typeof sofuu.agent.disconnectMcp === 'function') sofuu.agent.disconnectMcp(); }} catch (eDm2) {{}}
     throw e;
   }}
 }})().catch(function (e) {{ console.error(String((e && e.message) || e)); process.exit(1); }});"#
@@ -2371,6 +2386,7 @@ fn cmd_run(rt: &SofuuRuntime, path: &str) -> i32 {
 /// other target links the CPU engine alone, and a Mac without a usable Metal
 /// device falls back too. Used to keep `--gpu-layers` honest and to stop the
 /// banner advertising a CPU+GPU engine on a CPU-only build (audit A).
+#[cfg(feature = "infer")]
 fn infer_gpu_backend_available() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -2411,6 +2427,7 @@ fn infer_gpu_backend_available() -> bool {
 /// reach this from more than one command path, and only the first warning is
 /// information. `--cpu` / `--gpu-layers 0` never reach here, and a host whose
 /// GPU probe succeeds never warns.
+#[cfg(feature = "infer")]
 fn warn_gpu_layers_unavailable(requested: usize) {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
@@ -2442,6 +2459,7 @@ fn warn_gpu_layers_unavailable(requested: usize) {
 /// CPU engine is what runs either way, and normalising here keeps the banner
 /// and the load branch honest — after warning once (PC-05). `0` means
 /// `--cpu` / `--gpu-layers 0` and stays silent by contract.
+#[cfg(feature = "infer")]
 fn resolve_gpu_layers(requested: usize) -> usize {
     if requested > 0 && !infer_gpu_backend_available() {
         warn_gpu_layers_unavailable(requested);
@@ -2612,6 +2630,21 @@ fn find_web_binary() -> Option<std::path::PathBuf> {
 /// companion is installed so the caller can use the in-process fallback.
 fn run_web_companion(args: &[String]) -> Option<ExitCode> {
     let bin = find_web_binary()?;
+    /* On Unix, replace this process with the companion instead of leaving a
+     * wrapper parent behind: the dev server is then one visible PID (no
+     * invisible `sofuu-web` child for `runtime status`/the Tier-2 process
+     * audit to guess about), exactly like `sofuu daemon run` does. */
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // exec drops every other thread, so a coordinator registered by this
+        // process would leave its registry/socket behind: release it first.
+        sofuu_core::rt::runtime_control::shutdown();
+        let err = std::process::Command::new(&bin).args(args).exec();
+        eprintln!("\x1b[31mError:\x1b[0m could not run {}: {err}", bin.display());
+        Some(ExitCode::FAILURE)
+    }
+    #[cfg(not(unix))]
     match std::process::Command::new(&bin).args(args).status() {
         Ok(status) => Some(ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8)),
         Err(e) => {
@@ -5099,7 +5132,14 @@ fn main() -> ExitCode {
         }
         "dev" | "web" => {
             if let Some(code) = run_web_companion(&args[1..]) { return code; }
-            let mut port = 3000u16;
+            #[cfg(not(feature = "web-legacy"))]
+            {
+                eprintln!("\x1b[31mError:\x1b[0m [E_CAPABILITY] 'sofuu {cmd}' needs the sofuu-web companion (run: cargo build -p sofuu-web) or rebuild core with --features web-legacy");
+                return ExitCode::FAILURE;
+            }
+            #[cfg(feature = "web-legacy")]
+            {
+                let mut port = 3000u16;
             let mut host = "127.0.0.1".to_string();
             let mut root_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let mut model_path = None;
@@ -5166,16 +5206,33 @@ fn main() -> ExitCode {
             } else {
                 ExitCode::SUCCESS
             }
+            }
         }
         "build" => {
             if let Some(code) = run_web_companion(&args[1..]) { return code; }
-            let rc = sofuu_core::frontend::build::run_build_cli(&args[2..]);
-            ExitCode::from(rc.clamp(0, 255) as u8)
+            #[cfg(feature = "web-legacy")]
+            {
+                let rc = sofuu_core::frontend::build::run_build_cli(&args[2..]);
+                return ExitCode::from(rc.clamp(0, 255) as u8);
+            }
+            #[cfg(not(feature = "web-legacy"))]
+            {
+                eprintln!("\x1b[31mError:\x1b[0m [E_CAPABILITY] 'sofuu build' needs the sofuu-web companion (run: cargo build -p sofuu-web) or rebuild core with --features web-legacy");
+                ExitCode::FAILURE
+            }
         }
         "preview" => {
             if let Some(code) = run_web_companion(&args[1..]) { return code; }
-            let rc = sofuu_core::frontend::build::run_preview_cli(&args[2..]);
-            ExitCode::from(rc.clamp(0, 255) as u8)
+            #[cfg(feature = "web-legacy")]
+            {
+                let rc = sofuu_core::frontend::build::run_preview_cli(&args[2..]);
+                return ExitCode::from(rc.clamp(0, 255) as u8);
+            }
+            #[cfg(not(feature = "web-legacy"))]
+            {
+                eprintln!("\x1b[31mError:\x1b[0m [E_CAPABILITY] 'sofuu preview' needs the sofuu-web companion (run: cargo build -p sofuu-web) or rebuild core with --features web-legacy");
+                ExitCode::FAILURE
+            }
         }
         "inspect-binary" => cmd_inspect_binary(&args),
         "sdk-verify" => cmd_sdk_verify(&args),
@@ -5294,6 +5351,13 @@ fn main() -> ExitCode {
             if rc == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
         "infer" => {
+            #[cfg(not(feature = "infer"))]
+            {
+                eprintln!("\x1b[31mError:\x1b[0m [E_CAPABILITY] in-process inference engine is frozen and not compiled into this build; use an external OpenAI-compatible endpoint or rebuild with --features infer");
+                return ExitCode::FAILURE;
+            }
+            #[cfg(feature = "infer")]
+            {
             // Pool resilience smoke test (no model needed): drives the three
             // paths that used to kill the engine — nested dispatch, a throwing
             // task, and a normal job after the throw — on the live pool.
@@ -5900,6 +5964,7 @@ fn main() -> ExitCode {
                 }
             }
             ExitCode::SUCCESS
+            }
         }
         "ui" => {
             /* PLAN-GPU-PLATFORM-UI-EMULATOR: headless AI screenshots + the
@@ -6385,14 +6450,23 @@ fn main() -> ExitCode {
         }
         "swarm" => cmd_swarm(&args),
         "drone" => {
-            /* PLAN-DRONES §4.6: the MAVLink link, no QuickJS boot. Every frame
-             * crosses rt/mavlink_gate.rs; `drone why` explains a refusal. */
-            let sub: Vec<String> = args.get(2..).unwrap_or(&[]).to_vec();
-            let rc = sofuu_core::drone_cmd::run(&sub);
-            if rc == 0 {
-                ExitCode::SUCCESS
-            } else {
+            #[cfg(not(feature = "robotics"))]
+            {
+                let _ = args;
+                eprintln!("\x1b[31mError:\x1b[0m [E_CAPABILITY] preview robotics module is not compiled into this build; rebuild with --features robotics");
                 ExitCode::FAILURE
+            }
+            #[cfg(feature = "robotics")]
+            {
+                /* PLAN-DRONES §4.6: the MAVLink link, no QuickJS boot. Every frame
+                 * crosses rt/mavlink_gate.rs; `drone why` explains a refusal. */
+                let sub: Vec<String> = args.get(2..).unwrap_or(&[]).to_vec();
+                let rc = sofuu_core::drone_cmd::run(&sub);
+                if rc == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
             }
         }
         "brain" => {
@@ -6470,6 +6544,13 @@ fn print_swarm_help() {
     println!("  sofuu swarm leader --model ./model.gguf --workers 192.168.1.50:9001 --node 1/2 \"Hello world\"");
 }
 
+#[cfg(not(feature = "infer"))]
+fn cmd_swarm(_args: &[String]) -> ExitCode {
+    eprintln!("\x1b[31mError:\x1b[0m [E_CAPABILITY] in-process swarm/inference is frozen and not compiled into this build; rebuild with --features infer");
+    ExitCode::FAILURE
+}
+
+#[cfg(feature = "infer")]
 fn cmd_swarm(args: &[String]) -> ExitCode {
     if args.len() < 3 {
         print_swarm_help();

@@ -39,7 +39,7 @@ QTSQ_LIB_GUARD = $(firstword $(wildcard $(SOFUU_QTSQ_DIR)/libqtsq.a $(SOFUU_QTSQ
 # Targets
 # ──────────────────────────────────────────────────────────────────
 
-.PHONY: dist-dmg dist-deb public-surface-check real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight protocol-test serve-test c-only size-check release-pqc sdk-verify real-world-gates docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
+.PHONY: dist-dmg dist-deb public-surface-check real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight gate-fast gate gate-full protocol-test serve-test c-only size-check release-pqc sdk-verify real-world-gates docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
 	kaze-drift-check kaze-drift-strict kaze-embed embedded-kaze-gates clippy-ratchet panic-ratchet agent-size-report agent-overhead-check \
 	observability-stress asan fuzz-simd policy-dx modern-npm sbom sign-dist \
         deps scoreboard scoreboard-check cuda-check \
@@ -106,8 +106,6 @@ $(TARGET): cargo-build
 		rm -f sofuu-web && cp target/release/sofuu-web sofuu-web; \
 		if [ "$$(uname -s)" = "Darwin" ]; then strip sofuu-web 2>/dev/null || true; codesign --force --sign - sofuu-web 2>/dev/null || true; fi; \
 		echo "  \033[32mBuilt:\033[0m ./sofuu-web ($$(du -sh sofuu-web | cut -f1))"; \
-	else \
-		echo "  \033[31m✗ target/release/sofuu-web missing — workspace default-members must build it\033[0m"; exit 1; \
 	fi
 	@if [ -f target/release/sofuu-agent ]; then \
 		rm -f sofuu-agent && cp target/release/sofuu-agent sofuu-agent; \
@@ -606,6 +604,26 @@ self-test: $(TARGET)
 # the relevant individual sections; see RULES §3.3 and TESTING.md.
 preflight:
 	@bash scripts/preflight.sh
+
+# ── Unified reliability, resource & test gate (PLAN-UNIFIED-RELIABILITY-AND-TEST-GATE) ──
+# One authoritative entrypoint over the existing scripts: every check ends as
+# PASS | FAIL | BLOCKED(reason) and one JSON receipt lands in
+# docs/plans/receipts/gate-<tier>-<UTC>.json. Never loosens a threshold.
+#   make gate-fast  → Tier 0 (static, size, ABI, sync, drift, docs)
+#   make gate       → Tier 0 + Tier 1 + Tier 2 (make gate TIER=1 for one tier)
+#   make gate-full  → Tier 0 + Tier 1 + Tier 2 + Tier 3
+# Extra flags (--strict, --require-no-blocked, --only t0-…) go in GATE_ARGS.
+GATE_ARGS ?=
+TIER ?=
+
+gate-fast:
+	@python3 scripts/sofuu_gate.py --tier 0 $(GATE_ARGS)
+
+gate:
+	@python3 scripts/sofuu_gate.py --tier $(if $(TIER),$(TIER),0,1,2) $(GATE_ARGS)
+
+gate-full:
+	@python3 scripts/sofuu_gate.py --tier all $(GATE_ARGS)
 
 # The Kaze surface gate (PLAN-AUDIT-REMEDIATION §4 Task 2.1).
 # Two Kaze engines live in this tree and drifted silently once already, so this

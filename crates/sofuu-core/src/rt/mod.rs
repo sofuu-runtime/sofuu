@@ -74,9 +74,61 @@ pub mod async_context; // Phase 4: Native AsyncLocalStorage & Agent Context Prop
 pub mod sandbox; // Phase 5: Deterministic Agent Sandboxing & Fuel Meters
 pub mod policy; // S4 (R7): one policy evaluator for tools/shell/fs/net/MCP
 pub mod fault_inject; // M2.8 RV2: SOFUU_FAULT_INJECT deterministic fault points
+#[cfg(feature = "robotics")]
 pub use crate::domains::robotics::{
     drone_ops, gpio, hardware, kaze_live, mavlink, mavlink_gate, mavlink_js, mavlink_link,
 };
+#[cfg(not(feature = "robotics"))]
+pub mod hardware {
+    //! Fail-closed stub when the preview robotics module (`--features robotics`)
+    //! is excluded from the build.
+    #[derive(Clone, Debug)]
+    pub struct Denial {
+        pub code: &'static str,
+        pub rule: &'static str,
+        pub reason: String,
+    }
+    fn disabled(what: &str) -> Denial {
+        Denial {
+            code: "E_CAPABILITY",
+            rule: "feature/robotics",
+            reason: format!(
+                "{what} requires the preview robotics module (rebuild with --features robotics)"
+            ),
+        }
+    }
+    pub fn validate_grant(family: &str, _backend: &str) -> Result<(), Denial> {
+        let f = family.trim();
+        if matches!(f, "drone" | "mavlink" | "gpio" | "device" | "robotics") {
+            Err(disabled(f))
+        } else {
+            Ok(())
+        }
+    }
+    pub fn authorise(
+        _declared: &[String],
+        _grants: &[String],
+        _policy: Option<&serde_json::Value>,
+        family: &str,
+        _verb: &str,
+    ) -> Result<(), Denial> {
+        validate_grant(family, "")
+    }
+    pub fn authorise_runtime_policy(
+        _policy: &serde_json::Value,
+        family: &str,
+        _verb: &str,
+    ) -> Result<(), Denial> {
+        validate_grant(family, "")
+    }
+    pub fn validate_arguments(
+        family: &str,
+        _verb: &str,
+        _args: &[serde_json::Value],
+    ) -> Result<(), Denial> {
+        validate_grant(family, "")
+    }
+}
 pub mod events; // P2 (R6): the unified event envelope + session event log
 pub mod state; // PLAN-AUTONOMOUS-REACTIVE-RUNTIME P1: `sofuu.state` operational KV/cooldowns
 pub mod observability; // OBSERVABILITY: run logs, checkpoints, crash cards (reads `events`)

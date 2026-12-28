@@ -356,6 +356,7 @@ dependencies = [
  "cc",
  "libc",
  "png",
+ "serde",
  "serde_json",
  "sofuu-alloc",
  "sofuu-raster",

@@ -26,9 +26,11 @@ pub trait Subsystem: Send + Sync {
 /// Replaces monolithic scattered registration calls in `rt/engine.rs`.
 pub fn init_subsystems(ctx: *mut JSContext) -> Result<(), &'static str> {
     let subsystems: &[&dyn Subsystem] = &[
+        #[cfg(feature = "robotics")]
         &crate::domains::robotics::RoboticsSubsystem,
         &crate::domains::memory::MemorySubsystem,
         &crate::domains::kaze::KazeSubsystem,
+        #[cfg(feature = "infer")]
         &crate::domains::infer::InferSubsystem,
     ];
 

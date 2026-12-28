@@ -30,15 +30,16 @@ The explicit area names and Rust name filters are:
 | `diagnostics` | `rt::diag_contract::` |
 | `rlm` | `rlm::` |
 
-> **Custom inference freeze (`2026-12-06`):** Development and testing of the
-> in-tree local inference engine (`crates/sofuu-core/src/domains/infer/` and
-> `infer-tests`) are **frozen until explicitly resumed**. `scripts/preflight.sh`
-> and normal test targets skip frozen inference suites unless
-> `SOFUU_RUN_FROZEN_INFER=1` is set intentionally. Note also that
-> `cargo test -p sofuu-core --lib` currently has an open `E0061` compile break
-> in `crates/sofuu-core/src/rt/brain_worker.rs` (`reopened.recall(...)` missing
-> 3rd argument) tracked in
-> [REMAINING-MISSING-AND-BUGS.md](REMAINING-MISSING-AND-BUGS.md).
+> **Opt-in / frozen feature isolation (`2026-12-27`):** Default `./sofuu` and
+> `default-members` (`sofuu-alloc`, `sofuu-core`, `sofuu-ffi`, `sofuu-capi`)
+> exclude standalone companions (`sofuu-web`, `sofuu-emu`) and off-by-default
+> features (`infer` / `infer-tests`, `robotics`, `web-legacy`, `pqc-lan`).
+> Test subsystems in isolation with:
+> - `cargo test -p sofuu-web` / `cargo test -p sofuu-emu`
+> - `cargo test -p sofuu-core --features robotics --lib domains::robotics`
+> - `cargo check -p sofuu-core --bins --features infer,robotics,web-legacy`
+> - Custom inference (`domains/infer/`) remains **frozen since `2026-12-06`** —
+>   run only intentionally with `--features infer-tests` and `SOFUU_RUN_FROZEN_INFER=1`.
 
 These use the existing offline preflight Rust gate and its scripted-model
 exclusions. They compile the `sofuu-core` library test binary and execute only
@@ -109,6 +110,59 @@ After changing the selection or result-reporting logic itself, run
 `python3 scripts/test-focused-runner.py`. It exercises the real Rust and
 contract runners, so it needs an executable `./sofuu` and an offline Cargo
 build environment; it does not substitute model or tool backends.
+
+## Unified Gate (All Tiers)
+
+`scripts/sofuu_gate.py` is the single authoritative gate over the existing
+scripts. Every check ends in exactly one status — `PASS`, `FAIL`, or
+`BLOCKED` with a named reason (never `SKIP`) — and one JSON receipt is
+written to `docs/plans/receipts/gate-<tier>-<UTC>.json` (override `--out`),
+with full per-check logs under `target/gate-logs/`. Runs use an isolated
+temp root (HOME/TMPDIR/XDG for runtime checks) and tear down their process
+groups in `finally`.
+
+```sh
+make gate-fast                       # Tier 0: static, caps, sync, drift, docs (~90–110 s)
+make gate                            # Tier 0 + Tier 1 suites + Tier 2 invariants
+make gate TIER=1                     # one tier: TIER=0|1|2|3 or a comma list
+make gate-full                       # + Tier 3 heavy suites (lifecycle, stability, …)
+make gate GATE_ARGS="--strict"       # FAIL -> exit 1; BLOCKED -> exit 2 (--require-no-blocked)
+python3 scripts/sofuu_gate.py --tier 0 --list
+python3 scripts/sofuu_gate.py --tier 1 --only t1-core-bin,t1-dx-cli-e2e
+```
+
+Tier 2 (`scripts/gate_tier2_runtime.py`) drives the shipped binary through
+real OS surfaces (`run`, `serve`, `chat` pty, `agent run` + stdio MCP, `mcp`,
+`ui emu --headless`, `daemon run`, `compile`, `sofuu dev`) in an isolated
+HOME/TMPDIR and enforces the six runtime invariants:
+
+- **I1** zero invisible background execution — every live child must appear
+  in `sofuu runtime status --json`
+- **I2** zero unnecessary/orphan processes — none before demand, none alive
+  > 2 s after exit / SIGTERM / SIGKILL
+- **I3** idle CPU ≤ 0.5 % over the 10 s quiet window
+- **I4** flat leak slope (RSS ≤ 64 KiB/100 ops with a 4 MiB noise floor for
+  allocator steps), `fd_delta == 0`, zero temp leftovers
+- **I5** zero exit-0-on-fault / hang / missing structured diagnostic across
+  targeted fault variants (`SOFUU_FAULT_INJECT`, corrupt brain, bad flags)
+- **I6** envelope regression vs `scripts/gate-baseline.json` (> +15 % on
+  stable metrics, hard 50 ms cap on `qtsq_flush_p99_ms`)
+
+```sh
+python3 scripts/gate_tier2_runtime.py --binary ./sofuu
+python3 scripts/gate_tier2_runtime.py --only run,serve,compile
+python3 scripts/gate_tier2_runtime.py --update-baseline   # refresh scripts/gate-baseline.json
+```
+
+The baseline holds `cold_start_ms`, `idle_rss_kb`, `peak_rss_kb`,
+`cpu_ms_per_op`, and `qtsq_flush_p99_ms` with its caps documented in the
+file. Tier 1's `t1-boundary-matrix` and model-dependent contract rows report
+`BLOCKED` (named prerequisites) rather than passing; they are coverage gaps,
+not passes. Exit codes: `0` no `FAIL` (BLOCKED tolerated), `1` any `FAIL`,
+`2` `BLOCKED` under `--require-no-blocked`/`--strict`. Tier 3 chains the
+heavy suites (`whole_system_lifecycle_gate`, `real_world_gates`,
+`allocator_retention`, `stability_gates`, `endurance_1000`, `sdk_verify`,
+`ui-gates`, ASan/fuzz, cross-OS CI runner scan).
 
 ## Full Gates
 

@@ -82,9 +82,9 @@ sofuu serve --brain ./brain.db
 * **Plugins & Tools (`sofuu plugin`):** Drop-in JS/TS (`defineTool`, `defineProvider`, `defineService`) or WASM tools with schema validation, circuit breakers, and MCP export.
 * **Messaging Channels (`sofuu.channels`):** Telegram, WhatsApp Cloud API, Slack/Discord/ntfy webhooks, and `sofuu gateway` with strict inbound policy checks ([CHANNELS.md](CHANNELS.md)).
 * **Embeddable C ABI (`libsofuu`):** Pure-interpreter core (no JIT) with Swift (`sofuu-ios/`, `sofuu-macos/`), Kotlin (`sofuu-android-v-2/`), and C (`sofuu-capi`) bindings for mobile, desktop, and edge hardware.
-* **Native GPU UI (`sofuu-ui`, `sofuu-gpu`, `sofuu-emu`):** Pure-Rust Scene IR compiler and native Metal / Vulkan / OpenGL / GLES compositor (zero WebView/browser) for AI interfaces and design previews.
-* **Adaptive Lifecycle & PQC (`sofuu-pqc`):** On-demand worker coordinator (`sofuu runtime status|drain`) and post-quantum cryptography primitives (`ML-KEM-768`, `ML-DSA`, `X25519` hybrid).
-* **Preview & Frozen Modules:** Robotics/MAVLink telemetry gates stay experimental preview; custom in-process local inference (`domains/infer/`) is frozen as of `2026-12-06` (production local workloads use external `llamacpp`/Ollama servers or cloud providers).
+* **Native GPU UI (`sofuu-ui`, `sofuu-gpu`, `sofuu-emu`):** Pure-Rust Scene IR compiler and native Metal / Vulkan / OpenGL / GLES compositor (zero WebView/browser) — built separately from the lean CLI (`cargo build -p sofuu-emu`, `cargo build -p sofuu-gpu --release`).
+* **Adaptive Lifecycle & PQC (`sofuu-pqc`):** On-demand worker coordinator (`sofuu runtime status|drain`) and post-quantum cryptography primitives (`ML-KEM-768`, `ML-DSA`, `X25519` hybrid; LAN tunnel opt-in via `--features pqc-lan`).
+* **Opt-In / Frozen Modules (excluded from default `./sofuu`):** `sofuu-web` and `sofuu-emu` live in standalone crates outside `default-members` (`cargo build -p sofuu-web`, `cargo build -p sofuu-emu`); in-core preview robotics (`--features robotics`), legacy web server (`--features web-legacy`), and frozen in-process inference (`--features infer`, frozen `2026-12-06`) are off by default and fail closed with `[E_CAPABILITY]`. Check active flags anytime via `sofuu capabilities`.
 
 </details>
 
@@ -115,8 +115,15 @@ make
 # Optional: link legacy QTSQ codec support for reading/migrating .qtsq stores
 # export SOFUU_QTSQ_DIR=~/projects/qtsq && make -C "$SOFUU_QTSQ_DIR" && SOFUU_QTSQ_DIR="$SOFUU_QTSQ_DIR" make
 
+# Optional: build standalone companions or opt-in core features
+# cargo build --release -p sofuu-web     # web dev/build/AOT companion
+# cargo build --release -p sofuu-emu     # UI emulator companion (needs sibling sofuu-ui/)
+# cargo build --release -p sofuu-core --bin sofuu --features robotics,web-legacy,infer,pqc-lan
+
 # 3. Verify locally
 ./sofuu doctor
+make gate-fast     # unified gate, Tier 0 (static/caps/ABI/docs)
+make gate          # unified gate, Tier 0 + Tier 1 suites + Tier 2 runtime invariants
 ```
 
 See [TESTING.md](TESTING.md) and [SECURITY.md](SECURITY.md) for verification suites and security posture, and [CHANGELOG.md](CHANGELOG.md) for recent changes.

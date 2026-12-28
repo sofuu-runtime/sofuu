@@ -24,6 +24,7 @@ use sofuu_ffi::qjs::{self, JSContext, JSValue, JSValueConst};
 use sofuu_ffi::uv::{self, UvCheck, UvHandle, UvPoll, UvTimer};
 
 use crate::rt::event_loop::sofuu_loop_get;
+#[cfg(feature = "infer")]
 use crate::rt::local_tools::{ParsedCall, ToolCallParser, ToolEvent};
 use crate::rt::promise::{
     sofuu_flush_jobs, sofuu_promise_new, sofuu_promise_reject, sofuu_promise_resolve,
@@ -3735,6 +3736,7 @@ fn require_model(m: Option<&str>) -> bool {
  * continuous-batching server, with an idle TTL, a small LRU bound and an
  * explicit `unloadModel()`.
  */
+#[cfg(feature = "infer")]
 struct CachedModel {
     path: String,
     engine: std::sync::Arc<std::sync::Mutex<crate::infer::InferEngine>>,
@@ -3742,9 +3744,20 @@ struct CachedModel {
     last_used: std::time::Instant,
 }
 
+#[cfg(feature = "infer")]
 static MODELS: std::sync::Mutex<Vec<CachedModel>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "infer")]
 static LAST_EVICT_CHECK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(not(feature = "infer"))]
+pub(crate) fn evict_idle_models_if_due() {}
+
+#[cfg(not(feature = "infer"))]
+pub fn unload_model(_path: Option<&str>) -> usize {
+    0
+}
+
+#[cfg(feature = "infer")]
 /// Idle TTL for a cached local model. `0` disables TTL eviction.
 fn model_idle_ttl() -> std::time::Duration {
     let secs = std::env::var("SOFUU_MODEL_IDLE_TTL_SECS")
@@ -3755,6 +3768,7 @@ fn model_idle_ttl() -> std::time::Duration {
 }
 
 /// Hard cap on resident models (least-recently-used goes first).
+#[cfg(feature = "infer")]
 fn model_cache_max() -> usize {
     std::env::var("SOFUU_MODEL_CACHE_MAX")
         .ok()
@@ -3763,12 +3777,14 @@ fn model_cache_max() -> usize {
         .max(1)
 }
 
+#[cfg(feature = "infer")]
 fn model_registry() -> std::sync::MutexGuard<'static, Vec<CachedModel>> {
     MODELS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Fetch (loading on first use) the shared engine for `model_path`, touching
 /// its LRU stamp and enforcing TTL / cache-size bounds.
+#[cfg(feature = "infer")]
 fn cached_model(
     model_path: &str,
 ) -> Result<
@@ -3822,6 +3838,7 @@ fn cached_model(
     Ok((engine, None))
 }
 
+#[cfg(feature = "infer")]
 fn get_continuous_server(
     model_path: &str,
 ) -> Result<std::sync::Arc<crate::infer::continuous::ContinuousBatchServer>, String> {
@@ -3849,6 +3866,7 @@ fn get_continuous_server(
     Err("local model registry entry disappeared".to_string())
 }
 
+#[cfg(feature = "infer")]
 fn with_local_engine<R, F: FnOnce(&mut crate::infer::InferEngine) -> Result<R, String>>(
     model_path: &str,
     f: F,
@@ -3860,6 +3878,7 @@ fn with_local_engine<R, F: FnOnce(&mut crate::infer::InferEngine) -> Result<R, S
 
 /// Drop cached engines (and their KV caches) whose idle TTL expired.
 /// Returns the number of models released.
+#[cfg(feature = "infer")]
 fn evict_idle_models() -> usize {
     let ttl = model_idle_ttl();
     if ttl.is_zero() {
@@ -3874,6 +3893,7 @@ fn evict_idle_models() -> usize {
 
 /// Idle-loop hook (MS1.4). Rate-limited to once per second so a hot event
 /// loop never takes the registry lock on every iteration.
+#[cfg(feature = "infer")]
 pub(crate) fn evict_idle_models_if_due() {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3901,6 +3921,7 @@ pub(crate) fn evict_idle_models_if_due() {
 /// model, no argument drops every cached model. Returns how many were
 /// released from the registry (active runs keep their own reference until
 /// they finish, then the memory is freed).
+#[cfg(feature = "infer")]
 pub fn unload_model(path: Option<&str>) -> usize {
     let key = path.map(|p| crate::infer::clean_model_path(p).to_string_lossy().into_owned());
     let mut models = model_registry();
@@ -4053,6 +4074,19 @@ fn local_sampling(cfg: &AiRequestConfig) -> (usize, f32) {
 /// the reason the engine gave. The returned text is the engine's own
 /// output — nothing is substituted for it, and an empty generation stays
 /// an empty answer rather than a fabricated one.
+#[cfg(not(feature = "infer"))]
+unsafe fn js_run_local_complete(ctx: *mut JSContext, _cfg: &AiRequestConfig) -> JSValue {
+    let mut promise_ptr: *mut PromiseHandle = ptr::null_mut();
+    let promise = sofuu_promise_new(ctx, &mut promise_ptr);
+    let failure = AiFailure::new(
+        "E_CAPABILITY",
+        "In-process inference engine is frozen and not compiled into this build; use an external OpenAI-compatible endpoint or rebuild with --features infer",
+    );
+    ai_reject(ctx, promise_ptr, &failure);
+    promise
+}
+
+#[cfg(feature = "infer")]
 unsafe fn js_run_local_complete(ctx: *mut JSContext, cfg: &AiRequestConfig) -> JSValue {
     let mut promise_ptr: *mut PromiseHandle = ptr::null_mut();
     let promise = sofuu_promise_new(ctx, &mut promise_ptr);
@@ -4131,6 +4165,7 @@ unsafe fn js_run_local_complete(ctx: *mut JSContext, cfg: &AiRequestConfig) -> J
     promise
 }
 
+#[cfg(feature = "infer")]
 enum LocalStreamMsg {
     Text(String),
     Think(String),
@@ -4149,11 +4184,13 @@ enum LocalStreamMsg {
 /// answer nobody received, which is an unknown completion, never a silent
 /// success. An abort is the caller's own decision, not a lost result.
 #[derive(Default)]
+#[cfg(feature = "infer")]
 struct LocalStreamOutcome {
     terminal: bool,
     aborted: bool,
 }
 
+#[cfg(feature = "infer")]
 impl LocalStreamOutcome {
     fn saw_terminal(&mut self) {
         self.terminal = true;
@@ -4167,6 +4204,7 @@ impl LocalStreamOutcome {
     }
 }
 
+#[cfg(feature = "infer")]
 struct LocalStreamState {
     ctx: *mut JSContext,
     push_fn: JSValue,
@@ -4210,6 +4248,7 @@ impl LocalAbortSlot {
 static LOCAL_ABORTS: [LocalAbortSlot; LOCAL_ABORT_SLOTS] =
     [const { LocalAbortSlot::new() }; LOCAL_ABORT_SLOTS];
 
+#[cfg(feature = "infer")]
 fn local_abort_register(
     sid: i64,
     flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -4233,6 +4272,7 @@ fn local_abort_register(
     usize::MAX
 }
 
+#[cfg(feature = "infer")]
 fn local_abort_unregister(slot_idx: usize, sid: i64) {
     if slot_idx >= LOCAL_ABORT_SLOTS {
         return;
@@ -4282,6 +4322,7 @@ fn local_abort_set(sid: i64) {
     }
 }
 
+#[cfg(feature = "infer")]
 unsafe extern "C" fn on_local_stream_async(handle: *mut uv::UvAsync) {
     let state_ptr = *(handle as *mut *mut LocalStreamState);
     if state_ptr.is_null() {
@@ -4368,6 +4409,7 @@ unsafe extern "C" fn on_local_stream_async(handle: *mut uv::UvAsync) {
     }
 }
 
+#[cfg(feature = "infer")]
 unsafe extern "C" fn on_local_stream_close(handle: *mut uv::UvHandle) {
     let state_ptr = *(handle as *mut *mut LocalStreamState);
     if !state_ptr.is_null() {
@@ -4378,6 +4420,7 @@ unsafe extern "C" fn on_local_stream_close(handle: *mut uv::UvHandle) {
 
 /// Route one visible-text fragment through the tool-call parser (C1).
 /// `parse == false` keeps the pre-C1 passthrough byte-for-byte.
+#[cfg(feature = "infer")]
 fn route_local_text(
     parse: bool,
     tx: &std::sync::mpsc::Sender<LocalStreamMsg>,
@@ -4401,6 +4444,7 @@ fn route_local_text(
 
 /// Build the OpenAI-shaped JS array `[{id, type:"function", function:{name,
 /// arguments}}]` that the JS-side merger (mergeStreamToolCalls) consumes (C1).
+#[cfg(feature = "infer")]
 unsafe fn build_tool_calls_array(ctx: *mut JSContext, calls: &[ParsedCall]) -> JSValue {
     let arr = qjs::JS_NewArray(ctx);
     for (i, c) in calls.iter().enumerate() {
@@ -4423,6 +4467,43 @@ unsafe fn build_tool_calls_array(ctx: *mut JSContext, calls: &[ParsedCall]) -> J
     arr
 }
 
+#[cfg(not(feature = "infer"))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn launch_local_stream(
+    ctx: *mut JSContext,
+    _model_path: &str,
+    _prompt: &str,
+    _max_tokens: usize,
+    _temperature: f32,
+    _threads: usize,
+    push_fn: JSValue,
+    done_fn: JSValue,
+    error_fn: JSValue,
+    think_fn: JSValue,
+    tool_calls_fn: JSValue,
+    _parse_tools: bool,
+    iterator: JSValue,
+    _sid: i64,
+) -> JSValue {
+    let err = qjs::sofuu_js_new_string(
+        ctx,
+        c"In-process inference engine is frozen and not compiled into this build; use an external OpenAI-compatible endpoint or rebuild with --features infer".as_ptr(),
+    );
+    let cd = qjs::sofuu_js_new_string(ctx, c"E_CAPABILITY".as_ptr());
+    let args = [err, cd];
+    let ret = qjs::JS_Call(ctx, error_fn, qjs::sofuu_js_undefined(), 2, args.as_ptr());
+    qjs::sofuu_js_free_value(ctx, ret);
+    qjs::sofuu_js_free_value(ctx, err);
+    qjs::sofuu_js_free_value(ctx, cd);
+    qjs::sofuu_js_free_value(ctx, push_fn);
+    qjs::sofuu_js_free_value(ctx, done_fn);
+    qjs::sofuu_js_free_value(ctx, error_fn);
+    qjs::sofuu_js_free_value(ctx, think_fn);
+    qjs::sofuu_js_free_value(ctx, tool_calls_fn);
+    iterator
+}
+
+#[cfg(feature = "infer")]
 unsafe fn launch_local_stream(
     ctx: *mut JSContext,
     model_path: &str,
@@ -6892,6 +6973,20 @@ unsafe extern "C" fn js_ai_embed_info_v2(
 
 /// `sofuu.ai.inferLocal(modelPath, prompt, options?)`
 /// Synchronous / fast on-device CPU inference on GGUF models.
+#[cfg(not(feature = "infer"))]
+unsafe extern "C" fn js_ai_infer_local(
+    ctx: *mut JSContext,
+    _this: JSValueConst,
+    _argc: c_int,
+    _argv: *const JSValueConst,
+) -> JSValue {
+    qjs::JS_ThrowTypeError(
+        ctx,
+        c"E_CAPABILITY: in-process inference engine is frozen and not compiled into this build (rebuild with --features infer)".as_ptr(),
+    )
+}
+
+#[cfg(feature = "infer")]
 unsafe extern "C" fn js_ai_infer_local(
     ctx: *mut JSContext,
     _this: JSValueConst,

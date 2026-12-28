@@ -3473,22 +3473,33 @@ pub fn web_embedded_payload(
     }
     let win_start = bytes.len().saturating_sub(WEB_TRAILER_WINDOW);
     let win = &bytes[win_start..];
-    if let Some(pos) = win.windows(WEB_MAGIC_V2.len()).rposition(|w| w == WEB_MAGIC_V2) {
+    /* The magic bytes also exist as string literals in the launcher's own
+     * rodata, so a plain binary inside the 1 MiB window matches too (found on
+     * the `sofuu-web` CLI: `SFUUWEB2` at 554 KB from the end broke `dev`).
+     * A real trailer is `[payload][len u64][sha256 32][SFUUWEB2]`; only a
+     * candidate whose length field lands inside the file is a trailer — any
+     * other occurrence is skipped, not reported as a corrupted trailer. */
+    for (pos, w) in win.windows(WEB_MAGIC_V2.len()).enumerate().rev() {
+        if w != WEB_MAGIC_V2 {
+            continue;
+        }
         let abs_magic = win_start + pos;
         if abs_magic < 40 {
-            return Err("ERR_WEB_TRAILER: truncated SFUUWEB2 trailer".into());
+            continue;
         }
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&bytes[abs_magic - 32..abs_magic]);
         let plen = u64::from_le_bytes(
             bytes[abs_magic - 40..abs_magic - 32]
                 .try_into()
                 .map_err(|_| "ERR_WEB_TRAILER: bad payload length".to_string())?,
         ) as usize;
-        let start = abs_magic
+        let Some(start) = abs_magic
             .checked_sub(40)
             .and_then(|x| x.checked_sub(plen))
-            .ok_or_else(|| "ERR_WEB_TRAILER: payload length out of range".to_string())?;
+        else {
+            continue;
+        };
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&bytes[abs_magic - 32..abs_magic]);
         let payload = bytes[start..abs_magic - 40].to_vec();
         let got = web_sha256_raw(&payload);
         if got != digest {
@@ -3504,7 +3515,22 @@ pub fn web_embedded_payload(
             sha256: Some(digest),
         }));
     }
-    if let Some(pos) = win.windows(WEB_MAGIC_V1.len()).rposition(|w| w == WEB_MAGIC_V1) {
+    for (pos, w) in win.windows(WEB_MAGIC_V1.len()).enumerate().rev() {
+        if w != WEB_MAGIC_V1 {
+            continue;
+        }
+        let abs_magic = win_start + pos;
+        if abs_magic < 8 {
+            continue;
+        }
+        let plen = u64::from_le_bytes(
+            bytes[abs_magic - 8..abs_magic]
+                .try_into()
+                .map_err(|_| "ERR_WEB_TRAILER: bad payload length".to_string())?,
+        ) as usize;
+        let Some(start) = abs_magic.checked_sub(8).and_then(|x| x.checked_sub(plen)) else {
+            continue;
+        };
         if require_v2 {
             return Err(
                 "ERR_WEB_INTEGRITY: legacy SFUUWEB1 launcher has no payload checksum; \
@@ -3512,19 +3538,6 @@ pub fn web_embedded_payload(
                     .into(),
             );
         }
-        let abs_magic = win_start + pos;
-        if abs_magic < 8 {
-            return Err("ERR_WEB_TRAILER: truncated SFUUWEB1 trailer".into());
-        }
-        let plen = u64::from_le_bytes(
-            bytes[abs_magic - 8..abs_magic]
-                .try_into()
-                .map_err(|_| "ERR_WEB_TRAILER: bad payload length".to_string())?,
-        ) as usize;
-        let start = abs_magic
-            .checked_sub(8)
-            .and_then(|x| x.checked_sub(plen))
-            .ok_or_else(|| "ERR_WEB_TRAILER: payload length out of range".to_string())?;
         return Ok(Some(WebPayloadInfo {
             version: 1,
             payload: bytes[start..abs_magic - 8].to_vec(),
@@ -3574,6 +3587,21 @@ mod web_payload_tests {
         assert_eq!(info.version, 1);
         assert!(info.sha256.is_none());
         assert!(web_embedded_payload(&file, true).is_err());
+    }
+
+    #[test]
+    fn magic_literals_in_rodata_are_not_mistaken_for_a_trailer() {
+        // A normal `sofuu-web` binary carries the SFUUWEB1/2 strings in its
+        // rodata inside the trailing 1 MiB window; probing it for an embedded
+        // payload must return None, not a corrupted-trailer error.
+        let mut file = b"prefix".to_vec();
+        file.extend_from_slice(&[0xff; 64]);
+        file.extend_from_slice(WEB_MAGIC_V2);
+        file.extend_from_slice(b"more rodata with ");
+        file.extend_from_slice(WEB_MAGIC_V1);
+        file.extend_from_slice(&[0u8; 16]);
+        assert!(web_embedded_payload(&file, false).unwrap().is_none());
+        assert!(web_embedded_payload(&file, true).unwrap().is_none());
     }
 }
 

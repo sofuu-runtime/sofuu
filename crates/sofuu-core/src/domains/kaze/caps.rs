@@ -67,8 +67,11 @@ pub struct HostBuild<'a> {
     pub sim: &'a SimState,
 }
 
+#[cfg(feature = "robotics")]
 static REGISTERED_MANIFESTS: [&CapabilityManifest; 1] =
     [&crate::domains::robotics::capability_manifest::ROBOTICS_MANIFEST];
+#[cfg(not(feature = "robotics"))]
+static REGISTERED_MANIFESTS: [&CapabilityManifest; 0] = [];
 
 pub fn manifests() -> &'static [&'static CapabilityManifest] {
     &REGISTERED_MANIFESTS
@@ -388,6 +391,7 @@ pub(crate) fn str_at(args: &[Json], idx: usize) -> String {
     }
 }
 
+#[cfg(feature = "robotics")]
 pub(crate) fn num_at(args: &[Json], idx: usize, fallback: f64) -> f64 {
     args.get(idx).and_then(Json::as_f64).unwrap_or(fallback)
 }

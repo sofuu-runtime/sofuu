@@ -1023,7 +1023,14 @@
       brain = (space === undefined)
         ? sofuu.memory.open(cfg.brainPath, dim)
         : sofuu.memory.open(cfg.brainPath, dim, space);
-    } catch (e) { console.error('brain open: ' + e); }
+    } catch (e) {
+      console.error('brain open: ' + e);
+      /* PLAN-FIX-QTSQ-AND-SQLITE-FALLBACK §2.4: an explicitly configured
+       * brain that cannot be opened (corrupt container, wrong key) must fail
+       * closed — never start a server over a corrupt file as if it were
+       * empty. */
+      throw makeError('E_CORRUPT', 'brain open failed for ' + cfg.brainPath + ': ' + String((e && e.message) || e));
+    }
     if (space === 'semantic-projector-v1' && typeof sofuu.ai.embedLocalSemantic === 'function') {
       embed = function (t) { return sofuu.ai.embedLocalSemantic(String(t)); };
     } else if (space === 'semantic-table-v2' && typeof sofuu.ai.embedLocalSemanticV2 === 'function') {
@@ -1035,7 +1042,7 @@
     if (brain && space && space !== 'hash-v1' &&
         space !== 'semantic-projector-v1' && space !== 'semantic-table-v2') {
       console.error("brain space '" + space + "' has no local embedder in this server — refusing to serve (hash vectors would be mislabeled in a '" + space + "' store)");
-      brain = null;
+      throw makeError('E_CAPABILITY', "brain space '" + space + "' has no local embedder in this server");
     }
     S.embed = embed;
     return brain;

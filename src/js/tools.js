@@ -3268,7 +3268,7 @@
           Promise.resolve(mcpFetch(url, { method: 'GET', headers: gh })).then(function (getRes) {
             if (!getRes || getRes.status !== 200) return;
             var gct = '';
-            try { gct = String((getRes.headers && getRes.headers.get && getRes.headers.get('content-type')) || ''); } catch (eG) {}
+            try { gct = String((getRes.headers && getRes.headers.get && getRes.headers.get('content-type')) || ''); } catch (eG) { /* headers unavailable: treat content-type as absent and skip the GET stream */ }
             if (gct.indexOf('text/event-stream') < 0) return;
             return readSseStream(getRes).catch(function () {});
           }, function () {});

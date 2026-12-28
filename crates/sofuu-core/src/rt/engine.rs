@@ -2513,6 +2513,10 @@ unsafe fn engine_destroy(eng: *mut SofuuEngine) {
     unsafe { crate::rt::event_loop::sofuu_loop_shutdown_engine((*eng).ctx) };
     unsafe { crate::rt::event_loop::sofuu_loop_close_engine((*eng).ctx) };
     unsafe { mod_process_cleanup((*eng).ctx) };
+    // Managed CLI commands hold the process-wide coordinator in a static
+    // Arc; release it here so its registry entry + control socket are
+    // removed at normal exit instead of lingering as temp leftovers.
+    crate::rt::runtime_control::shutdown();
     unsafe { qjs::JS_RunGC((*eng).rt) };
     unsafe { qjs::JS_FreeContext((*eng).ctx) };
     // M0.3/M0.4: detach and free this runtime's isolated state after the

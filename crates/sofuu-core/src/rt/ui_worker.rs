@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -114,6 +114,10 @@ fn read_line<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String> {
 
 struct ClientState {
     events: Mutex<VecDeque<String>>,
+    /* Signalled whenever an event is queued or the worker closes. The host
+     * pump used to poll this queue every 2 ms (500 wakes/s, ~0.4% idle CPU);
+     * a condvar makes an idle wait cost nothing. */
+    events_cv: Condvar,
     actions: Mutex<VecDeque<String>>,
     pending: Mutex<std::collections::HashMap<u64, Sender<Result<Value, String>>>>,
     next_id: AtomicU64,
@@ -213,6 +217,7 @@ impl UiChild {
 
         let state = Arc::new(ClientState {
             events: Mutex::new(VecDeque::new()),
+            events_cv: Condvar::new(),
             actions: Mutex::new(VecDeque::new()),
             pending: Mutex::new(std::collections::HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -361,19 +366,35 @@ impl UiChild {
         } else {
             Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
         };
+        let mut queue = self.state.events.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(ev) = self.poll_event() {
+            if let Some(ev) = queue.pop_front() {
                 return Some(ev);
             }
             if self.closed() {
                 return None;
             }
-            if let Some(d) = deadline {
-                if Instant::now() >= d {
-                    return None;
+            match deadline {
+                None => {
+                    queue = self
+                        .state
+                        .events_cv
+                        .wait(queue)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        return None;
+                    }
+                    let (q, _) = self
+                        .state
+                        .events_cv
+                        .wait_timeout(queue, d - now)
+                        .unwrap_or_else(|e| e.into_inner());
+                    queue = q;
                 }
             }
-            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -487,6 +508,13 @@ impl Drop for UiChild {
     }
 }
 
+/// Wake every thread blocked in `wait_event`. The events mutex is held while
+/// notifying so a waiter that has just checked `closed()` cannot miss it.
+fn notify_events(state: &ClientState) {
+    let _guard = state.events.lock().unwrap_or_else(|e| e.into_inner());
+    state.events_cv.notify_all();
+}
+
 fn read_loop(stdout: std::process::ChildStdout, state: Arc<ClientState>) {
     let mut reader = BufReader::new(stdout);
     loop {
@@ -513,6 +541,7 @@ fn read_loop(stdout: std::process::ChildStdout, state: Arc<ClientState>) {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push_back(text);
+                    notify_events(&state);
                 }
             }
             "host_action" => {
@@ -555,6 +584,7 @@ fn read_loop(stdout: std::process::ChildStdout, state: Arc<ClientState>) {
             "closed" => {
                 state.window_closed.store(true, Ordering::Release);
                 state.closed.store(true, Ordering::Release);
+                notify_events(&state);
                 break;
             }
             "fatal" => {
@@ -570,6 +600,7 @@ fn read_loop(stdout: std::process::ChildStdout, state: Arc<ClientState>) {
         }
     }
     state.closed.store(true, Ordering::Release);
+    notify_events(&state);
     let pending = std::mem::take(&mut *state.pending.lock().unwrap_or_else(|e| e.into_inner()));
     for (_, tx) in pending {
         let _ = tx.send(Err("E_UI_WORKER_EXIT: the ui worker exited".into()));
@@ -754,20 +785,25 @@ pub fn run_worker_cli(args: &[String]) -> i32 {
                 .ok();
 
             // Event pump: semantic events and native-strip actions are
-            // forwarded while the window lives. Non-blocking polls keep
-            // command handling on the reader thread responsive.
+            // forwarded while the window lives. It blocks on the GPU session's
+            // event channel rather than sleeping 4 ms per turn (250 wakes/s
+            // kept the idle worker at ~0.4% CPU); the 100 ms bound only limits
+            // how long a stop/window_closed set by another thread can wait.
+            let forward = |ev: &str| {
+                let value = serde_json::from_str::<Value>(ev).unwrap_or(Value::String(ev.to_string()));
+                shared_for_worker.send(&json!({ "t": "event", "v": value }));
+                if value
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(|t| t == "window_closed")
+                    .unwrap_or(false)
+                {
+                    shared_for_worker.stop.store(true, Ordering::Release);
+                }
+            };
             while !shared_for_worker.stop.load(Ordering::Acquire) {
                 while let Ok(Some(ev)) = crate::ui_bridge::poll_event_raw() {
-                    let value = serde_json::from_str::<Value>(&ev).unwrap_or(Value::String(ev));
-                    shared_for_worker.send(&json!({ "t": "event", "v": value }));
-                    if value
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .map(|t| t == "window_closed")
-                        .unwrap_or(false)
-                    {
-                        shared_for_worker.stop.store(true, Ordering::Release);
-                    }
+                    forward(&ev);
                 }
                 while let Some(action) = crate::ui_bridge::poll_host_action_raw() {
                     let value =
@@ -777,7 +813,14 @@ pub fn run_worker_cli(args: &[String]) -> i32 {
                 if crate::ui_bridge::window_closed() {
                     shared_for_worker.stop.store(true, Ordering::Release);
                 }
-                std::thread::sleep(Duration::from_millis(4));
+                if shared_for_worker.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                match crate::ui_bridge::wait_event_raw(100) {
+                    Ok(Some(ev)) => forward(&ev),
+                    Ok(None) => {}
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
             }
             shared_for_worker.closed.store(true, Ordering::Release);
             shared_for_worker.send(&json!({ "t": "closed" }));

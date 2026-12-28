@@ -55,7 +55,19 @@ def main(argv):
 
     # benchmarks/ is source too: a documented benchmark knob is read there.
     source = grep_names(["src", "crates", "scripts", "benchmarks", "Makefile"])
-    documented = grep_names(["docs"])
+    # Proposal and dated-record docs (docs/plans, docs/archive) describe future
+    # or historical states, not promises the binary makes today — the same
+    # exemption check-doc-metrics.sh applies. User-facing docs are still scanned.
+    documented = set()
+    for root in ["docs"]:
+        if not pathlib.Path(root).exists():
+            continue
+        out = subprocess.run(
+            ["grep", "-rIhoE", "--exclude-dir=plans", "--exclude-dir=archive", r"SOFUU_[A-Z0-9_]+", root],
+            capture_output=True,
+            text=True,
+        ).stdout
+        documented.update(NAME.findall(out))
     stale = sorted(n for n in documented - source if n not in source)
 
     if listing:

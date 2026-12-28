@@ -1345,7 +1345,7 @@
       if (ev && ev.type === 'click' && emuKeyTap(ev.id)) continue;
       if (ev && ev.id) routeHandlers(ev);
       for (var i = 0; i < listeners.length; i++) {
-        try { listeners[i](ev); } catch (e2) {}
+        try { listeners[i](ev); } catch (e2) { /* one listener must not break the event pump or skip the rest. */ }
       }
       if (ev && ev.type === 'window_closed') {
         windowClosed = true;
@@ -1401,7 +1401,7 @@
       subscribe: function (fn, immediate) {
         if (typeof fn !== 'function') return function () {};
         subs.push(fn);
-        if (immediate) { try { fn(value); } catch (e) {} }
+        if (immediate) { try { fn(value); } catch (e) { /* one immediate subscriber must not break the others. */ } }
         return function () {
           subs = subs.filter(function (f) { return f !== fn; });
         };
@@ -1435,7 +1435,7 @@
       // A re-run disposes the previous run first, so listeners/timers a
       // producer installed never stack up across dependency changes.
       if (typeof cleanup === 'function') {
-        try { cleanup(); } catch (e) {}
+        try { cleanup(); } catch (e) { /* cleanup is best-effort and must not block the next run. */ }
         cleanup = null;
       }
       try {
@@ -1450,11 +1450,11 @@
     }
     return function () {
       for (var k = 0; k < stops.length; k++) {
-        try { stops[k](); } catch (e) {}
+        try { stops[k](); } catch (e) { /* one teardown must not skip the remaining stops. */ }
       }
       stops.length = 0;
       if (typeof cleanup === 'function') {
-        try { cleanup(); } catch (e) {}
+        try { cleanup(); } catch (e) { /* cleanup is best-effort; the effect is already stopped. */ }
         cleanup = null;
       }
     };
@@ -2147,7 +2147,7 @@
         }
         view.onEvent(function (ev) {
           if (ev && ev.type === 'window_closed') {
-            try { runner.stop('ui_closed'); } catch (e) {}
+            try { runner.stop('ui_closed'); } catch (e) { /* window already gone; stop the runner best-effort. */ }
           }
         });
         var done = Promise.allSettled([runner.start(), view.waitUntilClosed()]);
@@ -2216,7 +2216,7 @@
       promptValue = '';
       view.setInput('auto_prompt', '');
       if (promptHandler) {
-        try { promptHandler(text, composer); } catch (eP) {}
+        try { promptHandler(text, composer); } catch (eP) { /* prompt handler errors must not wedge the submit path. */ }
         return;
       }
       var ag = g.sofuu && g.sofuu.agent;

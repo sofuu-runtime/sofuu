@@ -377,6 +377,12 @@ extern "C" fn posix_sigint_handler(_sig: c_int) {
 }
 extern "C" fn posix_sigterm_handler(_sig: c_int) {
     GOT_SIGTERM.store(1, Ordering::SeqCst);
+    let fd = SIGINT_WAKE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        // A full pipe is fine: the flag above is the source of truth.
+        unsafe { libc::write(fd, &byte as *const u8 as *const libc::c_void, 1) };
+    }
 }
 
 /* Windows has no POSIX sigaction; the CLI is console-app driven, so
@@ -426,6 +432,11 @@ pub fn cli_install_sigint_stop() {
         SIGINT_WAKE_FD.store(fds[1], Ordering::SeqCst);
     }
     unsafe { install_sigaction(libc::SIGINT, posix_sigint_handler) };
+    /* SIGTERM keeps the conventional rc 143, but via the same flag+dispatch
+     * path so the loop can clean up the coordinator registry before exiting
+     * (the default disposition killed the process without running teardown,
+     * leaving coordinator-<pid>.json behind). */
+    unsafe { install_sigaction(libc::SIGTERM, posix_sigterm_handler) };
     let read_fd = if pipe_ok { fds[0] } else { -1 };
     std::thread::spawn(move || {
         // 4 x 50 ms of grace: the loop path exits far sooner, so this only
@@ -454,14 +465,17 @@ pub fn cli_install_sigint_stop() {
                 // Pipe unavailable: keep the old polling fallback.
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            if GOT_SIGINT.load(Ordering::SeqCst) != 0 {
+            let sigint = GOT_SIGINT.load(Ordering::SeqCst) != 0;
+            let sigterm = GOT_SIGTERM.load(Ordering::SeqCst) != 0;
+            if sigint || sigterm {
                 let t0 = *since.get_or_insert_with(std::time::Instant::now);
                 if t0.elapsed() >= std::time::Duration::from_millis(GRACE_MS as u64) {
                     // _exit, not exit: atexit handlers would run concurrently
                     // with the blocked JS thread. The kernel closes every fd
                     // (listeners included), so nothing is left half-open.
                     crate::rt::process_spawn::kill_all_live_children();
-                    unsafe { libc::_exit(130) };
+                    let code: i32 = if sigterm && !sigint { 143 } else { 130 };
+                    unsafe { libc::_exit(code) };
                 }
             } else {
                 since = None;
@@ -494,6 +508,7 @@ pub unsafe extern "C" fn process_dispatch_pending_signals() {
             } else {
                 eprintln!();
                 crate::rt::process_spawn::kill_all_live_children();
+                crate::rt::runtime_control::shutdown();
                 libc::exit(130);
             }
         }
@@ -510,6 +525,7 @@ pub unsafe extern "C" fn process_dispatch_pending_signals() {
                 embed_config::log("warn", "SIGTERM received (no handler); ignoring in embedded mode");
             } else {
                 crate::rt::process_spawn::kill_all_live_children();
+                crate::rt::runtime_control::shutdown();
                 libc::exit(143);
             }
         }
@@ -4181,6 +4197,10 @@ unsafe extern "C" fn js_process_exit(
     }
 
     crate::rt::process_spawn::kill_all_live_children();
+    /* process.exit() skips engine_destroy, so release the process-wide
+     * coordinator here too — its registry entry + socket would otherwise be
+     * left behind under the runtime dir. */
+    crate::rt::runtime_control::shutdown();
     libc::exit(code);
 }
 

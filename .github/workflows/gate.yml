@@ -1,0 +1,110 @@
+name: Gate
+
+# PLAN-UNIFIED-RELIABILITY-AND-TEST-GATE (Track 1, G4):
+# one authoritative gate entrypoint (scripts/sofuu_gate.py) running on every
+# push: Tier 0 static checks on macOS + Linux (x86_64 + arm64) + Windows, the
+# Tier 1/2 subsets on the macOS runner (the host with the full toolchain),
+# and the cross-OS runner matrix reported honestly by t3-cross-os-ci.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  gate-macos-arm64:
+    name: Gate (macOS-arm64 — Tier 0 + Tier 1 + Tier 2 subset)
+    runs-on: macos-latest
+    timeout-minutes: 50
+    env:
+      DYLD_LIBRARY_PATH: /opt/homebrew/opt/libuv/lib:/opt/homebrew/opt/curl/lib:/opt/homebrew/lib
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nightly toolchain (size-cap build)
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+
+      - name: Install dependencies
+        run: brew install curl cmake ninja libuv
+
+      - name: Build libuv
+        run: |
+          cd deps/libuv
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_TESTING=OFF
+          cmake --build build
+          ls -l build/libuv.a
+
+      - name: Fetch crates (so the gate's --offline cargo commands can resolve)
+        run: cargo fetch --locked
+
+      - name: Build Sofuu
+        run: make
+
+      - name: Tier 0 (make gate-fast)
+        run: make gate-fast
+
+      - name: Tier 1 (make gate TIER=1)
+        run: make gate TIER=1
+
+      - name: Tier 2 subset (runtime/resource invariants I1–I6)
+        run: |
+          python3 scripts/gate_tier2_runtime.py --binary ./sofuu \
+            --only run,serve,compile,daemon,agent,mcp --out target/gate-tier2.json
+
+      - name: Tier 2 subset (UI contract matrix, headless)
+        run: python3 scripts/sofuu_gate.py --tier 2 --only t2-ui-contract --binary ./sofuu
+
+      - name: Upload gate receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-receipts-macos-arm64
+          path: |
+            docs/plans/receipts/gate-*.json
+            target/gate-tier2.json
+            target/gate-logs/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+  gate-linux:
+    name: Gate static (Linux — ${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            label: x86_64
+          - os: ubuntu-24.04-arm
+            label: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install python3 + bash utilities
+        run: sudo apt-get update && sudo apt-get install -y python3 bash
+
+      - name: Gate Tier 0 (static subset — no binary needed on this runner)
+        run: |
+          python3 scripts/sofuu_gate.py --tier 0 \
+            --only t0-error-registry,t0-panic-ratchet,t0-js-swallow,t0-env-knobs,t0-mobile-sdk-sync,t0-public-surface,t0-docs-lint,t0-git-diff-check,t0-kaze-drift
+
+  gate-windows-x86_64:
+    name: Gate static (Windows-x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    continue-on-error: true  # native Windows build is fix-forward (see ci.yml platform job)
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Gate Tier 0 (static subset)
+        run: |
+          python3 scripts/sofuu_gate.py --tier 0 \
+            --only t0-error-registry,t0-panic-ratchet,t0-js-swallow,t0-env-knobs,t0-docs-lint,t0-git-diff-check

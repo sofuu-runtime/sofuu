@@ -482,6 +482,10 @@ pub fn install() -> Option<Arc<CoordinatorRuntime>> {
     if std::env::var("SOFUU_COORDINATOR").ok().as_deref() == Some("0") {
         return None;
     }
+    /* A previous managed command that died by SIGKILL cannot run its own
+     * cleanup; prune its dead registry entry now instead of leaving it under
+     * the runtime dir until someone happens to run `runtime status`. */
+    let _ = live_coordinators();
     let mut slot = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
         match CoordinatorRuntime::start() {
@@ -497,6 +501,23 @@ pub fn install() -> Option<Arc<CoordinatorRuntime>> {
 
 pub fn installed() -> Option<Arc<CoordinatorRuntime>> {
     GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Tear down the process-wide coordinator and remove its registry entry and
+/// control socket. Called at CLI exit (normal teardown, SIGINT, SIGTERM).
+///
+/// The coordinator lives in a `static` Arc, which never drops on its own;
+/// without this every managed command left `coordinator-<pid>.json` behind
+/// under the runtime dir until the next `sofuu runtime status` pruned it.
+pub fn shutdown() {
+    let prev = {
+        let mut slot = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    };
+    drop(prev);
+    /* Drop removed the registry entry + socket; remove the runtime dir too
+     * when it is now empty so an exited command leaves no temp leftovers. */
+    let _ = std::fs::remove_dir(runtime_dir());
 }
 
 // ── `sofuu runtime` CLI ──────────────────────────────────────────────────

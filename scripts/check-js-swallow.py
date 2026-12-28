@@ -29,11 +29,14 @@ NL = chr(10)
 BASELINE = pathlib.Path(".ci/js-swallow-baseline.txt")
 ROOT = pathlib.Path("src/js")
 # catch (e) {} plus catch {} - an optional binding, then nothing at all inside.
-EMPTY = re.compile(r"catch\s*(?:\([^)]*\))?\s*\{[\s\n]*\}", re.MULTILINE)
+# The lookbehind keeps `promise.catch(function () {})` out: a Promise handler
+# is not a catch block, and counting it made every pre-observed rejection look
+# like a swallow.
+EMPTY = re.compile(r"(?<![.\w])catch\s*(?:\([^)]*\))?\s*\{[\s\n]*\}", re.MULTILINE)
 # Only .js source; vendored files are somebody else's backlog.
 SKIP = ("vendor", "node_modules", "dist")
 # The intentional shape this gate teaches: a comment inside the block.
-COMMENTED = re.compile(r"catch\s*(?:\([^)]*\))?\s*\{\s*(?://[^\n]*|/\*.*?\*/)\s*\}", re.DOTALL)
+COMMENTED = re.compile(r"(?<![.\w])catch\s*(?:\([^)]*\))?\s*\{\s*(?://[^\n]*|/\*.*?\*/)\s*\}", re.DOTALL)
 
 
 def scan():

@@ -95,12 +95,19 @@ async function main() {
     // needs no model: the tool inventory does not depend on one, and the
     // synthetic contract fixture is a parser fixture, never a served model.
     const port = 38900 + (Date.now() % 600);
+    // Hermetic brain: the serve default path is the project-local
+    // .sofuu/brain/brain.qtsq, which belongs to whatever HOME/key the
+    // developer is using. Under an isolated HOME (the unified gate, CI) a
+    // keyed local brain fails closed and the server would refuse to start —
+    // correct behavior, wrong fixture. T7.5 is about the tool inventory.
+    const brainBase = ((process.env.TMPDIR || "/tmp").replace(/\/+$/, "")) + "/t75-brain-" + stamp;
+    const brain = brainBase + ".qtsq";
     let svr = null, up = false;
     try {
         const pwd = (await sh("pwd")).out.trim();
         svr = sofuu.spawn({
             command: pwd + "/sofuu",
-            args: ["serve", "--port", String(port), "--host", "127.0.0.1", "--token", "t75-tok"],
+            args: ["serve", "--brain", brain, "--port", String(port), "--host", "127.0.0.1", "--token", "t75-tok"],
             env: { SOFUU_NO_SHELL: "1" },
             onStdout: () => {}, onStderr: () => {}, onExit: () => {},
         });
@@ -132,6 +139,7 @@ async function main() {
     } finally {
         try { svr && svr.kill && svr.kill(); } catch (e) {}
         await wait(300);
+        await sh("rm -rf '" + brainBase + "'.qtsq*");
     }
 
     // ── FS jail: the lexical escape refusal is the same error on JS & CLI ─

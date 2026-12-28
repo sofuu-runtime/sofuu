@@ -82,29 +82,40 @@
         } else {
           bytes = new Uint8Array(input);
         }
-        let out = "";
+        // Grow the result in bounded chunks: appending one char at a time is
+        // O(n^2) in QuickJS (a 1 MB decode took ~52 s; chunked is ~200 ms).
+        const parts = [];
+        let codes = [];
+        const flush = () => {
+          if (codes.length) {
+            parts.push(String.fromCharCode.apply(null, codes));
+            codes = [];
+          }
+        };
         let i = 0;
         const len = bytes.length;
         while (i < len) {
           let b1 = bytes[i++];
           if (b1 < 0x80) {
-            out += String.fromCharCode(b1);
+            codes.push(b1);
           } else if (b1 > 0xbf && b1 < 0xe0) {
             let b2 = bytes[i++];
-            out += String.fromCharCode(((b1 & 0x1f) << 6) | (b2 & 0x3f));
+            codes.push(((b1 & 0x1f) << 6) | (b2 & 0x3f));
           } else if (b1 > 0xdf && b1 < 0xf0) {
             let b2 = bytes[i++];
             let b3 = bytes[i++];
-            out += String.fromCharCode(((b1 & 0x0f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f));
+            codes.push(((b1 & 0x0f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f));
           } else {
             let b2 = bytes[i++];
             let b3 = bytes[i++];
             let b4 = bytes[i++];
             let cp = (((b1 & 0x07) << 18) | ((b2 & 0x3f) << 12) | ((b3 & 0x3f) << 6) | (b4 & 0x3f)) - 0x10000;
-            out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+            codes.push(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
           }
+          if (codes.length >= 4096) flush();
         }
-        return out;
+        flush();
+        return parts.join("");
       }
     }
     globalThis.TextDecoder = TextDecoder;

@@ -36,13 +36,18 @@ fn parse_plan(spec: &str) -> Option<Plan> {
         if item.is_empty() {
             continue;
         }
-        let (point_code, count) = match item.rsplit_once('@') {
+        let (point_code, count_raw) = match item.rsplit_once('@') {
             Some((left, n)) => (
                 left,
                 n.trim().parse::<u32>().ok().unwrap_or(1),
             ),
             None => (item, 1),
         };
+        /* COUNT 0 means unlimited for the process (the documented contract);
+         * Rule::remaining encodes that as u32::MAX. A literal 0 used to be
+         * stored as-is and take() treated it as exhausted, so `@0` never
+         * fired. */
+        let count = if count_raw == 0 { u32::MAX } else { count_raw };
         let (point, code) = match point_code.split_once('=') {
             Some((p, c)) => (p.trim(), c.trim()),
             None => (point_code.trim(), ""),
@@ -123,7 +128,7 @@ mod tests {
         let fs_rule = plan.rules.iter_mut().find(|r| r.pattern == "fs.*").unwrap();
         assert_eq!(fs_rule.pattern, "fs.*");
         assert_eq!(fs_rule.code, "EIO");
-        assert_eq!(fs_rule.remaining.load(Ordering::Relaxed), 0);
+        assert_eq!(fs_rule.remaining.load(Ordering::Relaxed), u32::MAX);
         let wal = plan.rules.iter().find(|r| r.pattern == "wal.publish").unwrap();
         assert_eq!(wal.code, "ENOSPC");
         assert_eq!(wal.remaining.load(Ordering::Relaxed), 1);

@@ -1,0 +1,32 @@
+{
+  "schema": "sofuu-gate-baseline-v1",
+  "updated_at": "2026-12-25T13:43:20Z",
+  "binary": {
+    "path": "/Users/priyanshuboruah/ai-native-js-runtime/sofuu",
+    "sha256": "6323be7c9ff932df7e8b5fd553f4fb10059276fb504ecce7e7df2ccf64c6775b",
+    "size": 6271600
+  },
+  "host": {
+    "system": "Darwin",
+    "machine": "arm64"
+  },
+  "caps": {
+    "regression_pct": 15.0,
+    "rss_slope_kib_per_100_ops": 64.0,
+    "idle_cpu_pct": 0.5,
+    "qtsq_flush_p99_ms": 50.0,
+    "overrides": {
+      "qtsq_flush_p99_ms": {
+        "regression_pct": 50.0,
+        "cap": 50.0
+      }
+    }
+  },
+  "metrics": {
+    "cold_start_ms": 7.59,
+    "peak_rss_kb": 21968,
+    "cpu_ms_per_op": 21.579,
+    "qtsq_flush_p99_ms": 36.0,
+    "idle_rss_kb": 18368
+  }
+}

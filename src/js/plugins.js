@@ -3757,13 +3757,13 @@
         starts.push(cwdOf());
         var av = (typeof process !== 'undefined' && process.argv && process.argv[0]) ? String(process.argv[0]) : '';
         starts.push(av ? pathDir(av) : '');
-      } catch (eArgv) {}
+      } catch (eArgv) { /* cwd/argv unavailable on this host; the roots already in starts still cover it. */ }
       var limits = [1, 8, 5];
       for (var k = 0; k < starts.length; k++) {
         var d = String(starts[k] || '').replace(/\\/g, '/').replace(/\/+$/, '');
         for (var i = 0; i < limits[k] && d; i++) {
           for (var r = 0; r < rels.length; r++) {
-            try { if (await sofuu.fs.exists(d + rels[r])) return d + rels[r]; } catch (eEx) {}
+            try { if (await sofuu.fs.exists(d + rels[r])) return d + rels[r]; } catch (eEx) { /* unreadable candidate path; try the next root */ }
           }
           var up = pathDir(d);
           if (!up || up === d) break;
@@ -3785,7 +3785,7 @@
           var probe = pd;
           for (var upN = 0; upN < 4 && probe; upN++) {
             for (var r2 = 0; r2 < rels.length; r2++) {
-              try { if (await sofuu.fs.exists(probe + rels[r2])) return probe + rels[r2]; } catch (eEx2) {}
+              try { if (await sofuu.fs.exists(probe + rels[r2])) return probe + rels[r2]; } catch (eEx2) { /* unreadable candidate path; try the next PATH root */ }
             }
             var pup = pathDir(probe);
             if (!pup || pup === probe) break;
@@ -3812,7 +3812,7 @@
         var ld = (results.local && results.local.loaded || []).concat(results.global && results.global.loaded || []);
         results.builtin = [{ name: '@builtin/collab', path: bp, installed: ld.some(function (x) { return x.file === 'collab.ts'; }) }];
       }
-    } catch (e4) {}
+    } catch (e4) { /* the builtin advert is best-effort; local/global/manifest results still stand. */ }
     return results;
   };
 
@@ -3982,8 +3982,31 @@
       var execSrc = pluginExecSource(src, /\.ts$/.test(file));
       var before = registrySnapshot();
       g.__sofuu_last_export = undefined;
-      (0, eval)(execSrc);
-      var adopted2 = await adoptDefaultExport(g.__sofuu_last_export);
+      /* A module body that leaves a rejected promise behind is a broken
+       * plugin: capture load-time unhandled rejections here instead of
+       * printing "is valid" and letting the host's global handler exit 1. */
+      var loadRejections = [];
+      var canHookRej = typeof process !== 'undefined' && typeof process.on === 'function';
+      if (canHookRej) {
+        process.on('unhandledRejection', function (reason) {
+          loadRejections.push(String((reason && reason.message) || reason));
+        });
+      }
+      try {
+        (0, eval)(execSrc);
+        var adopted2 = await adoptDefaultExport(g.__sofuu_last_export);
+        /* The host reports unhandled rejections on the next event-loop turn,
+         * so yield one timer tick while our hook is still attached. */
+        if (canHookRej && typeof setTimeout === 'function') {
+          await new Promise(function (resolve) { setTimeout(resolve, 0); });
+        }
+      } finally {
+        if (canHookRej && typeof process.off === 'function') process.off('unhandledRejection');
+      }
+      if (loadRejections.length) {
+        console.error('Validation failed: ' + file + ' left an unhandled promise rejection at load: ' + loadRejections.join('; '));
+        return cliExit(1);
+      }
       var found = registryDiff(before);
       if (!found.length && adopted2) found.push(String(adopted2.category || 'plugin') + ':' + String(adopted2.name || file));
       tagOrigin(found, file);

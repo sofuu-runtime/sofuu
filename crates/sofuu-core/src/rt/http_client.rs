@@ -189,6 +189,11 @@ struct FetchReq {
     /* libcurl handle + slist */
     easy: *mut Curl,
     req_headers: *mut CurlSlist,
+    /* Pins handed to CURLOPT_RESOLVE. libcurl stores this pointer and walks
+     * it at pretransfer (Curl_loadhostpairs) — it does NOT copy the list, so
+     * freeing it after setopt left a dangling pointer and crashed the next
+     * pinned fetch in Curl_loadhostpairs. Owned here, freed at teardown. */
+    resolve_list: *mut CurlSlist,
 
     /* Manual redirect state (net-4/net-5/P1-3): FOLLOWLOCATION is off, so
      * check_multi_info_global re-issues 3xx hops itself. */
@@ -1767,6 +1772,10 @@ unsafe fn check_multi_info_global() {
                 if !(*req).req_headers.is_null() {
                     curl::curl_slist_free_all((*req).req_headers);
                 }
+                if !(*req).resolve_list.is_null() {
+                    curl::curl_slist_free_all((*req).resolve_list);
+                    (*req).resolve_list = ptr::null_mut();
+                }
                 /* P1-2: the transfer is over — untrack it and drop the
                  * caller's signal ref (the poller's list must never hold a
                  * freed pointer). */
@@ -2229,10 +2238,16 @@ unsafe fn pin_host_for_url(req: *mut FetchReq, url: &str) -> Result<(), &'static
         }
         return Err("fetch: host did not resolve to a usable address");
     }
-    // libcurl copies CURLOPT_RESOLVE entries into its DNS cache at setopt
-    // time; the temporary slist is not retained by the handle.
+    // libcurl keeps the CURLOPT_RESOLVE pointer and reads the list at
+    // pretransfer (Curl_loadhostpairs) — it does NOT copy it, so the slist
+    // must stay alive until the request is freed. A redirect hop replaces
+    // the previous pin: install the new list, then free the old one.
+    let prev_list = (*req).resolve_list;
+    (*req).resolve_list = list;
     curl::curl_easy_setopt((*req).easy, curl::CURLOPT_RESOLVE, list);
-    curl::curl_slist_free_all(list);
+    if !prev_list.is_null() {
+        curl::curl_slist_free_all(prev_list);
+    }
     Ok(())
 }
 
@@ -2514,6 +2529,7 @@ unsafe extern "C" fn js_sofuu_fetch(
         resp_cap: 0,
         easy: curl::curl_easy_init(),
         req_headers: ptr::null_mut(),
+        resolve_list: ptr::null_mut(),
         hops: 0,
         refused: 0,
         policy_ssrf: net_policy.ssrf as c_int,
@@ -2781,6 +2797,9 @@ unsafe extern "C" fn js_sofuu_fetch(
         if !req.req_headers.is_null() {
             curl::curl_slist_free_all(req.req_headers);
         }
+        if !req.resolve_list.is_null() {
+            curl::curl_slist_free_all(req.resolve_list);
+        }
         curl::curl_easy_cleanup(req.easy);
         let signal = req.signal;
         req.signal = qjs::sofuu_js_undefined();
@@ -2797,6 +2816,9 @@ unsafe extern "C" fn js_sofuu_fetch(
          * already cancelled — nothing is dialled. */
         if !req.req_headers.is_null() {
             curl::curl_slist_free_all(req.req_headers);
+        }
+        if !req.resolve_list.is_null() {
+            curl::curl_slist_free_all(req.resolve_list);
         }
         curl::curl_easy_cleanup(req.easy);
         let signal = req.signal;
@@ -2819,6 +2841,9 @@ unsafe extern "C" fn js_sofuu_fetch(
         let handle = (*req_ptr).promise;
         if !(*req_ptr).req_headers.is_null() {
             curl::curl_slist_free_all((*req_ptr).req_headers);
+        }
+        if !(*req_ptr).resolve_list.is_null() {
+            curl::curl_slist_free_all((*req_ptr).resolve_list);
         }
         curl::curl_easy_cleanup((*req_ptr).easy);
         let signal = (*req_ptr).signal;
@@ -3043,6 +3068,9 @@ unsafe fn abort_req(req: *mut FetchReq) {
     unregister_req(req);
     if !(*req).req_headers.is_null() {
         curl::curl_slist_free_all((*req).req_headers);
+    }
+    if !(*req).resolve_list.is_null() {
+        curl::curl_slist_free_all((*req).resolve_list);
     }
     let easy = (*req).easy;
     let signal = (*req).signal;
@@ -3983,6 +4011,7 @@ function go(f) {
                 resp_cap: 0,
                 easy,
                 req_headers: ptr::null_mut(),
+                resolve_list: ptr::null_mut(),
                 hops: 0,
                 refused: 0,
                 policy_ssrf: 0,

@@ -86,8 +86,18 @@ mod imp {
             });
         }
         match cmd.spawn() {
-            Ok(_child) => {
+            Ok(child) => {
                 guard.replace(Guard { write_fd: fds[1] });
+                /* The guard is a real, live Sofuu-spawned process: register
+                 * it with the coordinator so `sofuu runtime status --json`
+                 * lists it instead of hiding it (Tier-2 I1: zero invisible
+                 * background execution). No-op for one-shot commands with no
+                 * coordinator. */
+                crate::rt::runtime_control::track_ephemeral(
+                    crate::rt::budget_governor::WorkerClass::Subprocess,
+                    "orphan-guard",
+                    child.id(),
+                );
                 Some(fds[1])
             }
             Err(_) => {

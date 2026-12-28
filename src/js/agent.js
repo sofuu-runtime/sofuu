@@ -2508,6 +2508,10 @@
       try { clearTimeout(MCP_IDLE_TIMER); } catch (e) { /* no timer host */ }
       MCP_IDLE_TIMER = null;
     }
+    /* Nothing pooled → no grace timer: a 45 s timer armed with zero MCP
+     * connections kept one-shot CLI processes (`sofuu agent run`) alive for
+     * the full TTL after the run had already answered and exited its scope. */
+    if (Object.keys(MCP_POOL).length === 0) return;
     var ttl = mcpIdleTtlMs();
     if (ttl <= 0) { mcpIdleDisconnect(); return; }
     try {
@@ -11099,6 +11103,17 @@
   A.getModelConfig = getModelConfig;
   A.define = define;
   A.run = run;
+  /* Drop every pooled MCP client and cancel the 45 s idle-grace timer.
+   * One-shot CLI runs (`sofuu agent run`) call this after the answer is
+   * printed: an armed grace timer would otherwise hold the event loop open
+   * (and the pooled stdio server alive) for the full TTL after the run. */
+  A.disconnectMcp = function () {
+    if (MCP_IDLE_TIMER !== null) {
+      try { clearTimeout(MCP_IDLE_TIMER); } catch (e) { /* no timer host */ }
+      MCP_IDLE_TIMER = null;
+    }
+    mcpIdleDisconnect();
+  };
   A.runMany = runMany;
   A.mapContext = mapContext;
   A.cancel = cancel;

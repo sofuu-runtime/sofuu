@@ -762,3 +762,187 @@ fn metal_vulkan_offscreen_pixel_parity() {
         "Metal/Vulkan parity exceeded tolerance (max<=1 LSB, mae<=0.25): {failures:?}"
     );
 }
+
+/// Pipeline 9 (`sprite`) parity gate across Metal, GL 3.3, and Vulkan/MoltenVK.
+///
+/// Covers straight-alpha, premultiplied-alpha, tinted, and rounded-rect clipped
+/// `RGBA8` image-atlas sprites at `1.0x` and `2.0x` scale, and asserts zero
+/// `W_GPU_UNSUPPORTED_PRIMITIVE` diagnostics once the image page is uploaded.
+#[test]
+fn rgba_sprite_parity_across_metal_gl_and_vulkan() {
+    use sofuu_ui::draw::SPRITE_FLAG_PREMULTIPLIED;
+    use sofuu_ui::images::{DecodedImage, ImageAtlas};
+
+    if std::env::var_os("SOFUU_GPU_GL_OFFSCREEN").is_none() {
+        eprintln!(
+            "skip: set SOFUU_GPU_GL_OFFSCREEN=1 in a GUI login session to run RGBA8 sprite parity"
+        );
+        return;
+    }
+    let Some(cgl) = Cgl::open() else {
+        eprintln!("skip: CGL unavailable");
+        return;
+    };
+    let Some(ctx) = cgl.make_current() else {
+        eprintln!("skip: CGL context unavailable");
+        return;
+    };
+
+    let atlas = GlyphAtlas::builtin();
+    let mut images = ImageAtlas::with_page_size(32, 1);
+
+    // Straight-alpha RGBA8 gradient tile (semi-transparent).
+    let mut straight_px = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u8 {
+        for x in 0..8u8 {
+            straight_px.extend_from_slice(&[x * 32, y * 32, 220, 180]);
+        }
+    }
+    let h_straight = images
+        .insert(1, DecodedImage::new(8, 8, straight_px).expect("straight"))
+        .expect("insert straight");
+
+    // Premultiplied-alpha RGBA8 tile (half-opacity red).
+    let mut premul_px = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u8 {
+        for x in 0..8u8 {
+            let a = 128u8;
+            let r = if (x + y) % 2 == 0 { 128 } else { 64 };
+            premul_px.extend_from_slice(&[r, 32, 16, a]);
+        }
+    }
+    let h_premul = images
+        .insert(2, DecodedImage::new(8, 8, premul_px).expect("premul"))
+        .expect("insert premul");
+
+    // Solid white tile for GPU tint + rounded-rect clipping.
+    let h_white = images
+        .insert(
+            3,
+            DecodedImage::new(4, 4, vec![255u8; 4 * 4 * 4]).expect("white"),
+        )
+        .expect("insert white");
+
+    let mut dl = base();
+    dl.push_quad(quad(
+        [0.0, 0.0, VP[0], VP[1]],
+        rgba8(24, 30, 42, 255),
+        rgba8(24, 30, 42, 255),
+        [0.0; 4],
+    ));
+    // Straight alpha sprite.
+    dl.push_sprite(SpriteInstance::new([12.0, 12.0, 56.0, 56.0], h_straight.uv).with_tex(h_straight.tex_id));
+    // Premultiplied alpha sprite.
+    dl.push_sprite(
+        SpriteInstance::new([84.0, 12.0, 56.0, 56.0], h_premul.uv)
+            .with_tex(h_premul.tex_id)
+            .with_flags(SPRITE_FLAG_PREMULTIPLIED),
+    );
+    // Tinted + rounded-rect clipped sprite.
+    dl.push_sprite(
+        SpriteInstance::new([12.0, 84.0, 56.0, 56.0], h_white.uv)
+            .with_tex(h_white.tex_id)
+            .with_tint(rgba8(52, 211, 153, 215))
+            .with_radii([14.0; 4]),
+    );
+    // Straight alpha + tint + rounded-rect clipped sprite.
+    dl.push_sprite(
+        SpriteInstance::new([84.0, 84.0, 56.0, 56.0], h_straight.uv)
+            .with_tex(h_straight.tex_id)
+            .with_tint(rgba8(255, 200, 120, 230))
+            .with_radii([10.0, 20.0, 6.0, 16.0]),
+    );
+
+    let loader = |name: &str| -> *const c_void {
+        let Ok(name) = CString::new(name) else {
+            return std::ptr::null();
+        };
+        unsafe { libc::dlsym(cgl.handle, name.as_ptr()) as *const c_void }
+    };
+    let mut gl =
+        GlesRenderer::new(loader, &atlas, GlslFlavor::Desktop330).expect("GL 3.3 renderer init");
+    let mut metal = OffscreenRenderer::new(&atlas).expect("Metal offscreen renderer init");
+    let mut vulkan = match OffscreenRenderer::new_for(&atlas, "vulkan") {
+        Ok(v) => Some(v),
+        Err(err) => {
+            eprintln!("note: MoltenVK/Vulkan offscreen unavailable ({err}); checking Metal<->GL only");
+            None
+        }
+    };
+
+    gl.update_images(&images).expect("GL image upload");
+    metal.update_images(&images).expect("Metal image upload");
+    if let Some(vk) = vulkan.as_mut() {
+        vk.update_images(&images).expect("Vulkan image upload");
+    }
+
+    let rgb_mae = |a_px: &[u8], b_px: &[u8], dim: u32| -> f64 {
+        let mut sum = 0u64;
+        for (a, b) in a_px.chunks_exact(4).zip(b_px.chunks_exact(4)) {
+            for c in 0..3 {
+                sum += a[c].abs_diff(b[c]) as u64;
+            }
+        }
+        sum as f64 / ((dim * dim).max(1) as f64 * 3.0)
+    };
+
+    let mut failures = Vec::new();
+    for scale in [1.0f32, 2.0] {
+        let dim = (VP[0] * scale).round() as u32;
+        let u = uniforms(&atlas, scale);
+        let (fbo, tex) = gl.create_offscreen_target(dim, dim).expect("offscreen FBO");
+        let mut gl_pixels = vec![0u8; (dim * dim * 4) as usize];
+        gl.bind_offscreen_target(fbo);
+        gl.render(&u, &dl).expect("GL sprite render");
+        gl.read_offscreen(dim, dim, &mut gl_pixels)
+            .expect("GL sprite read");
+        gl.destroy_offscreen_target(fbo, tex);
+        let gl_top_down = flip_rows(&gl_pixels, dim, dim);
+
+        let metal_pixels = metal
+            .render(&u, &dl, dim, dim)
+            .expect("Metal sprite render");
+        assert!(
+            metal.last_diagnostics().is_empty(),
+            "Metal emitted unexpected diagnostic for uploaded RGBA8 sprites: {:?}",
+            metal.last_diagnostics()
+        );
+
+        let d_gl = diff(&metal_pixels, &gl_top_down, dim);
+        let mae_gl = rgb_mae(&metal_pixels, &gl_top_down, dim);
+        eprintln!(
+            "rgba_sprite metal<->gl @{scale}x ({dim}px): max={} mae={mae_gl:.4} over1={} over4={}",
+            d_gl.max, d_gl.over1, d_gl.over4
+        );
+        if d_gl.max > 1 || mae_gl > 0.25 {
+            failures.push(format!("metal<->gl @{scale}x: {d_gl:?} mae={mae_gl:.4}"));
+        }
+
+        if let Some(vk) = vulkan.as_mut() {
+            let vk_pixels = vk
+                .render(&u, &dl, dim, dim)
+                .expect("Vulkan sprite render");
+            assert!(
+                vk.last_diagnostics().is_empty(),
+                "Vulkan emitted unexpected diagnostic for uploaded RGBA8 sprites: {:?}",
+                vk.last_diagnostics()
+            );
+            let d_vk = diff(&metal_pixels, &vk_pixels, dim);
+            let mae_vk = rgb_mae(&metal_pixels, &vk_pixels, dim);
+            eprintln!(
+                "rgba_sprite metal<->vk @{scale}x ({dim}px): max={} mae={mae_vk:.4} over1={} over4={}",
+                d_vk.max, d_vk.over1, d_vk.over4
+            );
+            if d_vk.max > 1 || mae_vk > 0.25 {
+                failures.push(format!("metal<->vk @{scale}x: {d_vk:?} mae={mae_vk:.4}"));
+            }
+        }
+    }
+
+    unsafe { (cgl.set_current)(std::ptr::null_mut()) };
+    unsafe { (cgl.destroy_context)(ctx) };
+    assert!(
+        failures.is_empty(),
+        "RGBA8 sprite parity exceeded tolerance (max<=1 LSB, mae<=0.25): {failures:?}"
+    );
+}

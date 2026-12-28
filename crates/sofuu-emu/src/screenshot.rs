@@ -515,6 +515,27 @@ pub fn render_frame_actions(
             diagnostics.push(v);
         }
     }
+    let ime_rect = if host.keyboard_open && g.keyboard_height > 0.0 {
+        let kh = g.keyboard_height.max(160.0);
+        Some([0.0, g.height - kh, g.width, kh])
+    } else {
+        None
+    };
+    let ink_diags = check_text_ink_presence(
+        &img,
+        &app_engine.scene.root,
+        &app_engine.layout,
+        host.app_origin(),
+        app_size,
+        scale,
+        ime_rect,
+        &diagnostics,
+    );
+    for d in ink_diags {
+        if let Ok(v) = serde_json::to_value(&d) {
+            diagnostics.push(v);
+        }
+    }
     audit.diagnostics = diagnostics
         .iter()
         .filter_map(|v| serde_json::from_value::<sofuu_ui::UiDiagnostic>(v.clone()).ok())
@@ -550,6 +571,246 @@ pub fn render_frame_actions(
         dpr: scale,
         hits_current,
     })
+}
+
+/// Generalized pixel invariant (`UR-0`): verify every visible, non-empty,
+/// non-transparent text node actually painted ink pixels inside its clipped
+/// viewport rect in the final composited image.
+///
+/// Catches silent text loss from layout clipping, stale paint-cache replays,
+/// zero-contrast/same-color fills, or backend draw drops without hardcoding
+/// any screen or widget structure.
+#[allow(clippy::too_many_arguments)]
+fn check_text_ink_presence(
+    img: &RgbaImage,
+    root: &sofuu_ui::Node,
+    layout: &sofuu_ui::LayoutMap,
+    app_origin: [f32; 2],
+    app_size: [f32; 2],
+    scale: f32,
+    ime_rect: Option<[f32; 4]>,
+    existing_diagnostics: &[serde_json::Value],
+) -> Vec<sofuu_ui::UiDiagnostic> {
+    use sofuu_ui::ir::{LayerRole, Node, NodeKind};
+    use std::collections::HashSet;
+
+    fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+        let x0 = a[0].max(b[0]);
+        let y0 = a[1].max(b[1]);
+        let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+        let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+        [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+    }
+
+    fn contains_point(r: [f32; 4], px: f32, py: f32) -> bool {
+        px >= r[0] && px <= r[0] + r[2] && py >= r[1] && py <= r[1] + r[3]
+    }
+
+    let missing_glyph_nodes: HashSet<String> = existing_diagnostics
+        .iter()
+        .filter(|d| d["code"].as_str() == Some(sofuu_ui::ui_codes::W_UI_GLYPH_MISSING))
+        .filter_map(|d| d["node_id"].as_str().map(str::to_string))
+        .collect();
+
+    struct TextCandidate {
+        id: String,
+        rect: [f32; 4],
+        paint_order: usize,
+        has_overlay_ancestor: bool,
+    }
+    struct OverlayBox {
+        rect: [f32; 4],
+        paint_order: usize,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect(
+        node: &Node,
+        path_hash: u64,
+        layout: &sofuu_ui::LayoutMap,
+        clip: [f32; 4],
+        hidden: bool,
+        in_overlay: bool,
+        paint_order: &mut usize,
+        texts: &mut Vec<TextCandidate>,
+        overlays: &mut Vec<OverlayBox>,
+    ) {
+        let hidden = hidden || !node.visible || node.design_hidden;
+        if hidden {
+            return;
+        }
+        let my_order = *paint_order;
+        *paint_order += 1;
+
+        let rect = layout
+            .get_path(path_hash)
+            .or_else(|| (!node.id.is_empty()).then(|| layout.get(&node.id)).flatten());
+        let is_overlay = matches!(
+            node.layout.layer_role,
+            Some(LayerRole::Overlay | LayerRole::Modal | LayerRole::Toast | LayerRole::Popover)
+        );
+        if is_overlay {
+            if let Some(r) = rect {
+                if r.w >= 1.0 && r.h >= 1.0 {
+                    overlays.push(OverlayBox {
+                        rect: [r.x, r.y, r.w, r.h],
+                        paint_order: my_order,
+                    });
+                }
+            }
+        }
+        let next_overlay = in_overlay || is_overlay;
+
+        match &node.kind {
+            NodeKind::Text {
+                content, color, ..
+            } => {
+                let opaque_enough = color.map(|c| (c & 0xff) >= 13).unwrap_or(true);
+                if !content.trim().is_empty() && opaque_enough {
+                    if let Some(r) = rect {
+                        let clipped = intersect([r.x, r.y, r.w, r.h], clip);
+                        if clipped[2] >= 4.0 && clipped[3] >= 4.0 {
+                            texts.push(TextCandidate {
+                                id: node.id.clone(),
+                                rect: clipped,
+                                paint_order: my_order,
+                                has_overlay_ancestor: next_overlay,
+                            });
+                        }
+                    }
+                }
+            }
+            NodeKind::Container {
+                scrollable,
+                children,
+                ..
+            } => {
+                let next_clip = if *scrollable {
+                    if let Some(r) = rect {
+                        intersect(clip, [r.x, r.y, r.w, r.h])
+                    } else {
+                        clip
+                    }
+                } else {
+                    clip
+                };
+                for (i, c) in children.iter().enumerate() {
+                    let ch = sofuu_ui::layout::child_path_hash(path_hash, i, &c.id);
+                    collect(
+                        c,
+                        ch,
+                        layout,
+                        next_clip,
+                        false,
+                        next_overlay,
+                        paint_order,
+                        texts,
+                        overlays,
+                    );
+                }
+            }
+            NodeKind::Grid { children, .. } | NodeKind::Stack { children, .. } => {
+                for (i, c) in children.iter().enumerate() {
+                    let ch = sofuu_ui::layout::child_path_hash(path_hash, i, &c.id);
+                    collect(
+                        c,
+                        ch,
+                        layout,
+                        clip,
+                        false,
+                        next_overlay,
+                        paint_order,
+                        texts,
+                        overlays,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let vp_clip = [0.0, 0.0, app_size[0], app_size[1]];
+    let root_hash = sofuu_ui::layout::child_path_hash(0, 0, &root.id);
+    let mut order = 0usize;
+    let mut texts = Vec::new();
+    let mut overlays = Vec::new();
+    collect(
+        root,
+        root_hash,
+        layout,
+        vp_clip,
+        false,
+        false,
+        &mut order,
+        &mut texts,
+        &mut overlays,
+    );
+
+    let mut out = Vec::new();
+    let scale = scale.max(1.0);
+    for t in texts {
+        if !t.id.is_empty() && missing_glyph_nodes.contains(&t.id) {
+            continue;
+        }
+        let cx = t.rect[0] + t.rect[2] * 0.5;
+        let cy = t.rect[1] + t.rect[3] * 0.5;
+        if !t.has_overlay_ancestor
+            && overlays
+                .iter()
+                .any(|ov| ov.paint_order > t.paint_order && contains_point(ov.rect, cx, cy))
+        {
+            continue;
+        }
+        if let Some(ime) = ime_rect {
+            if contains_point(ime, cx + app_origin[0], cy + app_origin[1]) {
+                continue;
+            }
+        }
+        let x0 = (((t.rect[0] + app_origin[0]) * scale).floor() as i64).clamp(0, img.width as i64)
+            as u32;
+        let y0 = (((t.rect[1] + app_origin[1]) * scale).floor() as i64).clamp(0, img.height as i64)
+            as u32;
+        let x1 = (((t.rect[0] + t.rect[2] + app_origin[0]) * scale).ceil() as i64)
+            .clamp(0, img.width as i64) as u32;
+        let y1 = (((t.rect[1] + t.rect[3] + app_origin[1]) * scale).ceil() as i64)
+            .clamp(0, img.height as i64) as u32;
+        if x1.saturating_sub(x0) < 2 || y1.saturating_sub(y0) < 2 {
+            continue;
+        }
+        let p0 = img.get(x0, y0);
+        let mut max_delta = 0u8;
+        'scan: for py in y0..y1 {
+            for px in x0..x1 {
+                let p = img.get(px, py);
+                let d = p[0]
+                    .abs_diff(p0[0])
+                    .max(p[1].abs_diff(p0[1]))
+                    .max(p[2].abs_diff(p0[2]));
+                if d > max_delta {
+                    max_delta = d;
+                    if max_delta >= 4 {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if max_delta < 4 {
+            out.push(
+                sofuu_ui::UiDiagnostic::error(
+                    sofuu_ui::DiagnosticStage::Emu,
+                    sofuu_ui::ui_codes::E_UI_TEXT_NO_INK,
+                    t.id,
+                    format!(
+                        "visible non-empty text painted zero ink pixels inside its clipped rect (max channel delta {max_delta} LSB)"
+                    ),
+                )
+                .with_rect(t.rect)
+                .with_viewport(app_size)
+                .with_retryable(true),
+            );
+        }
+    }
+    out
 }
 
 /// Build the `W_EMU_SOFTWARE_FALLBACK` diagnostic recorded when auto mode uses
@@ -1695,6 +1956,157 @@ mod tests {
         assert_eq!(back.backend.as_deref(), Some("auto"));
         assert!(back.strict);
         assert!(back.app.is_some());
+    }
+
+    #[test]
+    fn text_ink_presence_passes_for_visible_text() {
+        let scene = Scene::new(
+            "visible-text",
+            ThemeMode::Light,
+            Node::new(
+                "root",
+                NodeKind::Container {
+                    axis: Axis::Column,
+                    align: Align::Stretch,
+                    gap: 8.0,
+                    fold_width: None,
+                    scrollable: false,
+                    interactive: false,
+                    style: None,
+                    children: vec![Node::new(
+                        "label",
+                        NodeKind::Text {
+                            content: "Hello world".into(),
+                            size: 16.0,
+                            color: Some(0x111827ff),
+                            mono: false,
+                            wrap: false,
+                            weight: 400,
+                            family: None,
+                        },
+                    )],
+                },
+            ),
+        );
+        let host = EmulatorHost::new(EmulatorConfig {
+            platform: "macos".into(),
+            device: Some("macbook-air-13".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let shot = render_frame_actions(&host, scene, &[], &[], CaptureMode::Clean, Some(1.0))
+            .unwrap();
+        assert!(
+            shot.diagnostics
+                .iter()
+                .all(|d| d["code"] != "E_UI_TEXT_NO_INK"),
+            "unexpected E_UI_TEXT_NO_INK: {:?}",
+            shot.diagnostics
+        );
+    }
+
+    #[test]
+    fn text_ink_presence_flags_invisible_same_color_text() {
+        let scene = Scene::new(
+            "invisible-text",
+            ThemeMode::Light,
+            Node::new(
+                "root",
+                NodeKind::Container {
+                    axis: Axis::Column,
+                    align: Align::Stretch,
+                    gap: 8.0,
+                    fold_width: None,
+                    scrollable: false,
+                    interactive: false,
+                    style: Some(sofuu_ui::ir::BoxStyle {
+                        bg: Some(0xffffffff),
+                        ..Default::default()
+                    }),
+                    children: vec![Node::new(
+                        "ghost",
+                        NodeKind::Text {
+                            content: "Disappeared subtitle".into(),
+                            size: 16.0,
+                            color: Some(0xffffffff),
+                            mono: false,
+                            wrap: true,
+                            weight: 400,
+                            family: None,
+                        },
+                    )],
+                },
+            ),
+        );
+        let host = EmulatorHost::new(EmulatorConfig {
+            platform: "macos".into(),
+            device: Some("macbook-air-13".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let shot = render_frame_actions(&host, scene, &[], &[], CaptureMode::Clean, Some(1.0))
+            .unwrap();
+        assert!(
+            shot.diagnostics
+                .iter()
+                .any(|d| d["code"] == "E_UI_TEXT_NO_INK" && d["node_id"] == "ghost"),
+            "expected E_UI_TEXT_NO_INK for ghost text, got {:?}",
+            shot.diagnostics
+        );
+    }
+
+    #[test]
+    fn text_ink_presence_skips_scrolled_offscreen_text() {
+        let mut children = Vec::new();
+        for i in 0..40 {
+            let mut n = Node::new(
+                format!("row_{i}"),
+                NodeKind::Text {
+                    content: format!("Line {i}"),
+                    size: 16.0,
+                    color: Some(0xffffffff),
+                    mono: false,
+                    wrap: false,
+                    weight: 400,
+                    family: None,
+                },
+            );
+            n.height = sofuu_ui::SizeSpec::Px(40.0);
+            children.push(n);
+        }
+        let scene = Scene::new(
+            "scroll-clip",
+            ThemeMode::Light,
+            Node::new(
+                "root",
+                NodeKind::Container {
+                    axis: Axis::Column,
+                    align: Align::Stretch,
+                    gap: 0.0,
+                    fold_width: None,
+                    scrollable: true,
+                    interactive: false,
+                    style: Some(sofuu_ui::ir::BoxStyle {
+                        bg: Some(0xffffffff),
+                        ..Default::default()
+                    }),
+                    children,
+                },
+            ),
+        );
+        let host = EmulatorHost::new(EmulatorConfig {
+            platform: "ios".into(),
+            device: Some("iphone-se".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let shot = render_frame_actions(&host, scene, &[], &[], CaptureMode::Clean, Some(1.0))
+            .unwrap();
+        assert!(
+            shot.diagnostics.iter().all(|d| d["node_id"] != "row_39"),
+            "offscreen scrolled text must not emit E_UI_TEXT_NO_INK: {:?}",
+            shot.diagnostics
+        );
     }
 
     fn tempdir() -> PathBuf {

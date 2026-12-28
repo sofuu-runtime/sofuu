@@ -255,7 +255,7 @@ impl VulkanRenderer {
             descriptor_layout: VK_NULL_HANDLE,
             descriptor_pool: VK_NULL_HANDLE,
             pipeline_layout: VK_NULL_HANDLE,
-            pipelines: [VK_NULL_HANDLE; 6],
+            pipelines: [VK_NULL_HANDLE; 7],
             descriptor_sets: [[VK_NULL_HANDLE; 7]; FRAMES_IN_FLIGHT],
             strip_descriptor_sets: [[VK_NULL_HANDLE; 7]; FRAMES_IN_FLIGHT],
             command_pool: VK_NULL_HANDLE,
@@ -268,6 +268,8 @@ impl VulkanRenderer {
             atlas: None,
             icon_atlas: None,
             emoji_atlas: None,
+            image_atlas: None,
+            image_page_count: 0,
             frame: 0,
             extent: VkExtent2D {
                 width: 1,

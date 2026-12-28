@@ -118,9 +118,9 @@ impl VulkanRenderer {
     /// call for `frame` while another slot's command buffer is still in flight
     /// (they never share a descriptor set or buffer).
     pub(super) unsafe fn write_frame_descriptors(&mut self, frame: usize) {
-        let (atlas, icon_atlas, emoji_atlas) =
-            match (&self.atlas, &self.icon_atlas, &self.emoji_atlas) {
-                (Some(a), Some(i), Some(e)) => (a, i, e),
+        let (atlas, icon_atlas, emoji_atlas, image_atlas) =
+            match (&self.atlas, &self.icon_atlas, &self.emoji_atlas, &self.image_atlas) {
+                (Some(a), Some(i), Some(e), Some(im)) => (a, i, e, im),
                 _ => return,
             };
         let app_buffers = self.frames[frame];
@@ -140,6 +140,11 @@ impl VulkanRenderer {
         let emoji_image_info = VkDescriptorImageInfo {
             sampler: emoji_atlas.sampler,
             imageView: emoji_atlas.view,
+            imageLayout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let sprite_image_info = VkDescriptorImageInfo {
+            sampler: image_atlas.sampler,
+            imageView: image_atlas.view,
             imageLayout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
         for (buffers, sets) in [(&app_buffers, &app_sets), (&strip_buffers, &strip_sets)] {
@@ -222,7 +227,11 @@ impl VulkanRenderer {
                     dstArrayElement: 0,
                     descriptorCount: 1,
                     descriptorType: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                    pImageInfo: &emoji_image_info,
+                    pImageInfo: if set_index == 6 {
+                        &sprite_image_info
+                    } else {
+                        &emoji_image_info
+                    },
                     pBufferInfo: ptr::null(),
                     pTexelBufferView: ptr::null(),
                 });
@@ -348,6 +357,7 @@ impl VulkanRenderer {
             (3, (SHADER_GLYPH_VERT, SHADER_GLYPH_FRAG)),
             (4, (SHADER_EFFECT_VERT, SHADER_EFFECT_FRAG)),
             (5, (SHADER_PARTICLE_VERT, SHADER_PARTICLE_FRAG)),
+            (6, (SHADER_SPRITE_VERT, SHADER_SPRITE_FRAG)),
         ] {
             let vert_module = self.create_shader_module(vert)?;
             let frag_module = self.create_shader_module(frag)?;

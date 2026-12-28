@@ -13,7 +13,7 @@ impl VulkanRenderer {
     pub(super) unsafe fn upload_frame(
         &mut self,
         dl: &DrawList,
-        icon_glyphs: &[GlyphInstance],
+        icon_glyphs: &[sofuu_ui::SpriteInstance],
         frame: usize,
         viewport: [f32; 2],
         strip: bool,
@@ -26,7 +26,7 @@ impl VulkanRenderer {
             dl.ribbons.len() * 48,
             dl.strokes.len() * 48,
             dl.glyphs.len() * 48,
-            icon_glyphs.len() * 48,
+            icon_glyphs.len() * 64,
             dl.effects.len() * 80,
             dl.particles.len() * 32,
             dl.backdrops.len().max(1) * std::mem::size_of::<sofuu_ui::BackdropRegion>(),
@@ -122,7 +122,7 @@ impl VulkanRenderer {
         extent: VkExtent2D,
         uniforms: &FrameUniforms,
         dl: &DrawList,
-        icons: &[GlyphInstance],
+        icons: &[sofuu_ui::SpriteInstance],
         strip: bool,
     ) -> Result<(), String> {
         let icon_count = icons.len();
@@ -221,14 +221,14 @@ impl VulkanRenderer {
             if kind > 7 {
                 continue;
             }
-            // Sprites (kind 4) reuse the glyph pipeline and the icon atlas
-            // descriptor set.
+            // Sprites (kind 4) use dedicated Pipeline 9 (64-byte SpriteInstance,
+            // icon_atlas at binding 2, image_atlas array at binding 3).
             let (slot, set_index, max_len) = match kind {
                 0 => (0, 0, dl.quads.len()),
                 1 => (1, 1, dl.ribbons.len()),
                 2 => (2, 2, dl.strokes.len()),
                 3 => (3, 3, dl.glyphs.len()),
-                4 => (3, 6, icon_count),
+                4 => (6, 6, icon_count),
                 5 => (4, 4, dl.effects.len()),
                 _ => (5, 5, dl.particles.len()),
             };
@@ -279,7 +279,7 @@ impl VulkanRenderer {
         frame: usize,
         uniforms: &FrameUniforms,
         dl: &DrawList,
-        icons: &[GlyphInstance],
+        icons: &[sofuu_ui::SpriteInstance],
     ) -> Result<(), String> {
         self.begin_pass(cb, extent, framebuffer);
         self.record_layer(
@@ -345,8 +345,14 @@ impl VulkanRenderer {
                 "vkWaitForFences",
             )?;
 
-            let icon_glyphs = crate::backend::sdf_icon_instances(dl);
-            self.upload_frame(dl, &icon_glyphs, frame, uniforms.viewport_size, false)?;
+            let icon_glyphs = dl.sprites.as_slice();
+            if let Some(diag) = crate::backend::unsupported_sprite_diagnostic_for_pages(
+                dl,
+                self.image_page_count,
+            ) {
+                crate::backend::log_diagnostic(&diag);
+            }
+            self.upload_frame(dl, icon_glyphs, frame, uniforms.viewport_size, false)?;
 
             let sc_handle = self
                 .swapchain
@@ -402,7 +408,7 @@ impl VulkanRenderer {
                 frame,
                 uniforms,
                 dl,
-                &icon_glyphs,
+                icon_glyphs,
             )?;
             // The shared render pass leaves the drawable in COLOR_ATTACHMENT_OPTIMAL
             // so a backdrop can resume it; presentation needs PRESENT_SRC.
@@ -520,11 +526,11 @@ impl VulkanRenderer {
                 "vkWaitForFences",
             )?;
 
-            let app_icons = crate::backend::sdf_icon_instances(app.dl);
-            self.upload_frame(app.dl, &app_icons, frame, app.uniforms.viewport_size, false)?;
+            let app_icons = app.dl.sprites.as_slice();
+            self.upload_frame(app.dl, app_icons, frame, app.uniforms.viewport_size, false)?;
             let strip = layers.get(1);
-            let strip_icons = strip.map(|s| crate::backend::sdf_icon_instances(s.dl));
-            if let (Some(strip), Some(icons)) = (strip, strip_icons.as_ref()) {
+            let strip_icons = strip.map(|s| s.dl.sprites.as_slice());
+            if let (Some(strip), Some(icons)) = (strip, strip_icons) {
                 self.upload_frame(strip.dl, icons, frame, strip.uniforms.viewport_size, true)?;
             }
 
@@ -583,7 +589,7 @@ impl VulkanRenderer {
                 app_extent,
                 &app.uniforms,
                 app.dl,
-                &app_icons,
+                app_icons,
                 false,
             )?;
             if let (Some(strip), Some(icons)) = (strip, strip_icons.as_ref()) {
@@ -710,8 +716,14 @@ impl VulkanRenderer {
             )?;
 
             let frame = self.frame;
-            let icon_glyphs = crate::backend::sdf_icon_instances(dl);
-            self.upload_frame(dl, &icon_glyphs, frame, uniforms.viewport_size, false)?;
+            let icon_glyphs = dl.sprites.as_slice();
+            if let Some(diag) = crate::backend::unsupported_sprite_diagnostic_for_pages(
+                dl,
+                self.image_page_count,
+            ) {
+                crate::backend::log_diagnostic(&diag);
+            }
+            self.upload_frame(dl, icon_glyphs, frame, uniforms.viewport_size, false)?;
 
             let cb = self.command_buffers[frame];
             vk_check(

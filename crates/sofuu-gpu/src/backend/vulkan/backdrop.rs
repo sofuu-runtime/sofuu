@@ -1062,7 +1062,7 @@ impl VulkanRenderer {
         extent: VkExtent2D,
         uniforms: &FrameUniforms,
         dl: &DrawList,
-        icons: &[GlyphInstance],
+        icons: &[sofuu_ui::SpriteInstance],
         cmd_index: usize,
         strip: bool,
     ) -> Result<(), String> {

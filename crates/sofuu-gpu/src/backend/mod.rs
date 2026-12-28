@@ -139,32 +139,40 @@ pub fn validate_draw_list(dl: &DrawList) -> Option<GpuDiagnostic> {
     None
 }
 
-/// Count sprites that are not SDF icons (no image-atlas pass exists yet).
-pub(crate) fn count_unsupported_sprites(dl: &sofuu_ui::DrawList) -> usize {
+/// True when `s` can be drawn with `uploaded_image_pages` RGBA8 pages
+/// (`tex_id == 0` SDF icon or `1 <= tex_id <= uploaded_image_pages`).
+#[inline]
+pub(crate) fn sprite_is_supported(s: &sofuu_ui::SpriteInstance, uploaded_image_pages: u32) -> bool {
     use sofuu_ui::draw::{SPRITE_FLAG_PREMULTIPLIED, SPRITE_FLAG_SDF};
+    let is_sdf_icon = s.tex_id == sofuu_ui::images::ICON_TEX_ID
+        && s.flags & SPRITE_FLAG_SDF != 0
+        && s.flags & SPRITE_FLAG_PREMULTIPLIED == 0;
+    let is_uploaded_image = s.tex_id >= sofuu_ui::images::FIRST_IMAGE_TEX_ID
+        && s.tex_id - sofuu_ui::images::FIRST_IMAGE_TEX_ID < uploaded_image_pages;
+    is_sdf_icon || is_uploaded_image
+}
+
+/// Count sprites that are not backed by the SDF icon atlas or an uploaded image page.
+pub(crate) fn count_unsupported_sprites_for_pages(
+    dl: &sofuu_ui::DrawList,
+    uploaded_image_pages: u32,
+) -> usize {
     dl.sprites
         .iter()
-        .filter(|s| {
-            !(s.tex_id == sofuu_ui::images::ICON_TEX_ID
-                && s.flags & SPRITE_FLAG_SDF != 0
-                && s.flags & SPRITE_FLAG_PREMULTIPLIED == 0)
-        })
+        .filter(|s| !sprite_is_supported(s, uploaded_image_pages))
         .count()
 }
 
-/// `W_GPU_UNSUPPORTED_PRIMITIVE` diagnostic when the draw list contains
-/// non-icon sprites that must be skipped until the image-atlas pass exists.
-/// The diagnostic carries the first unsupported sprite's rect and the draw
-/// list viewport so annotations can box the exact primitive.
-pub(crate) fn unsupported_sprite_diagnostic(dl: &sofuu_ui::DrawList) -> Option<GpuDiagnostic> {
-    use sofuu_ui::draw::{SPRITE_FLAG_PREMULTIPLIED, SPRITE_FLAG_SDF};
+/// `W_GPU_UNSUPPORTED_PRIMITIVE` diagnostic for sprites that are neither SDF
+/// icons nor backed by an uploaded `RGBA8` image-atlas page (`tex_id = 1..=N`).
+pub(crate) fn unsupported_sprite_diagnostic_for_pages(
+    dl: &sofuu_ui::DrawList,
+    uploaded_image_pages: u32,
+) -> Option<GpuDiagnostic> {
     let mut skipped = 0usize;
     let mut first: Option<[f32; 4]> = None;
     for s in &dl.sprites {
-        if !(s.tex_id == sofuu_ui::images::ICON_TEX_ID
-            && s.flags & SPRITE_FLAG_SDF != 0
-            && s.flags & SPRITE_FLAG_PREMULTIPLIED == 0)
-        {
+        if !sprite_is_supported(s, uploaded_image_pages) {
             skipped += 1;
             if first.is_none() {
                 first = Some(s.rect);
@@ -177,7 +185,7 @@ pub(crate) fn unsupported_sprite_diagnostic(dl: &sofuu_ui::DrawList) -> Option<G
     let mut diag = BackendError::UnsupportedPrimitive {
         kind: "sprite",
         detail: format!(
-            "{skipped} non-icon sprite(s) skipped (image atlas pass not yet implemented)"
+            "{skipped} sprite(s) reference an un-uploaded image page (uploaded pages: {uploaded_image_pages})"
         ),
     }
     .to_diagnostic();
@@ -188,6 +196,11 @@ pub(crate) fn unsupported_sprite_diagnostic(dl: &sofuu_ui::DrawList) -> Option<G
         diag = diag.with_viewport([clip.w, clip.h]);
     }
     Some(diag)
+}
+
+/// `W_GPU_UNSUPPORTED_PRIMITIVE` diagnostic when no image atlas pages are uploaded.
+pub(crate) fn unsupported_sprite_diagnostic(dl: &sofuu_ui::DrawList) -> Option<GpuDiagnostic> {
+    unsupported_sprite_diagnostic_for_pages(dl, 0)
 }
 
 /// Convert SDF icon sprites into glyph instances 1:1 so draw-command sprite
@@ -244,19 +257,16 @@ pub fn log_diagnostic(d: &GpuDiagnostic) {
 /// quad at the sprite's rect so unsupported primitives stay visible instead
 /// of silently disappearing; production skips only the sprite and keeps the
 /// diagnostic.
-pub fn append_unsupported_sprite_placeholders(
+pub fn append_unsupported_sprite_placeholders_for_pages(
     dl: &mut sofuu_ui::DrawList,
+    uploaded_image_pages: u32,
     dev_mode: bool,
 ) -> Vec<GpuDiagnostic> {
-    use sofuu_ui::draw::{rgba8, QuadInstance, SPRITE_FLAG_PREMULTIPLIED, SPRITE_FLAG_SDF};
+    use sofuu_ui::draw::{rgba8, QuadInstance};
     let unsupported: Vec<[f32; 4]> = dl
         .sprites
         .iter()
-        .filter(|s| {
-            !(s.tex_id == sofuu_ui::images::ICON_TEX_ID
-                && s.flags & SPRITE_FLAG_SDF != 0
-                && s.flags & SPRITE_FLAG_PREMULTIPLIED == 0)
-        })
+        .filter(|s| !sprite_is_supported(s, uploaded_image_pages))
         .map(|s| s.rect)
         .collect();
     if unsupported.is_empty() {
@@ -279,7 +289,16 @@ pub fn append_unsupported_sprite_placeholders(
             });
         }
     }
-    unsupported_sprite_diagnostic(dl).into_iter().collect()
+    unsupported_sprite_diagnostic_for_pages(dl, uploaded_image_pages)
+        .into_iter()
+        .collect()
+}
+
+pub fn append_unsupported_sprite_placeholders(
+    dl: &mut sofuu_ui::DrawList,
+    dev_mode: bool,
+) -> Vec<GpuDiagnostic> {
+    append_unsupported_sprite_placeholders_for_pages(dl, 0, dev_mode)
 }
 
 /// How many independent static backdrop blur results the GPU backends keep.
@@ -298,7 +317,7 @@ pub(crate) const MAX_CACHED_BACKDROPS: usize = 4;
 pub(crate) fn backdrop_cache_key(
     uniforms: &FrameUniforms,
     dl: &DrawList,
-    icon_instances: &[sofuu_ui::GlyphInstance],
+    icon_instances: &[sofuu_ui::SpriteInstance],
     cmd_idx: usize,
     fb_w: u32,
     fb_h: u32,
@@ -615,6 +634,19 @@ pub trait NativeWindowBackend {
     /// panel is hidden or the backend has no strip.
     fn strip_panel_size(&self) -> Option<[f32; 2]> {
         None
+    }
+
+    /// Upload the `RGBA8` image/SVG atlas pages (`tex_id = 1..=N`).
+    fn update_images(
+        &mut self,
+        _atlas: &sofuu_ui::images::ImageAtlas,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    /// Number of `RGBA8` image-atlas pages currently resident on the GPU.
+    fn image_page_count(&self) -> u32 {
+        0
     }
 
     /// D5: present the panel `DrawList` into the strip surface. The list is

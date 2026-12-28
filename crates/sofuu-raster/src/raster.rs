@@ -72,11 +72,24 @@ pub fn rasterize(
     (img, stats)
 }
 
-/// Composite a `DrawList` over an existing image.
+/// Composite a `DrawList` over an existing image using the built-in icon atlas
+/// (for bitmap images use [`rasterize_into_with_images`]).
 pub fn rasterize_into(
     img: &mut RgbaImage,
     dl: &DrawList,
     atlas: &GlyphAtlas,
+    xf: Transform,
+) -> RasterStats {
+    rasterize_into_with_images(img, dl, atlas, None, xf)
+}
+
+/// Composite a `DrawList` over an existing image, optionally sampling `RGBA8`
+/// sprite pages (`tex_id = 1..=N`) from `images` to match GPU Pipeline 9.
+pub fn rasterize_into_with_images(
+    img: &mut RgbaImage,
+    dl: &DrawList,
+    atlas: &GlyphAtlas,
+    images: Option<&sofuu_ui::images::ImageAtlas>,
     xf: Transform,
 ) -> RasterStats {
     let start = std::time::Instant::now();
@@ -113,7 +126,7 @@ pub fn rasterize_into(
             }
             DRAW_KIND_SPRITE => {
                 for sp in dl.sprites.get(a..b).unwrap_or(&[]) {
-                    draw_sprite(img, dl, sp, xf);
+                    draw_sprite(img, dl, sp, images, xf);
                     stats.sprites += 1;
                 }
             }
@@ -144,7 +157,7 @@ pub fn rasterize_into(
             stats.glyphs += 1;
         }
         for sp in &dl.sprites {
-            draw_sprite(img, dl, sp, xf);
+            draw_sprite(img, dl, sp, images, xf);
             stats.sprites += 1;
         }
         for bd in &dl.backdrops {
@@ -657,10 +670,72 @@ fn sample_emoji(atlas: &GlyphAtlas, u: f32, v: f32, page: u32) -> [f32; 4] {
     out
 }
 
-/// Software sprite pass: SDF icons sample the built-in icon atlas. Bitmap
-/// images (`tex_id >= 1`) are host-uploaded textures, so the headless path
-/// leaves them to the GPU renderer instead of inventing pixels.
-fn draw_sprite(img: &mut RgbaImage, dl: &DrawList, s: &SpriteInstance, xf: Transform) {
+/// Software sprite pass matching GPU Pipeline 9 (`sprite_frag`):
+/// - `tex_id == 0` with `SPRITE_FLAG_SDF`: built-in `R8` SDF icon atlas.
+/// - `tex_id >= 1` when `images` contains page `tex_id - 1`: straight or
+///   premultiplied `RGBA8` bilinear sampling with rounded-rect clip and `tint`.
+fn draw_sprite(
+    img: &mut RgbaImage,
+    dl: &DrawList,
+    s: &SpriteInstance,
+    images: Option<&sofuu_ui::images::ImageAtlas>,
+    xf: Transform,
+) {
+    if s.tex_id >= sofuu_ui::images::FIRST_IMAGE_TEX_ID {
+        let Some(page) = images.and_then(|a| {
+            a.page((s.tex_id - sofuu_ui::images::FIRST_IMAGE_TEX_ID) as usize)
+        }) else {
+            return;
+        };
+        let (px0, py0, px1, py1) = pix_range(s.rect[0], s.rect[1], s.rect[2], s.rect[3], xf, img);
+        if px0 >= px1 || py0 >= py1 || s.rect[2] <= 0.0 || s.rect[3] <= 0.0 {
+            return;
+        }
+        let tint = unpack_rgba8(s.tint);
+        let tr = tint[0] as f32 / 255.0;
+        let tg = tint[1] as f32 / 255.0;
+        let tb = tint[2] as f32 / 255.0;
+        let ta = tint[3] as f32 / 255.0;
+        let half = [s.rect[2] * 0.5, s.rect[3] * 0.5];
+        let center = [s.rect[0] + half[0], s.rect[1] + half[1]];
+        let aa = 0.5 / xf.scale.max(1.0);
+        let has_radii = s.radii.iter().any(|r| *r > 0.0);
+        let premul = s.flags & sofuu_ui::draw::SPRITE_FLAG_PREMULTIPLIED != 0;
+        for py in py0..py1 {
+            let ly = xf.logical(py as f32 + 0.5, 1);
+            for px in px0..px1 {
+                let lx = xf.logical(px as f32 + 0.5, 0);
+                if !clip_ok(dl, s.clip_id, lx, ly) {
+                    continue;
+                }
+                let shape = if has_radii {
+                    let p = [lx - center[0], ly - center[1]];
+                    1.0 - smoothstep(-aa, aa, sd_rounded_box(p, half, s.radii))
+                } else {
+                    1.0
+                };
+                if shape <= 0.001 {
+                    continue;
+                }
+                let u = s.uv[0]
+                    + (s.uv[2] - s.uv[0]) * ((lx - s.rect[0]) / s.rect[2]).clamp(0.0, 1.0);
+                let v = s.uv[1]
+                    + (s.uv[3] - s.uv[1]) * ((ly - s.rect[1]) / s.rect[3]).clamp(0.0, 1.0);
+                let [sr, sg, sb, sa] = sample_rgba_page(page, u, v);
+                let a = sa * ta * shape;
+                if a <= 0.002 {
+                    continue;
+                }
+                let rgb = if premul && sa > 1e-4 {
+                    [(sr / sa) * tr, (sg / sa) * tg, (sb / sa) * tb]
+                } else {
+                    [sr * tr, sg * tg, sb * tb]
+                };
+                img.blend(px, py, rgb, a);
+            }
+        }
+        return;
+    }
     if s.tex_id != 0 || s.flags & SPRITE_FLAG_SDF == 0 {
         return;
     }
@@ -908,6 +983,43 @@ fn draw_backdrop(img: &mut RgbaImage, dl: &DrawList, b: &BackdropRegion, xf: Tra
             img.pixels[i + 3] = ((a + da * inv) * 255.0).round() as u8;
         }
     }
+}
+
+/// Bilinear sample of an `RGBA8` image-atlas page (`0..=1` normalized channels).
+fn sample_rgba_page(page: &sofuu_ui::images::ImagePage, u: f32, v: f32) -> [f32; 4] {
+    let w = page.width;
+    let h = page.height;
+    if w == 0 || h == 0 || page.pixels.len() < (w as usize * h as usize * 4) {
+        return [0.0; 4];
+    }
+    let fx = (u.clamp(0.0, 1.0) * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+    let fy = (v.clamp(0.0, 1.0) * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let at = |x: u32, y: u32| -> [f32; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [
+            page.pixels[i] as f32 / 255.0,
+            page.pixels[i + 1] as f32 / 255.0,
+            page.pixels[i + 2] as f32 / 255.0,
+            page.pixels[i + 3] as f32 / 255.0,
+        ]
+    };
+    let c00 = at(x0, y0);
+    let c10 = at(x1, y0);
+    let c01 = at(x0, y1);
+    let c11 = at(x1, y1);
+    let mut out = [0.0f32; 4];
+    for ch in 0..4 {
+        let top = c00[ch] * (1.0 - tx) + c10[ch] * tx;
+        let bot = c01[ch] * (1.0 - tx) + c11[ch] * tx;
+        out[ch] = top * (1.0 - ty) + bot * ty;
+    }
+    out
 }
 
 fn sample_icon(atlas: &IconAtlas, u: f32, v: f32) -> f32 {
@@ -1160,4 +1272,48 @@ mod tests {
         assert_eq!(px(10, 50), background);
     }
 
+    #[test]
+    fn rgba8_sprite_renders_straight_premul_tinted_and_rounded() {
+        use sofuu_ui::draw::{rgba8, SPRITE_FLAG_PREMULTIPLIED};
+        use sofuu_ui::images::{DecodedImage, ImageAtlas};
+
+        // 4×4 solid white page (alpha 255) for straight tint test + 4×4 premul half-red.
+        let mut atlas = ImageAtlas::with_page_size(8, 1);
+        let white = DecodedImage::new(4, 4, vec![255u8; 4 * 4 * 4]).unwrap();
+        let h_white = atlas.insert(1, white).unwrap();
+        let mut premul_px = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            premul_px.extend_from_slice(&[128, 0, 0, 128]);
+        }
+        let premul = DecodedImage::new(4, 4, premul_px).unwrap();
+        let h_premul = atlas.insert(2, premul).unwrap();
+
+        let mut dl = DrawList::new();
+        dl.reset([64.0, 64.0]);
+        // Straight white tinted pure green at (4, 4, 20, 20) with rounded corners.
+        dl.push_sprite(
+            SpriteInstance::new([4.0, 4.0, 20.0, 20.0], h_white.uv)
+                .with_tex(h_white.tex_id)
+                .with_tint(rgba8(0, 255, 0, 255))
+                .with_radii([8.0; 4]),
+        );
+        // Premultiplied half-alpha red at (32, 4, 20, 20) over white background.
+        dl.push_sprite(
+            SpriteInstance::new([32.0, 4.0, 20.0, 20.0], h_premul.uv)
+                .with_tex(h_premul.tex_id)
+                .with_flags(SPRITE_FLAG_PREMULTIPLIED),
+        );
+
+        let glyphs = GlyphAtlas::builtin();
+        let mut img = RgbaImage::new(64, 64, [255, 255, 255, 255]);
+        rasterize_into_with_images(&mut img, &dl, &glyphs, Some(&atlas), Transform::identity(1.0));
+
+        // Center of tinted rounded sprite is green; corner outside radius stays white.
+        let center_g = img.get(14, 14);
+        assert!(center_g[1] > 240 && center_g[0] < 15 && center_g[2] < 15, "{center_g:?}");
+        assert_eq!(img.get(4, 4), [255, 255, 255, 255]);
+        // Center of premul half-red over white is ~ (255, 127, 127).
+        let center_r = img.get(42, 14);
+        assert!(center_r[0] > 245 && center_r[1] > 115 && center_r[1] < 140, "{center_r:?}");
+    }
 }

@@ -593,6 +593,40 @@ impl NativeWindowBackend for WindowsBackend {
         }
     }
 
+    fn update_images(
+        &mut self,
+        atlas: &sofuu_ui::images::ImageAtlas,
+    ) -> Result<(), BackendError> {
+        let Some(presenter) = self.presenter.as_mut() else {
+            return Err(BackendError::AtlasUploadFailed(
+                "Windows presenter is not initialized".into(),
+            ));
+        };
+        match presenter {
+            Presenter::Gles(renderer) => {
+                if unsafe { sofuu_windows_make_current(self.win) } == 0 {
+                    return Err(BackendError::DeviceLost(
+                        "WGL make_current failed".into(),
+                    ));
+                }
+                renderer
+                    .update_images(atlas)
+                    .map_err(BackendError::AtlasUploadFailed)
+            }
+            Presenter::Vulkan(vk) => vk
+                .update_images(atlas)
+                .map_err(BackendError::AtlasUploadFailed),
+        }
+    }
+
+    fn image_page_count(&self) -> u32 {
+        match self.presenter.as_ref() {
+            Some(Presenter::Gles(renderer)) => renderer.image_page_count(),
+            Some(Presenter::Vulkan(vk)) => vk.image_page_count(),
+            None => 0,
+        }
+    }
+
     fn purge_blur_cache(&mut self) {
         let Some(presenter) = self.presenter.as_mut() else {
             return;

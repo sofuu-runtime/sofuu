@@ -16,7 +16,7 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 
-use sofuu_ui::{ClipRect, DrawList, FrameUniforms, GlyphAtlas, GlyphInstance};
+use sofuu_ui::{ClipRect, DrawList, FrameUniforms, GlyphAtlas};
 
 use crate::backend::MAX_CACHED_BACKDROPS;
 
@@ -1134,6 +1134,8 @@ const SHADER_STROKE_VERT: &[u8] = include_bytes!("../../shaders/spirv/stroke.ver
 const SHADER_STROKE_FRAG: &[u8] = include_bytes!("../../shaders/spirv/stroke.frag.spv");
 const SHADER_GLYPH_VERT: &[u8] = include_bytes!("../../shaders/spirv/glyph.vert.spv");
 const SHADER_GLYPH_FRAG: &[u8] = include_bytes!("../../shaders/spirv/glyph.frag.spv");
+const SHADER_SPRITE_VERT: &[u8] = include_bytes!("../../shaders/spirv/sprite.vert.spv");
+const SHADER_SPRITE_FRAG: &[u8] = include_bytes!("../../shaders/spirv/sprite.frag.spv");
 const SHADER_EFFECT_VERT: &[u8] = include_bytes!("../../shaders/spirv/effect.vert.spv");
 const SHADER_EFFECT_FRAG: &[u8] = include_bytes!("../../shaders/spirv/effect.frag.spv");
 const SHADER_PARTICLE_VERT: &[u8] = include_bytes!("../../shaders/spirv/particle.vert.spv");
@@ -1436,7 +1438,7 @@ pub struct VulkanRenderer {
     descriptor_layout: VkDescriptorSetLayout,
     descriptor_pool: VkDescriptorPool,
     pipeline_layout: VkPipelineLayout,
-    pipelines: [VkPipeline; 6],
+    pipelines: [VkPipeline; 7],
     /// Six instance/atlas sets per frame plus one extra set for the icon atlas. The
     /// sprite kind reuses the glyph pipeline with a glyph instance buffer, exactly like
     /// the GL/GLES backend, so no extra SPIR-V shaders are required.
@@ -1459,6 +1461,8 @@ pub struct VulkanRenderer {
     atlas: Option<Atlas>,
     icon_atlas: Option<Atlas>,
     emoji_atlas: Option<Atlas>,
+    image_atlas: Option<Atlas>,
+    image_page_count: u32,
     frame: usize,
     extent: VkExtent2D,
     context_lost: bool,
@@ -1501,6 +1505,7 @@ impl Drop for VulkanRenderer {
                 self.atlas.take(),
                 self.icon_atlas.take(),
                 self.emoji_atlas.take(),
+                self.image_atlas.take(),
             ]
             .into_iter()
             .flatten()

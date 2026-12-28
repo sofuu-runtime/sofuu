@@ -1433,6 +1433,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLRenderPipelineState> ribbonPipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> strokePipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> glyphPipeline;
+@property (nonatomic, strong) id<MTLRenderPipelineState> spritePipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> effectPipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> particlePipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> backdropPipeline;
@@ -1442,6 +1443,8 @@ typedef struct {
 @property (nonatomic, strong) id<MTLTexture> atlasTexture;
 @property (nonatomic, strong) id<MTLTexture> iconTexture;
 @property (nonatomic, strong) id<MTLTexture> emojiTexture;
+@property (nonatomic, strong) id<MTLTexture> imageTexture;
+@property (nonatomic, assign) uint32_t imagePageCount;
 @property (nonatomic, strong) id<MTLSamplerState> atlasSampler;
 @property (nonatomic, strong) NSMutableArray<SofuuBlurSlot*>* blurSlots;
 @property (nonatomic, assign) NSUInteger blurWidth;
@@ -1651,7 +1654,7 @@ static uint64_t compute_backdrop_cache_key(
             case 1: buf = ribbons; stride = 48; total = ribbons_count; break;
             case 2: buf = strokes; stride = 48; total = strokes_count; break;
             case 3: buf = glyphs; stride = 48; total = glyphs_count; break;
-            case 4: buf = icons; stride = 48; total = icons_count; break;
+            case 4: buf = icons; stride = 64; total = icons_count; break;
             case 5: buf = effects; stride = 80; total = effects_count; uses_time = YES; break;
             case 6: buf = particles; stride = 32; total = particles_count; uses_time = YES; break;
             case 7: buf = backdrops; stride = 64; total = backdrops_count; break;
@@ -1788,12 +1791,13 @@ static SofuuMacWindow* create_renderer_on_device(
         id<MTLRenderPipelineState> ribbonPipe = make_pipeline(device, lib, @"ribbon_vert", @"ribbon_frag", &err);
         id<MTLRenderPipelineState> strokePipe = make_pipeline(device, lib, @"stroke_vert", @"stroke_frag", &err);
         id<MTLRenderPipelineState> glyphPipe = make_pipeline(device, lib, @"glyph_vert", @"glyph_frag", &err);
+        id<MTLRenderPipelineState> spritePipe = make_pipeline(device, lib, @"sprite_vert", @"sprite_frag", &err);
         id<MTLRenderPipelineState> effectPipe = make_pipeline(device, lib, @"effect_vert", @"effect_frag", &err);
         id<MTLRenderPipelineState> particlePipe = make_pipeline(device, lib, @"particle_vert", @"particle_frag", &err);
         id<MTLRenderPipelineState> backdropPipe = make_pipeline(device, lib, @"backdrop_vert", @"backdrop_frag", &err);
         id<MTLComputePipelineState> blurDownPipe = make_compute_pipeline(device, lib, @"blur_downsample", &err);
         id<MTLComputePipelineState> blurKawasePipe = make_compute_pipeline(device, lib, @"blur_kawase", &err);
-        if (!quadPipe || !ribbonPipe || !strokePipe || !glyphPipe ||
+        if (!quadPipe || !ribbonPipe || !strokePipe || !glyphPipe || !spritePipe ||
             !backdropPipe || !blurDownPipe || !blurKawasePipe) {
             NSLog(@"[sofuu-gpu] pipeline creation failed: %@", err);
             return NULL;
@@ -1846,6 +1850,14 @@ static SofuuMacWindow* create_renderer_on_device(
                     bytesPerRow:4
                   bytesPerImage:4];
 
+        id<MTLTexture> imageTex = [device newTextureWithDescriptor:emojiDesc];
+        [imageTex replaceRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1)
+                    mipmapLevel:0
+                          slice:0
+                      withBytes:emoji_blank
+                    bytesPerRow:4
+                  bytesPerImage:4];
+
         MTLSamplerDescriptor* sampDesc = [[MTLSamplerDescriptor alloc] init];
         sampDesc.minFilter = MTLSamplerMinMagFilterLinear;
         sampDesc.magFilter = MTLSamplerMinMagFilterLinear;
@@ -1860,6 +1872,7 @@ static SofuuMacWindow* create_renderer_on_device(
         r.ribbonPipeline = ribbonPipe;
         r.strokePipeline = strokePipe;
         r.glyphPipeline = glyphPipe;
+        r.spritePipeline = spritePipe;
         r.effectPipeline = effectPipe;
         r.particlePipeline = particlePipe;
         r.backdropPipeline = backdropPipe;
@@ -1869,6 +1882,8 @@ static SofuuMacWindow* create_renderer_on_device(
         r.atlasTexture = atlasTex;
         r.iconTexture = iconTex;
         r.emojiTexture = emojiTex;
+        r.imageTexture = imageTex;
+        r.imagePageCount = 0;
         r.atlasSampler = atlasSampler;
         r.blurSlots = [NSMutableArray arrayWithCapacity:kSofuuMaxCachedBackdrops];
         return r;
@@ -2268,6 +2283,110 @@ void sofuu_macos_update_emoji(
     }
 }
 
+/* Upload all RGBA8 image-atlas pages (`tex_id = 1 + slice`). */
+int sofuu_macos_update_images(
+    void* winPtr,
+    const uint8_t* pixels,
+    uint32_t w,
+    uint32_t h,
+    uint32_t layers
+) {
+    if (!winPtr) return -1;
+    if (layers == 0 || !pixels || w == 0 || h == 0) {
+        SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
+        win.imagePageCount = 0;
+        return 0;
+    }
+    @autoreleasepool {
+        SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
+        id<MTLDevice> device = win.device;
+        if (!device) return -1;
+        id<MTLTexture> tex = win.imageTexture;
+        if (!tex || tex.width != w || tex.height != h || tex.arrayLength != layers) {
+            MTLTextureDescriptor* desc = [[MTLTextureDescriptor alloc] init];
+            desc.textureType = MTLTextureType2DArray;
+            desc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            desc.width = w;
+            desc.height = h;
+            desc.arrayLength = layers;
+            desc.mipmapLevelCount = 1;
+            desc.usage = MTLTextureUsageShaderRead;
+            tex = [device newTextureWithDescriptor:desc];
+            if (!tex) return -2;
+            win.imageTexture = tex;
+        }
+        [tex replaceRegion:MTLRegionMake3D(0, 0, 0, w, h, layers)
+               mipmapLevel:0
+                     slice:0
+                 withBytes:pixels
+               bytesPerRow:(NSUInteger)w * 4
+             bytesPerImage:(NSUInteger)w * (NSUInteger)h * 4];
+        win.imagePageCount = layers;
+        win.atlasRevision += 1;
+        invalidate_blur_cache(win);
+        return 0;
+    }
+}
+
+/* Upload a single page or dirty sub-rect into the RGBA8 image-atlas array. */
+int sofuu_macos_update_image_slice(
+    void* winPtr,
+    uint32_t page_index,
+    uint32_t page_w,
+    uint32_t page_h,
+    uint32_t total_pages,
+    uint32_t dx,
+    uint32_t dy,
+    uint32_t dw,
+    uint32_t dh,
+    const uint8_t* page_pixels
+) {
+    if (!winPtr || !page_pixels || page_w == 0 || page_h == 0 || total_pages == 0) return -1;
+    if (page_index >= total_pages || dx + dw > page_w || dy + dh > page_h) return -2;
+    @autoreleasepool {
+        SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
+        id<MTLDevice> device = win.device;
+        if (!device) return -1;
+        id<MTLTexture> tex = win.imageTexture;
+        if (!tex || tex.width != page_w || tex.height != page_h || tex.arrayLength != total_pages) {
+            MTLTextureDescriptor* desc = [[MTLTextureDescriptor alloc] init];
+            desc.textureType = MTLTextureType2DArray;
+            desc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            desc.width = page_w;
+            desc.height = page_h;
+            desc.arrayLength = total_pages;
+            desc.mipmapLevelCount = 1;
+            desc.usage = MTLTextureUsageShaderRead;
+            tex = [device newTextureWithDescriptor:desc];
+            if (!tex) return -3;
+            win.imageTexture = tex;
+            dx = 0;
+            dy = 0;
+            dw = page_w;
+            dh = page_h;
+        }
+        if (dw == 0 || dh == 0) return 0;
+        const size_t stride = (size_t)page_w * 4;
+        const uint8_t* src = page_pixels + (size_t)dy * stride + (size_t)dx * 4;
+        [tex replaceRegion:MTLRegionMake2D(dx, dy, dw, dh)
+               mipmapLevel:0
+                     slice:page_index
+                 withBytes:src
+               bytesPerRow:stride
+             bytesPerImage:stride * (size_t)page_h];
+        win.imagePageCount = total_pages;
+        win.atlasRevision += 1;
+        invalidate_blur_cache(win);
+        return 0;
+    }
+}
+
+uint32_t sofuu_macos_image_page_count(void* winPtr) {
+    if (!winPtr) return 0;
+    SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
+    return win.imagePageCount;
+}
+
 void sofuu_macos_blur_cache_stats(void* winPtr, uint64_t* hitsOut, uint64_t* missesOut) {
     if (!winPtr) return;
     SofuuMacWindow* win = (__bridge SofuuMacWindow*)winPtr;
@@ -2345,7 +2464,7 @@ static int render_drawlist(
         win.ribbonBuf = ensure_upload_buffer(win.device, win.ribbonBuf, ribbons, (NSUInteger)ribbons_count * 48, slot, &ribbonOff, [win uploadQuietSlot:2]);
         win.strokeBuf = ensure_upload_buffer(win.device, win.strokeBuf, strokes, (NSUInteger)strokes_count * 48, slot, &strokeOff, [win uploadQuietSlot:3]);
         win.glyphBuf = ensure_upload_buffer(win.device, win.glyphBuf, glyphs, (NSUInteger)glyphs_count * 48, slot, &glyphOff, [win uploadQuietSlot:4]);
-        win.iconBuf = ensure_upload_buffer(win.device, win.iconBuf, icons, (NSUInteger)icons_count * 48, slot, &iconOff, [win uploadQuietSlot:5]);
+        win.iconBuf = ensure_upload_buffer(win.device, win.iconBuf, icons, (NSUInteger)icons_count * 64, slot, &iconOff, [win uploadQuietSlot:5]);
         win.effectBuf = ensure_upload_buffer(win.device, win.effectBuf, effects, (NSUInteger)effects_count * 80, slot, &effectOff, [win uploadQuietSlot:6]);
         win.particleBuf = ensure_upload_buffer(win.device, win.particleBuf, particles, (NSUInteger)particles_count * 32, slot, &particleOff, [win uploadQuietSlot:7]);
         win.backdropBuf = ensure_upload_buffer(win.device, win.backdropBuf, backdrops, (NSUInteger)backdrops_count * 64, slot, &backdropOff, [win uploadQuietSlot:8]);
@@ -2395,6 +2514,7 @@ static int render_drawlist(
 
             if (dc.kind != 4 && using_icons) {
                 [enc setFragmentTexture:win.atlasTexture atIndex:0];
+                [enc setFragmentTexture:win.emojiTexture atIndex:1];
                 [enc setFragmentBytes:uniforms length:sizeof(SofuuFrameUniforms) atIndex:0];
                 using_icons = NO;
             }
@@ -2497,6 +2617,7 @@ static int render_drawlist(
                         vertexCount:6
                       instanceCount:1];
                 [enc setFragmentTexture:win.atlasTexture atIndex:0];
+                [enc setFragmentTexture:win.emojiTexture atIndex:1];
                 using_icons = NO;
                 last_kind = 0xffffffffu;
                 continue;
@@ -2538,14 +2659,19 @@ static int render_drawlist(
                     last_kind = 3;
                 }
                 [enc setVertexBuffer:glyphB offset:glyphOff + (NSUInteger)dc.start * 48 atIndex:1];
-            } else if (dc.kind == 4 && iconB && win.iconTexture) {
+            } else if (dc.kind == 4 && iconB && win.spritePipeline) {
                 if (last_kind != 4) {
-                    [enc setRenderPipelineState:win.glyphPipeline];
+                    [enc setRenderPipelineState:win.spritePipeline];
                     last_kind = 4;
                 }
-                [enc setVertexBuffer:iconB offset:iconOff + (NSUInteger)dc.start * 48 atIndex:1];
+                [enc setVertexBuffer:iconB offset:iconOff + (NSUInteger)dc.start * 64 atIndex:1];
                 if (!using_icons) {
-                    [enc setFragmentTexture:win.iconTexture atIndex:0];
+                    if (win.iconTexture) {
+                        [enc setFragmentTexture:win.iconTexture atIndex:0];
+                    }
+                    if (win.imageTexture) {
+                        [enc setFragmentTexture:win.imageTexture atIndex:1];
+                    }
                     [enc setFragmentBytes:&iconUniforms
                                    length:sizeof(SofuuFrameUniforms)
                                   atIndex:0];

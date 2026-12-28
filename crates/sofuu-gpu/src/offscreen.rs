@@ -135,6 +135,24 @@ mod gl {
                 .unwrap_or((0, 0))
         }
 
+        pub fn update_images(
+            &mut self,
+            atlas: &sofuu_ui::images::ImageAtlas,
+        ) -> Result<(), String> {
+            self.make_current()?;
+            if let Some(gles) = self.gles.as_mut() {
+                gles.update_images(atlas)?;
+            }
+            Ok(())
+        }
+
+        pub fn image_page_count(&self) -> u32 {
+            self.gles
+                .as_ref()
+                .map(|gles| gles.image_page_count())
+                .unwrap_or(0)
+        }
+
         fn make_current(&self) -> Result<(), String> {
             if unsafe { (self.sys.make_current)(self.ctx) } != 0 {
                 Ok(())
@@ -451,6 +469,82 @@ impl OffscreenRenderer {
         }
     }
 
+    /// Upload `RGBA8` image/SVG atlas pages (`tex_id = 1..=N`) so Pipeline 9
+    /// (`sprite`) renders them natively without `W_GPU_UNSUPPORTED_PRIMITIVE`.
+    pub fn update_images(
+        &mut self,
+        atlas: &sofuu_ui::images::ImageAtlas,
+    ) -> Result<(), BackendError> {
+        let res: Result<(), String> = match &mut self.inner {
+            #[cfg(target_os = "macos")]
+            Inner::Metal(r) => r.update_images(atlas),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            ))]
+            Inner::Gl(r) => r.update_images(atlas),
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            ))]
+            Inner::Vulkan(r) => r.update_images(atlas),
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            )))]
+            Inner::Unsupported => {
+                let _ = atlas;
+                Err(format!(
+                    "{OFFSCREEN_UNSUPPORTED}: no offscreen GPU backend on this platform"
+                ))
+            }
+        };
+        res.map_err(|msg| {
+            let err = BackendError::AtlasUploadFailed(msg);
+            self.last_diagnostics.push(err.to_diagnostic());
+            err
+        })
+    }
+
+    /// Number of uploaded `RGBA8` image-atlas pages resident in this renderer.
+    pub fn image_page_count(&self) -> u32 {
+        match &self.inner {
+            #[cfg(target_os = "macos")]
+            Inner::Metal(r) => r.image_page_count(),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            ))]
+            Inner::Gl(r) => r.image_page_count(),
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            ))]
+            Inner::Vulkan(r) => r.image_page_count(),
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "windows"
+            )))]
+            Inner::Unsupported => 0,
+        }
+    }
+
     /// Render `dl` at `width × height` pixels and return tightly packed RGBA8.
     pub fn render(
         &mut self,
@@ -464,16 +558,23 @@ impl OffscreenRenderer {
             self.last_diagnostics.push(diag.clone());
             return Err(BackendError::Fatal(diag.detail));
         }
-        if let Some(diag) = crate::backend::unsupported_sprite_diagnostic(dl) {
+        let uploaded_pages = self.image_page_count();
+        if let Some(diag) =
+            crate::backend::unsupported_sprite_diagnostic_for_pages(dl, uploaded_pages)
+        {
             self.last_diagnostics.push(diag);
         }
-        // Offscreen is the emulator / verification path, so non-icon sprites get
-        // the magenta dev placeholder quad instead of a silent hole (window apps
-        // opt in through `SOFUU_UI_DEV_PLACEHOLDERS=1`).
+        // Offscreen is the emulator / verification path, so sprites referencing
+        // an un-uploaded image page get the magenta dev placeholder quad instead
+        // of a silent hole (window apps opt in via `SOFUU_UI_DEV_PLACEHOLDERS=1`).
         let placeholder_dl;
-        let dl = if crate::backend::count_unsupported_sprites(dl) > 0 {
+        let dl = if crate::backend::count_unsupported_sprites_for_pages(dl, uploaded_pages) > 0 {
             let mut patched = dl.clone();
-            crate::backend::append_unsupported_sprite_placeholders(&mut patched, true);
+            crate::backend::append_unsupported_sprite_placeholders_for_pages(
+                &mut patched,
+                uploaded_pages,
+                true,
+            );
             placeholder_dl = patched;
             &placeholder_dl
         } else {
@@ -630,7 +731,6 @@ mod macos {
             height: u32,
         ) -> Result<Vec<u8>, String> {
             let mut out = vec![0u8; width as usize * height as usize * 4];
-            let icons = crate::backend::sdf_icon_instances(dl);
             let rc = unsafe {
                 sofuu_macos_render_offscreen(
                     self.handle,
@@ -647,8 +747,8 @@ mod macos {
                     dl.strokes.len() as u32,
                     dl.glyphs.as_ptr().cast(),
                     dl.glyphs.len() as u32,
-                    icons.as_ptr().cast(),
-                    icons.len() as u32,
+                    dl.sprites.as_ptr().cast(),
+                    dl.sprites.len() as u32,
                     dl.effects.as_ptr().cast(),
                     dl.effects.len() as u32,
                     dl.particles.as_ptr().cast(),
@@ -678,6 +778,53 @@ mod macos {
                 );
             }
             (hits, misses)
+        }
+
+        pub fn update_images(
+            &mut self,
+            atlas: &sofuu_ui::images::ImageAtlas,
+        ) -> Result<(), String> {
+            let pages = atlas.pages();
+            if pages.is_empty() {
+                unsafe {
+                    crate::backend::macos_metal::update_images_raw(
+                        self.handle,
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                return Ok(());
+            }
+            let w = pages[0].width;
+            let h = pages[0].height;
+            let layers = pages.len() as u32;
+            let mut flat = Vec::with_capacity(w as usize * h as usize * 4 * pages.len());
+            for p in pages {
+                if p.width != w || p.height != h {
+                    return Err("E_GPU_ATLAS_UPLOAD: mismatched image atlas page dimensions".into());
+                }
+                flat.extend_from_slice(&p.pixels);
+            }
+            let rc = unsafe {
+                crate::backend::macos_metal::update_images_raw(
+                    self.handle,
+                    flat.as_ptr(),
+                    w,
+                    h,
+                    layers,
+                )
+            };
+            if rc != 0 {
+                Err(format!("E_GPU_ATLAS_UPLOAD: Metal returned {rc}"))
+            } else {
+                Ok(())
+            }
+        }
+
+        pub fn image_page_count(&self) -> u32 {
+            unsafe { crate::backend::macos_metal::image_page_count_raw(self.handle) }
         }
     }
 
@@ -882,6 +1029,71 @@ pub unsafe extern "C" fn sofuu_gpu_offscreen_render(
         }
         Ok(_) => -2,
         Err(_) => -3,
+    }
+}
+
+/// Upload packed `RGBA8` image-atlas pages (`pages` slices of `width × height × 4`
+/// bytes) for Pipeline 9 (`sprite`, `tex_id = 1 + slice`).
+///
+/// Returns `0` on success, `-1` for a null handle / invalid dimensions, `-2` if
+/// `rgba_len` does not match `width * height * 4 * pages`, or `-3` on upload error.
+///
+/// # Safety
+/// `handle` must come from `sofuu_gpu_offscreen_create*`; `rgba_ptr` must be valid
+/// for `rgba_len` bytes when `pages > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn sofuu_gpu_offscreen_update_images(
+    handle: *mut std::ffi::c_void,
+    width: u32,
+    height: u32,
+    pages: u32,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let renderer = &mut *(handle as *mut OffscreenRenderer);
+    if pages == 0 {
+        let empty = sofuu_ui::images::ImageAtlas::with_page_size(64, 1);
+        return if renderer.update_images(&empty).is_ok() {
+            0
+        } else {
+            -3
+        };
+    }
+    if width == 0 || height == 0 || rgba_ptr.is_null() {
+        return -1;
+    }
+    let per_page = match (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    {
+        Some(n) => n,
+        None => return -2,
+    };
+    let need = match per_page.checked_mul(pages as usize) {
+        Some(n) => n,
+        None => return -2,
+    };
+    if rgba_len < need {
+        return -2;
+    }
+    let max_mb = ((need + 1024 * 1024 - 1) / (1024 * 1024)).max(1) as u32;
+    let mut atlas = sofuu_ui::images::ImageAtlas::with_page_size(width.max(height), max_mb);
+    let raw = std::slice::from_raw_parts(rgba_ptr, need);
+    for p in 0..pages as usize {
+        let slice = &raw[p * per_page..(p + 1) * per_page];
+        if let Ok(img) = sofuu_ui::images::DecodedImage::new(width, height, slice.to_vec()) {
+            let _ = atlas.insert(p as u64 + 1, img);
+        } else {
+            return -1;
+        }
+    }
+    if renderer.update_images(&atlas).is_ok() {
+        0
+    } else {
+        -3
     }
 }
 
@@ -1124,5 +1336,94 @@ mod tests {
             sofuu_gpu_offscreen_last_diagnostics_json(handle, tiny.as_mut_ptr(), tiny.len())
         };
         assert_eq!(rc, -(written as i64));
+    }
+
+    #[test]
+    fn offscreen_renders_uploaded_rgba8_sprites_without_warning() {
+        use sofuu_ui::draw::{rgba8, SpriteInstance, SPRITE_FLAG_PREMULTIPLIED};
+        use sofuu_ui::images::{DecodedImage, ImageAtlas};
+
+        let atlas = GlyphAtlas::builtin();
+        let mut renderer = match OffscreenRenderer::new(&atlas) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+
+        let mut images = ImageAtlas::with_page_size(16, 1);
+        let white = DecodedImage::new(4, 4, vec![255u8; 4 * 4 * 4]).expect("white");
+        let h_white = images.insert(1, white).expect("insert white");
+        let mut premul_px = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            premul_px.extend_from_slice(&[128, 0, 0, 128]);
+        }
+        let premul = DecodedImage::new(4, 4, premul_px).expect("premul");
+        let h_premul = images.insert(2, premul).expect("insert premul");
+
+        renderer.update_images(&images).expect("upload images");
+        assert_eq!(renderer.image_page_count(), 1);
+
+        let mut dl = DrawList::new();
+        dl.reset([64.0, 64.0]);
+        dl.push_quad(sofuu_ui::QuadInstance {
+            rect: [0.0, 0.0, 64.0, 64.0],
+            radii: [0.0; 4],
+            color_top: rgba8(255, 255, 255, 255),
+            color_bottom: rgba8(255, 255, 255, 255),
+            border_color: 0,
+            shadow_color: 0,
+            params: [0.0, 0.0, 0.0, 1.0],
+            clip_id: 0,
+            _pad: [0; 3],
+        });
+        dl.push_sprite(
+            SpriteInstance::new([4.0, 4.0, 20.0, 20.0], h_white.uv)
+                .with_tex(h_white.tex_id)
+                .with_tint(rgba8(0, 255, 0, 255))
+                .with_radii([8.0; 4]),
+        );
+        dl.push_sprite(
+            SpriteInstance::new([32.0, 4.0, 20.0, 20.0], h_premul.uv)
+                .with_tex(h_premul.tex_id)
+                .with_flags(SPRITE_FLAG_PREMULTIPLIED),
+        );
+
+        let uniforms = FrameUniforms {
+            viewport_size: [64.0, 64.0],
+            atlas_size: [atlas.width as f32, atlas.height as f32],
+            scale_factor: 1.0,
+            time_sec: 0.0,
+            _pad: [0.0; 2],
+        };
+        let px = renderer.render(&uniforms, &dl, 64, 64).expect("render");
+        assert!(
+            renderer.last_diagnostics().is_empty(),
+            "uploaded RGBA8 sprites must not emit warnings: {:?}",
+            renderer.last_diagnostics()
+        );
+        let at = |x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        let g = at(14, 14);
+        assert!(g[1] > 240 && g[0] < 15 && g[2] < 15, "tinted sprite: {g:?}");
+        assert_eq!(at(4, 4), [255, 255, 255, 255], "rounded corner must stay white");
+        let r = at(42, 14);
+        assert!(
+            r[0] > 245 && r[1] > 115 && r[1] < 140,
+            "premul half-red over white: {r:?}"
+        );
+
+        // Un-uploaded page still triggers W_GPU_UNSUPPORTED_PRIMITIVE honestly.
+        let mut bad = DrawList::new();
+        bad.reset([64.0, 64.0]);
+        bad.push_sprite(SpriteInstance::new([4.0, 4.0, 20.0, 20.0], [0.0, 0.0, 1.0, 1.0]).with_tex(99));
+        let _ = renderer.render(&uniforms, &bad, 64, 64);
+        assert!(
+            renderer
+                .last_diagnostics()
+                .iter()
+                .any(|d| d.code == "W_GPU_UNSUPPORTED_PRIMITIVE"),
+            "missing image page must still report W_GPU_UNSUPPORTED_PRIMITIVE"
+        );
     }
 }

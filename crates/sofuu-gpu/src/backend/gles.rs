@@ -33,6 +33,7 @@ const QUAD_STRIDE: usize = 80;
 const RIBBON_STRIDE: usize = 48;
 const STROKE_STRIDE: usize = 48;
 const GLYPH_STRIDE: usize = 48;
+const SPRITE_STRIDE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlslFlavor {
@@ -70,6 +71,7 @@ const GL_TEXTURE_2D_ARRAY: GLenum = 0x8C1A;
 const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
 const GL_TEXTURE0: GLenum = 0x84C0;
 const GL_TEXTURE1: GLenum = 0x84C1;
+const GL_TEXTURE2: GLenum = 0x84C2;
 const GL_FRAMEBUFFER_BINDING: GLenum = 0x8CA6;
 const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
 const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
@@ -288,6 +290,12 @@ pub struct GlesRenderer {
     /// Paged premultiplied RGBA8 colour-emoji atlas (`texture2d_array`).
     emoji_tex: GLuint,
     emoji_layers: u32,
+    /// Dedicated Pipeline 9 sprite program/VAO (64-byte `SpriteInstance`).
+    sprite_program: Program,
+    sprite_vao: GLuint,
+    /// Paged RGBA8 image/SVG atlas (`texture2d_array`, `tex_id = 1 + slice`).
+    image_tex: GLuint,
+    image_layers: u32,
     initialized: bool,
 }
 
@@ -361,6 +369,18 @@ impl GlesRenderer {
             icon_pixels: icons.pixels.clone(),
             emoji_tex: 0,
             emoji_layers: 0,
+            sprite_program: Program {
+                id: 0,
+                loc_viewport: -1,
+                loc_atlas_size: -1,
+                loc_scale: -1,
+                loc_time: -1,
+                loc_texel: -1,
+                loc_offset: -1,
+            },
+            sprite_vao: 0,
+            image_tex: 0,
+            image_layers: 0,
             initialized: false,
         };
         renderer.init_resources()?;
@@ -415,6 +435,7 @@ impl GlesRenderer {
             for (i, name) in ["QUAD", "RIBBON", "STROKE", "GLYPH"].iter().enumerate() {
                 self.programs[i] = self.make_program(name)?;
             }
+            self.sprite_program = self.make_program("SPRITE")?;
             for (i, name) in ["EFFECT", "PARTICLE", "BACKDROP"].iter().enumerate() {
                 match self.make_program(name) {
                     Ok(program) => self.fx_programs[i] = program,
@@ -486,6 +507,28 @@ impl GlesRenderer {
                 );
                 self.configure_attributes(i, 0)?;
                 let _ = program;
+            }
+
+            {
+                let mut vao = 0u32;
+                GlApi::req(api.glGenVertexArrays, "glGenVertexArrays")?(1, &mut vao);
+                self.sprite_vao = vao;
+                GlApi::req(api.glBindVertexArray, "glBindVertexArray")?(vao);
+                GlApi::req(api.glBindBuffer, "glBindBuffer")?(GL_ARRAY_BUFFER, self.corner_vbo);
+                GlApi::req(api.glEnableVertexAttribArray, "glEnableVertexAttribArray")?(0);
+                GlApi::req(api.glVertexAttribPointer, "glVertexAttribPointer")?(
+                    0,
+                    2,
+                    GL_FLOAT,
+                    0,
+                    8,
+                    std::ptr::null(),
+                );
+                GlApi::req(api.glBindBuffer, "glBindBuffer")?(
+                    GL_ARRAY_BUFFER,
+                    self.instance_vbos[4].id,
+                );
+                self.configure_attributes(4, 0)?;
             }
 
             for i in 0..3 {
@@ -619,6 +662,38 @@ impl GlesRenderer {
                     value as GLint,
                 );
             }
+
+            // Image/SVG atlas: one transparent 1×1 layer until `update_images` uploads pages.
+            let mut img_tex = 0u32;
+            GlApi::req(api.glGenTextures, "glGenTextures")?(1, &mut img_tex);
+            self.image_tex = img_tex;
+            GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE2);
+            GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D_ARRAY, img_tex);
+            GlApi::req(api.glTexImage3D, "glTexImage3D")?(
+                GL_TEXTURE_2D_ARRAY,
+                0,
+                GL_RGBA8 as GLint,
+                1,
+                1,
+                1,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                clear.as_ptr().cast(),
+            );
+            for (param, value) in [
+                (GL_TEXTURE_MIN_FILTER, GL_LINEAR),
+                (GL_TEXTURE_MAG_FILTER, GL_LINEAR),
+                (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE),
+                (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE),
+            ] {
+                GlApi::req(api.glTexParameteri, "glTexParameteri")?(
+                    GL_TEXTURE_2D_ARRAY,
+                    param,
+                    value as GLint,
+                );
+            }
+            GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE0);
             GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE0);
             self.emoji_layers = 0;
 
@@ -705,6 +780,7 @@ impl GlesRenderer {
             if let Some(f) = api.glUniform1i {
                 f(loc("u_atlas"), 0);
                 f(loc("u_emoji"), 1);
+                f(loc("u_images"), 2);
                 f(loc("u_blur_tex"), 0);
                 f(loc("u_blur_src"), 0);
             }
@@ -719,6 +795,7 @@ impl GlesRenderer {
             0 => QUAD_STRIDE,
             1 => RIBBON_STRIDE,
             2 => STROKE_STRIDE,
+            4 => SPRITE_STRIDE,
             5 => 80,
             6 => 32,
             7 => 64,
@@ -769,6 +846,20 @@ impl GlesRenderer {
                 d(1, 1);
                 d(2, 1);
                 d(3, 1);
+            }
+            4 => {
+                en(1);
+                f(1, 4, GL_FLOAT, 0, stride, ptr(0));
+                en(2);
+                f(2, 4, GL_FLOAT, 0, stride, ptr(16));
+                en(3);
+                f(3, 4, GL_FLOAT, 0, stride, ptr(32));
+                en(4);
+                i(4, 4, GL_UNSIGNED_INT, stride, ptr(48));
+                d(1, 1);
+                d(2, 1);
+                d(3, 1);
+                d(4, 1);
             }
             5 => {
                 en(1);
@@ -1024,16 +1115,23 @@ impl GlesRenderer {
             let rbytes = bytes_of(&dl.ribbons);
             let sbytes = bytes_of(&dl.strokes);
             let gbytes = bytes_of(&dl.glyphs);
-            let icon_instances = super::sdf_icon_instances(dl);
+            let icon_instances = &dl.sprites;
+            if let Some(diag) =
+                super::unsupported_sprite_diagnostic_for_pages(dl, self.image_layers)
+            {
+                super::log_diagnostic(&diag);
+            }
             self.upload_streaming(0, qbytes)?;
             self.upload_streaming(1, rbytes)?;
             self.upload_streaming(2, sbytes)?;
             self.upload_streaming(3, gbytes)?;
-            self.upload_streaming(4, bytes_of(&icon_instances))?;
+            self.upload_streaming(4, bytes_of(icon_instances))?;
             self.upload_streaming(5, bytes_of(&dl.effects))?;
             self.upload_streaming(6, bytes_of(&dl.particles))?;
             self.upload_streaming(7, bytes_of(&dl.backdrops))?;
 
+            GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE2);
+            GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D_ARRAY, self.image_tex);
             GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE1);
             GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D_ARRAY, self.emoji_tex);
             GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE0);
@@ -1072,7 +1170,7 @@ impl GlesRenderer {
                                 let cache_key = Some(self.backdrop_cache_key(
                                     uniforms,
                                     dl,
-                                    &icon_instances,
+                                    icon_instances,
                                     cmd_idx,
                                     fb_w,
                                     fb_h,
@@ -1095,7 +1193,7 @@ impl GlesRenderer {
                         1 => RIBBON_STRIDE,
                         2 => STROKE_STRIDE,
                         3 => GLYPH_STRIDE,
-                        4 => GLYPH_STRIDE,
+                        4 => SPRITE_STRIDE,
                         5 => 80,
                         _ => 32,
                     };
@@ -1195,7 +1293,7 @@ impl GlesRenderer {
                     let program = if kind >= 5 {
                         &self.fx_programs[kind - 5]
                     } else if kind == 4 {
-                        &self.programs[3]
+                        &self.sprite_program
                     } else {
                         &self.programs[kind]
                     };
@@ -1239,7 +1337,7 @@ impl GlesRenderer {
                     let (vao, vbo) = if kind >= 5 {
                         (self.fx_vaos[kind - 5], self.fx_vbos[kind - 5].id)
                     } else if kind == 4 {
-                        (self.vaos[3], self.instance_vbos[4].id)
+                        (self.sprite_vao, self.instance_vbos[4].id)
                     } else {
                         (self.vaos[kind], self.instance_vbos[kind].id)
                     };
@@ -1339,6 +1437,63 @@ impl GlesRenderer {
         Ok(())
     }
 
+    /// Upload all `RGBA8` image/SVG atlas pages (`tex_id = 1 + slice`).
+    pub fn update_images(&mut self, atlas: &sofuu_ui::images::ImageAtlas) -> Result<(), String> {
+        let pages = atlas.pages();
+        if pages.is_empty() {
+            self.image_layers = 0;
+            return Ok(());
+        }
+        let w = pages[0].width;
+        let h = pages[0].height;
+        let layers = pages.len() as u32;
+        let mut flat = Vec::with_capacity(w as usize * h as usize * 4 * pages.len());
+        for p in pages {
+            if p.width != w || p.height != h {
+                return Err("E_GPU_ATLAS_UPLOAD: mismatched image atlas page dimensions".into());
+            }
+            flat.extend_from_slice(&p.pixels);
+        }
+        self.image_layers = layers;
+        self.atlas_revision = self.atlas_revision.wrapping_add(1);
+        let api = self.api;
+        unsafe {
+            GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE2);
+            GlApi::req(api.glBindTexture, "glBindTexture")?(GL_TEXTURE_2D_ARRAY, self.image_tex);
+            GlApi::req(api.glPixelStorei, "glPixelStorei")?(GL_UNPACK_ALIGNMENT, 1);
+            GlApi::req(api.glTexImage3D, "glTexImage3D")?(
+                GL_TEXTURE_2D_ARRAY,
+                0,
+                GL_RGBA8 as GLint,
+                w as GLsizei,
+                h as GLsizei,
+                layers as GLsizei,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                flat.as_ptr().cast(),
+            );
+            for (param, value) in [
+                (GL_TEXTURE_MIN_FILTER, GL_LINEAR),
+                (GL_TEXTURE_MAG_FILTER, GL_LINEAR),
+                (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE),
+                (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE),
+            ] {
+                GlApi::req(api.glTexParameteri, "glTexParameteri")?(
+                    GL_TEXTURE_2D_ARRAY,
+                    param,
+                    value as GLint,
+                );
+            }
+            GlApi::req(api.glActiveTexture, "glActiveTexture")?(GL_TEXTURE0);
+        }
+        Ok(())
+    }
+
+    pub fn image_page_count(&self) -> u32 {
+        self.image_layers
+    }
+
     /// Re-create every GPU object after a lost EGL surface/context. Scene state lives in
     /// `sofuu-ui` and is intentionally untouched.
     pub fn rebuild_after_loss(&mut self) -> Result<(), String> {
@@ -1359,6 +1514,9 @@ impl GlesRenderer {
                 }
                 if self.emoji_tex != 0 {
                     f(1, &self.emoji_tex);
+                }
+                if self.image_tex != 0 {
+                    f(1, &self.image_tex);
                 }
             }
             if let Some(f) = api.glDeleteBuffers {
@@ -1410,6 +1568,10 @@ impl GlesRenderer {
         self.atlas_tex = 0;
         self.icon_tex = 0;
         self.emoji_tex = 0;
+        self.image_tex = 0;
+        self.image_layers = 0;
+        self.sprite_vao = 0;
+        self.sprite_program.id = 0;
         self.emoji_layers = 0;
         self.clip_ubo = 0;
         self.corner_vbo = 0;
@@ -1640,7 +1802,7 @@ impl GlesRenderer {
         &self,
         uniforms: &FrameUniforms,
         dl: &DrawList,
-        icon_instances: &[sofuu_ui::GlyphInstance],
+        icon_instances: &[sofuu_ui::SpriteInstance],
         cmd_idx: usize,
         fb_w: GLsizei,
         fb_h: GLsizei,

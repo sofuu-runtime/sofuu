@@ -414,6 +414,45 @@ fn sync_emoji_atlas(
     }
 }
 
+/// Upload the `RGBA8` image/SVG atlas pages, retrying a retryable failure once.
+#[allow(dead_code)]
+fn upload_image_atlas(
+    backend: &mut dyn backend::NativeWindowBackend,
+    atlas: &sofuu_ui::images::ImageAtlas,
+) -> bool {
+    for attempt in 0..2 {
+        match backend.update_images(atlas) {
+            Ok(()) => return true,
+            Err(err) if attempt == 0 && err.retryable() => continue,
+            Err(err) => {
+                backend::log_diagnostic(&err.to_diagnostic());
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Image-atlas counterpart of [`sync_glyph_atlas`].
+#[allow(dead_code)]
+fn sync_image_atlas(
+    backend: &mut dyn backend::NativeWindowBackend,
+    atlas: &sofuu_ui::images::ImageAtlas,
+    uploaded_rev: &mut u64,
+    force: bool,
+) -> bool {
+    let rev = atlas.revision();
+    if !force && rev == *uploaded_rev {
+        return false;
+    }
+    if upload_image_atlas(backend, atlas) {
+        *uploaded_rev = rev;
+        true
+    } else {
+        false
+    }
+}
+
 /// Present one frame through `backend`, applying the GPU-REL-3 degradation
 /// ladder and logging typed `ui-contract-v1` diagnostics.
 ///
@@ -520,9 +559,10 @@ fn dev_placeholders_enabled(config: &WindowConfig) -> bool {
 
 /// Append the dev/emu placeholder overlays for unsupported sprites to a freshly
 /// compiled draw list and log the typed `W_GPU_UNSUPPORTED_PRIMITIVE` diagnostics.
-fn decorate_dev_frame(draw_list: &mut DrawList, config: &WindowConfig) {
-    let warnings = backend::append_unsupported_sprite_placeholders(
+fn decorate_dev_frame(draw_list: &mut DrawList, uploaded_pages: u32, config: &WindowConfig) {
+    let warnings = backend::append_unsupported_sprite_placeholders_for_pages(
         draw_list,
+        uploaded_pages,
         dev_placeholders_enabled(config),
     );
     for w in &warnings {
@@ -894,7 +934,7 @@ where
         engine.set_show_bounds(BOUNDS.load(Ordering::Acquire));
         let status = engine.tick_with_elapsed(dt, elapsed, &mut draw_list);
         if status.compiled {
-            decorate_dev_frame(&mut draw_list, &config);
+            decorate_dev_frame(&mut draw_list, backend.image_page_count(), &config);
         }
         if status.compiled {
             let tree =
@@ -1285,7 +1325,7 @@ where
         if work {
             let status = core.engine.tick_with_elapsed(0.0, 0.0, core.draw_list);
             if status.compiled {
-                decorate_dev_frame(&mut *core.draw_list, core.config);
+                decorate_dev_frame(&mut *core.draw_list, 0, core.config);
             }
         }
 
@@ -1333,7 +1373,7 @@ where
         if animating {
             let status = core.engine.tick_with_elapsed(dt, elapsed, core.draw_list);
             if status.compiled {
-                decorate_dev_frame(&mut *core.draw_list, core.config);
+                decorate_dev_frame(&mut *core.draw_list, 0, core.config);
             }
         }
 

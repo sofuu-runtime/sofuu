@@ -95,6 +95,15 @@ impl VulkanRenderer {
             VK_IMAGE_VIEW_TYPE_2D_ARRAY,
             emoji_pixels,
         )?);
+        self.image_atlas = Some(self.create_atlas_ex(
+            1,
+            1,
+            1,
+            VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+            &[0, 0, 0, 0],
+        )?);
+        self.image_page_count = 0;
         let icons = sofuu_ui::icons::IconAtlas::builtin();
         self.icon_atlas = Some(self.create_atlas(icons.width, icons.height, &icons.pixels)?);
         self.allocate_descriptor_sets()?;
@@ -1126,6 +1135,63 @@ impl VulkanRenderer {
             }
         }
         Ok(())
+    }
+
+    /// Upload all `RGBA8` image/SVG atlas pages (`tex_id = 1 + slice`).
+    pub fn update_images(&mut self, atlas: &sofuu_ui::images::ImageAtlas) -> Result<(), String> {
+        let pages = atlas.pages();
+        if pages.is_empty() {
+            self.image_page_count = 0;
+            return Ok(());
+        }
+        let w = pages[0].width;
+        let h = pages[0].height;
+        let layers = pages.len() as u32;
+        let mut flat = Vec::with_capacity(w as usize * h as usize * 4 * pages.len());
+        for p in pages {
+            if p.width != w || p.height != h {
+                return Err("E_GPU_ATLAS_UPLOAD: mismatched image atlas page dimensions".into());
+            }
+            flat.extend_from_slice(&p.pixels);
+        }
+        self.atlas_revision = self.atlas_revision.wrapping_add(1);
+        unsafe {
+            vk_check(
+                (self.device_fns.vkDeviceWaitIdle)(self.device),
+                "vkDeviceWaitIdle(image update)",
+            )?;
+            let same = self
+                .image_atlas
+                .as_ref()
+                .map(|a| a.width == w && a.height == h && a.layers == layers)
+                .unwrap_or(false);
+            if same {
+                let existing = self
+                    .image_atlas
+                    .as_ref()
+                    .ok_or_else(|| "E_UI_VULKAN: image atlas missing".to_string())?;
+                self.upload_atlas_pixels(existing, &flat, layers)?;
+            } else {
+                if let Some(mut old) = self.image_atlas.take() {
+                    self.destroy_atlas(&mut old);
+                }
+                self.image_atlas = Some(self.create_atlas_ex(
+                    w,
+                    h,
+                    layers,
+                    VK_FORMAT_R8G8B8A8_UNORM,
+                    VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                    &flat,
+                )?);
+                self.write_descriptors();
+            }
+        }
+        self.image_page_count = layers;
+        Ok(())
+    }
+
+    pub fn image_page_count(&self) -> u32 {
+        self.image_page_count
     }
 
     /// Whether the window surface currently reports a zero-sized drawable.

@@ -157,6 +157,26 @@ extern "C" {
         height: u32,
         layers: u32,
     );
+    fn sofuu_macos_update_images(
+        win: *mut c_void,
+        pixels: *const u8,
+        width: u32,
+        height: u32,
+        layers: u32,
+    ) -> libc::c_int;
+    fn sofuu_macos_update_image_slice(
+        win: *mut c_void,
+        page_index: u32,
+        page_w: u32,
+        page_h: u32,
+        total_pages: u32,
+        dx: u32,
+        dy: u32,
+        dw: u32,
+        dh: u32,
+        page_pixels: *const u8,
+    ) -> libc::c_int;
+    fn sofuu_macos_image_page_count(win: *mut c_void) -> u32;
     fn sofuu_macos_blur_cache_stats(
         win: *mut SofuuMacWindow,
         hits_out: *mut u64,
@@ -377,7 +397,10 @@ impl NativeWindowBackend for MacosMetalBackend {
             return Err(BackendError::Fatal(diag.detail));
         }
         let started = std::time::Instant::now();
-        let icons = crate::backend::sdf_icon_instances(dl);
+        let page_count = self.image_page_count();
+        if let Some(diag) = crate::backend::unsupported_sprite_diagnostic_for_pages(dl, page_count) {
+            crate::backend::log_diagnostic(&diag);
+        }
         unsafe {
             sofuu_macos_render(
                 self.win,
@@ -392,8 +415,8 @@ impl NativeWindowBackend for MacosMetalBackend {
                 dl.strokes.len() as u32,
                 dl.glyphs.as_ptr().cast(),
                 dl.glyphs.len() as u32,
-                icons.as_ptr().cast(),
-                icons.len() as u32,
+                dl.sprites.as_ptr().cast(),
+                dl.sprites.len() as u32,
                 dl.effects.as_ptr().cast(),
                 dl.effects.len() as u32,
                 dl.particles.as_ptr().cast(),
@@ -447,7 +470,6 @@ impl NativeWindowBackend for MacosMetalBackend {
     }
 
     fn render_strip_panel(&mut self, uniforms: &FrameUniforms, dl: &DrawList) {
-        let icons = crate::backend::sdf_icon_instances(dl);
         unsafe {
             sofuu_macos_strip_render_panel(
                 self.win,
@@ -462,8 +484,8 @@ impl NativeWindowBackend for MacosMetalBackend {
                 dl.strokes.len() as u32,
                 dl.glyphs.as_ptr().cast(),
                 dl.glyphs.len() as u32,
-                icons.as_ptr().cast(),
-                icons.len() as u32,
+                dl.sprites.as_ptr().cast(),
+                dl.sprites.len() as u32,
                 dl.effects.as_ptr().cast(),
                 dl.effects.len() as u32,
                 dl.particles.as_ptr().cast(),
@@ -551,6 +573,58 @@ impl NativeWindowBackend for MacosMetalBackend {
         Ok(())
     }
 
+    fn update_images(
+        &mut self,
+        atlas: &sofuu_ui::images::ImageAtlas,
+    ) -> Result<(), BackendError> {
+        if self.win.is_null() {
+            return Err(BackendError::AtlasUploadFailed(
+                "Metal window is not initialized".into(),
+            ));
+        }
+        let pages = atlas.pages();
+        if pages.is_empty() {
+            unsafe {
+                sofuu_macos_update_images(self.win.cast(), std::ptr::null(), 0, 0, 0);
+            }
+            return Ok(());
+        }
+        let total = pages.len() as u32;
+        for (i, page) in pages.iter().enumerate() {
+            let [dx, dy, dw, dh] = page
+                .last_dirty_rect
+                .unwrap_or([0, 0, page.width, page.height]);
+            let rc = unsafe {
+                sofuu_macos_update_image_slice(
+                    self.win.cast(),
+                    i as u32,
+                    page.width,
+                    page.height,
+                    total,
+                    dx,
+                    dy,
+                    dw,
+                    dh,
+                    page.pixels.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(BackendError::AtlasUploadFailed(format!(
+                    "Metal image atlas slice {i} upload failed (rc={rc})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn image_page_count(&self) -> u32 {
+        if self.win.is_null() {
+            0
+        } else {
+            unsafe { sofuu_macos_image_page_count(self.win.cast()) }
+        }
+    }
+
     fn purge_blur_cache(&mut self) {
         if !self.win.is_null() {
             unsafe { sofuu_macos_purge_blur_cache(self.win); }
@@ -580,6 +654,22 @@ pub(crate) unsafe fn update_emoji_raw(
     layers: u32,
 ) {
     sofuu_macos_update_emoji(handle.cast(), pixels, width, height, layers);
+}
+
+/// Upload RGBA8 image-atlas pages for a raw offscreen handle.
+pub(crate) unsafe fn update_images_raw(
+    handle: *mut std::ffi::c_void,
+    pixels: *const u8,
+    width: u32,
+    height: u32,
+    layers: u32,
+) -> i32 {
+    sofuu_macos_update_images(handle.cast(), pixels, width, height, layers)
+}
+
+/// Query the number of uploaded RGBA8 image-atlas pages for a raw offscreen handle.
+pub(crate) unsafe fn image_page_count_raw(handle: *mut std::ffi::c_void) -> u32 {
+    sofuu_macos_image_page_count(handle.cast())
 }
 
 /// Read the static-backdrop blur cache counters for a raw offscreen handle.

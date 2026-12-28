@@ -44,10 +44,10 @@ SPIRV="$ROOT/crates/sofuu-gpu/src/shaders/spirv"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-PIPELINES=(QUAD RIBBON STROKE GLYPH EFFECT PARTICLE BACKDROP BLUR)
-# The Vulkan source ships SPIR-V for all eight branches, including the
+PIPELINES=(QUAD RIBBON STROKE GLYPH SPRITE EFFECT PARTICLE BACKDROP BLUR)
+# The Vulkan source ships SPIR-V for all nine branches, including sprites,
 # backdrop composite and the half-res Kawase blur pass.
-PIPELINES_450=(QUAD RIBBON STROKE GLYPH EFFECT PARTICLE BACKDROP BLUR)
+PIPELINES_450=(QUAD RIBBON STROKE GLYPH SPRITE EFFECT PARTICLE BACKDROP BLUR)
 checked=0
 skipped=0
 

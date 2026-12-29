@@ -946,3 +946,144 @@ fn rgba_sprite_parity_across_metal_gl_and_vulkan() {
         "RGBA8 sprite parity exceeded tolerance (max<=1 LSB, mae<=0.25): {failures:?}"
     );
 }
+
+/// `UR-2` / `UR-6` gate: renders a 25-SVG suite (Lucide icons, `currentColor`,
+/// multi-color gradients, `clipPath`, SSRF probe, malformed XML, oversized
+/// `viewBox`) into `ImageAtlas` and verifies pixel parity across Metal, GL 3.3,
+/// Vulkan/MoltenVK, and `sofuu-raster`.
+#[test]
+fn svg_25_suite_parity_across_metal_gl_vulkan_and_raster() {
+    use sofuu_ui::draw::SPRITE_FLAG_PREMULTIPLIED;
+    use sofuu_ui::images::ImageAtlas;
+    use sofuu_ui::svg::{builtin_svg, render_svg, SvgRenderOptions};
+
+    if std::env::var_os("SOFUU_GPU_GL_OFFSCREEN").is_none() {
+        eprintln!("skip: set SOFUU_GPU_GL_OFFSCREEN=1 in a GUI login session to run 25-SVG parity");
+        return;
+    }
+    let Some(cgl) = Cgl::open() else { return };
+    let Some(ctx) = cgl.make_current() else { return };
+
+    // 25 deterministic SVGs: 9 built-in Lucide icons + 13 geometric/gradient/clip SVGs
+    // + 1 SSRF probe + 1 malformed XML + 1 oversized viewBox.
+    let mut svgs: Vec<(&str, String)> = Vec::with_capacity(25);
+    for name in [
+        "sparkles", "paperclip", "layers", "caret", "chevron-right",
+        "plus", "menu", "more-vertical", "send",
+    ] {
+        svgs.push((name, builtin_svg(name).expect("builtin svg").to_string()));
+    }
+    for i in 0..13u32 {
+        let hue = (i * 28) % 360;
+        let fill = format!("hsl({hue},70%,55%)");
+        svgs.push((
+            "shape",
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><linearGradient id="g{i}" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#10b981"/></linearGradient><clipPath id="c{i}"><circle cx="12" cy="12" r="10"/></clipPath></defs><rect x="2" y="2" width="20" height="20" rx="{}" fill="url(#g{i})" clip-path="url(#c{i})"/><circle cx="12" cy="12" r="4" fill="{fill}"/></svg>"##,
+                (i % 8) + 1
+            ),
+        ));
+    }
+    svgs.push(("ssrf", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><image href="https://example.invalid/x.png" width="24" height="24"/></svg>"#.into()));
+    svgs.push(("malformed", "<svg><path d=".into()));
+    svgs.push(("oversized", r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 5000 5000"><rect width="5000" height="5000" fill="#22c55e"/></svg>"##.into()));
+    assert_eq!(svgs.len(), 25);
+
+    let atlas = GlyphAtlas::builtin();
+    let mut images = ImageAtlas::with_page_size(256, 2);
+    let mut dl = base();
+    dl.push_quad(quad(
+        [0.0, 0.0, VP[0], VP[1]],
+        rgba8(248, 250, 252, 255),
+        rgba8(248, 250, 252, 255),
+        [0.0; 4],
+    ));
+
+    let mut rendered_ok = 0usize;
+    let mut malformed_errs = 0usize;
+    let mut ssrf_blocked = false;
+    for (idx, (name, xml)) in svgs.iter().enumerate() {
+        match render_svg(xml, SvgRenderOptions::new(20.0, 20.0, 1.0), name) {
+            Ok(out) => {
+                if *name == "ssrf" {
+                    assert!(out.external_blocked);
+                    ssrf_blocked = true;
+                }
+                rendered_ok += 1;
+                let handle = images
+                    .insert_premultiplied(idx as u64 + 100, out.image)
+                    .expect("insert svg");
+                let col = (idx % 5) as f32;
+                let row = (idx / 5) as f32;
+                let mut sp = SpriteInstance::new([6.0 + col * 24.0, 6.0 + row * 24.0, 20.0, 20.0], handle.uv)
+                    .with_tex(handle.tex_id)
+                    .with_flags(SPRITE_FLAG_PREMULTIPLIED);
+                if out.tintable_mono {
+                    sp = sp.with_tint(rgba8(29, 78, 216, 255));
+                }
+                dl.push_sprite(sp);
+            }
+            Err(_) => {
+                assert_eq!(*name, "malformed", "unexpected SVG failure for {name}");
+                malformed_errs += 1;
+            }
+        }
+    }
+    assert_eq!(rendered_ok, 24);
+    assert_eq!(malformed_errs, 1);
+    assert!(ssrf_blocked);
+
+    let loader = |name: &str| -> *const c_void {
+        let Ok(name) = CString::new(name) else { return std::ptr::null() };
+        unsafe { libc::dlsym(cgl.handle, name.as_ptr()) as *const c_void }
+    };
+    let mut gl = GlesRenderer::new(loader, &atlas, GlslFlavor::Desktop330).expect("GL init");
+    let mut metal = OffscreenRenderer::new(&atlas).expect("Metal init");
+    let mut vulkan = OffscreenRenderer::new_for(&atlas, "vulkan").ok();
+
+    gl.update_images(&images).expect("GL images");
+    metal.update_images(&images).expect("Metal images");
+    if let Some(vk) = vulkan.as_mut() {
+        vk.update_images(&images).expect("VK images");
+    }
+
+    let dim = VP[0].round() as u32;
+    let u = uniforms(&atlas, 1.0);
+    let (fbo, tex) = gl.create_offscreen_target(dim, dim).expect("FBO");
+    let mut gl_px = vec![0u8; (dim * dim * 4) as usize];
+    gl.bind_offscreen_target(fbo);
+    gl.render(&u, &dl).expect("GL svg render");
+    gl.read_offscreen(dim, dim, &mut gl_px).expect("GL read");
+    gl.destroy_offscreen_target(fbo, tex);
+    let gl_top = flip_rows(&gl_px, dim, dim);
+
+    let metal_px = metal.render(&u, &dl, dim, dim).expect("Metal svg render");
+    assert!(metal.last_diagnostics().is_empty());
+
+    let d_gl = diff(&metal_px, &gl_top, dim);
+    eprintln!("svg_25 metal<->gl: max={} over1={} over4={}", d_gl.max, d_gl.over1, d_gl.over4);
+    assert!(d_gl.max <= 1, "svg_25 metal<->gl exceeded 1 LSB: {d_gl:?}");
+
+    if let Some(vk) = vulkan.as_mut() {
+        let vk_px = vk.render(&u, &dl, dim, dim).expect("VK svg render");
+        assert!(vk.last_diagnostics().is_empty());
+        let d_vk = diff(&metal_px, &vk_px, dim);
+        eprintln!("svg_25 metal<->vk: max={} over1={} over4={}", d_vk.max, d_vk.over1, d_vk.over4);
+        assert!(d_vk.max <= 1, "svg_25 metal<->vk exceeded 1 LSB: {d_vk:?}");
+    }
+
+    let (sw_img, _) = sofuu_raster::raster::rasterize_with_images(
+        &dl,
+        &atlas,
+        Some(&images),
+        VP,
+        1.0,
+        [248, 250, 252, 255],
+    );
+    let d_sw = diff(&metal_px, sw_img.pixels.as_slice(), dim);
+    eprintln!("svg_25 metal<->raster: max={} over1={} over4={}", d_sw.max, d_sw.over1, d_sw.over4);
+    assert!(d_sw.over4 == 0 || d_sw.max <= 2, "svg_25 metal<->raster diverged: {d_sw:?}");
+
+    unsafe { (cgl.set_current)(std::ptr::null_mut()) };
+    unsafe { (cgl.destroy_context)(ctx) };
+}

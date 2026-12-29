@@ -636,6 +636,29 @@
     return { ok: ok, applied: ok ? list.length : 0, mode: mode, diagnostics: diagnostics };
   };
 
+  ui.registerFont = function (family, pathOrBytes, opts) {
+    var o = opts || {};
+    if (typeof __sofuu_ui_register_font === 'function') {
+      return JSON.parse(__sofuu_ui_register_font(
+        String(family || ''),
+        pathOrBytes,
+        Number(o.weight || 400),
+        !!o.italic
+      ));
+    }
+    return {
+      ok: false,
+      diagnostic: {
+        contract: 'ui-contract-v1',
+        stage: 'validate',
+        code: 'W_UI_FONT_LOAD_FAILED',
+        severity: 'warning',
+        node_id: '',
+        detail: 'runtime font registration hook is unavailable in this host; falling back to built-in font stack',
+      },
+    };
+  };
+
   ui.stack = function (id, children, opts) {
     var o, list;
     if (Array.isArray(id)) { o = children || {}; list = id; id = null; }

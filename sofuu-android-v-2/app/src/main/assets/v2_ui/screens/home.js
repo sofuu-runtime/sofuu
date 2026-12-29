@@ -89,9 +89,9 @@
     var o = opts || {};
     o.size = size;
     o.color = color;
-    // Labels are monospaced by default (v1's body/terminal voice), but a
-    // caller can opt into the proportional face for display headings.
-    o.mono = o.mono === false ? false : true;
+    // Proportional UI typography is the default (`UR-3`); callers opt into
+    // `mono: true` explicitly for code/numeric-tabular contexts.
+    o.mono = o.mono === true;
     return ui.text(id, text, o);
   }
 
@@ -381,26 +381,21 @@
       align: 'stretch'
     }));
 
-    // v1 centres the whole prompt block (Arrangement.Center) inside the body.
-    // Two fill spacers reproduce that without a justify property. The fixed
-    // 10.2 dp bias compensates for the engine's 1.3 em text boxes: Compose
-    // trims a line box to its ink, the SDF node keeps the full em box, so an
-    // identical, centred tree would paint every line ~5.1 dp low.
+    // Centre the prompt block cleanly with CSS-grade `justify: 'center'` (`UR-4`),
+    // eliminating the legacy `home_ink_bias = 10.2 dp` spacer hack.
     return ui.col('home', [
-      ui.spacer('home_lead', { width: { fill: 1 }, height: { fill: 1 } }),
       ui.col('home_content', content, {
         width: { fill: 1 },
         gap: 0,
         align: 'center'
-      }),
-      ui.spacer('home_ink_bias', { width: { fill: 1 }, height: 10.2 }),
-      ui.spacer('home_tail', { width: { fill: 1 }, height: { fill: 1 } })
+      })
     ], {
       width: { fill: 1 },
       height: { fill: 1 },
       padding: { left: 24, right: 24, top: 20, bottom: 20 },
       gap: 0,
-      align: 'stretch'
+      align: 'stretch',
+      layout: { justify: 'center' }
     });
   }
 
@@ -460,11 +455,7 @@
               sync();
             }
           }),
-          // v1 keeps the 12 dp spacer before the optional mic slot even when
-          // the mic is hidden, so layers sits 32 dp left of send, not 20.
-          hgap(12),
-          hgap(8),
-          hgap(12),
+          hgap(24),
           I.send('comp_send', t, sendMessage)
         ], { width: { fill: 1 }, gap: 0, align: 'center', foldBelow: 0 })
       ], {

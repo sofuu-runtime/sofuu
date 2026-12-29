@@ -734,6 +734,18 @@ where
                         if action == "keyboard:toggle" {
                             strip_state.keyboard = !strip_state.keyboard;
                             strip_dirty = true;
+                        } else if action == "tab:controls" {
+                            strip_state.tab = crate::strip::StripTab::Controls;
+                            strip_dirty = true;
+                            forward = false;
+                        } else if action == "tab:diags" {
+                            strip_state.tab = crate::strip::StripTab::Diagnostics;
+                            strip_dirty = true;
+                            forward = false;
+                        } else if action == "tab:tree" {
+                            strip_state.tab = crate::strip::StripTab::Tree;
+                            strip_dirty = true;
+                            forward = false;
                         }
                         if apply_design_strip_action(&mut engine, &config, action) {
                             forward = false;

@@ -228,6 +228,28 @@ pub fn layout(width: f32, height: f32, state: &StripState) -> StripLayout {
 
     let mut buttons = Vec::with_capacity(12);
     let mut y = HEADER_H + SUMMARY_H + 8.0;
+
+    // Clickable Controls | Diags | Tree tab bar (`UR-6`).
+    let tab_gap = 3.0;
+    let tab_w = ((width - PAD * 2.0) - tab_gap * 2.0) / 3.0;
+    let tab_h = 20.0;
+    for (ti, (action, label, active)) in [
+        ("tab:controls", "Ctrl", state.tab == StripTab::Controls),
+        ("tab:diags", "Diag", state.tab == StripTab::Diagnostics),
+        ("tab:tree", "Tree", state.tab == StripTab::Tree),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        buttons.push(StripButton {
+            action: action.to_string(),
+            label: label.to_string(),
+            rect: [PAD + ti as f32 * (tab_w + tab_gap), y, tab_w, tab_h],
+            toggled: active,
+        });
+    }
+    y += tab_h + BUTTON_GAP;
+
     let mut push = |action: &str, label: &str, toggled: bool, y: &mut f32| {
         let rect = [PAD, *y, width - PAD * 2.0, BUTTON_H];
         buttons.push(StripButton {
@@ -239,50 +261,52 @@ pub fn layout(width: f32, height: f32, state: &StripState) -> StripLayout {
         *y += BUTTON_H + BUTTON_GAP;
     };
 
-    push(
-        "design:toggle",
-        if state.design { "Design on" } else { "Design" },
-        state.design,
-        &mut y,
-    );
-    if state.design {
-        push("design:save", "Save", false, &mut y);
-        push("design:undo", "Undo", false, &mut y);
-        push("design:redo", "Redo", false, &mut y);
-        push("design:grid", "Grid", false, &mut y);
-        push("design:snap", "Snap", false, &mut y);
+    if state.tab == StripTab::Controls {
+        push(
+            "design:toggle",
+            if state.design { "Design on" } else { "Design" },
+            state.design,
+            &mut y,
+        );
+        if state.design {
+            push("design:save", "Save", false, &mut y);
+            push("design:undo", "Undo", false, &mut y);
+            push("design:redo", "Redo", false, &mut y);
+            push("design:grid", "Grid", false, &mut y);
+            push("design:snap", "Snap", false, &mut y);
+        }
+        push(
+            "theme:toggle",
+            if state.dark { "Light" } else { "Dark" },
+            false,
+            &mut y,
+        );
+        push("rotate", "Rotate", false, &mut y);
+        push(
+            "keyboard:toggle",
+            if state.keyboard {
+                "Keys on"
+            } else {
+                "Keyboard"
+            },
+            state.keyboard,
+            &mut y,
+        );
+        push(
+            "bounds:toggle",
+            if state.bounds { "Bounds on" } else { "Bounds" },
+            state.bounds,
+            &mut y,
+        );
+        push("snapshot", "Snapshot", false, &mut y);
+        push(
+            if state.paused { "resume" } else { "pause" },
+            if state.paused { "Resume" } else { "Pause" },
+            state.paused,
+            &mut y,
+        );
+        push("step", "Step", false, &mut y);
     }
-    push(
-        "theme:toggle",
-        if state.dark { "Light" } else { "Dark" },
-        false,
-        &mut y,
-    );
-    push("rotate", "Rotate", false, &mut y);
-    push(
-        "keyboard:toggle",
-        if state.keyboard {
-            "Keys on"
-        } else {
-            "Keyboard"
-        },
-        state.keyboard,
-        &mut y,
-    );
-    push(
-        "bounds:toggle",
-        if state.bounds { "Bounds on" } else { "Bounds" },
-        state.bounds,
-        &mut y,
-    );
-    push("snapshot", "Snapshot", false, &mut y);
-    push(
-        if state.paused { "resume" } else { "pause" },
-        if state.paused { "Resume" } else { "Pause" },
-        state.paused,
-        &mut y,
-    );
-    push("step", "Step", false, &mut y);
 
     // Collapse stays pinned to the header row so it never scrolls away.
     buttons.push(StripButton {
@@ -422,6 +446,67 @@ pub fn paint_sized(
             dl,
         );
 
+        // Active tab body when `Diagnostics` or `Tree` is selected (`UR-6`).
+        if state.tab != StripTab::Controls && layout.height - layout.content_height >= 96.0 {
+            let body_y = layout.content_height + 2.0;
+            let body_h = (layout.height - body_y - 72.0).max(60.0);
+            quad(
+                dl,
+                [PAD, body_y, layout.width - PAD * 2.0, body_h],
+                panel_bg,
+                border,
+                6.0,
+            );
+            let lines: Vec<String> = match state.tab {
+                StripTab::Diagnostics => vec![
+                    format!("Errors:   {}", state.diag_summary.errors),
+                    format!("Warnings: {}", state.diag_summary.warnings),
+                    state
+                        .diag_summary
+                        .first_code
+                        .clone()
+                        .unwrap_or_else(|| "No active issues".into()),
+                    state
+                        .diag_summary
+                        .first_node
+                        .clone()
+                        .map(|n| format!("node: {n}"))
+                        .unwrap_or_default(),
+                ],
+                StripTab::Tree => vec![
+                    format!("Nodes: {}", state.tree_summary.node_count),
+                    state
+                        .tree_summary
+                        .selected_id
+                        .clone()
+                        .map(|id| format!("sel: {id}"))
+                        .unwrap_or_else(|| "sel: (none)".into()),
+                    state
+                        .tree_summary
+                        .selected_rect
+                        .map(|r| format!("{:.0},{:.0} {:.0}x{:.0}", r[0], r[1], r[2], r[3]))
+                        .unwrap_or_default(),
+                    if state.tree_summary.font_summary.is_empty() {
+                        "Geist Sans / Mono".into()
+                    } else {
+                        state.tree_summary.font_summary.clone()
+                    },
+                ],
+                StripTab::Controls => Vec::new(),
+            };
+            for (li, line) in lines.iter().filter(|l| !l.is_empty()).enumerate() {
+                atlas.layout_dl_styled(
+                    &compact(line),
+                    PAD + 7.0,
+                    body_y + 8.0 + li as f32 * 16.0,
+                    TextStyle::new(9.5, FontFamily::Mono, if li == 0 { 600 } else { 400 }),
+                    if li == 0 { text } else { muted },
+                    None,
+                    dl,
+                );
+            }
+        }
+
         // Compact status readout in the bottom region so expanded strips never
         // show a dead empty void (`UR-6`: diagnostics count + tree/font summary).
         let footer_h = 56.0;
@@ -531,7 +616,11 @@ mod tests {
         ] {
             assert!(l.action_rect(action).is_some(), "missing {action}");
         }
-        assert_eq!(l.buttons.len(), 9);
+        assert!(l.action_rect("step").is_some());
+        assert_eq!(l.buttons.len(), 12);
+        assert!(l.action_rect("tab:controls").is_some());
+        assert!(l.action_rect("tab:diags").is_some());
+        assert!(l.action_rect("tab:tree").is_some());
         assert!(l.panel.is_none());
     }
 

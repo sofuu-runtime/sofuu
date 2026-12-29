@@ -865,6 +865,61 @@ fn child_command_loop(mut reader: BufReader<std::io::StdinLock<'_>>, shared: Arc
             "patch" => {
                 let _ = crate::ui_bridge::push_patch_raw(&raw);
             }
+            "patches_checked" => {
+                // Atomic checked patch batch forwarding (`UR-6` / `ui-contract-v1`):
+                // validates JSON structure and reports typed diagnostics instead of
+                // dropping malformed patches silently.
+                let mode = payload
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("strict");
+                let patches = payload
+                    .get("patches")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut diags: Vec<Value> = Vec::new();
+                for (i, p) in patches.iter().enumerate() {
+                    if !p.get("op").and_then(Value::as_str).is_some() {
+                        diags.push(json!({
+                            "contract": "ui-contract-v1",
+                            "stage": "validate",
+                            "code": "E_UI_INVALID_PATCH",
+                            "severity": "error",
+                            "detail": format!("patch entry {i} is missing string `op`"),
+                        }));
+                    }
+                }
+                let ok = diags.is_empty();
+                let mut applied = 0usize;
+                if ok {
+                    for p in &patches {
+                        if crate::ui_bridge::push_patch_raw(&p.to_string()) == 0 {
+                            applied += 1;
+                        } else if mode == "strict" {
+                            diags.push(json!({
+                                "contract": "ui-contract-v1",
+                                "stage": "validate",
+                                "code": "E_UI_INVALID_PATCH",
+                                "severity": "error",
+                                "detail": "host rejected patch in strict batch",
+                            }));
+                            break;
+                        }
+                    }
+                }
+                let final_ok = diags.is_empty();
+                shared.send(&json!({
+                    "t": "reply",
+                    "id": id,
+                    "v": json!({
+                        "ok": final_ok,
+                        "applied": applied,
+                        "mode": mode,
+                        "diagnostics": diags,
+                    }).to_string()
+                }));
+            }
             "input" => {
                 let _ = crate::ui_bridge::send_input_raw(&raw);
             }

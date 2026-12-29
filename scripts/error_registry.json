@@ -16,7 +16,8 @@
     "agent",
     "infer",
     "kaze",
-    "robotics"
+    "robotics",
+    "ui"
   ],
   "classified": [
     {
@@ -389,6 +390,300 @@
       "severity": "Error",
       "reason": "cannot require() ES module in CommonJS mode",
       "hint": "use standard `import` or dynamic `await import()`"
+    },
+    {
+      "code": "E_UI_INVALID_PATCH",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "UI patch is malformed or targets a missing node",
+      "hint": "check patch op, target id, and schema"
+    },
+    {
+      "code": "E_UI_UNKNOWN_COMPONENT",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "UI node kind or component is unknown or disabled in this build",
+      "hint": "enable the required feature tier or use a supported primitive"
+    },
+    {
+      "code": "E_UI_BAD_PROP",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "UI property has wrong type, NaN/Inf, or out-of-range value",
+      "hint": "pass a finite value matching the ui-contract-v1 schema"
+    },
+    {
+      "code": "E_UI_DUPLICATE_ID",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "two nodes in the same scene share an id",
+      "hint": "assign unique node ids per scene"
+    },
+    {
+      "code": "E_UI_CYCLE",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "scene tree contains a cycle or exceeds max depth",
+      "hint": "remove circular child references"
+    },
+    {
+      "code": "E_UI_INVALID_NESTING",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "children were attached to a leaf node or invalid slot",
+      "hint": "place children inside a container node"
+    },
+    {
+      "code": "E_UI_LAYOUT_NON_FINITE",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "layout math produced NaN or infinity",
+      "hint": "check numeric constraints and viewport dimensions"
+    },
+    {
+      "code": "E_UI_NAN_OR_INF_RECT",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "computed rect contains NaN or infinity",
+      "hint": "check style and size inputs"
+    },
+    {
+      "code": "E_UI_OVERFLOW",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "content exceeded its parent inner bounds",
+      "hint": "allow scrolling, flex_wrap, or flex_shrink"
+    },
+    {
+      "code": "E_UI_OVERLAP_SIBLINGS",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "siblings in a non-overlay container overlap",
+      "hint": "adjust layout or set an explicit layer_role"
+    },
+    {
+      "code": "E_UI_OFFSCREEN_NODE",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "visible non-scrollable node lies outside viewport",
+      "hint": "bring node inside viewport or scroll container"
+    },
+    {
+      "code": "E_UI_ZERO_AREA",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "visible node has zero rendered area",
+      "hint": "give the node non-zero width and height"
+    },
+    {
+      "code": "E_UI_SAFE_AREA",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "content collides with safe-area insets",
+      "hint": "wrap content in safe_area"
+    },
+    {
+      "code": "E_UI_KEYBOARD_OCCLUDED",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "focused input is covered by the software keyboard",
+      "hint": "enable keyboard avoidance or scroll input into view"
+    },
+    {
+      "code": "E_UI_TEXT_TRUNCATED",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "text is clipped without ellipsis or scroll policy",
+      "hint": "enable wrap, ellipsis, or wider container"
+    },
+    {
+      "code": "E_UI_TEXT_NO_INK",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "visible non-empty text node painted zero ink pixels",
+      "hint": "check text color contrast, clipping, opacity, and atlas"
+    },
+    {
+      "code": "E_UI_CONTRAST_LOW",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "text contrast is below WCAG threshold",
+      "hint": "increase contrast between foreground and background"
+    },
+    {
+      "code": "E_UI_TOUCH_TARGET_SMALL",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "interactive target is smaller than platform minimum",
+      "hint": "increase control width/height or hit padding"
+    },
+    {
+      "code": "E_UI_BUDGET_EXCEEDED",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "UI node, text, image, or SVG budget exceeded",
+      "hint": "reduce payload size or node count"
+    },
+    {
+      "code": "E_UI_SVG_PARSE",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "SVG XML is malformed or invalid",
+      "hint": "fix the SVG markup before mounting"
+    },
+    {
+      "code": "W_UI_SANITIZED",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "out-of-range UI value was clamped safely",
+      "hint": "inspect original/clamped fields in diagnostic"
+    },
+    {
+      "code": "W_UI_GLYPH_MISSING",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "glyph missing from font stack and degraded",
+      "hint": "bundle a covering font via registerFont"
+    },
+    {
+      "code": "W_UI_A11Y_MISSING_LABEL",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "interactive node lacks an accessible label",
+      "hint": "add a11y_label or visible text"
+    },
+    {
+      "code": "W_UI_SVG_EXTERNAL_BLOCKED",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "external image href inside SVG was blocked",
+      "hint": "inline vector paths instead of remote/local hrefs"
+    },
+    {
+      "code": "W_UI_VECTOR_CLIPPED",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "vector geometry extends outside viewBox",
+      "hint": "keep paths inside viewBox bounds"
+    },
+    {
+      "code": "W_UI_FONT_LOAD_FAILED",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "custom font file invalid or exceeded 48 MiB limit",
+      "hint": "supply a valid TTF/OTF/TTC font <= 48 MiB"
+    },
+    {
+      "code": "W_UI_IMAGE_UNSUPPORTED",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "image format requires an unregistered platform decoder",
+      "hint": "use PNG, JPEG, or SVG"
+    },
+    {
+      "code": "W_UI_COMPAT_UNSUPPORTED",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "React/Tailwind compatibility feature not natively supported",
+      "hint": "use supported native subset or inline style"
+    },
+    {
+      "code": "E_GPU_SWAPCHAIN",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "GPU swapchain or surface became out of date",
+      "hint": "retry frame after surface recreation"
+    },
+    {
+      "code": "E_GPU_DEVICE_LOST",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "GPU logical device was lost",
+      "hint": "recreate device context or fall back"
+    },
+    {
+      "code": "E_GPU_SHADER_COMPILE",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "GPU shader pipeline compilation failed",
+      "hint": "verify shader sources and backend version"
+    },
+    {
+      "code": "E_GPU_ATLAS_UPLOAD",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "GPU texture atlas upload failed",
+      "hint": "check VRAM budget and retry upload"
+    },
+    {
+      "code": "E_GPU_OOM",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "GPU resource exhaustion",
+      "hint": "purge caches or reduce atlas budget"
+    },
+    {
+      "code": "E_GPU_UNSUPPORTED_BACKEND",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "requested GPU backend is unavailable",
+      "hint": "choose an available backend or auto"
+    },
+    {
+      "code": "E_GPU_FATAL",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "unrecoverable GPU backend failure",
+      "hint": "inspect diagnostic detail"
+    },
+    {
+      "code": "W_GPU_EFFECT_BYPASSED",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "GPU effect pass was bypassed safely",
+      "hint": "check backend capabilities"
+    },
+    {
+      "code": "W_GPU_UNSUPPORTED_PRIMITIVE",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "primitive has no uploaded backing texture or shader",
+      "hint": "upload atlas pages before drawing"
+    },
+    {
+      "code": "W_GPU_BACKEND_DOWNGRADED",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "GPU backend downgraded to a lower tier",
+      "hint": "check driver availability"
+    },
+    {
+      "code": "W_GPU_BLUR_CACHE_PURGED",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "GPU blur cache was purged under pressure",
+      "hint": "reduce concurrent blurred layers"
+    },
+    {
+      "code": "W_GPU_TEXTURE_CACHE_EVICTED",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "LRU image/SVG atlas entries evicted under VRAM pressure",
+      "hint": "raise SOFUU_IMAGE_ATLAS_MB if needed"
+    },
+    {
+      "code": "E_EMU_LIBGPU_LOAD",
+      "subsystem": 15,
+      "severity": "Error",
+      "reason": "requested offscreen GPU library or backend could not load",
+      "hint": "build libsofuu_gpu or use --backend auto"
+    },
+    {
+      "code": "W_EMU_SOFTWARE_FALLBACK",
+      "subsystem": 15,
+      "severity": "Warning",
+      "reason": "emulator auto mode fell back to software rasterizer",
+      "hint": "build libsofuu_gpu for hardware capture"
     }
   ]
 }

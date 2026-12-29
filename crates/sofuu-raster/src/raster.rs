@@ -64,11 +64,23 @@ pub fn rasterize(
     scale: f32,
     background: [u8; 4],
 ) -> (RgbaImage, RasterStats) {
+    rasterize_with_images(dl, atlas, None, viewport, scale, background)
+}
+
+/// Rasterize into a fresh image with optional `RGBA8` image/SVG atlas pages (`Pipeline 9`).
+pub fn rasterize_with_images(
+    dl: &DrawList,
+    atlas: &GlyphAtlas,
+    images: Option<&sofuu_ui::images::ImageAtlas>,
+    viewport: [f32; 2],
+    scale: f32,
+    background: [u8; 4],
+) -> (RgbaImage, RasterStats) {
     let scale = scale.max(0.25);
     let width = (viewport[0] * scale).round().max(1.0) as u32;
     let height = (viewport[1] * scale).round().max(1.0) as u32;
     let mut img = RgbaImage::new(width, height, background);
-    let stats = rasterize_into(&mut img, dl, atlas, Transform::identity(scale));
+    let stats = rasterize_into_with_images(&mut img, dl, atlas, images, Transform::identity(scale));
     (img, stats)
 }
 

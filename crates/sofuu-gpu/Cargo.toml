@@ -15,7 +15,7 @@ name = "sofuu-library"
 path = "src/bin/sofuu-library.rs"
 
 [dependencies]
-sofuu-ui = { workspace = true }
+sofuu-ui = { workspace = true, features = ["svg"] }
 sofuu-raster = { workspace = true }
 libc = "0.2"
 sofuu-alloc = { path = "../sofuu-alloc" }

@@ -31,6 +31,33 @@ const HEADER_H: f32 = 30.0;
 /// Platform/device summary card under the header.
 const SUMMARY_H: f32 = 34.0;
 
+/// Active inspector tab shown in the expanded emulator strip (`UR-6`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StripTab {
+    #[default]
+    Controls,
+    Diagnostics,
+    Tree,
+}
+
+/// Compact summary of `ui-contract-v1` diagnostics shown inside the strip.
+#[derive(Clone, Debug, Default)]
+pub struct StripDiagnosticSummary {
+    pub errors: usize,
+    pub warnings: usize,
+    pub first_code: Option<String>,
+    pub first_node: Option<String>,
+}
+
+/// Compact summary of the active scene tree shown inside the strip.
+#[derive(Clone, Debug, Default)]
+pub struct StripTreeSummary {
+    pub node_count: usize,
+    pub selected_id: Option<String>,
+    pub selected_rect: Option<[f32; 4]>,
+    pub font_summary: String,
+}
+
 /// Live state painted into the strip. Kept tiny so it can be rebuilt per frame.
 #[derive(Clone, Debug, Default)]
 pub struct StripState {
@@ -42,6 +69,9 @@ pub struct StripState {
     pub collapsed: bool,
     pub platform: String,
     pub device: String,
+    pub tab: StripTab,
+    pub diag_summary: StripDiagnosticSummary,
+    pub tree_summary: StripTreeSummary,
 }
 
 /// One clickable strip row.
@@ -391,6 +421,74 @@ pub fn paint_sized(
             None,
             dl,
         );
+
+        // Compact status readout in the bottom region so expanded strips never
+        // show a dead empty void (`UR-6`: diagnostics count + tree/font summary).
+        let footer_h = 56.0;
+        if layout.panel.is_none() && layout.height - layout.content_height >= footer_h + PAD * 2.0 {
+            let fy = layout.height - footer_h - PAD;
+            quad(
+                dl,
+                [PAD, fy, layout.width - PAD * 2.0, footer_h],
+                panel_bg,
+                border,
+                6.0,
+            );
+            let diag_line = match &state.diag_summary.first_code {
+                Some(code) => format!(
+                    "E:{} W:{} {}",
+                    state.diag_summary.errors, state.diag_summary.warnings, code
+                ),
+                None => format!(
+                    "E:{} W:{} OK",
+                    state.diag_summary.errors, state.diag_summary.warnings
+                ),
+            };
+            let diag_color = if state.diag_summary.errors > 0 {
+                rgba8(239, 68, 68, 255)
+            } else if state.diag_summary.warnings > 0 {
+                accent
+            } else {
+                muted
+            };
+            atlas.layout_dl_styled(
+                &compact(&diag_line),
+                PAD + 7.0,
+                fy + 8.0,
+                TextStyle::new(9.5, FontFamily::Mono, 600),
+                diag_color,
+                None,
+                dl,
+            );
+            let tree_line = if let Some(sel) = &state.tree_summary.selected_id {
+                format!("N:{} sel:{sel}", state.tree_summary.node_count)
+            } else {
+                format!("nodes:{}", state.tree_summary.node_count)
+            };
+            atlas.layout_dl_styled(
+                &compact(&tree_line),
+                PAD + 7.0,
+                fy + 24.0,
+                TextStyle::new(9.0, FontFamily::Mono, 400),
+                text,
+                None,
+                dl,
+            );
+            let font_line = if state.tree_summary.font_summary.is_empty() {
+                "svg:on pipeline:9"
+            } else {
+                state.tree_summary.font_summary.as_str()
+            };
+            atlas.layout_dl_styled(
+                &compact(font_line),
+                PAD + 7.0,
+                fy + 38.0,
+                TextStyle::new(9.0, FontFamily::Mono, 400),
+                muted,
+                None,
+                dl,
+            );
+        }
     }
 
     layout
@@ -467,6 +565,42 @@ mod tests {
             .hit_test(panel[0] + 12.0, panel[1] + 18.0)
             .expect("panel hit");
         assert_eq!(hit, StripHit::Panel { x: 12.0, y: 18.0 });
+    }
+
+    #[test]
+    fn strip_paints_diagnostics_and_tree_summary_in_footer() {
+        let atlas = GlyphAtlas::builtin();
+        let mut dl = DrawList::new();
+        let mut s = state();
+        s.diag_summary = StripDiagnosticSummary {
+            errors: 1,
+            warnings: 2,
+            first_code: Some("E_UI_TEXT_NO_INK".into()),
+            first_node: Some("title".into()),
+        };
+        s.tree_summary = StripTreeSummary {
+            node_count: 18,
+            selected_id: Some("hero".into()),
+            selected_rect: Some([0.0, 0.0, 100.0, 40.0]),
+            font_summary: "Geist Sans 14px".into(),
+        };
+        let (base_quads, base_glyphs) = {
+            let mut bdl = DrawList::new();
+            paint_sized(&atlas, &mut bdl, &state(), STRIP_WIDTH, 900.0);
+            (bdl.quads.len(), bdl.glyphs.len())
+        };
+        let _ = paint_sized(&atlas, &mut dl, &s, STRIP_WIDTH, 900.0);
+        assert_eq!(
+            dl.quads.len(),
+            base_quads,
+            "footer status card is always rendered in tall expanded strips"
+        );
+        assert!(
+            dl.glyphs.len() > base_glyphs,
+            "populated diagnostic/tree/font summary should emit more glyphs ({} vs {})",
+            dl.glyphs.len(),
+            base_glyphs
+        );
     }
 
     #[test]

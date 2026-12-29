@@ -382,9 +382,11 @@ pub fn render_frame_actions(
     audit.frames_stepped = app_frames;
 
     let g = host.geometry();
+    let scale = pick_scale([g.width, g.height], g.scale, scale_limit);
     let final_app = app_engine.scene.clone();
     let device_scene = host.wrap_device_scene(final_app, false);
     let mut device_engine = UiEngine::new(device_scene, [g.width, g.height]);
+    device_engine.set_render_scale(scale);
     if let Some(accent) = host.config.accent {
         device_engine.set_accent(accent);
     }
@@ -403,7 +405,6 @@ pub fn render_frame_actions(
     let mut dl = DrawList::new();
     let (device_frames, device_settled) = settle(&mut device_engine, &mut dl);
 
-    let scale = pick_scale([g.width, g.height], g.scale, scale_limit);
     let bg = device_engine.theme.bg;
     let renderer_requested = crate::gpu::requested();
     let mut diagnostics: Vec<serde_json::Value> = Vec::new();
@@ -418,7 +419,13 @@ pub fn render_frame_actions(
         }
     }
     let (mut img, stats, renderer, backend_tier, degraded, degrade_reason) =
-        match crate::gpu::render(&dl, &device_engine.atlas, [g.width, g.height], scale)? {
+        match crate::gpu::render_with_images(
+            &dl,
+            &device_engine.atlas,
+            Some(&device_engine.images),
+            [g.width, g.height],
+            scale,
+        )? {
             crate::gpu::RenderOutcome::Gpu(frame) => {
                 diagnostics.extend(frame.diagnostics);
                 let width = (g.width * scale).round().max(1.0) as u32;
@@ -450,9 +457,10 @@ pub fn render_frame_actions(
             } => {
                 diagnostics.extend(gpu_diags);
                 diagnostics.push(software_fallback_diagnostic(&reason));
-                let (img, stats) = rasterize(
+                let (img, stats) = crate::raster::rasterize_with_images(
                     &dl,
                     &device_engine.atlas,
+                    Some(&device_engine.images),
                     [g.width, g.height],
                     scale,
                     unpack(bg),
@@ -460,9 +468,10 @@ pub fn render_frame_actions(
                 (img, stats, "software", "tier1", true, Some(reason))
             }
             crate::gpu::RenderOutcome::SoftwareRequested => {
-                let (img, stats) = rasterize(
+                let (img, stats) = crate::raster::rasterize_with_images(
                     &dl,
                     &device_engine.atlas,
+                    Some(&device_engine.images),
                     [g.width, g.height],
                     scale,
                     unpack(bg),

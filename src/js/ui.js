@@ -584,6 +584,58 @@
     });
   };
 
+  ui.svg = function (id, src, opts) {
+    var o, s;
+    if (typeof src === 'string') { o = opts || {}; s = src; }
+    else { o = isObj(src) ? src : (opts || {}); s = String(id); id = null; }
+    var size = Number(o.size || 24.0);
+    var n = makeNode(id, {
+      type: 'svg',
+      src: String(s || ''),
+      size: size,
+      width: (o.width !== undefined) ? Number(o.width) : null,
+      height: (o.height !== undefined) ? Number(o.height) : null,
+      fit: o.fit || 'contain',
+      radius: radiusOf(o.radius, [0, 0, 0, 0]),
+      color: (o.color !== undefined) ? o.color : null,
+      placeholder: (o.placeholder !== undefined) ? o.placeholder : null,
+      alt: String(o.alt || ''),
+    }, o);
+    return put(n, 'setSvg', function (next, color) {
+      n.kind.src = String(next || '');
+      if (color !== undefined) n.kind.color = color;
+      if (mounted) sendPatch({ op: 'set_svg', id: n.id, src: n.kind.src, color: n.kind.color });
+      return n;
+    });
+  };
+
+  ui.applyPatchesChecked = function (patches, opts) {
+    var list = Array.isArray(patches) ? patches : [patches];
+    var mode = (opts && opts.mode) || 'strict';
+    if (typeof __sofuu_ui_apply_patches_checked === 'function') {
+      return JSON.parse(__sofuu_ui_apply_patches_checked(JSON.stringify(list), mode));
+    }
+    var ok = true;
+    var diagnostics = [];
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      if (!p || typeof p.op !== 'string') {
+        ok = false;
+        diagnostics.push({
+          contract: 'ui-contract-v1',
+          stage: 'validate',
+          code: 'E_UI_INVALID_PATCH',
+          severity: 'error',
+          detail: 'patch entry ' + i + ' is missing string `op`',
+        });
+      }
+    }
+    if (ok && mounted) {
+      for (var j = 0; j < list.length; j++) sendPatch(list[j]);
+    }
+    return { ok: ok, applied: ok ? list.length : 0, mode: mode, diagnostics: diagnostics };
+  };
+
   ui.stack = function (id, children, opts) {
     var o, list;
     if (Array.isArray(id)) { o = children || {}; list = id; id = null; }

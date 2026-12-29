@@ -28,6 +28,14 @@ type BackendFn = unsafe extern "C" fn(*mut c_void) -> *const std::ffi::c_char;
 type BackendTierFn = unsafe extern "C" fn(*mut c_void) -> *const std::ffi::c_char;
 type DiagnosticsJsonFn =
     unsafe extern "C" fn(handle: *mut c_void, out_buf: *mut u8, out_len: usize) -> i64;
+type UpdateImagesFn = unsafe extern "C" fn(
+    handle: *mut c_void,
+    width: u32,
+    height: u32,
+    pages: u32,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+) -> i32;
 type DestroyFn = unsafe extern "C" fn(*mut c_void);
 type RenderFn = unsafe extern "C" fn(
     handle: *mut c_void,
@@ -70,6 +78,8 @@ struct GpuLib {
     backend_tier: Option<BackendTierFn>,
     /// Optional `sofuu_gpu_offscreen_last_diagnostics_json` (ui-contract-v1 array).
     last_diagnostics_json: Option<DiagnosticsJsonFn>,
+    /// Optional `sofuu_gpu_offscreen_update_images` (Pipeline 9 RGBA8 atlas pages).
+    update_images: Option<UpdateImagesFn>,
     render: RenderFn,
     destroy: DestroyFn,
 }
@@ -259,6 +269,12 @@ fn load_lib() -> Option<GpuLib> {
                 &CString::new("sofuu_gpu_offscreen_last_diagnostics_json").ok()?,
             )
         };
+        let update_images = unsafe {
+            sym::<UpdateImagesFn>(
+                handle,
+                &CString::new("sofuu_gpu_offscreen_update_images").ok()?,
+            )
+        };
         let render = unsafe { sym::<RenderFn>(handle, &CString::new("sofuu_gpu_offscreen_render").ok()?) };
         let destroy = unsafe { sym::<DestroyFn>(handle, &CString::new("sofuu_gpu_offscreen_destroy").ok()?) };
         match (create, render, destroy) {
@@ -270,6 +286,7 @@ fn load_lib() -> Option<GpuLib> {
                     backend_name,
                     backend_tier,
                     last_diagnostics_json,
+                    update_images,
                     render,
                     destroy,
                 });
@@ -486,7 +503,18 @@ pub fn render(
     logical: [f32; 2],
     scale: f32,
 ) -> Result<RenderOutcome, String> {
-    render_for(requested(), dl, atlas, logical, scale)
+    render_for_with_images(requested(), dl, atlas, None, logical, scale)
+}
+
+/// [`render`] plus optional `RGBA8` image/SVG atlas upload (Pipeline 9).
+pub fn render_with_images(
+    dl: &DrawList,
+    atlas: &GlyphAtlas,
+    images: Option<&sofuu_ui::images::ImageAtlas>,
+    logical: [f32; 2],
+    scale: f32,
+) -> Result<RenderOutcome, String> {
+    render_for_with_images(requested(), dl, atlas, images, logical, scale)
 }
 
 /// [`render`] with an explicit requested backend (`auto`, `software`, `metal`,
@@ -495,6 +523,18 @@ pub fn render_for(
     requested: &'static str,
     dl: &DrawList,
     atlas: &GlyphAtlas,
+    logical: [f32; 2],
+    scale: f32,
+) -> Result<RenderOutcome, String> {
+    render_for_with_images(requested, dl, atlas, None, logical, scale)
+}
+
+/// [`render_for`] with optional `RGBA8` image/SVG atlas pages uploaded before draw.
+pub fn render_for_with_images(
+    requested: &'static str,
+    dl: &DrawList,
+    atlas: &GlyphAtlas,
+    images: Option<&sofuu_ui::images::ImageAtlas>,
     logical: [f32; 2],
     scale: f32,
 ) -> Result<RenderOutcome, String> {
@@ -546,6 +586,30 @@ pub fn render_for(
         return Err(format!(
             "{E_EMU_LIBGPU_LOAD}: requested backend '{requested}' but libsofuu_gpu produced '{actual}'"
         ));
+    }
+    if let (Some(upload_fn), Some(img_atlas)) = (r.lib.update_images, images) {
+        let pages = img_atlas.pages();
+        if !pages.is_empty() {
+            let pw = pages[0].width;
+            let ph = pages[0].height;
+            let mut flat = Vec::with_capacity(pages.len() * pages[0].pixels.len());
+            for p in pages {
+                flat.extend_from_slice(&p.pixels);
+            }
+            let rc = unsafe {
+                upload_fn(
+                    r.handle,
+                    pw,
+                    ph,
+                    pages.len() as u32,
+                    flat.as_ptr(),
+                    flat.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("E_GPU_ATLAS_UPLOAD: offscreen image upload returned {rc}"));
+            }
+        }
     }
     let mut out = PixelBuf::zeroed(width as usize * height as usize * 4);
     let start = std::time::Instant::now();

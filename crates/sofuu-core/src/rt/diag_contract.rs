@@ -481,6 +481,7 @@ static SUBSYSTEMS: &[&str] = &[
     "infer",      // 12
     "kaze",       // 13
     "robotics",   // 14
+    "ui",         // 15
 ];
 
 

@@ -29,6 +29,7 @@ pub mod gpu_codes {
     pub const W_GPU_UNSUPPORTED_PRIMITIVE: &str = "W_GPU_UNSUPPORTED_PRIMITIVE";
     pub const W_GPU_BACKEND_DOWNGRADED: &str = "W_GPU_BACKEND_DOWNGRADED";
     pub const W_GPU_BLUR_CACHE_PURGED: &str = "W_GPU_BLUR_CACHE_PURGED";
+    pub const W_GPU_TEXTURE_CACHE_EVICTED: &str = "W_GPU_TEXTURE_CACHE_EVICTED";
 }
 
 /// Result of one present/render call.

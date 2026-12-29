@@ -415,7 +415,6 @@ fn sync_emoji_atlas(
 }
 
 /// Upload the `RGBA8` image/SVG atlas pages, retrying a retryable failure once.
-#[allow(dead_code)]
 fn upload_image_atlas(
     backend: &mut dyn backend::NativeWindowBackend,
     atlas: &sofuu_ui::images::ImageAtlas,
@@ -434,7 +433,6 @@ fn upload_image_atlas(
 }
 
 /// Image-atlas counterpart of [`sync_glyph_atlas`].
-#[allow(dead_code)]
 fn sync_image_atlas(
     backend: &mut dyn backend::NativeWindowBackend,
     atlas: &sofuu_ui::images::ImageAtlas,
@@ -594,6 +592,8 @@ where
     // per revision (and unconditionally after a context rebuild).
     let mut atlas_rev = engine.atlas.atlas_revision();
     let mut emoji_rev = engine.atlas.emoji_revision();
+    let mut image_rev = 0u64;
+    engine.set_render_scale(scale);
     engine.set_top_inset(backend.top_inset());
     engine.set_touch_reticle(config.reticle);
     if let Some(emu) = &config.emulator {
@@ -882,6 +882,7 @@ where
         // A scale-only change keeps the logical viewport identical, so `handle_input` does not
         // dirty the scene; force a recompile/repaint at the new physical pixel size anyway.
         if scale_changed {
+            engine.set_render_scale(scale);
             engine.mark_dirty();
         }
         sync_strip_design(&mut *backend, &engine, &mut last_design);
@@ -903,6 +904,7 @@ where
             // a transient failure retries on the next frame.
             sync_glyph_atlas(&mut *backend, &engine.atlas, &mut atlas_rev, true);
             sync_emoji_atlas(&mut *backend, &engine.atlas, &mut emoji_rev, true);
+            sync_image_atlas(&mut *backend, &engine.images, &mut image_rev, true);
             engine.mark_dirty();
         }
 
@@ -933,6 +935,15 @@ where
 
         engine.set_show_bounds(BOUNDS.load(Ordering::Acquire));
         let status = engine.tick_with_elapsed(dt, elapsed, &mut draw_list);
+        let evicted_images = engine.images.take_evicted_count();
+        if evicted_images > 0 {
+            backend::log_diagnostic(&backend::gpu_warning(
+                backend::gpu_codes::W_GPU_TEXTURE_CACHE_EVICTED,
+                format!("evicted {evicted_images} LRU image/SVG atlas entry(ies) under VRAM pressure"),
+            ));
+        }
+        // Upload any newly rasterized SVG/image pages before checking unsupported sprites.
+        sync_image_atlas(&mut *backend, &engine.images, &mut image_rev, false);
         if status.compiled {
             decorate_dev_frame(&mut draw_list, backend.image_page_count(), &config);
         }
@@ -1058,6 +1069,7 @@ where
                 if !backend.context_lost() {
                     sync_glyph_atlas(&mut *backend, &engine.atlas, &mut atlas_rev, true);
                     sync_emoji_atlas(&mut *backend, &engine.atlas, &mut emoji_rev, true);
+                    sync_image_atlas(&mut *backend, &engine.images, &mut image_rev, true);
                 }
                 // A surface/context rebuild invalidates GPU-side text/layout uploads.
                 engine.mark_dirty();

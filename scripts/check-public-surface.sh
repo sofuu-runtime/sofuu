@@ -13,7 +13,11 @@ bad() { note "FAIL" "$1"; fail=$((fail + 1)); }
 [ -f npm/package.json ] && ok "npm/package.json present" || { bad "npm/package.json missing"; }
 [ -f npm/sofuu.d.ts ] && ok "npm/sofuu.d.ts present" || { bad "npm/sofuu.d.ts missing"; }
 [ -f npm/bin/sofuu.js ] && ok "npm/bin/sofuu.js present" || { bad "npm/bin/sofuu.js missing"; }
-[ -f sofuu-landing/package.json ] && ok "sofuu-landing/package.json present" || { bad "sofuu-landing/package.json missing"; }
+if [ -f sofuu-landing/package.json ]; then
+    ok "sofuu-landing/package.json present"
+else
+    note "SKIP" "sofuu-landing/package.json absent (optional sibling checkout)"
+fi
 [ -f contract/CAPABILITY-REGISTER.md ] && ok "contract/CAPABILITY-REGISTER.md present" || { bad "contract/CAPABILITY-REGISTER.md missing"; }
 
 CARGO_V="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
@@ -33,10 +37,14 @@ for api in "sofuu.agent" "sofuu.memory" "sofuu.tools" "sofuu.mcp" "sofuu.sandbox
 done
 ok "npm typings expose the core sofuu namespaces"
 
-if grep -q 'sofuu-runtime/landing-page' sofuu-landing/package.json; then
-    ok "landing repository metadata points at landing-page"
-else
-    bad "landing repository metadata changed"
+if [ -f sofuu-landing/package.json ]; then
+    if grep -q 'sofuu-runtime/landing-page' sofuu-landing/package.json; then
+        ok "landing repository metadata points at landing-page"
+    else
+        bad "landing repository metadata changed"
+    fi
+elif [ "${SOFUU_REQUIRE_LANDING:-0}" = "1" ]; then
+    bad "sofuu-landing/package.json missing (SOFUU_REQUIRE_LANDING=1)"
 fi
 
 if [ "$fail" -ne 0 ]; then

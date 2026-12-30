@@ -445,7 +445,8 @@ desktop-native: desktop-native-bundle
 HEADER_COPIES = dist/sofuu_embed.h \
                 sofuu-ios/.devstub/sofuu_embed.h \
                 bindings/android/sofuu/src/main/cpp/include/sofuu_embed.h \
-                sofuu-android/app/src/main/cpp/include/sofuu_embed.h
+                sofuu-android/app/src/main/cpp/include/sofuu_embed.h \
+                sofuu-android-v-2/app/src/main/cpp/include/sofuu_embed.h
 
 header-sync:
 	@mkdir -p dist

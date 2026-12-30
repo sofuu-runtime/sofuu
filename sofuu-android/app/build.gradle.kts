@@ -27,9 +27,8 @@ tasks.named("preBuild").configure { dependsOn(syncUiShader) }
 
 // Release signing. Optional on purpose: keystore.properties is not checked
 // in, so a fresh clone still configures and still runs `assembleDebug`.
-// When the file is absent, assembleRelease still works but is UNSIGNED —
-// which is exactly what you want for a local install or an emulator
-// smoke test, and loud enough that nobody ships it by accident.
+// When the file is absent, `assembleRelease` falls back to the DEBUG key with
+// a warning (test builds only — not for shipping).
 val keystorePropsFile = rootProject.file("keystore.properties")
 val keystoreProps = Properties().apply {
     if (keystorePropsFile.exists()) {

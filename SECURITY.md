@@ -110,7 +110,7 @@ offer public credit, a detailed write-up of the fix, and our genuine thanks.
 * Keep `net.allow` narrow and enable the agent `netPolicy.ssrf` guard.
 * `fetch` resolves and pins validated IPs per redirect hop (`CURLOPT_RESOLVE`);
   run `sofuu doctor` to see the active TLS backend, and set
-  `SOFUU_REQUIRE_PQC_TLS=1` to refuse HTTPS without `X25519MLKEM768` support.
+  `SOFUU_REQUIRE_PQC_TLS=1` to require HTTPS with `X25519MLKEM768` on every hop.
 * For robotic/MAVLink links, set `SOFUU_MAVLINK_SIGNING_KEY` (64 hex chars) and optionally `SOFUU_MAVLINK_LINK_ID` to sign outgoing MAVLink v2 frames; unsigned remains the default when unset.
 * For plugin provenance, ship a signed `plugins.trust.json` and require it
   (`plugins.requireSigned` or `SOFUU_REQUIRE_SIGNED_PLUGINS=1`); pin MCP
@@ -142,9 +142,9 @@ Until the maintainer generates offline root keys and pins their public halves:
 release):**
 
 1. Generate an offline `minisign` keypair (`minisign -G -p sofuu.pub -s
-   sofuu.key`) and an offline ML-DSA root key (`cargo run -p sofuu-pqc --bin
-   pqc-artifact -- keygen --params 65` or `--params 87`). Keep private keys in
-   the release signing vault, never in the repository or CI logs.
+   sofuu.key`) and a dual root key with the ring and AWS-LC artifact tool
+   (`cargo run -p sofuu-pqc --bin pqc-artifact -- keygen --out DIR --params 87`).
+   Keep private keys in the release signing vault, never in the repository or CI logs.
 2. Pin the public values in `install.sh`:
    `PINNED_MINISIGN_PUBKEY="RW…"` (base64) and `PINNED_PQC_PUBKEY="<hex>"`
    (3968 hex chars for ML-DSA-65 or 5248 hex chars for ML-DSA-87).

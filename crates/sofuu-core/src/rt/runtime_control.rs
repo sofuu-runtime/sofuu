@@ -237,6 +237,7 @@ fn handle_control(stream: UnixStream, supervisor: &Supervisor) -> Result<(), Str
                 "qtsq_linked": cfg!(has_qtsq),
                 "sqlite_linked": cfg!(has_sqlite),
                 "allocator": allocator_status_json(),
+                "backends": crate::rt::backend_posture(),
             })
         }
         other => serde_json::json!({ "ok": false, "error": format!("unknown command {other}") }),

@@ -528,6 +528,14 @@ pub fn build_graph(
     entry_abs: &Path,
     npm_resolve: &dyn Fn(&Path, &str) -> Option<PathBuf>,
 ) -> Result<Graph, String> {
+    prepare_graph(entry_abs, npm_resolve, None).map(|(graph, _, _)| graph)
+}
+
+fn prepare_graph(
+    entry_abs: &Path,
+    npm_resolve: &dyn Fn(&Path, &str) -> Option<PathBuf>,
+    transpiler: Option<&crate::frontend::external_transpiler::Transpiler>,
+) -> Result<(Graph, Vec<String>, bool), String> {
     let entry_abs = entry_abs.canonicalize().map_err(|e| format!("cannot resolve entry: {e}"))?;
     let root_dir = entry_abs.parent().unwrap_or(Path::new(".")).to_path_buf();
     let entry_id = format!("./{}", entry_abs.file_name().unwrap_or_default().to_string_lossy());
@@ -553,6 +561,8 @@ pub fn build_graph(
      * host-injected modules (sofuu, kaze, zod, node:*) are legitimately
      * absent at build time and have a runtime fallback. */
     let mut unresolved: Vec<(String, String)> = Vec::new();
+    let mut prepared = Vec::new();
+    let mut used_external = false;
     let mut head = 0usize;
     while head < graph.mods.len() {
         let m = graph.mods[head].clone();
@@ -569,7 +579,8 @@ pub fn build_graph(
 
         // JSX → h() and TS stripping. Imports stay as written (the bundler
         // resolves them below).
-        let src = bundle_module_source(&m.abs_path, &source)?;
+        let (src, external) = prepare_module_source(&m.abs_path, &source, transpiler)?;
+        used_external |= external;
 
         let specs = collect_specifiers(&src);
         let mod_dir = m.abs_path.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -591,6 +602,7 @@ pub fn build_graph(
                 None => {}
             }
         }
+        prepared.push(src);
     }
     if !unresolved.is_empty() {
         let mut detail = String::new();
@@ -604,7 +616,7 @@ pub fn build_graph(
         }
         return Err(format!("E_COMPILE: {detail}"));
     }
-    Ok(graph)
+    Ok((graph, prepared, used_external))
 }
 
 // ── §4 Transformer ──────────────────────────────────────────────
@@ -1321,7 +1333,7 @@ pub fn bundle(
     entry: &Path,
     npm_resolve: &dyn Fn(&Path, &str) -> Option<PathBuf>,
 ) -> Result<String, String> {
-    bundle_with(entry, npm_resolve, false)
+    bundle_with_transpiler(entry, npm_resolve, false, None).map(|(source, _)| source)
 }
 
 /// The same pipeline with the entry emitted as an async factory (CP-007).
@@ -1332,22 +1344,43 @@ pub fn bundle_await(
     entry: &Path,
     npm_resolve: &dyn Fn(&Path, &str) -> Option<PathBuf>,
 ) -> Result<String, String> {
-    bundle_with(entry, npm_resolve, true)
+    bundle_with_transpiler(entry, npm_resolve, true, None).map(|(source, _)| source)
 }
 
-fn bundle_with(
+pub fn bundle_with_transpiler(
     entry: &Path,
     npm_resolve: &dyn Fn(&Path, &str) -> Option<PathBuf>,
     async_entry: bool,
-) -> Result<String, String> {
-    let mut graph = build_graph(entry, npm_resolve)?;
-    for i in 0..graph.mods.len() {
-        let src = bundle_module_source(&graph.mods[i].abs_path, &graph.mods[i].source)?;
-        let m = graph.mods[i].clone();
-        let transformed = transform_module(&graph, &m, &src, npm_resolve);
+    transpiler: Option<&crate::frontend::external_transpiler::Transpiler>,
+) -> Result<(String, bool), String> {
+    let (mut graph, prepared, external_used) = prepare_graph(entry, npm_resolve, transpiler)?;
+    for (i, src) in prepared.iter().enumerate() {
+        let transformed = transform_module(&graph, &graph.mods[i], src, npm_resolve);
         graph.mods[i].transformed = Some(transformed);
     }
-    Ok(emit_bundle_with(&graph, async_entry))
+    Ok((emit_bundle_with(&graph, async_entry), external_used))
+}
+
+fn prepare_module_source(
+    path: &Path,
+    source: &str,
+    transpiler: Option<&crate::frontend::external_transpiler::Transpiler>,
+) -> Result<(String, bool), String> {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+    if let Some(transpiler) = transpiler.filter(|_| matches!(ext, "ts" | "mts" | "tsx")) {
+        let loader = if ext == "tsx" { "tsx" } else { "ts" };
+        let source = transpiler.transform(path, source, loader)?;
+        if ext == "tsx" {
+            let jsx = crate::frontend::transpile::ensure_jsx_helpers(&source, "sofuu/ui");
+            let js = crate::frontend::transpile::transpile_code(&jsx, false)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok((js, true))
+        } else {
+            Ok((source, true))
+        }
+    } else {
+        bundle_module_source(path, source).map(|source| (source, false))
+    }
 }
 
 /// Transpile a bundle module: JSX → h() and TS type stripping. Bare import
@@ -1357,6 +1390,14 @@ fn bundle_module_source(path: &Path, source: &str) -> Result<String, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if !matches!(ext, "jsx" | "tsx" | "ts" | "mts") {
         return Ok(source.to_string());
+    }
+    if matches!(ext, "tsx" | "ts" | "mts") {
+        if let Some((construct, line, col)) = crate::ts::unsupported_construct(source) {
+            return Err(format!(
+                "E_INVALID: {}: {}",
+                path.display(), crate::ts::unsupported_message(construct, line, col),
+            ));
+        }
     }
     /* JSX lowers to plain `h(...)` / `Fragment` calls. transpile_code stays
      * additive (it never rewrites imports), so the bundler adds one virtual

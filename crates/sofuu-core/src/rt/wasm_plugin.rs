@@ -18,7 +18,7 @@
 //! are bounded (MAX_CALL_DEPTH / MAX_BLOCK_DEPTH) and every instruction
 //! consumes fuel.
 
-use std::os::raw::{c_char, c_int};
+use std::os::raw::c_int;
 use sofuu_ffi::qjs::{self, JSContext, JSValue, JSValueConst};
 
 const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6d]; // \0asm
@@ -43,6 +43,7 @@ pub enum WasmTrap {
     InvalidOpcode(u8),
     FunctionNotFound(String),
     Malformed(String),
+    Capability(String),
 }
 
 impl std::fmt::Display for WasmTrap {
@@ -54,9 +55,10 @@ impl std::fmt::Display for WasmTrap {
             WasmTrap::Overflow => write!(f, "E_TOOL: overflow"),
             WasmTrap::OutOfBounds(offset, size) => write!(f, "E_TOOL: oob {offset}+{size}"),
             WasmTrap::Unreachable => write!(f, "E_TOOL: unreachable"),
-            WasmTrap::InvalidOpcode(op) => write!(f, "E_TOOL: op 0x{op:02x}"),
+            WasmTrap::InvalidOpcode(op) => write!(f, "E_INVALID: op 0x{op:02x}"),
             WasmTrap::FunctionNotFound(name) => write!(f, "E_TOOL: export '{name}'"),
-            WasmTrap::Malformed(msg) => write!(f, "E_SCHEMA: {msg}"),
+            WasmTrap::Malformed(msg) => write!(f, "E_INVALID: {msg}"),
+            WasmTrap::Capability(msg) => write!(f, "E_CAPABILITY: {msg}"),
         }
     }
 }
@@ -125,8 +127,8 @@ pub struct WasmFunc {
 pub struct WasmModule {
     pub types: Vec<WasmFuncType>,
     pub functions: Vec<WasmFunc>,
-    pub exports: Vec<(String, usize)>, // name -> func_idx
-    pub initial_pages: usize,
+    pub(super) exports: Vec<(String, usize)>, // name -> func_idx
+    pub(super) initial_pages: usize,
     pub max_pages: usize,
     pub globals: Vec<WasmGlobal>,
     pub data: Vec<WasmData>,
@@ -293,6 +295,9 @@ fn read_const_expr(r: &mut Reader, globals: &[WasmGlobal]) -> Result<u64, WasmTr
 
 impl WasmModule {
     pub fn parse(bytes: &[u8]) -> Result<Self, WasmTrap> {
+        if bytes.len() > super::wasm_engine::MAX_MODULE_BYTES {
+            return Err(WasmTrap::Malformed("WASM module exceeds 4 MiB".into()));
+        }
         if bytes.len() < 8 {
             return Err(WasmTrap::Malformed("header".into()));
         }
@@ -303,10 +308,18 @@ impl WasmModule {
         let mut module = WasmModule::default();
         let mut offset = 8usize;
         let mut memory_seen = false;
+        let mut last_section = 0;
+        let mut export_names = std::collections::HashSet::new();
 
         while offset < bytes.len() {
             let section_id = bytes[offset];
             offset += 1;
+            if section_id != 0 {
+                if section_id <= last_section || section_id > 11 {
+                    return Err(WasmTrap::Malformed(format!("unexpected section {section_id}")));
+                }
+                last_section = section_id;
+            }
             let mut lr = Reader::at(bytes, offset);
             let section_len = lr.read_u32()? as usize;
             offset = lr.pos;
@@ -412,19 +425,23 @@ impl WasmModule {
                     let count = sr.read_u32()? as usize;
                     for _ in 0..count {
                         let name = read_name(&mut sr)?;
+                        if !export_names.insert(name.clone()) {
+                            return Err(WasmTrap::Malformed("duplicate WASM export".into()));
+                        }
                         let kind = sr.read_byte()?;
                         let idx = sr.read_u32()? as usize;
                         match kind {
                             0x00 => {
                                 module.exports.push((name, idx));
                             }
-                            0x01 | 0x02 | 0x03 => {}
+                            0x02 if memory_seen && idx == 0 => {}
+                            0x03 if idx < module.globals.len() => {}
                             _ => return Err(WasmTrap::Malformed("ekind".into())),
                         }
                     }
                 }
                 8 => {
-                    let _start = sr.read_u32()?;
+                    return Err(WasmTrap::Capability("WASM start functions are disabled".into()));
                 }
                 9 => {
                     let count = sr.read_u32()?;
@@ -467,7 +484,7 @@ impl WasmModule {
                     let count = sr.read_u32()? as usize;
                     for _ in 0..count {
                         let mem_idx = sr.read_u32()?;
-                        if mem_idx != 0 {
+                        if !memory_seen || mem_idx != 0 {
                             return Err(WasmTrap::Malformed("memory".into()));
                         }
                         let offset_value = read_const_expr(&mut sr, &module.globals)?;
@@ -479,9 +496,6 @@ impl WasmModule {
                         let data_bytes = sr.read_slice(n)?.to_vec();
                         module.data.push(WasmData { offset: offset_i32 as usize, bytes: data_bytes });
                     }
-                }
-                12 => {
-                    let _ = sr.read_u32()?;
                 }
                 _ => return Err(WasmTrap::Malformed(format!("section {section_id}"))),
             }
@@ -518,6 +532,10 @@ impl WasmModule {
             }
         }
         Ok(module)
+    }
+
+    pub fn export_names(&self) -> impl Iterator<Item = &str> {
+        self.exports.iter().map(|(name, _)| name.as_str())
     }
 
     /// Parameter value types of an exported function (empty if unknown).
@@ -1598,22 +1616,21 @@ unsafe extern "C" fn js_wasm_validate(
 
     let bytes = match extract_wasm_bytes(ctx, *argv) {
         Ok(b) => b,
-        Err(e) => return qjs::JS_ThrowTypeError(ctx, e.as_ptr() as *const c_char),
+        Err(e) => return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(),
+            std::ffi::CString::new(e).unwrap_or_default().as_ptr()),
     };
 
-    match WasmModule::parse(&bytes) {
+    match super::wasm_engine::load(&bytes) {
         Ok(module) => {
             let obj = qjs::JS_NewObject(ctx);
             qjs::JS_SetPropertyStr(ctx, obj, c"valid".as_ptr(), qjs::sofuu_js_new_bool(ctx, 1));
             let arr = qjs::JS_NewArray(ctx);
-            let mut i = 0u32;
-            for (name, _) in &module.exports {
+            for (i, name) in module.exports().iter().enumerate() {
                 let s = std::ffi::CString::new(name.as_str()).unwrap_or_default();
-                qjs::JS_SetPropertyUint32(ctx, arr, i, qjs::JS_NewString(ctx, s.as_ptr()));
-                i += 1;
+                qjs::JS_SetPropertyUint32(ctx, arr, i as u32, qjs::JS_NewString(ctx, s.as_ptr()));
             }
             qjs::JS_SetPropertyStr(ctx, obj, c"exports".as_ptr(), arr);
-            qjs::JS_SetPropertyStr(ctx, obj, c"initialPages".as_ptr(), qjs::sofuu_js_new_int64(ctx, module.initial_pages as i64));
+            qjs::JS_SetPropertyStr(ctx, obj, c"initialPages".as_ptr(), qjs::sofuu_js_new_int64(ctx, (module.mem_usage() / PAGE_SIZE) as i64));
             obj
         }
         Err(e) => {
@@ -1644,7 +1661,8 @@ unsafe extern "C" fn js_wasm_run(
 
     let bytes = match extract_wasm_bytes(ctx, *argv) {
         Ok(b) => b,
-        Err(e) => return qjs::JS_ThrowTypeError(ctx, e.as_ptr() as *const c_char),
+        Err(e) => return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(),
+            std::ffi::CString::new(e).unwrap_or_default().as_ptr()),
     };
 
     let func_name = match qjs_to_string(ctx, *argv.add(1)) {
@@ -1652,25 +1670,28 @@ unsafe extern "C" fn js_wasm_run(
         None => return qjs::JS_ThrowTypeError(ctx, c"funcName not string".as_ptr()),
     };
 
-    let module = match WasmModule::parse(&bytes) {
+    let module = match super::wasm_engine::load(&bytes) {
         Ok(m) => m,
         Err(e) => {
             let msg = std::ffi::CString::new(e.to_string()).unwrap_or_default();
-            return qjs::JS_ThrowTypeError(ctx, msg.as_ptr());
+            return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), msg.as_ptr());
         }
     };
 
     // Float parameters arrive from JS as ordinary JS numbers; convert those to
     // raw float bit patterns according to the exported signature.
-    let param_types = module.export_param_types(&func_name);
+    let param_types = module.param_types(&func_name);
     let mut args = Vec::new();
     if argc >= 3 {
         let args_val = *argv.add(2);
         if qjs::JS_IsArray(ctx, args_val) != 0 {
             let len_val = qjs::JS_GetPropertyStr(ctx, args_val, c"length".as_ptr());
-            let len = js_to_i64_val(ctx, len_val).max(0) as u32;
+            let len = js_to_i64_val(ctx, len_val).max(0) as usize;
             qjs::sofuu_js_free_value(ctx, len_val);
-            for i in 0..len {
+            if len > super::wasm_engine::MAX_ARGS {
+                return qjs::JS_ThrowTypeError(ctx, c"E_INVALID: too many WASM arguments".as_ptr());
+            }
+            for i in 0..len as u32 {
                 let el = qjs::JS_GetPropertyUint32(ctx, args_val, i);
                 let v = match param_types.get(i as usize).copied() {
                     Some(0x7d) => {
@@ -1700,7 +1721,7 @@ unsafe extern "C" fn js_wasm_run(
             if !qjs::is_undefined(f) {
                 let v = js_to_i64_val(ctx, f);
                 if v > 0 {
-                    max_fuel = v as u64;
+                    max_fuel = (v as u64).min(super::wasm_engine::MAX_FUEL);
                 }
             }
             qjs::sofuu_js_free_value(ctx, f);
@@ -1716,32 +1737,59 @@ unsafe extern "C" fn js_wasm_run(
         }
     }
 
-    match module.execute_value(&func_name, &args, max_fuel, max_memory_mb) {
+    match module.call_with_fuel(&func_name, &args, max_fuel, max_memory_mb) {
         Ok(WasmValue::I32(v)) => qjs::sofuu_js_new_int32(ctx, v),
         Ok(WasmValue::I64(v)) => qjs::sofuu_js_new_int64(ctx, v),
         Ok(WasmValue::F32(v)) => qjs::sofuu_js_new_float64(ctx, v as f64),
         Ok(WasmValue::F64(v)) => qjs::sofuu_js_new_float64(ctx, v),
         Err(trap) => {
             let msg = std::ffi::CString::new(trap.to_string()).unwrap_or_default();
-            qjs::JS_ThrowInternalError(ctx, msg.as_ptr())
+            qjs::JS_ThrowInternalError(ctx, c"%s".as_ptr(), msg.as_ptr())
         }
     }
 }
 
 fn extract_wasm_bytes(ctx: *mut JSContext, val: JSValueConst) -> Result<Vec<u8>, String> {
-    if let Some(path) = qjs_to_string(ctx, val) {
-        std::fs::read(&path).map_err(|_| format!("read {path}"))
-    } else {
-        unsafe {
-            let mut size: usize = 0;
-            let ptr = qjs::JS_GetArrayBuffer(ctx, &mut size, val);
-            if !ptr.is_null() && size > 0 {
-                let slice = std::slice::from_raw_parts(ptr, size);
-                Ok(slice.to_vec())
-            } else {
-                Err("need path/ArrayBuffer".into())
-            }
+    use std::io::Read;
+    let max = super::wasm_engine::MAX_MODULE_BYTES;
+    let oversized = || "E_INVALID: WASM module exceeds 4 MiB".to_string();
+    if unsafe { qjs::sofuu_js_is_string(val) } != 0 {
+        let path = qjs_to_string(ctx, val).ok_or("E_INVALID: expected a WASM path")?;
+        let target = unsafe { super::policy::gate_fs(ctx, super::policy::FsKind::Read, &path) }
+            .map_err(|deny| format!("{}: {}", deny.code, deny.message))?;
+        let file = std::fs::File::open(target).map_err(|e| format!("E_IO: read {path}: {e}"))?;
+        let mut bytes = Vec::new();
+        file.take(max as u64 + 1).read_to_end(&mut bytes)
+            .map_err(|e| format!("E_IO: read {path}: {e}"))?;
+        return if bytes.len() > max { Err(oversized()) } else { Ok(bytes) };
+    }
+    unsafe {
+        let mut size = 0;
+        let ptr = qjs::JS_GetArrayBuffer(ctx, &mut size, val);
+        if !ptr.is_null() {
+            return if size > max { Err(oversized()) } else {
+                Ok(std::slice::from_raw_parts(ptr, size).to_vec())
+            };
         }
+        qjs::sofuu_js_free_value(ctx, qjs::JS_GetException(ctx));
+        let mut offset = 0;
+        let mut length = 0;
+        let mut width = 0;
+        let buffer = qjs::JS_GetTypedArrayBuffer(ctx, val, &mut offset, &mut length, &mut width);
+        if qjs::is_exception(buffer) {
+            qjs::sofuu_js_free_value(ctx, qjs::JS_GetException(ctx));
+            return Err("E_INVALID: expected a WASM path, ArrayBuffer or Uint8Array".into());
+        }
+        let ptr = qjs::JS_GetArrayBuffer(ctx, &mut size, buffer);
+        let result = if length > max {
+            Err(oversized())
+        } else if ptr.is_null() || width != 1 || !offset.checked_add(length).is_some_and(|end| end <= size) {
+            Err("E_INVALID: expected an attached byte array".into())
+        } else {
+            Ok(std::slice::from_raw_parts(ptr.add(offset), length).to_vec())
+        };
+        qjs::sofuu_js_free_value(ctx, buffer);
+        result
     }
 }
 
@@ -1920,6 +1968,8 @@ mod tests {
         assert!(module.exports.iter().any(|(n, _)| n == "add"));
         let res = module.execute("add", &[15, 27], 1000, 16).expect("executes add");
         assert_eq!(res, 42);
+        #[cfg(feature = "wasm-wasmtime")]
+        super::super::wasm_engine::assert_same_result(&module, &wasm, "add", &[15, 27]);
     }
 
     #[test]

@@ -1026,7 +1026,14 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
 
     // ── 6b. Transport TLS / PQC posture (M3.4) ─────────────────────
     section("transport-tls");
-    let tls = sofuu_core::rt::http_client::tls_posture();
+    let mut backends = sofuu_core::rt::backend_posture();
+    let memory_selection = sofuu_core::rt::storage_backend::env_backend_pref()
+        .and_then(|requested| sofuu_core::rt::storage_backend::select_backend(&bp, requested));
+    match memory_selection {
+        Ok(selection) => backends["storage"]["memory"] = selection.kind.as_str().into(),
+        Err(error) => backends["storage"]["memory_selection_error"] = error.to_string().into(),
+    }
+    let tls = &backends["tls"];
     let tls_ssl = tls.get("ssl").and_then(|v| v.as_str()).unwrap_or("");
     let tls_ver = tls.get("libcurl").and_then(|v| v.as_str()).unwrap_or("");
     let tls_pqc = tls.get("x25519mlkem768").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1047,6 +1054,20 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
     } else {
         unavailable("PQC LAN tunnel: not built in this binary (feature pqc-lan; routes return pqc_disabled)");
     }
+    info(&format!(
+        "crypto provider {} · PQC signature provider {}",
+        backends["crypto"]["provider"].as_str().unwrap_or("unavailable"),
+        backends["crypto"]["pqc_signatures"].as_str().unwrap_or("unavailable"),
+    ));
+    if backends["crypto"]["experimental_rust_pqc_un_audited"] == true {
+        warn("experimental unaudited Rust PQC is built in");
+    }
+    info(&format!(
+        "WASM engine {} · allocator {} · VM decommit {}",
+        backends["wasm"]["engine"].as_str().unwrap_or("unavailable"),
+        backends["alloc"]["alloc_mode"].as_str().unwrap_or("unavailable"),
+        backends["alloc"]["os_vm_decommit"],
+    ));
 
     // ── 6c. GPU UI backend tiers (GPU-REL-4) ────────────────────────
     // Mirrors `sofuu_gpu::contract::backend_tier`: Tier 1 is certified locally /
@@ -1311,6 +1332,7 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
             "unverified": counts.unverified,
             "jail": jail_ok,
             "tls": tls,
+            "backends": backends,
             "capabilities": caps,
             /* An unmeasured Scouter score is null, never 0 and never 100. */
             "scouter": scouter_report,

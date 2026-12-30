@@ -164,6 +164,7 @@ impl SqliteStore {
         ))
         .map_err(map_err)?;
         db.exec_batch(SCHEMA_SQL).map_err(map_err)?;
+        db.exec_batch(super::operational_store::OP_LEDGER_SCHEMA).map_err(map_err)?;
 
         let existing_schema = get_meta_raw(&db, "schema_version")?;
         if let Some(ver) = &existing_schema {
@@ -456,6 +457,67 @@ fn set_meta_raw(db: &SqliteDb, key: &str, value: &str) -> Result<(), SqliteError
     Ok(())
 }
 
+impl SqliteStore {
+    pub(crate) fn load_brain_ops(&self) -> Result<Vec<(String, String)>, StorageError> {
+        let mut stmt = self.db.prepare(
+            "SELECT op_id, body FROM op_ledger WHERE scope=?1 ORDER BY op_id",
+        ).map_err(map_err)?;
+        stmt.bind_text(1, super::operational_store::BRAIN_SCOPE).map_err(map_err)?;
+        let mut ops = Vec::new();
+        while stmt.step().map_err(map_err)? {
+            ops.push((stmt.column_text(0), stmt.column_text(1)));
+        }
+        Ok(ops)
+    }
+
+    pub(crate) fn put_batch_with_ops(&mut self, recs: &[MemoryRecord], ops: &[(String, String)]) -> Result<(), StorageError> {
+        if self.read_only {
+            return Err(StorageError::io("store is opened read-only"));
+        }
+        if recs.is_empty() {
+            return Ok(());
+        }
+        check_fault("wal.commit")?;
+        for rec in recs {
+            if self.dim > 0 && rec.vec.len() != self.dim {
+                return Err(StorageError::invalid(format!(
+                    "vector dim mismatch on id {}: got {}, store {}",
+                    rec.id,
+                    rec.vec.len(),
+                    self.dim
+                )));
+            }
+        }
+        let dim = self.dim;
+        self.db
+            .transaction(|db| {
+                for rec in recs {
+                    Self::upsert_one(db, dim, rec)?;
+                }
+                for (id, body) in ops {
+                    super::operational_store::op_insert(
+                        db, super::operational_store::BRAIN_SCOPE, id, body,
+                    )?;
+                }
+                if dim == 0 {
+                    if let Some(first) = recs.iter().find(|r| !r.vec.is_empty()) {
+                        set_meta_raw(db, "dim", &first.vec.len().to_string())?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(map_err)?;
+        if self.dim == 0 {
+            if let Some(first) = recs.iter().find(|r| !r.vec.is_empty()) {
+                self.dim = first.vec.len();
+            }
+        }
+        self.pending_writes += recs.len();
+        Ok(())
+    }
+
+}
+
 impl StorageBackend for SqliteStore {
     fn backend_kind(&self) -> BackendKind {
         BackendKind::Sqlite
@@ -548,44 +610,7 @@ impl StorageBackend for SqliteStore {
     }
 
     fn put_batch(&mut self, recs: &[MemoryRecord]) -> Result<(), StorageError> {
-        if self.read_only {
-            return Err(StorageError::io("store is opened read-only"));
-        }
-        if recs.is_empty() {
-            return Ok(());
-        }
-        check_fault("wal.commit")?;
-        for rec in recs {
-            if self.dim > 0 && rec.vec.len() != self.dim {
-                return Err(StorageError::invalid(format!(
-                    "vector dim mismatch on id {}: got {}, store {}",
-                    rec.id,
-                    rec.vec.len(),
-                    self.dim
-                )));
-            }
-        }
-        let dim = self.dim;
-        self.db
-            .transaction(|db| {
-                for rec in recs {
-                    Self::upsert_one(db, dim, rec)?;
-                }
-                if dim == 0 {
-                    if let Some(first) = recs.iter().find(|r| !r.vec.is_empty()) {
-                        set_meta_raw(db, "dim", &first.vec.len().to_string())?;
-                    }
-                }
-                Ok(())
-            })
-            .map_err(map_err)?;
-        if self.dim == 0 {
-            if let Some(first) = recs.iter().find(|r| !r.vec.is_empty()) {
-                self.dim = first.vec.len();
-            }
-        }
-        self.pending_writes += recs.len();
-        Ok(())
+        self.put_batch_with_ops(recs, &[])
     }
 
     fn delete_record(&mut self, id: u64, updated_ms: i64) -> Result<(), StorageError> {

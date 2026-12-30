@@ -9,42 +9,136 @@
 // Safe Rust: operates on Vec<u8>/String with explicit indices; no raw
 // pointers, no manual realloc.
 
-/// JR-027..029 (AUDIT-2026-11-08): constructs the stripper cannot lower.
-/// Each one used to reach QuickJS as a raw SyntaxError ("expecting ';'",
-/// "unexpected token in expression: '@'"), which said nothing about
-/// TypeScript being the problem. Returns (construct, line) for the first
-/// occurrence, or None. Only line starts are inspected, which is where each
-/// of these constructs must appear.
-pub fn unsupported_construct(src: &str) -> Option<(&'static str, usize)> {
-    for (idx, raw) in src.lines().enumerate() {
-        let line = raw.trim_start();
-        if line.starts_with("//") || line.starts_with("/*") || line.starts_with('*') {
-            continue;
+/// Check constructs whose runtime semantics the lightweight stripper cannot emit.
+pub fn unsupported_construct(src: &str) -> Option<(&'static str, usize, usize)> {
+    let b = src.as_bytes();
+    let len = b.len();
+    let mut i = 0;
+    let mut enums = std::collections::HashSet::new();
+    while i < len {
+        let construct = match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') || b.get(i + 1) == Some(&b'*') => {
+                let end = if b[i + 1] == b'/' {
+                    skip_line_comment(b, i, len)
+                } else {
+                    skip_block_comment(b, i, len)
+                };
+                let comment = &src[i..end];
+                if comment.split_whitespace().any(|part| matches!(part, "@jsx" | "@jsxFrag" | "@jsxRuntime" | "@jsxImportSource")) {
+                    let pos = i + comment.find("@jsx").unwrap_or(0);
+                    let (line, col) = source_location(src, pos);
+                    return Some(("JSX pragma", line, col));
+                }
+                i = end;
+                continue;
+            }
+            b'\'' | b'"' => {
+                i = skip_string(b, i, len);
+                continue;
+            }
+            b'`' => {
+                i = skip_template(b, i, len);
+                continue;
+            }
+            b'/' if (i == 0 || b[i - 1] != b'<') && crate::bundler::is_regex_start(b, i, len) => {
+                i = crate::bundler::skip_regex(b, i, len);
+                continue;
+            }
+            b'@' if decorator_at(b, i) => Some("decorator"),
+            _ if kw(b, i, len, b"namespace") || kw(b, i, len, b"module") => {
+                let start = skip_ws(b, i + if b[i] == b'n' { 9 } else { 6 }, len);
+                let mut end = start;
+                skip_ident(b, &mut end, len);
+                let end = skip_ws(b, end, len);
+                if end > start && matches!(b.get(end), Some(b'{' | b'.')) {
+                    Some("namespace")
+                } else {
+                    None
+                }
+            }
+            _ if kw(b, i, len, b"enum") && stmt_prefix_start(b, i).is_some() => {
+                let start = skip_ws(b, i + 4, len);
+                let mut end = start;
+                skip_ident(b, &mut end, len);
+                let open = skip_ws(b, end, len);
+                if open >= len || b[open] != b'{' {
+                    None
+                } else {
+                    let close = skip_balanced(b, open, len, b'{', b'}');
+                    let literal = close > open + 1 && b.get(close - 1) == Some(&b'}')
+                        && enum_to_object(&src[start..end], &src[open + 1..close - 1]).is_some();
+                    let prefix = &src[stmt_prefix_start(b, i)?..i];
+                    if prefix.split_whitespace().any(|word| word == "const") {
+                        Some("const enum")
+                    } else if !enums.insert(&src[start..end]) {
+                        Some("enum merging")
+                    } else if literal {
+                        None
+                    } else {
+                        Some("enum with a computed member")
+                    }
+                }
+            }
+            _ if kw(b, i, len, b"import") || kw(b, i, len, b"export") => {
+                let start = skip_ws(b, i + 6, len);
+                let mut end = start;
+                skip_ident(b, &mut end, len);
+                if b.get(skip_ws(b, end, len)) == Some(&b'=') { Some("TypeScript module assignment") } else { None }
+            }
+            _ => None,
+        };
+        if let Some(what) = construct {
+            let (line, col) = source_location(src, i);
+            return Some((what, line, col));
         }
-        if line.starts_with("namespace ") || line.starts_with("export namespace ") {
-            return Some(("namespace", idx + 1));
-        }
-        if line.starts_with("module ") || line.starts_with("export module ") {
-            return Some(("namespace", idx + 1));
-        }
-        if line.starts_with('@') || line.starts_with("export @") {
-            return Some(("decorator", idx + 1));
-        }
+        i += 1;
     }
     None
 }
 
-/// The message the CLI prints for an unsupported construct.
-pub fn unsupported_message(what: &str, line: usize) -> String {
-    match what {
-        "namespace" => format!(
-            "TypeScript namespaces are not supported (line {line}): use a plain object literal or a module file instead (E_TS_UNSUPPORTED)"
-        ),
-        "decorator" => format!(
-            "TypeScript decorators are not supported (line {line}): call the wrapper explicitly instead of annotating the class (E_TS_UNSUPPORTED)"
-        ),
-        other => format!("unsupported TypeScript construct '{other}' (line {line}) (E_TS_UNSUPPORTED)"),
+fn source_location(src: &str, offset: usize) -> (usize, usize) {
+    let before = &src[..offset];
+    let line = 1 + before.bytes().filter(|&b| b == b'\n').count();
+    let col = 1 + before.rsplit('\n').next().map_or(0, |s| s.chars().count());
+    (line, col)
+}
+
+fn decorator_at(bytes: &[u8], at: usize) -> bool {
+    let len = bytes.len();
+    if bytes.get(at.wrapping_sub(1)).is_some_and(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'>' | b'_' | b'$')
+    }) {
+        return false;
     }
+    let mut after = at + 1;
+    skip_ident(bytes, &mut after, len);
+    if after == at + 1 {
+        return false;
+    }
+    while bytes.get(after) == Some(&b'.') {
+        after += 1;
+        let start = after;
+        skip_ident(bytes, &mut after, len);
+        if start == after {
+            return false;
+        }
+    }
+    after = skip_ws(bytes, after, len);
+    if bytes.get(after) == Some(&b'(') {
+        after = skip_balanced(bytes, after, len, b'(', b')');
+    }
+    while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+        after += 1;
+    }
+    bytes.get(after).is_some_and(|byte| {
+        byte.is_ascii_alphabetic() || matches!(byte, b'@' | b'_' | b'$' | b'[' | b'#' | b'\'' | b'"')
+    })
+}
+
+pub const UNSUPPORTED_HINT: &str = "use supported syntax or select a pinned external transpiler for the build";
+
+pub fn unsupported_message(what: &str, line: usize, col: usize) -> String {
+    format!("E_INVALID at line {line}, col {col}: unsupported TypeScript {what} (hint: {UNSUPPORTED_HINT})")
 }
 
 /// JR-025 (AUDIT-2026-11-08): a class may declare overload signatures
@@ -958,6 +1052,21 @@ fn rewrite_enums(src: &str) -> String {
     let mut i = 0usize;
 
     while i < len {
+        let literal_end = match b[i] {
+            b'\'' | b'"' => Some(skip_string(b, i, len)),
+            b'`' => Some(skip_template(b, i, len)),
+            b'/' if b.get(i + 1) == Some(&b'/') => Some(skip_line_comment(b, i, len)),
+            b'/' if b.get(i + 1) == Some(&b'*') => Some(skip_block_comment(b, i, len)),
+            b'/' if (i == 0 || b[i - 1] != b'<') && crate::bundler::is_regex_start(b, i, len) => {
+                Some(crate::bundler::skip_regex(b, i, len))
+            }
+            _ => None,
+        };
+        if let Some(end) = literal_end {
+            i = end;
+            continue;
+        }
+
         if !kw(b, i, len, b"enum") {
             i += 1;
             continue;
@@ -1006,6 +1115,9 @@ fn rewrite_enums(src: &str) -> String {
 
         out.push_str(&src[last..decl_start]);
         if !is_declare {
+            if src[decl_start..i].split_whitespace().any(|word| word == "export") {
+                out.push_str("export ");
+            }
             out.push_str(&replacement);
         }
         for _ in src[decl_start..close].bytes().filter(|c| *c == b'\n') {
@@ -1107,18 +1219,10 @@ fn member_literal(raw: &str) -> Option<String> {
             return None;
         }
         let inner = &v[1..v.len() - 1];
-        let mut escaped = String::with_capacity(inner.len() + 2);
-        for ch in inner.chars() {
-            match ch {
-                '"' => escaped.push_str("\\\""),
-                '\\' => escaped.push_str("\\\\"),
-                '\n' => escaped.push_str("\\n"),
-                '\r' => escaped.push_str("\\r"),
-                '\t' => escaped.push_str("\\t"),
-                _ => escaped.push(ch),
-            }
+        if inner.bytes().any(|byte| byte == first || byte == b'\\' || byte < b' ') {
+            return None;
         }
-        return Some(format!("\"{escaped}\""));
+        return serde_json::to_string(inner).ok();
     }
     if v.bytes()
         .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'+' | b'e' | b'E' | b'x' | b'X' | b'a'..=b'f' | b'A'..=b'F'))
@@ -1141,51 +1245,33 @@ fn enum_to_object(name: &str, body: &str) -> Option<String> {
     if !is_plain_ident(name) {
         return None;
     }
-    let mut members: Vec<(String, String)> = Vec::new();
-    let mut auto: f64 = 0.0;
+    let mut out = format!("var {name} = {{}};");
+    let mut names = std::collections::HashSet::new();
+    let mut auto = Some(0.0);
     for raw in split_members(body) {
         let mem = raw.trim();
         if mem.is_empty() {
             continue;
         }
-        let (mname, value) = match mem.find('=') {
-            Some(eq) => (mem[..eq].trim(), Some(mem[eq + 1..].trim())),
-            None => (mem, None),
+        let (key, value) = match mem.split_once('=') {
+            Some((key, value)) => (key.trim(), member_literal(value.trim())?),
+            None => (mem, json_number(auto?)),
         };
-        if !is_plain_ident(mname) {
+        if !is_plain_ident(key) || key == "__proto__" || !names.insert(key) {
             return None;
         }
-        let json_val = match value {
-            None => {
-                let v = json_number(auto);
-                auto += 1.0;
-                v
-            }
-            Some(v) => {
-                let lit = member_literal(v)?;
-                if !lit.starts_with('"') {
-                    if let Ok(n) = lit.parse::<f64>() {
-                        auto = n + 1.0;
-                    }
-                }
-                lit
-            }
-        };
-        members.push((mname.to_string(), json_val));
-    }
-
-    let mut obj = String::from("{");
-    for (i, (k, v)) in members.iter().enumerate() {
-        if i > 0 {
-            obj.push(',');
+        let parsed: serde_json::Value = serde_json::from_str(&value).ok()?;
+        if let Some(number) = parsed.as_f64() {
+            auto = Some(number + 1.0);
+            out.push_str(&format!(r#"{name}[{name}["{key}"] = {value}] = "{key}";"#));
+        } else if parsed.is_string() {
+            auto = None;
+            out.push_str(&format!(r#"{name}["{key}"] = {value};"#));
+        } else {
+            return None;
         }
-        obj.push('"');
-        obj.push_str(k);
-        obj.push_str("\":");
-        obj.push_str(v);
     }
-    obj.push('}');
-    Some(format!("var {name} = Object.freeze({obj});"))
+    Some(out)
 }
 
 // ── Helpers ─────────────────────────────────────────────────────
@@ -1573,7 +1659,9 @@ mod tests {
         let js = strip("enum Color { Red, Green, Blue = 5, Next }");
         assert_eq!(
             js.trim(),
-            r#"var Color = Object.freeze({"Red":0,"Green":1,"Blue":5,"Next":6});"#
+            concat!(r#"var Color = {};Color[Color["Red"] = 0] = "Red";"#,
+                r#"Color[Color["Green"] = 1] = "Green";Color[Color["Blue"] = 5] = "Blue";"#,
+                r#"Color[Color["Next"] = 6] = "Next";"#)
         );
     }
 
@@ -1581,7 +1669,7 @@ mod tests {
     fn rewrites_string_enum() {
         let js = strip("export enum Dir { Up = 'up', Down = \"down\" } plain;");
         assert!(
-            js.contains(r#"var Dir = Object.freeze({"Up":"up","Down":"down"});"#),
+            js.contains(r#"export var Dir = {};Dir["Up"] = "up";Dir["Down"] = "down";"#),
             "{js}"
         );
         assert!(!js.contains("export enum"), "{js}");
@@ -1615,5 +1703,25 @@ mod tests {
         let src = "enum E { A = foo() }";
         let js = strip(src);
         assert!(js.contains("enum E"), "{js}");
+    }
+
+    #[test]
+    fn compatibility_matrix_reports_unsupported_tokens() {
+        for (source, expected) in [
+            ("const r = /@name/;\n @dec class C {}", ("decorator", 2, 2)),
+            ("\n export namespace A {}", ("namespace", 2, 9)),
+            ("\nexport = A", ("TypeScript module assignment", 2, 1)),
+            ("  enum X { A = expr() }", ("enum with a computed member", 1, 3)),
+            ("/* @jsx h2 */\nconst a = <A/>", ("JSX pragma", 1, 4)),
+            ("enum E { A };\nenum E { B }", ("enum merging", 2, 1)),
+            ("const enum E { A }", ("const enum", 1, 7)),
+        ] {
+            assert_eq!(unsupported_construct(source), Some(expected), "{source}");
+        }
+        let literal = r#"const source = "text;enum E { A }";"#;
+        assert_eq!(strip(literal), literal);
+        assert!(unsupported_construct(r#"enum E { A = 'a' + 'b' }"#).is_some());
+        assert!(unsupported_construct("const r = /@name/; const x: number = 4;").is_none());
+        assert!(unsupported_construct("const x = <a>Twitter (@name) or mail@domain</a>;").is_none());
     }
 }

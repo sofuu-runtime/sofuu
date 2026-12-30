@@ -574,57 +574,55 @@ pub fn append(args: &Value) -> Value {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
-            return json!({"ok": false, "code": "E_INTERNAL", "message": "cannot create the log directory"});
+    // Keep the export optional for recovery. The lock still orders records
+    // written to the same export across concurrent processes.
+    let open_export = || -> Result<(std::fs::File, LogLock), String> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create log directory: {e}"))?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true).read(true).append(true).open(&path)
+            .map_err(|e| format!("open event export: {e}"))?;
+        let lock = LogLock::acquire(&file)?;
+        Ok((file, lock))
+    };
+    let mut errors: Vec<Value> = Vec::new();
+    let mut export = match open_export() {
+        Ok(export) => Some(export),
+        Err(error) => {
+            errors.push(json!({"error": error}));
+            None
+        }
+    };
+    let cursor = session_cursor(&path);
+    let len_before = export.as_ref().and_then(|(f, _)| f.metadata().ok()).map_or(0, |m| m.len());
+    let (mut seq, needs_newline) = match export.as_mut() {
+        None => (0, false),
+        Some((file, _)) => match cursor_lookup(&cursor, len_before) {
+            Some(last) => (last, false),
+            None => {
+                let last = last_seq_locked(file);
+                cursor_remember(&cursor, len_before, last);
+                use std::io::{Read, Seek, SeekFrom};
+                let mut tail = [0u8; 1];
+                let needs_newline = len_before > 0
+                    && file.seek(SeekFrom::Start(len_before - 1)).is_ok()
+                    && file.read_exact(&mut tail).is_ok() && tail[0] != b'\n';
+                (last, needs_newline)
+            }
+        }
+    };
+    #[cfg(has_sqlite)]
+    {
+        match super::operational_store::run_tail(project, sid) {
+            Ok(tail) => seq = seq.max(tail),
+            Err(message) => return json!({"ok": false, "code": "E_STORAGE", "message": message}),
         }
     }
-    // read+append: the tail scan below needs to read, and O_APPEND still
-    // guarantees every write lands at EOF regardless of the read cursor.
-    let mut file = match std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(&path)
-    {
-        Ok(f) => f,
-        Err(e) => {
-            return json!({"ok": false, "code": "E_INTERNAL", "message": format!("open: {e}")})
-        }
-    };
-    // Held until this function returns: it makes "read the last seq, then
-    // append this batch" atomic against another process doing the same.
-    let _lock = match LogLock::acquire(&file) {
-        Ok(l) => l,
-        Err(e) => return json!({"ok": false, "code": "E_INTERNAL", "message": e}),
-    };
-    let len_before = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let cursor = session_cursor(&path);
-    let (mut seq, needs_newline) = match cursor_lookup(&cursor, len_before) {
-        Some(last) => (last, false),
-        None => {
-            let last = last_seq_locked(&mut file);
-            cursor_remember(&cursor, len_before, last);
-            // A crash may leave a torn final line without a newline. Start
-            // the new batch on its own line so the new record is not glued to
-            // the corrupt fragment (the fragment stays as invalid history).
-            let mut nl = false;
-            if len_before > 0 {
-                use std::io::{Read, Seek, SeekFrom};
-                if file.seek(SeekFrom::Start(len_before - 1)).is_ok() {
-                    let mut tail = [0u8; 1];
-                    if file.read_exact(&mut tail).is_ok() && tail[0] != b'\n' {
-                        nl = true;
-                    }
-                }
-            }
-            (last, nl)
-        }
-    };
+    let mut journal = Vec::new();
     /* `seq` may be advanced by an explicit value on a rejected event; the
      * cursor must only remember what actually landed. */
     let mut last_written = seq;
-    let mut errors: Vec<Value> = Vec::new();
     let mut sync_wanted = args.get("durable").and_then(Value::as_bool).unwrap_or(false);
     // M0.9: buffer the whole NDJSON batch and issue ONE write_all under the
     // exclusive log lock. Every line ends with a newline, and the lock keeps another
@@ -654,6 +652,10 @@ pub fn append(args: &Value) -> Value {
             errors.push(json!({"seq": ev.get("seq"), "errors": errs}));
             continue;
         }
+        let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
+        if forces_sync(kind) || matches!(kind, "run_start" | "approval_request" | "approval_decision") {
+            journal.push(ev.clone());
+        }
         if let Ok(mut line) = serde_json::to_string(&ev) {
             line.push('\n');
             out.extend_from_slice(line.as_bytes());
@@ -666,35 +668,41 @@ pub fn append(args: &Value) -> Value {
             }
         }
     }
-    if written > 0 {
-        if file.write_all(&out).is_ok() {
-            let len_after = len_before + out.len() as u64;
-            cursor_remember(&cursor, len_after, last_written);
-        } else {
-            // Partial/failed write: do not trust the cursor or report success.
-            cursor_invalidate(&cursor);
-            written = 0;
-            errors.push(json!({"error": "write failed"}));
+    if !journal.is_empty() {
+        #[cfg(has_sqlite)]
+        if let Err(message) = super::operational_store::append_run(project, sid, &journal) {
+            return json!({"ok": false, "code": "E_STORAGE", "message": message});
         }
+        #[cfg(not(has_sqlite))]
+        return json!({"ok": false, "code": "E_CAPABILITY", "message": "SQLite run journal unavailable"});
     }
-    // Flush unconditionally: `File` is unbuffered today, so this costs nothing
-    // now and keeps "the batch left the process" a property of the writer if
-    // the handle ever becomes buffered.
-    let _ = file.flush();
     let mut synced = false;
-    if sync_wanted {
-        if file.sync_all().is_ok() {
-            synced = true;
-        } else {
-            // A failed fsync means the batch is NOT durable; say so instead of
-            // reporting `ok`.
-            errors.push(json!({"error": "sync_all failed"}));
+    if let Some((file, _)) = export.as_mut() {
+        if written > 0 {
+            if file.write_all(&out).is_ok() {
+                cursor_remember(&cursor, len_before + out.len() as u64, last_written);
+            } else {
+                cursor_invalidate(&cursor);
+                written = 0;
+                errors.push(json!({"error": "write failed"}));
+            }
         }
+        let _ = file.flush();
+        if sync_wanted {
+            if file.sync_all().is_ok() {
+                synced = true;
+            } else {
+                errors.push(json!({"error": "sync_all failed"}));
+            }
+        }
+    } else {
+        written = 0;
     }
     json!({
         "ok": errors.is_empty(),
         "path": path.display().to_string(),
         "written": written,
+        "journal_written": journal.len(),
         "seq_end": seq,
         "errors": errors,
         "synced": synced,

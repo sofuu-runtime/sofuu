@@ -6,37 +6,16 @@
 //   sofuu.crypto.base64urlDecode(text)           UTF-8 string or null
 //   sofuu.crypto.verifyJWT(token, jwks, opts?)   RS256/EdDSA/ES256/ES384/ML-DSA verification + claims
 //
-// Why this exists: OIDC-style providers hand a client an RS256-signed session
-// JWT and expect the backend to verify it against the project's public JWKS.
-// QuickJS has no WebCrypto, no atob, no TextEncoder, and the runtime
-// deliberately has no TLS/OpenSSL dependency. The module keeps that posture:
-// SHA-256 is the pure-Rust implementation already used by the WAL, base64url is
-// ~40 lines, and RSA PKCS#1 v1.5 verification is BigUint modular
-// exponentiation with the public exponent. Ed25519 and ML-DSA-65/87 use the
-// in-tree pure-Rust sofuu-pqc verifiers; ES256/ES384 verify on P-256/P-384
-// with BigUint Jacobian arithmetic. Verification only takes public keys, and
-// the caller MUST supply an explicit `algorithms` allowlist in opts (the JWT
-// header alg is never trusted to choose the verifier or accept "none").
-
-use num_bigint::BigUint;
 use serde_json::{json, Value};
 use sofuu_ffi::qjs::{self, JSContext, JSValue, JSValueConst};
 use std::ffi::CString;
 use std::os::raw::c_int;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::rt::wal::Sha256;
+use crate::rt::crypto_backend::CryptoBackend;
 
 const MAX_TOKEN_LEN: usize = 64 * 1024;
-const MIN_RSA_BITS: u64 = 2048;
-const MAX_RSA_BITS: u64 = 8192;
 const CLOCK_SKEW_SECONDS: i64 = 5;
-
-/// PKCS#1 v1.5 DigestInfo prefix for SHA-256 (RFC 8017 §9.2, note 1).
-const SHA256_DIGEST_INFO: [u8; 19] = [
-    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
-    0x05, 0x00, 0x04, 0x20,
-];
 
 #[derive(Debug, Clone, Copy)]
 pub struct AuthError {
@@ -54,14 +33,7 @@ type Result<T> = std::result::Result<T, AuthError>;
 
 /// SHA-256 of a UTF-8 string, lowercase hex.
 pub fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    crate::rt::wal::sha256_hex(input.as_bytes())
 }
 
 /// Base64url (RFC 4648 §5) without `=` padding.
@@ -164,317 +136,19 @@ pub fn verify_rs256(
     modulus: &[u8],
     exponent: &[u8],
 ) -> Result<()> {
-    if modulus.is_empty() || exponent.is_empty() {
-        return Err(AuthError::new("invalid_key", "RSA key is missing n or e"));
+    let trim = |bytes: &[u8]| bytes.iter().position(|&byte| byte != 0).unwrap_or(bytes.len());
+    let modulus = &modulus[trim(modulus)..];
+    let exponent = &exponent[trim(exponent)..];
+    if !(256..=1024).contains(&modulus.len()) || exponent.is_empty() {
+        return Err(AuthError::new("invalid_key", "RSA key size is outside the supported range"));
     }
-    if exponent.iter().all(|&b| b == 0) {
-        return Err(AuthError::new("invalid_key", "RSA public exponent is zero"));
+    if signature.len() != modulus.len() {
+        return Err(AuthError::new("invalid_signature", "signature length does not match RSA modulus"));
     }
-    let n = BigUint::from_bytes_be(modulus);
-    let e = BigUint::from_bytes_be(exponent);
-    let bits = n.bits();
-    if !(MIN_RSA_BITS..=MAX_RSA_BITS).contains(&bits) {
-        return Err(AuthError::new(
-            "invalid_key",
-            "RSA modulus size is outside the supported range",
-        ));
-    }
-    let k = bits.div_ceil(8) as usize;
-    // JOSE signatures are exactly the modulus length. Shorter values are not
-    // accepted with implicit left padding (that is a well-known cross-parser
-    // source of signature malleability).
-    if signature.len() != k {
-        return Err(AuthError::new(
-            "invalid_signature",
-            "signature length does not match RSA modulus",
-        ));
-    }
-    let s = BigUint::from_bytes_be(signature);
-    if s >= n {
-        return Err(AuthError::new(
-            "invalid_signature",
-            "signature is not smaller than the RSA modulus",
-        ));
-    }
-    let message = s.modpow(&e, &n).to_bytes_be();
-    if message.len() > k {
-        return Err(AuthError::new("invalid_signature", "RSA result is too large"));
-    }
-    let mut em = vec![0u8; k - message.len()];
-    em.extend_from_slice(&message);
-
-    let mut hasher = Sha256::new();
-    hasher.update(signing_input);
-    let digest = hasher.finalize();
-    let mut expected = Vec::with_capacity(SHA256_DIGEST_INFO.len() + digest.len());
-    expected.extend_from_slice(&SHA256_DIGEST_INFO);
-    expected.extend_from_slice(&digest);
-
-    if em[0] != 0x00 || em[1] != 0x01 {
-        return Err(AuthError::new("invalid_signature", "bad PKCS#1 block type"));
-    }
-    if k < expected.len() + 11 {
-        return Err(AuthError::new("invalid_key", "RSA modulus is too small for SHA-256"));
-    }
-    let t_start = k - expected.len();
-    let ps = &em[2..t_start - 1];
-    if ps.len() < 8 || ps.iter().any(|&b| b != 0xff) {
-        return Err(AuthError::new("invalid_signature", "bad PKCS#1 padding"));
-    }
-    if em[t_start - 1] != 0x00 {
-        return Err(AuthError::new("invalid_signature", "bad PKCS#1 separator"));
-    }
-    let mut diff = 0u8;
-    for (got, want) in em[t_start..].iter().zip(expected.iter()) {
-        diff |= got ^ want;
-    }
-    if diff != 0 {
-        return Err(AuthError::new("invalid_signature", "digest mismatch"));
-    }
-    Ok(())
-}
-
-// ── ECDSA P-256/P-384 verification (ES256 / ES384) ────────────────────────
-
-struct EcCurve {
-    p: BigUint,
-    b: BigUint,
-    gx: BigUint,
-    gy: BigUint,
-    n: BigUint,
-    coord_len: usize,
-}
-
-const P256_P: [u8; 32] = [
-    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-];
-const P256_B: [u8; 32] = [
-    0x5a, 0xc6, 0x35, 0xd8, 0xaa, 0x3a, 0x93, 0xe7, 0xb3, 0xeb, 0xbd, 0x55,
-    0x76, 0x98, 0x86, 0xbc, 0x65, 0x1d, 0x06, 0xb0, 0xcc, 0x53, 0xb0, 0xf6,
-    0x3b, 0xce, 0x3c, 0x3e, 0x27, 0xd2, 0x60, 0x4b,
-];
-const P256_GX: [u8; 32] = [
-    0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5,
-    0x63, 0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0,
-    0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
-];
-const P256_GY: [u8; 32] = [
-    0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a,
-    0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
-    0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
-];
-const P256_N: [u8; 32] = [
-    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
-    0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
-];
-const P384_P: [u8; 48] = [
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 0xff,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
-];
-const P384_B: [u8; 48] = [
-    0xb3, 0x31, 0x2f, 0xa7, 0xe2, 0x3e, 0xe7, 0xe4, 0x98, 0x8e, 0x05, 0x6b,
-    0xe3, 0xf8, 0x2d, 0x19, 0x18, 0x1d, 0x9c, 0x6e, 0xfe, 0x81, 0x41, 0x12,
-    0x03, 0x14, 0x08, 0x8f, 0x50, 0x13, 0x87, 0x5a, 0xc6, 0x56, 0x39, 0x8d,
-    0x8a, 0x2e, 0xd1, 0x9d, 0x2a, 0x85, 0xc8, 0xed, 0xd3, 0xec, 0x2a, 0xef,
-];
-const P384_GX: [u8; 48] = [
-    0xaa, 0x87, 0xca, 0x22, 0xbe, 0x8b, 0x05, 0x37, 0x8e, 0xb1, 0xc7, 0x1e,
-    0xf3, 0x20, 0xad, 0x74, 0x6e, 0x1d, 0x3b, 0x62, 0x8b, 0xa7, 0x9b, 0x98,
-    0x59, 0xf7, 0x41, 0xe0, 0x82, 0x54, 0x2a, 0x38, 0x55, 0x02, 0xf2, 0x5d,
-    0xbf, 0x55, 0x29, 0x6c, 0x3a, 0x54, 0x5e, 0x38, 0x72, 0x76, 0x0a, 0xb7,
-];
-const P384_GY: [u8; 48] = [
-    0x36, 0x17, 0xde, 0x4a, 0x96, 0x26, 0x2c, 0x6f, 0x5d, 0x9e, 0x98, 0xbf,
-    0x92, 0x92, 0xdc, 0x29, 0xf8, 0xf4, 0x1d, 0xbd, 0x28, 0x9a, 0x14, 0x7c,
-    0xe9, 0xda, 0x31, 0x13, 0xb5, 0xf0, 0xb8, 0xc0, 0x0a, 0x60, 0xb1, 0xce,
-    0x1d, 0x7e, 0x81, 0x9d, 0x7a, 0x43, 0x1d, 0x7c, 0x90, 0xea, 0x0e, 0x5f,
-];
-const P384_N: [u8; 48] = [
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xc7, 0x63, 0x4d, 0x81, 0xf4, 0x37, 0x2d, 0xdf, 0x58, 0x1a, 0x0d, 0xb2,
-    0x48, 0xb0, 0xa7, 0x7a, 0xec, 0xec, 0x19, 0x6a, 0xcc, 0xc5, 0x29, 0x73,
-];
-
-fn ec_curve(alg: &str) -> Option<EcCurve> {
-    let be = BigUint::from_bytes_be;
-    match alg {
-        "ES256" => Some(EcCurve {
-            p: be(&P256_P),
-            b: be(&P256_B),
-            gx: be(&P256_GX),
-            gy: be(&P256_GY),
-            n: be(&P256_N),
-            coord_len: 32,
-        }),
-        "ES384" => Some(EcCurve {
-            p: be(&P384_P),
-            b: be(&P384_B),
-            gx: be(&P384_GX),
-            gy: be(&P384_GY),
-            n: be(&P384_N),
-            coord_len: 48,
-        }),
-        _ => None,
-    }
-}
-
-fn addm(a: &BigUint, b: &BigUint, m: &BigUint) -> BigUint {
-    (a + b) % m
-}
-
-fn subm(a: &BigUint, b: &BigUint, m: &BigUint) -> BigUint {
-    let (a, b) = (a % m, b % m);
-    if a >= b {
-        a - b
-    } else {
-        m - (b - a)
-    }
-}
-
-fn mulm(a: &BigUint, b: &BigUint, m: &BigUint) -> BigUint {
-    (a * b) % m
-}
-
-fn smul(a: &BigUint, k: u32, m: &BigUint) -> BigUint {
-    (a * k) % m
-}
-
-/// Fermat inverse for the prime curve modulus/group order.
-fn invm(a: &BigUint, m: &BigUint) -> BigUint {
-    a.modpow(&(m - BigUint::from(2u32)), m)
-}
-
-#[derive(Clone)]
-struct Jac {
-    x: BigUint,
-    y: BigUint,
-    z: BigUint,
-    inf: bool,
-}
-
-impl Jac {
-    fn infinity() -> Self {
-        Self { x: BigUint::default(), y: BigUint::default(), z: BigUint::default(), inf: true }
-    }
-
-    fn from_affine(x: &BigUint, y: &BigUint) -> Self {
-        Self { x: x.clone(), y: y.clone(), z: BigUint::from(1u32), inf: false }
-    }
-
-    fn double(&self, p: &BigUint) -> Self {
-        if self.inf || self.y == BigUint::default() {
-            return Self::infinity();
-        }
-        let zz = mulm(&self.z, &self.z, p);
-        let yy = mulm(&self.y, &self.y, p);
-        let beta = mulm(&self.x, &yy, p);
-        let xd = subm(&self.x, &zz, p);
-        let xp = addm(&self.x, &zz, p);
-        let alpha = smul(&mulm(&xd, &xp, p), 3, p);
-        let x3 = subm(&mulm(&alpha, &alpha, p), &smul(&beta, 8, p), p);
-        let y3 = subm(
-            &mulm(&alpha, &subm(&smul(&beta, 4, p), &x3, p), p),
-            &smul(&mulm(&yy, &yy, p), 8, p),
-            p,
-        );
-        let yz = addm(&self.y, &self.z, p);
-        let z3 = subm(&subm(&mulm(&yz, &yz, p), &yy, p), &zz, p);
-        Self { x: x3, y: y3, z: z3, inf: false }
-    }
-
-    fn add_affine(&self, qx: &BigUint, qy: &BigUint, p: &BigUint) -> Self {
-        if self.inf {
-            return Self::from_affine(qx, qy);
-        }
-        let z1z1 = mulm(&self.z, &self.z, p);
-        let u2 = mulm(qx, &z1z1, p);
-        let s2 = mulm(&mulm(qy, &self.z, p), &z1z1, p);
-        if self.x == u2 {
-            return if self.y == s2 { self.double(p) } else { Self::infinity() };
-        }
-        let h = subm(&u2, &self.x, p);
-        let hh = mulm(&h, &h, p);
-        let i = smul(&hh, 4, p);
-        let j = mulm(&h, &i, p);
-        let r = smul(&subm(&s2, &self.y, p), 2, p);
-        let v = mulm(&self.x, &i, p);
-        let x3 = subm(&subm(&mulm(&r, &r, p), &j, p), &smul(&v, 2, p), p);
-        let y3 = subm(
-            &mulm(&r, &subm(&v, &x3, p), p),
-            &smul(&mulm(&self.y, &j, p), 2, p),
-            p,
-        );
-        let zh = addm(&self.z, &h, p);
-        let z3 = subm(&subm(&mulm(&zh, &zh, p), &z1z1, p), &hh, p);
-        Self { x: x3, y: y3, z: z3, inf: false }
-    }
-}
-
-fn verify_ecdsa(
-    curve: &EcCurve,
-    digest: &[u8],
-    signature: &[u8],
-    qx: &BigUint,
-    qy: &BigUint,
-) -> Result<()> {
-    let (p, n) = (&curve.p, &curve.n);
-    let cl = curve.coord_len;
-    if signature.len() != cl * 2 {
-        return Err(AuthError::new("invalid_signature", "ECDSA signature has the wrong length"));
-    }
-    let r = BigUint::from_bytes_be(&signature[..cl]);
-    let s = BigUint::from_bytes_be(&signature[cl..]);
-    if r == BigUint::default() || s == BigUint::default() || r >= *n || s >= *n {
-        return Err(AuthError::new("invalid_signature", "ECDSA r/s is out of range"));
-    }
-    if qx >= p || qy >= p || (*qx == BigUint::default() && *qy == BigUint::default()) {
-        return Err(AuthError::new("invalid_key", "EC public point is out of range"));
-    }
-    let lhs = mulm(qy, qy, p);
-    let x2 = mulm(qx, qx, p);
-    let x3 = mulm(&x2, qx, p);
-    let rhs = subm(&addm(&x3, &curve.b, p), &smul(qx, 3, p), p);
-    if lhs != rhs {
-        return Err(AuthError::new("invalid_key", "EC public point is not on the curve"));
-    }
-    let z_full = BigUint::from_bytes_be(digest);
-    let z_bits = z_full.bits();
-    let order_bits = n.bits();
-    let z = if z_bits > order_bits {
-        z_full >> (z_bits - order_bits)
-    } else {
-        z_full
-    } % n;
-    let w = invm(&s, n);
-    let u1 = mulm(&z, &w, n);
-    let u2 = mulm(&r, &w, n);
-    let bits = u1.bits().max(u2.bits());
-    let mut acc = Jac::infinity();
-    for i in (0..bits).rev() {
-        acc = acc.double(p);
-        if u1.bit(i) {
-            acc = acc.add_affine(&curve.gx, &curve.gy, p);
-        }
-        if u2.bit(i) {
-            acc = acc.add_affine(qx, qy, p);
-        }
-    }
-    if acc.inf {
-        return Err(AuthError::new("invalid_signature", "ECDSA verification point is infinity"));
-    }
-    let zi = invm(&acc.z, p);
-    let zi2 = mulm(&zi, &zi, p);
-    let x = mulm(&acc.x, &zi2, p) % n;
-    if x == r {
+    if CryptoBackend::verify_rsa(modulus, exponent, signing_input, signature) {
         Ok(())
     } else {
-        Err(AuthError::new("invalid_signature", "ECDSA signature mismatch"))
+        Err(AuthError::new("invalid_signature", "RS256 signature mismatch"))
     }
 }
 
@@ -521,15 +195,10 @@ fn verify_with_jwk(alg: &str, jwk: &Value, signing_input: &[u8], signature: &[u8
                 return Err(AuthError::new("invalid_key", "EdDSA JWK must be OKP/Ed25519"));
             }
             let x = jwk_bytes(jwk, "x")?;
-            let pk: [u8; 32] = x
-                .as_slice()
-                .try_into()
-                .map_err(|_| AuthError::new("invalid_key", "Ed25519 public key must be 32 bytes"))?;
-            let sig_bytes: [u8; 64] = signature
-                .try_into()
-                .map_err(|_| AuthError::new("invalid_signature", "Ed25519 signature must be 64 bytes"))?;
-            let sig = sofuu_pqc::ed25519::Signature::from_bytes(sig_bytes);
-            if sofuu_pqc::ed25519::verify(&pk, signing_input, &sig) {
+            if x.len() != 32 {
+                return Err(AuthError::new("invalid_key", "Ed25519 public key must be 32 bytes"));
+            }
+            if CryptoBackend::verify_ed25519(&x, signing_input, signature) {
                 Ok(())
             } else {
                 Err(AuthError::new("invalid_signature", "Ed25519 signature mismatch"))
@@ -548,15 +217,10 @@ fn verify_with_jwk(alg: &str, jwk: &Value, signing_input: &[u8], signature: &[u8
             if x.len() != ca || y.len() != ca {
                 return Err(AuthError::new("invalid_key", "EC coordinates have the wrong length"));
             }
-            let curve = ec_curve(alg).ok_or_else(|| AuthError::new("unsupported_alg", "unsupported EC curve"))?;
-            if alg == "ES256" {
-                let mut h = Sha256::new();
-                h.update(signing_input);
-                let d = h.finalize();
-                verify_ecdsa(&curve, &d, signature, &BigUint::from_bytes_be(&x), &BigUint::from_bytes_be(&y))
+            if CryptoBackend::verify_ec(alg == "ES384", &x, &y, signing_input, signature) {
+                Ok(())
             } else {
-                let d = crate::rt::digest::sha384(signing_input);
-                verify_ecdsa(&curve, &d, signature, &BigUint::from_bytes_be(&x), &BigUint::from_bytes_be(&y))
+                Err(AuthError::new("invalid_signature", "ECDSA signature mismatch"))
             }
         }
         "ML-DSA-65" | "ML-DSA-87" => {
@@ -567,27 +231,20 @@ fn verify_with_jwk(alg: &str, jwk: &Value, signing_input: &[u8], signature: &[u8
                 Some(Value::String(s)) => base64url_decode(s)?,
                 _ => return Err(AuthError::new("invalid_key", "JWK is missing pub")),
             };
-            let verified = if alg == "ML-DSA-65" {
-                if pk.len() != sofuu_pqc::ml_dsa::PK_LEN {
-                    return Err(AuthError::new("invalid_key", "invalid ML-DSA-65 public key"));
-                }
-                if signature.len() != sofuu_pqc::ml_dsa::SIG_LEN {
-                    return Err(AuthError::new("invalid_signature", "invalid ML-DSA-65 signature"));
-                }
-                sofuu_pqc::ml_dsa::verify_bytes(&pk, signing_input, signature, b"")
-            } else {
-                if pk.len() != sofuu_pqc::ml_dsa87::PK_LEN {
-                    return Err(AuthError::new("invalid_key", "invalid ML-DSA-87 public key"));
-                }
-                if signature.len() != sofuu_pqc::ml_dsa87::SIG_LEN {
-                    return Err(AuthError::new("invalid_signature", "invalid ML-DSA-87 signature"));
-                }
-                sofuu_pqc::ml_dsa87::verify_bytes(&pk, signing_input, signature, b"")
+            let params = if alg == "ML-DSA-65" { 65 } else { 87 };
+            let Some((key_len, sig_len)) = CryptoBackend::mldsa_lengths(params) else {
+                return Err(AuthError::new("unsupported_alg", "unsupported ML-DSA parameters"));
             };
-            if verified {
-                Ok(())
-            } else {
-                Err(AuthError::new("invalid_signature", "ML-DSA signature mismatch"))
+            if pk.len() != key_len {
+                return Err(AuthError::new("invalid_key", "invalid ML-DSA public key length"));
+            }
+            if signature.len() != sig_len {
+                return Err(AuthError::new("invalid_signature", "invalid ML-DSA signature length"));
+            }
+            match CryptoBackend::verify_mldsa(params, &pk, signing_input, b"", signature) {
+                Some(true) => Ok(()),
+                Some(false) => Err(AuthError::new("invalid_signature", "ML-DSA signature mismatch")),
+                None => Err(AuthError::new("unsupported_alg", "this build has no ML-DSA provider")),
             }
         }
         _ => Err(AuthError::new("unsupported_alg", "unsupported JWT algorithm")),
@@ -1027,38 +684,18 @@ unsafe extern "C" fn js_crypto_verify_jwt(
 }
 
 pub fn fill_os_random(buf: &mut [u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::fs::File;
-        use std::io::Read;
-        let mut f = File::open("/dev/urandom")?;
-        f.read_exact(buf)?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        use std::time::SystemTime;
-        let mut seed = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(42) as u64;
-        for b in buf.iter_mut() {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            *b = (seed >> 33) as u8;
-        }
-        Ok(())
-    }
+    CryptoBackend::random(buf)
 }
 
-pub fn generate_uuid_v4() -> String {
+pub fn generate_uuid_v4() -> std::io::Result<String> {
     let mut b = [0u8; 16];
-    let _ = fill_os_random(&mut b);
-    b[6] = (b[6] & 0x0f) | 0x40; // RFC 4122 v4
-    b[8] = (b[8] & 0x3f) | 0x80; // RFC 4122 variant
-    format!(
+    fill_os_random(&mut b)?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-    )
+    ))
 }
 
 unsafe extern "C" fn js_crypto_random_uuid(
@@ -1067,7 +704,10 @@ unsafe extern "C" fn js_crypto_random_uuid(
     _argc: c_int,
     _argv: *const JSValueConst,
 ) -> JSValue {
-    text_result(ctx, &generate_uuid_v4())
+    match generate_uuid_v4() {
+        Ok(uuid) => text_result(ctx, &uuid),
+        Err(_) => qjs::JS_ThrowTypeError(ctx, c"E_CRYPTO_RNG: OS entropy unavailable".as_ptr()),
+    }
 }
 
 unsafe extern "C" fn js_crypto_random_fill(
@@ -1087,9 +727,12 @@ unsafe extern "C" fn js_crypto_random_fill(
         let mut ab_len: usize = 0;
         let ptr = qjs::JS_GetArrayBuffer(ctx, &mut ab_len, ab);
         qjs::sofuu_js_free_value(ctx, ab);
-        if !ptr.is_null() && byte_offset + byte_length <= ab_len {
+        if !ptr.is_null() && byte_length <= ab_len.saturating_sub(byte_offset) && byte_offset <= ab_len {
             let slice = std::slice::from_raw_parts_mut(ptr.add(byte_offset), byte_length);
-            let _ = fill_os_random(slice);
+            if fill_os_random(slice).is_err() {
+                slice.fill(0);
+                return qjs::JS_ThrowTypeError(ctx, c"E_CRYPTO_RNG: OS entropy unavailable".as_ptr());
+            }
             return qjs::sofuu_js_dup_value(ctx, val);
         }
     }
@@ -1308,14 +951,15 @@ mod tests {
 
     #[test]
     fn eddsa_ed25519_tokens_verify_with_strict_allowlist() {
-        let seed = [7u8; 32];
-        let pk = sofuu_pqc::ed25519::public_key(&seed);
-        let jwk = json!({"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "x": base64url_encode(&pk)});
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let key = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let pk = key.public_key().as_ref();
+        let jwk = json!({"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "x": base64url_encode(pk)});
         let h = b64(r#"{"alg":"EdDSA","typ":"JWT"}"#);
         let p = claims_b64();
         let signing = format!("{h}.{p}");
-        let sig = sofuu_pqc::ed25519::sign(&seed, signing.as_bytes());
-        let token = format!("{signing}.{}", base64url_encode(&sig.to_bytes()));
+        let sig = key.sign(signing.as_bytes());
+        let token = format!("{signing}.{}", base64url_encode(sig.as_ref()));
         let opts = json!({"algorithms": ["EdDSA"], "nowMs": 1_800_000_000_000i64});
         let empty = json!({"keys": []});
         let out = verify_jwt(&token, &empty, &opts);
@@ -1357,6 +1001,7 @@ mod tests {
         assert_eq!(verify_jwt(&tampered, &es256_jwk, &o256)["ok"], false);
     }
 
+    #[cfg(feature = "experimental-pqc-rust")]
     #[test]
     fn mldsa65_and_mldsa87_tokens_verify() {
         let payload = claims_b64();

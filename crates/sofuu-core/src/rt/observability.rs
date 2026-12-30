@@ -248,22 +248,34 @@ pub fn runs(args: &Value) -> Value {
     json!({"ok": true, "runs": runs, "count": count})
 }
 
-/// The newest line that still validates as a `checkpoint` event. The plan's
-/// resume contract is "scan the log in reverse until the latest valid
-/// checkpoint" (§Component 4), so a half-written tail line is skipped, never
-/// fatal.
-pub fn last_checkpoint(args: &Value) -> Value {
+/// Recovery metadata is read from SQLite first. Legacy runs that predate the
+/// journal can still be opened from their existing log.
+pub fn recovery_events(args: &Value) -> Value {
     let project = project_arg(args);
-    let Some(run_id) = args.get("run_id").and_then(Value::as_str) else {
-        return json!({"ok": false, "code": "E_SCHEMA", "message": "run_id is required"});
+    let Some(run_id) = args.get("run_id").and_then(Value::as_str).filter(|id| valid_id(id)) else {
+        return json!({"ok": false, "code": "E_SCHEMA", "message": "valid run_id is required"});
     };
-    if !valid_id(run_id) {
-        return json!({"ok": false, "code": "E_SCHEMA", "message": "invalid run_id"});
+    #[cfg(has_sqlite)]
+    match super::operational_store::run_events(&project, run_id) {
+        Ok(events) if !events.is_empty() => return json!({
+            "ok": true, "source": "sqlite-wal", "events": events,
+            "path": super::operational_store::project_path(&project),
+        }),
+        Ok(_) => {}
+        Err(message) => return json!({"ok": false, "code": "E_STORAGE", "message": message}),
     }
     let Some(path) = run_log_path(&project, run_id, args) else {
         return json!({"ok": false, "code": "E_SCHEMA", "message": "invalid path"});
     };
-    let events = read_events(&path);
+    json!({"ok": true, "source": "legacy-log", "events": read_events(&path), "path": path})
+}
+
+pub fn last_checkpoint(args: &Value) -> Value {
+    let recovery = recovery_events(args);
+    if recovery.get("ok").and_then(Value::as_bool) != Some(true) {
+        return recovery;
+    }
+    let events = recovery["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     for ev in events.iter().rev() {
         if ev.get("kind").and_then(Value::as_str) != Some("checkpoint") {
             continue;
@@ -539,6 +551,16 @@ unsafe extern "C" fn js_observability_last_checkpoint(
     qjs::sofuu_js_new_string(ctx, cs.as_ptr())
 }
 
+unsafe extern "C" fn js_observability_recovery_events(
+    ctx: *mut JSContext, _this: JSValueConst, argc: c_int, argv: *const JSValueConst,
+) -> JSValue {
+    let out = read_json_arg(ctx, argc, argv)
+        .map(|args| recovery_events(&args))
+        .unwrap_or_else(|| json!({"ok": false, "code": "E_SCHEMA", "message": "argument must be a JSON object"}));
+    let cs = json_str(&serde_json::to_string(&out).unwrap_or_else(|_| "{}".into()));
+    qjs::sofuu_js_new_string(ctx, cs.as_ptr())
+}
+
 unsafe extern "C" fn js_observability_postmortem(
     ctx: *mut JSContext, _this: JSValueConst, argc: c_int, argv: *const JSValueConst,
 ) -> JSValue {
@@ -574,9 +596,10 @@ pub unsafe fn mod_observability_register(ctx: *mut JSContext) {
         );
     }
     let obj = qjs::sofuu_js_new_object(ctx);
-    let funcs: [(&std::ffi::CStr, unsafe extern "C" fn(*mut JSContext, JSValueConst, c_int, *const JSValueConst) -> JSValue); 4] = [
+    let funcs: [(&std::ffi::CStr, unsafe extern "C" fn(*mut JSContext, JSValueConst, c_int, *const JSValueConst) -> JSValue); 5] = [
         (c"postmortem", js_observability_postmortem),
         (c"lastCheckpoint", js_observability_last_checkpoint),
+        (c"recoveryEvents", js_observability_recovery_events),
         (c"runs", js_observability_runs),
         (c"crashCard", js_observability_crash_card),
     ];

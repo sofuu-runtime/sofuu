@@ -48,7 +48,7 @@ impl Slab {
                 align: 16,
             })?;
         let charge = account.try_reserve(len)?;
-        let region = Region::reserve_committed(len, 16, tag)?;
+        let region = Region::reserve_runtime(len, 16, tag)?;
         let words = slots.div_ceil(64);
         Ok(Arc::new(Self {
             region,

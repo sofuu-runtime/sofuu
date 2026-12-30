@@ -426,7 +426,19 @@ fn main() {
     // with SOFUU_CURL_STATIC_DIR. On Windows the vcpkg static-MD triplet
     // (curl[schannel]) produces libcurl.lib — CI exports
     // VCPKG_INSTALLATION_ROOT and we probe it automatically.
-    if is_windows {
+    if cfg!(feature = "tls-openssl") {
+        let dir = env::var_os("SOFUU_CURL_OPENSSL_LIB_DIR")
+            .map(PathBuf::from)
+            .expect("tls-openssl requires SOFUU_CURL_OPENSSL_LIB_DIR containing an OpenSSL-backed libcurl");
+        let name = match target_os.as_str() {
+            "macos" => "libcurl.dylib",
+            "linux" => "libcurl.so",
+            _ => panic!("tls-openssl supports macOS and Linux"),
+        };
+        assert!(dir.join(name).is_file(), "tls-openssl could not find {name} in {}", dir.display());
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=dylib=curl");
+    } else if is_windows {
         let mut linked = false;
         let probe = |dir: PathBuf, label: &str| {
             for name in ["libcurl.lib", "curl.lib", "libcurl.a"] {
@@ -664,6 +676,7 @@ fn main() {
     // linking the previous libraries.
     println!("cargo:rerun-if-env-changed=SOFUU_UV_DIR");
     println!("cargo:rerun-if-env-changed=SOFUU_CURL_STATIC_DIR");
+    println!("cargo:rerun-if-env-changed=SOFUU_CURL_OPENSSL_LIB_DIR");
     println!("cargo:rerun-if-env-changed=VCPKG_INSTALLATION_ROOT");
 
     // ── libopus (opt-in, static only) ──────────────────────────────

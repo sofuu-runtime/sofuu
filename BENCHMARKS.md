@@ -16,6 +16,25 @@ All benchmarks reported on [sofuu.xyz](https://sofuu.xyz) and within this reposi
 
 ---
 
+## TLS 1.3 loopback handshake
+
+Measured December 30, 2026 on arm64 macOS 15.7.3 with libcurl 8.23.0
+linked to OpenSSL 4.1.0 and an OpenSSL 3.6.3 server. Each run used a fresh
+connection to a local `openssl s_server` with a trusted localhost certificate,
+TLS 1.3, session tickets disabled, and a single supported group. The p50 and
+p95 use 40 samples per group after one warmup request.
+
+| Group | TLS handshake p50 | TLS handshake p95 | Sofuu fetch p50 | Sofuu fetch p95 |
+| :--- | ---: | ---: | ---: | ---: |
+| X25519 | 2.967 ms | 17.310 ms | 0.996 ms | 1.158 ms |
+| X25519MLKEM768 | 4.958 ms | 11.364 ms | 1.211 ms | 1.424 ms |
+
+The handshake column uses curl's `time_appconnect - time_connect` in separate
+invocations. The fetch column uses an in-process Sofuu timer from request to
+body completion in a separate run. Timings vary with host load. A strict
+Sofuu fetch succeeded against the hybrid-only server and failed the TLS
+handshake against the X25519-only server.
+
 ## 2. ⏱️ Cold Start Latency
 
 ### Command Executed:

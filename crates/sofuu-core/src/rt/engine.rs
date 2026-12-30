@@ -607,18 +607,19 @@ pub unsafe extern "C" fn engine_eval_repl(
 // ── Engine construction / teardown ───────────────────────────────
 
 unsafe fn engine_create() -> *mut SofuuEngine {
-    // A5: every production runtime is metered. The heap opaque stays alive
-    // until `JS_FreeRuntime` has returned every block through `js_free`, then
-    // `engine_destroy` reclaims the Arc.
-    let heap = sofuu_alloc::qjs::QjsHeap::new(sofuu_alloc::qjs::next_runtime_id());
-    let heap_ptr = heap.into_opaque();
-    // SAFETY: JS_NewRuntime2/JS_NewContext are the canonical init path.
-    let rt = unsafe {
-        qjs::JS_NewRuntime2(&sofuu_alloc::qjs::MALLOC_FUNCTIONS, heap_ptr)
+    let (rt, heap_ptr) = if sofuu_alloc::mode() == sofuu_alloc::AllocMode::Metered {
+        let heap = sofuu_alloc::qjs::QjsHeap::new(sofuu_alloc::qjs::next_runtime_id());
+        let heap_ptr = heap.into_opaque();
+        let rt = unsafe { qjs::JS_NewRuntime2(&sofuu_alloc::qjs::MALLOC_FUNCTIONS, heap_ptr) };
+        (rt, heap_ptr)
+    } else {
+        (unsafe { qjs::JS_NewRuntime() }, ptr::null_mut())
     };
     if rt.is_null() {
         // SAFETY: heap_ptr came from `into_opaque` and no runtime owns it.
-        drop(unsafe { sofuu_alloc::qjs::QjsHeap::from_opaque(heap_ptr) });
+        if !heap_ptr.is_null() {
+            drop(unsafe { sofuu_alloc::qjs::QjsHeap::from_opaque(heap_ptr) });
+        }
         return ptr::null_mut();
     }
     // Memory limit (C-03: a quarter of RAM clamped to [512MB, 4GB], not the
@@ -635,7 +636,9 @@ unsafe fn engine_create() -> *mut SofuuEngine {
         // SAFETY: rt is orphaned and must be released; the runtime's free
         // callback returns every block before the heap opaque is reclaimed.
         unsafe { qjs::JS_FreeRuntime(rt) };
-        drop(unsafe { sofuu_alloc::qjs::QjsHeap::from_opaque(heap_ptr) });
+        if !heap_ptr.is_null() {
+            drop(unsafe { sofuu_alloc::qjs::QjsHeap::from_opaque(heap_ptr) });
+        }
         return ptr::null_mut();
     }
     // Standard helpers (eval, parseInt, …).

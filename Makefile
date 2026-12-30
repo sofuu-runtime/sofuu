@@ -39,7 +39,7 @@ QTSQ_LIB_GUARD = $(firstword $(wildcard $(SOFUU_QTSQ_DIR)/libqtsq.a $(SOFUU_QTSQ
 # Targets
 # ──────────────────────────────────────────────────────────────────
 
-.PHONY: dist-dmg dist-deb public-surface-check real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight gate-fast gate gate-full protocol-test serve-test c-only size-check release-pqc sdk-verify real-world-gates docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
+.PHONY: dist-dmg dist-deb public-surface-check real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight gate-fast gate gate-full protocol-test serve-test c-only size-check release-pqc release-enterprise sdk-verify real-world-gates docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
 	kaze-drift-check kaze-drift-strict kaze-embed embedded-kaze-gates clippy-ratchet panic-ratchet agent-size-report agent-overhead-check \
 	observability-stress asan fuzz-simd policy-dx modern-npm sbom sign-dist \
         deps scoreboard scoreboard-check cuda-check \
@@ -298,20 +298,21 @@ size-check: size-cap-sync $(TARGET)
 	fi
 
 
-# ── Opt-in PQC LAN release (PLAN-HARDEN-WASM-PQC-AND-PLUGINS EXT-2) ───
-# pqc-lan pulls in the ML-KEM/ML-DSA stack (~345 KB) the default 6.0 MiB
-# artifact cannot carry. This target is OFF the default path: it builds with
-# --features pqc-lan and writes dist/sofuu-pqc without touching ./sofuu or
-# our size-checked default binary. It exceeds SIZE_LIMIT by design; do not
-# publish it as the default host artifact.
-release-pqc:
-	@echo "  \033[36mCARGO\033[0m  dist/sofuu-pqc  [features=pqc-lan, opt-in]"
+# Optional release profiles use an OpenSSL-backed dynamic libcurl.
+# On Linux set SOFUU_CURL_OPENSSL_LIB_DIR explicitly.
+SOFUU_CURL_OPENSSL_LIB_DIR ?= $(shell brew --prefix curl 2>/dev/null | sed 's|$$|/lib|')
+
+release-pqc: SOFUU_RELEASE_FEATURES = tls-openssl,crypto-aws-lc
+release-enterprise: SOFUU_RELEASE_FEATURES = tls-openssl,crypto-aws-lc,wasm-wasmtime
+release-pqc release-enterprise:
+	@test -n "$(SOFUU_CURL_OPENSSL_LIB_DIR)" || { echo "Set SOFUU_CURL_OPENSSL_LIB_DIR to an OpenSSL >= 3.5 libcurl directory"; exit 1; }
 	@mkdir -p dist
-	RUSTFLAGS="$(SOFUU_REMAP_FLAGS) $(SOFUU_LINK_FLAGS) $$RUSTFLAGS" \
-	  cargo build --release -p sofuu-core --features pqc-lan
-	@cp target/release/sofuu dist/sofuu-pqc
-	@SIZE=$$(stat -f%z dist/sofuu-pqc 2>/dev/null || stat -c%s dist/sofuu-pqc); \
-	echo "  \033[32m✓\033[0m dist/sofuu-pqc ($$SIZE bytes; opt-in PQC build, not the default <= $(strip $(SIZE_LIMIT)) B artifact)"
+	SOFUU_CURL_OPENSSL_LIB_DIR="$(SOFUU_CURL_OPENSSL_LIB_DIR)" \
+	  CARGO_TARGET_DIR="$(CURDIR)/target/$@" \
+	  RUSTFLAGS="$(SOFUU_REMAP_FLAGS) $(SOFUU_LINK_FLAGS) -C link-arg=-Wl,-rpath,$(SOFUU_CURL_OPENSSL_LIB_DIR) $$RUSTFLAGS" \
+	  cargo build --release -p sofuu-core --bin sofuu --features "$(SOFUU_RELEASE_FEATURES)"
+	@target/$@/release/sofuu doctor --json | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["tls"]["x25519mlkem768"] else "Linked libcurl lacks X25519MLKEM768 support")'
+	@cp target/$@/release/sofuu dist/sofuu-$(@:release-%=%)
 
 # ── S5: third-party integration gate (PLAN-SDK-AND-BINARY-CONTRACT) ──
 # Runs the checks a host depends on against the shipped binary: the header's

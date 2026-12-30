@@ -437,17 +437,18 @@ def tier1_checks(ctx):
              ["cargo", "test", "--offline", "-p", "sofuu-core", "--lib"])
     add_test("t1-core-bin", "sofuu-core bin suite (chat + CLI tests)",
              ["cargo", "test", "--offline", "-p", "sofuu-core", "--bin", "sofuu"])
-    add_test("t1-alloc", "sofuu-alloc default suite",
-             ["cargo", "test", "--offline", "-p", "sofuu-alloc"])
-    add_test("t1-alloc-features", "sofuu-alloc counting,small-slab suite",
-             ["cargo", "test", "--offline", "-p", "sofuu-alloc",
-              "--features", "counting,small-slab"])
+    for mode in ("system", "metered"):
+        for variant, flags in (("", []), ("-features", ["--features", "counting,small-slab"])):
+            add_test("t1-alloc-" + mode + variant, "sofuu-alloc " + mode + variant,
+                     ["cargo", "test", "--offline", "-p", "sofuu-alloc", "--lib"] + flags,
+                     env_extra={"SOFUU_ALLOC_MODE": mode})
     add_test("t1-ffi", "sofuu-ffi lib suite",
              ["cargo", "test", "--offline", "-p", "sofuu-ffi", "--lib"])
     add_test("t1-kernels", "sofuu-kernels lib suite",
              ["cargo", "test", "--offline", "-p", "sofuu-kernels", "--lib"])
     add_test("t1-pqc", "sofuu-pqc lib suite",
-             ["cargo", "test", "--offline", "-p", "sofuu-pqc", "--lib"])
+             ["cargo", "test", "--offline", "-p", "sofuu-pqc",
+              "--features", "experimental-pqc-rust"])
     add_test("t1-capi", "sofuu-capi lib suite",
              ["cargo", "test", "--offline", "-p", "sofuu-capi", "--lib"])
     add_test("t1-web", "sofuu-web suite (serial)",
@@ -456,6 +457,12 @@ def tier1_checks(ctx):
     specs.append(("fn", dx_cli_check, "t1-dx-cli-e2e", "DX CLI end-to-end suite"))
     specs.append(("fn", contract_check, "t1-contract", "contract conformance matrix"))
     specs.append(("fn", ui_v2_host_check, "t1-ui-v2-host", "UI v2 host check"))
+    specs.append(("fn", pqc_tls_check, "t1-pqc-tls", "strict hybrid TLS fallback"))
+    specs.append(("check", dict(
+        cid="t1-ts-compat", name="TypeScript compatibility matrix",
+        cmd=[sys.executable, str(ROOT / "tests" / "ts_compat" / "check.py"),
+             "--binary", ctx.binary or str(ROOT / "sofuu")],
+        timeout=180, runtime=True)))
     specs.append(("check", dict(
         cid="t1-desktop-native", name="desktop native shell check",
         cmd=["make", "desktop-native-check"], timeout=1800)))
@@ -505,50 +512,72 @@ def ui_v2_host_check(ctx):
                      env_extra={"SOFUU_BIN": ctx.binary or str(ROOT / "sofuu")})
 
 
+def pqc_tls_check(ctx):
+    cid = "t1-pqc-tls"
+    name = "strict hybrid TLS fallback"
+    binary = pathlib.Path(os.environ.get("SOFUU_GATE_PQC_BIN", ROOT / "dist" / "sofuu-pqc"))
+    if not binary.is_file():
+        return blocked_check(cid, name, 1, "pqc_build_missing",
+                             "run make release-pqc or set SOFUU_GATE_PQC_BIN")
+    cmd = [sys.executable, str(ROOT / "scripts" / "check_pqc_tls.py"),
+           "--pqc-binary", str(binary),
+           "--openssl", os.environ.get("SOFUU_GATE_OPENSSL", "openssl")]
+    if ctx.binary and pathlib.Path(ctx.binary).resolve() != binary.resolve():
+        cmd += ["--lean-binary", ctx.binary]
+    return cmd_check(ctx, cid, name, 1, cmd, timeout=90, runtime=True)
+
+
 # ── Tier 2 — runtime/resource invariants I1–I6 ──────────────────────────────
 
 
 def tier2_checks(ctx):
     return [
-        ("fn", tier2_run, "t2-runtime", "Tier 2 runtime invariants I1–I6"),
+        ("fn", lambda ctx: tier2_run(ctx, "system"), "t2-runtime-system",
+         "Tier 2 runtime invariants I1–I6 (system allocator)"),
+        ("fn", lambda ctx: tier2_run(ctx, "metered"), "t2-runtime-metered",
+         "Tier 2 runtime invariants I1–I6 (metered allocator)"),
         ("fn", ui_contract_run, "t2-ui-contract",
          "UI contract matrix (5 profiles × DPR × IME, headless)"),
     ]
 
 
-def tier2_run(ctx):
+def tier2_run(ctx, mode):
+    cid = "t2-runtime-" + mode
+    name = "Tier 2 runtime invariants I1–I6 (" + mode + " allocator)"
     script = ROOT / "scripts" / "gate_tier2_runtime.py"
     if not script.exists():
-        return blocked_check("t2-runtime", "Tier 2 runtime invariants I1–I6", 2,
+        return blocked_check(cid, name, 2,
                              "tier2_harness_missing",
                              "scripts/gate_tier2_runtime.py is not installed")
     if not ctx.binary:
-        return blocked_check("t2-runtime", "Tier 2 runtime invariants I1–I6", 2,
+        return blocked_check(cid, name, 2,
                              "binary_not_built", "no sofuu binary — run `make`")
-    report_path = ctx.tmp / "tier2-report.json"
+    report_path = ctx.tmp / (cid + ".json")
     cmd = [sys.executable, str(script), "--binary", ctx.binary,
            "--out", str(report_path), "--json"]
     baseline = ROOT / "scripts" / "gate-baseline.json"
     if baseline.exists():
         cmd += ["--baseline", str(baseline)]
-    rc, out, timed_out = exec_cmd(cmd, ctx.base_env(runtime=True), 3600)
-    log = write_log(ctx, "t2-runtime", out)
+    env = ctx.base_env(runtime=True)
+    env["SOFUU_ALLOC_MODE"] = mode
+    rc, out, timed_out = exec_cmd(cmd, env, 3600)
+    log = write_log(ctx, cid, out)
     if timed_out:
-        return dict(id="t2-runtime", name="Tier 2 runtime invariants I1–I6",
+        return dict(id=cid, name=name,
                     tier=2, status=FAIL, reason="timeout after 3600s",
                     detail=tail(out), duration_ms=3600000, command=cmd, log=log)
     try:
         doc = json.loads(report_path.read_text())
     except Exception as exc:  # noqa: BLE001 — harness crash is a gate failure
-        return dict(id="t2-runtime", name="Tier 2 runtime invariants I1–I6",
+        return dict(id=cid, name=name,
                     tier=2, status=FAIL,
                     reason="tier2 harness produced no readable report (%s)" % exc,
                     detail=tail(out, 12), duration_ms=0, command=cmd, log=log)
     subs = []
     for ch in doc.get("checks", []):
         subs.append(dict(
-            id=ch.get("id", "t2-unknown"),
-            name=ch.get("name", "tier2 scenario"),
+            id=ch.get("id", "t2-unknown") + "-" + mode,
+            name=ch.get("name", "tier2 scenario") + " (" + mode + " allocator)",
             tier=2,
             status=ch.get("status", FAIL),
             reason=ch.get("reason", ""),
@@ -558,7 +587,7 @@ def tier2_run(ctx):
             log=log,
         ))
     if not subs:
-        subs.append(dict(id="t2-runtime", name="Tier 2 runtime invariants I1–I6",
+        subs.append(dict(id=cid, name=name,
                          tier=2, status=FAIL, reason="tier2 report had no checks",
                          detail=tail(out, 8), duration_ms=0, command=cmd, log=log))
     return subs
@@ -650,6 +679,7 @@ def tier3_checks(ctx):
         cmd=["make", "ui-gates"], timeout=3600)))
     specs.append(("fn", asan_check, "t3-asan", "ASan / TSan sanitizer suite"))
     specs.append(("fn", fuzz_check, "t3-fuzz-simd", "cargo-fuzz SIMD bridge"))
+    specs.append(("fn", wasm_fuzz_check, "t3-fuzz-wasm", "WASM plugin ASan fuzz"))
     specs.append(("fn", cross_os_ci_check, "t3-cross-os-ci", "cross-OS CI matrix"))
     return specs
 
@@ -715,6 +745,23 @@ def fuzz_check(ctx):
                      ["cargo", "+nightly", "fuzz", "run", "--fuzz-dir", "crates/fuzz",
                       "fuzz_simd_bridge", "--", "-max_total_time=30", "-max_len=64"],
                      timeout=600)
+
+
+def wasm_fuzz_check(ctx):
+    cid = "t3-fuzz-wasm"
+    name = "WASM plugin ASan fuzz"
+    probe = subprocess.run(["cargo", "+nightly", "fuzz", "--version"],
+                           capture_output=True, text=True)
+    if probe.returncode != 0:
+        return blocked_check(cid, name, 3, "cargo_fuzz_not_installed",
+                             "cargo install cargo-fuzz (nightly) to run the fuzz gate")
+    corpus = ctx.tmp / "wasm-corpus"
+    corpus.mkdir(exist_ok=True)
+    return cmd_check(ctx, cid, name, 3,
+                     ["cargo", "+nightly", "fuzz", "run", "--fuzz-dir", "crates/fuzz",
+                      "--sanitizer", "address", "wasm_plugin", str(corpus), "--",
+                      "-max_total_time=600", "-max_len=4096", "-rss_limit_mb=1800"],
+                     timeout=2400)
 
 
 def cross_os_ci_check(ctx):
@@ -815,7 +862,10 @@ def run_one(ctx, item):
 def print_check(r):
     icons = {PASS: "\033[32m✓ PASS\033[0m", FAIL: "\033[31m✗ FAIL\033[0m",
              BLOCKED: "\033[33m• BLOCK\033[0m"}
-    note = r.get("reason") or (r.get("detail", "").splitlines() or [""])[0]
+    detail = r.get("detail", "")
+    if not isinstance(detail, str):
+        detail = json.dumps(detail, sort_keys=True)
+    note = r.get("reason") or (detail.splitlines() or [""])[0]
     print("  %s  %-28s %6.1fs  %s" % (
         icons.get(r["status"], r["status"]), r["id"],
         r.get("duration_ms", 0) / 1000.0, (note or "")[:160]))

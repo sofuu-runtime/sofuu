@@ -88,6 +88,7 @@ pub fn transpile_with_map(
 /// **not** inject the `/_sofuu/ui.js` runtime import. The bundler and module
 /// loader use this entry point because they resolve imports themselves.
 pub fn transpile_code(src: &str, is_ts: bool) -> Result<String, TranspileError> {
+    check_typescript(src, is_ts)?;
     let mut t = JsxTranspiler::new(src);
     let mut code = t.transpile()?;
     if is_ts {
@@ -250,11 +251,28 @@ pub fn ensure_jsx_helpers(src: &str, specifier: &str) -> String {
 /// Shared pipeline: statement-aware import rewrite → JSX → TS strip → h import
 /// injection. When `want_map` is set, also returns a per-output-line source
 /// line map (0-based line numbers in the input source; `None` = unmapped).
+fn check_typescript(src: &str, enabled: bool) -> Result<(), TranspileError> {
+    if enabled {
+        if let Some((what, line, col)) = ts::unsupported_construct(src) {
+            return Err(TranspileError {
+                code: "E_INVALID".into(),
+                message: format!("unsupported TypeScript {what}"),
+                line,
+                col,
+                snippet: src.lines().nth(line - 1).unwrap_or_default().into(),
+                hint: ts::UNSUPPORTED_HINT.into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn transpile_pipeline(
     src: &str,
     is_ts: bool,
     want_map: bool,
 ) -> Result<(String, Vec<Option<u32>>), TranspileError> {
+    check_typescript(src, is_ts)?;
     let rewritten = rewrite_imports(src);
     let mut transpiler = JsxTranspiler::new(&rewritten);
     transpiler.map = want_map;

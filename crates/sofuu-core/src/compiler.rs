@@ -444,11 +444,8 @@ pub fn assemble_with_signature(base: &[u8], payload: &[u8], sig_block: Option<&[
 }
 
 fn sig_block_len(params: u8) -> Option<(usize, usize)> {
-    match params {
-        65 => Some((sofuu_pqc::envelope::DUAL_PK_LEN, sofuu_pqc::envelope::DUAL_SIG_LEN)),
-        87 => Some((sofuu_pqc::envelope87::DUAL87_PK_LEN, sofuu_pqc::envelope87::DUAL87_SIG_LEN)),
-        _ => None,
-    }
+    crate::rt::crypto_backend::CryptoBackend::mldsa_lengths(params)
+        .map(|(pk, sig)| (32 + pk, 64 + sig))
 }
 
 /// Load an optional pre-built SOFUUSIG block from SOFUU_COMPILE_SIG_FILE and
@@ -498,38 +495,19 @@ fn verify_payload_signature(payload: &[u8], sig_block: Option<&[u8]>) -> Result<
         if !crate::rt::crypto::timing_safe_equal(&pinned, pk_bytes) {
             return Err("ERR_BINARY_SIGNATURE: embedded signing key does not match pinned SOFUU_PQC_PUBKEY".to_string());
         }
+    } else if require {
+        return Err("ERR_BINARY_SIGNATURE: SOFUU_REQUIRE_SIGNED_BIN=1 requires SOFUU_PQC_PUBKEY".to_string());
     }
-    let embedded_pk = pk_bytes.to_vec();
-    if params == 87 {
-        let pk_arr: [u8; sofuu_pqc::envelope87::DUAL87_PK_LEN] = embedded_pk
-            .as_slice()
-            .try_into()
-            .map_err(|_| "ERR_BINARY_SIGNATURE: bad dual public key length".to_string())?;
-        let sig_arr: [u8; sofuu_pqc::envelope87::DUAL87_SIG_LEN] = sig_bytes
-            .try_into()
-            .map_err(|_| "ERR_BINARY_SIGNATURE: bad dual signature length".to_string())?;
-        let pk = sofuu_pqc::envelope87::Dual87PublicKey::from_bytes(&pk_arr)
-            .map_err(|e| format!("ERR_BINARY_SIGNATURE: invalid public key: {e}"))?;
-        let sig = sofuu_pqc::envelope87::Dual87Signature::from_bytes(&sig_arr)
-            .map_err(|e| format!("ERR_BINARY_SIGNATURE: invalid signature: {e}"))?;
-        if !pk.verify(payload, SIG_CTX, &sig) {
-            return Err("ERR_BINARY_SIGNATURE: Ed25519+ML-DSA-87 payload signature does not verify".to_string());
-        }
-    } else {
-        let pk_arr: [u8; sofuu_pqc::envelope::DUAL_PK_LEN] = embedded_pk
-            .as_slice()
-            .try_into()
-            .map_err(|_| "ERR_BINARY_SIGNATURE: bad dual public key length".to_string())?;
-        let sig_arr: [u8; sofuu_pqc::envelope::DUAL_SIG_LEN] = sig_bytes
-            .try_into()
-            .map_err(|_| "ERR_BINARY_SIGNATURE: bad dual signature length".to_string())?;
-        let pk = sofuu_pqc::envelope::DualPublicKey::from_bytes(&pk_arr)
-            .map_err(|e| format!("ERR_BINARY_SIGNATURE: invalid public key: {e}"))?;
-        let sig = sofuu_pqc::envelope::DualSignature::from_bytes(&sig_arr)
-            .map_err(|e| format!("ERR_BINARY_SIGNATURE: invalid signature: {e}"))?;
-        if !pk.verify(payload, SIG_CTX, &sig) {
-            return Err("ERR_BINARY_SIGNATURE: Ed25519+ML-DSA-65 payload signature does not verify".to_string());
-        }
+    use crate::rt::crypto_backend::CryptoBackend;
+    let pqc_ok = CryptoBackend::verify_mldsa(params, &pk_bytes[32..], payload, SIG_CTX, &sig_bytes[64..])
+        .ok_or_else(|| "ERR_BINARY_SIGNATURE: this build has no ML-DSA provider".to_string())?;
+    let mut bound = Vec::with_capacity(17 + SIG_CTX.len() + payload.len());
+    bound.extend_from_slice(b"sofuu-dual-sig-v1");
+    bound.extend_from_slice(SIG_CTX);
+    bound.extend_from_slice(payload);
+    let ed_ok = CryptoBackend::verify_ed25519(&pk_bytes[..32], &bound, &sig_bytes[..64]);
+    if !(ed_ok & pqc_ok) {
+        return Err(format!("ERR_BINARY_SIGNATURE: Ed25519+ML-DSA-{params} payload signature does not verify"));
     }
     Ok(())
 }
@@ -1211,6 +1189,7 @@ pub struct CompileOptions {
     pub no_policy: bool,
     /// C6: run the emitted artifact's AOT boot probe before publishing.
     pub verify: bool,
+    pub transpiler: Option<String>,
 }
 
 impl CompileOptions {
@@ -1444,6 +1423,7 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
     }
 
     let mut audit = Audit::default();
+    let mut transpiler_metadata = None;
     let mut source_sha: Option<String> = None;
     /* A .kaze entry is audited on the Kaze source, not the generated JS
      * bootstrap (see bundle_entry). */
@@ -1472,6 +1452,7 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
             ));
         }
         if let Some(doc) = previous.as_ref() {
+            transpiler_metadata = doc.get("transpiler").cloned();
             audit.caps = doc
                 .get("capabilities")
                 .and_then(|v| v.as_array())
@@ -1513,6 +1494,8 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
         /* 1. Bundle: one self-contained script, TypeScript stripped per module.
          *    `awaiting` is the CP-007 second form (see the retry in step 2);
          *    a Kaze entry has only one form, so the flag is a no-op there. */
+        let transpiler = crate::frontend::external_transpiler::Transpiler::select(opts.transpiler.as_deref())
+            .map_err(|e| err("E_INVALID", e))?;
         let mut bundle_entry = |awaiting: bool| -> Result<String, CompileError> {
             /* C2–C4 for a .kaze entry run on the Kaze source (needs: + native
              * check), not on the JS bootstrap: the bootstrap is the runtime's
@@ -1535,18 +1518,24 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
             let source = if is_kaze {
                 generate_kaze_agent_bootstrap(entry_path, &entry_bytes)?
             } else {
-                let bundled = if awaiting {
-                    crate::bundler::bundle_await(entry_path, &crate::npm::npm_resolve)
-                } else {
-                    crate::bundler::bundle(entry_path, &crate::npm::npm_resolve)
-                };
+                let bundled = crate::bundler::bundle_with_transpiler(
+                    entry_path, &crate::npm::npm_resolve, awaiting, transpiler.as_ref(),
+                ).map(|(source, used)| {
+                    if used {
+                        transpiler_metadata = transpiler.as_ref().map(|provider| provider.metadata());
+                    }
+                    source
+                });
                 bundled.map_err(|e| {
                     /* A missing import is a COMPILE error, not a bundler failure
                      * (CP-075): the operator sees E_COMPILE and a specifier they
                      * can act on, never an artifact built around a stub. */
-                    match e.strip_prefix("E_COMPILE: ") {
-                        Some(rest) => err("E_COMPILE", format!("{entry}: {rest}")),
-                        None => err("E_BUNDLE", format!("{entry}: {e}")),
+                    if let Some(rest) = e.strip_prefix("E_COMPILE: ") {
+                        err("E_COMPILE", format!("{entry}: {rest}"))
+                    } else if let Some(rest) = e.strip_prefix("E_INVALID: ") {
+                        err("E_INVALID", rest.to_owned())
+                    } else {
+                        err("E_BUNDLE", format!("{entry}: {e}"))
                     }
                 })?
             };
@@ -1697,6 +1686,7 @@ pub fn compile(entry: &str, opts: &CompileOptions) -> Result<CompileReport, Comp
         .map(|sha| (sha, brain_dim as u64, brain_space.as_deref().unwrap_or("")));
     let manifest = compiler_strict::build_manifest(&ManifestSpec {
         profile: profile_str,
+        transpiler: transpiler_metadata.as_ref(),
         mode,
         entry: entry_path
             .file_name()
@@ -4389,6 +4379,7 @@ mod tests {
     #[test]
     fn a_v2_payload_carries_the_build_manifest() {
         let manifest = compiler_strict::build_manifest(&ManifestSpec {
+            transpiler: None,
             profile: "lean",
             mode: "strict",
             entry: "agent.js",
@@ -4455,6 +4446,7 @@ mod tests {
         assert!(e.contains("recompile"), "{e}");
     }
 
+    #[cfg(feature = "experimental-pqc-rust")]
     #[test]
     fn embedded_dual_signature_roundtrips_and_rejects_tamper_and_key_mismatch() {
         let seed = [42u8; 64];

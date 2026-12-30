@@ -168,6 +168,10 @@ fi
     echo "✗ pqc-artifact helper is required to verify this release — build it with: cargo build -p sofuu-pqc --bin pqc-artifact (or set SOFUU_PQC_BIN)." >&2
     exit 1
 }
+[ "$("$PQC_BIN" provider)" = ring+aws-lc ] || {
+    echo "✗ pqc-artifact must use the ring and AWS-LC release provider." >&2
+    exit 1
+}
 if [ ! -f "${TMP_DIR}/SHA256SUMS" ]; then
     if ! curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"; then
         echo "✗ signed manifest SHA256SUMS is missing for this release — refusing." >&2

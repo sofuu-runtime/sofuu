@@ -140,6 +140,8 @@ struct PendingWrite {
 struct FlushBatch {
     epoch: u64,
     records: Vec<StoredRecord>,
+    #[cfg(has_sqlite)]
+    ops: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -258,7 +260,7 @@ impl BrainStore {
             let cfg = SqliteStoreConfig {
                 dim: requested_dim,
                 space: String::new(),
-                strict_durability: false,
+                strict_durability: true,
                 busy_timeout_ms: 5000,
                 require_encrypted: false,
             };
@@ -295,6 +297,13 @@ impl BrainStore {
                 let op: OpCommit = serde_json::from_str(&row.row_json)
                     .map_err(|e| format!("{E_WORKER_STORE}: parse sqlite op {}: {e}", row.row_key))?;
                 ops.insert(row.row_key, op);
+            }
+            for (id, body) in store.load_brain_ops()
+                .map_err(|e| format!("{E_WORKER_STORE}: load op ledger: {e}"))?
+            {
+                let op = serde_json::from_str(&body)
+                    .map_err(|e| format!("{E_WORKER_STORE}: parse ledger op {id}: {e}"))?;
+                ops.insert(id, op);
             }
             let m = StoreManifest {
                 schema: crate::rt::sqlite_store::SQLITE_SCHEMA_VERSION.to_string(),
@@ -418,11 +427,6 @@ impl BrainStore {
             return Err(format!("{E_WORKER_STORE}: remember rejected the record"));
         }
         self.queue_record(id as u32, vec);
-        // The RPC reply does not wait for disk; dispatch threshold keeps a
-        // burst bounded without an O(n) serialize on every single write.
-        if self.pending.len() >= 128 {
-            self.dispatch_pending()?;
-        }
         Ok(id as u32)
     }
 
@@ -481,6 +485,9 @@ impl BrainStore {
                 committed_ms: now_ms(),
             },
         );
+        if self.pending.len() >= 128 {
+            self.dispatch_pending()?;
+        }
         Ok((id, false))
     }
 
@@ -523,9 +530,6 @@ impl BrainStore {
             return Err(format!("{E_WORKER_STORE}: rememberEntity rejected the record"));
         }
         self.queue_record(id as u32, vec);
-        if self.pending.len() >= 128 {
-            self.dispatch_pending()?;
-        }
         self.pending_ops.insert(
             op_id.to_string(),
             OpCommit {
@@ -534,6 +538,9 @@ impl BrainStore {
                 committed_ms: now_ms(),
             },
         );
+        if self.pending.len() >= 128 {
+            self.dispatch_pending()?;
+        }
         Ok((id as u32, false))
     }
 
@@ -591,23 +598,8 @@ impl BrainStore {
 
     fn publish_ops(&self) -> Result<(), String> {
         #[cfg(has_sqlite)]
-        if let Some(sq) = &self.shared.sqlite {
-            use crate::rt::storage_backend::{KvTableRow, StorageBackend};
-            let _guard = CriticalGuard::enter(&self.shared.critical_guard);
-            let mut st = sq.lock().unwrap_or_else(|e| e.into_inner());
-            for (op_id, entry) in &self.ops {
-                let row_json = serde_json::to_string(entry).map_err(|e| e.to_string())?;
-                st.table_upsert(&KvTableRow {
-                    table_name: SQLITE_OPS_TABLE.to_string(),
-                    row_key: op_id.clone(),
-                    row_json,
-                    week_bucket: "worker".to_string(),
-                    updated_ms: entry.committed_ms as i64,
-                })
-                .map_err(|e| format!("{E_WORKER_STORE}: sqlite op upsert {op_id}: {e}"))?;
-            }
-            st.flush()
-                .map_err(|e| format!("{E_WORKER_STORE}: sqlite op flush: {e}"))?;
+        if self.shared.sqlite.is_some() {
+            // The flusher commits the record and its operation in one transaction.
             return Ok(());
         }
         let doc = OpsDoc {
@@ -748,6 +740,23 @@ impl BrainStore {
             .collect();
         let batch = FlushBatch {
             epoch,
+            #[cfg(has_sqlite)]
+            ops: if self.shared.sqlite.is_some() {
+                let ids: std::collections::HashSet<_> = out.iter().map(|r| r.id as u64).collect();
+                let remaining: std::collections::HashSet<_> =
+                    self.pending.iter().map(|r| r.id as u64).collect();
+                self.pending_ops.iter().filter(|(_, op)| {
+                    op.result["id"].as_u64()
+                        .is_some_and(|id| ids.contains(&id) && !remaining.contains(&id))
+                }).map(|(id, op)| (id.clone(), serde_json::json!({
+                    "op": op.op,
+                    "result": op.result,
+                    "committed_ms": op.committed_ms,
+                }).to_string()))
+                    .collect()
+            } else {
+                Vec::new()
+            },
             records: out,
         };
         {
@@ -790,6 +799,7 @@ impl BrainStore {
                 // name them. This is the only promotion point besides idle.
                 if let Err(e) = self.promote_pending_ops() {
                     self.last_error = Some(e);
+                    return false;
                 }
                 return true;
             }
@@ -1052,7 +1062,7 @@ fn write_batch(shared: &Shared, batch: &FlushBatch) -> Result<u64, String> {
             });
         }
         let mut st = sq.lock().unwrap_or_else(|e| e.into_inner());
-        st.put_batch(&recs)
+        st.put_batch_with_ops(&recs, &batch.ops)
             .map_err(|e| format!("{E_WORKER_STORE}: sqlite put_batch: {e}"))?;
         st.flush()
             .map_err(|e| format!("{E_WORKER_STORE}: sqlite flush: {e}"))?;
@@ -1434,7 +1444,8 @@ fn serve_loop(
         return Err(format!("{E_WORKER_PROTOCOL}: peer uid mismatch"));
     }
     let start_time = process_start_abstime(std::process::id()).unwrap_or(0);
-    let instance_uuid = crate::rt::crypto::generate_uuid_v4();
+    let instance_uuid = crate::rt::crypto::generate_uuid_v4()
+        .map_err(|e| format!("E_CRYPTO_RNG: {e}"))?;
     let hello = serde_json::json!({
         "status": "hello",
         "id": 0,

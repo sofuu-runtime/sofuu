@@ -3696,6 +3696,44 @@
         var replayQueue = [];
         var reconnectingPromise = null;
 
+        function dispatchCall(method, params, opts) {
+          var key = opts && opts.idempotencyKey;
+          if (key === undefined || !mayHaveEffects(method)) {
+            return curClient.call(method, params, opts);
+          }
+          if (typeof key !== 'string' || !key || key.length > 512) {
+            throw makeError('E_INVALID', 'MCP idempotencyKey must be a non-empty string of at most 512 bytes');
+          }
+          if (!sofuu.session || typeof sofuu.session._operational !== 'function') {
+            throw makeError('E_CAPABILITY', 'MCP idempotency keys require SQLite WAL');
+          }
+          var project = typeof process !== 'undefined' && process.env && process.env.SOFUU_PROJECT || '.';
+          var payload = JSON.stringify([server, method, params]);
+          function operation(op) {
+            var reply = JSON.parse(sofuu.session._operational(JSON.stringify({
+              op: op, id: key, project: project, payload: payload,
+            })));
+            if (!reply.ok) throw makeError('E_STORAGE', reply.message);
+            return reply.value;
+          }
+          var status = operation('op_begin');
+          if (status === 'pending') throw unknownCompletion();
+          if (status === 'committed') {
+            throw makeError('E_MCP_ALREADY_COMPLETED', 'MCP operation already completed for this idempotency key');
+          }
+          if (status !== 'started') {
+            throw makeError('E_INVALID', 'MCP idempotency key refers to a different operation');
+          }
+          return Promise.resolve(curClient.call(method, params, opts)).then(function (result) {
+            try {
+              if (operation('op_commit') !== 'committed') throw unknownCompletion();
+            } catch (err) {
+              throw unknownCompletion();
+            }
+            return result;
+          });
+        }
+
         function enqueueRequest(method, params, copts, resolve, reject) {
           var item = { method: method, params: params, copts: copts,
                        resolve: resolve, reject: reject, enqueuedAt: Date.now(), timer: null };
@@ -3788,7 +3826,7 @@
                       if (clientState === 'CLOSED') throw makeError('E_MCP_DISCONNECTED', 'MCP client was disconnected before dispatch');
                       checkMcpToolPolicy(it.method, it.params);
                       dispatched = true;
-                      return curClient.call(it.method, it.params, cOpts);
+                      return dispatchCall(it.method, it.params, cOpts);
                     }).then(it.resolve, function (err) {
                       // A request queued during reconnection has not been sent
                       // before. Once dispatched, it has the same uncertain
@@ -4024,7 +4062,7 @@
               }
 
               return new Promise(function (resolve, reject) {
-                Promise.resolve(curClient.call(m, p, co)).then(function (res) {
+                Promise.resolve().then(function () { return dispatchCall(m, p, co); }).then(function (res) {
                   if (useHttp || useSse) {
                     circuitFailures = 0;
                     circuitState = 'CLOSED';

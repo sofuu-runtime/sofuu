@@ -219,7 +219,7 @@ impl SofuuArena {
             .map(|v| v & !(page - 1))
             .ok_or(AllocError::InvalidLayout { size, align })?;
         let charge = self.account.try_reserve(len)?;
-        let region = Region::reserve_committed(len, align.max(self.align), "sofuu:arena")?;
+        let region = Region::reserve_runtime(len, align.max(self.align), "sofuu:arena")?;
         let committed = region.len();
         let chunk = Chunk {
             region,
@@ -308,7 +308,7 @@ impl SofuuArena {
             chunk.used = 0;
             chunk.committed = 0;
         }
-        if self.mode == ArenaMode::DropAll {
+        if self.mode == ArenaMode::DropAll || !crate::mode().vm_decommit() {
             state.chunks.clear();
             state.current = None;
         } else {
@@ -339,11 +339,10 @@ impl SofuuArena {
                 let used_pages = used.div_ceil(page) * page;
                 let len = state.chunks[idx].region.len();
                 if used_pages < len {
-                    let _ = state.chunks[idx]
-                        .region
-                        .decommit_range(used_pages, len - used_pages);
+                    if state.chunks[idx].region.decommit_range(used_pages, len - used_pages).is_ok() {
+                        state.chunks[idx].committed = used_pages;
+                    }
                 }
-                state.chunks[idx].committed = used_pages;
                 state.used_bytes = used;
             }
         }
@@ -478,14 +477,14 @@ mod tests {
     }
 
     #[test]
-    fn reset_decommit_keeps_mapping_but_zeroes_on_reuse() {
+    fn reset_decommit_follows_allocator_mode_and_zeroes_on_reuse() {
         let mut arena = SofuuArena::new(16 * 1024, ArenaMode::RetainOneChunk, account());
         {
             let mut a = arena.alloc(64, 8).unwrap();
             a.as_mut_slice().fill(0x7F);
         }
         arena.reset_decommit();
-        assert_eq!(arena.chunk_count(), 1);
+        assert_eq!(arena.chunk_count(), usize::from(crate::mode().vm_decommit()));
         let a = arena.alloc_zeroed(64, 8).unwrap();
         assert_eq!(a.as_slice(), &[0u8; 64]);
     }

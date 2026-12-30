@@ -303,6 +303,9 @@ pub unsafe fn install_metered_allocator() -> bool {
     // libuv allocation, and every later caller must observe the same result.
     static UV_ALLOC_INIT: std::sync::Once = std::sync::Once::new();
     static UV_ALLOC_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if sofuu_alloc::mode() == sofuu_alloc::AllocMode::System {
+        return false;
+    }
     UV_ALLOC_INIT.call_once(|| {
         let ok = if sofuu_alloc::uv::installed() {
             true

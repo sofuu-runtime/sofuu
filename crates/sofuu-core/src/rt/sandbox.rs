@@ -1074,8 +1074,8 @@ impl SandboxSession {
         let stripped = if cfg.ts_mode == TsMode::Auto {
             /* JR-027..029: an unsupported construct gets the actionable
              * message on the retry path too, not a raw QuickJS SyntaxError. */
-            if let Some((what, line)) = crate::ts::unsupported_construct(src) {
-                let msg = crate::ts::unsupported_message(what, line);
+            if let Some((what, line, col)) = crate::ts::unsupported_construct(src) {
+                let msg = crate::ts::unsupported_message(what, line, col);
                 return Err(msg);
             }
             let s = crate::ts::strip(src);
@@ -1508,8 +1508,8 @@ fn prepare_source(code: &str, cfg: &SandboxConfig) -> String {
         /* JR-027..029 (AUDIT-2026-11-08): a construct the stripper cannot
          * lower must say so, not surface as "expecting ';'". The script still
          * fails (exit 1), with the actionable message as the thrown error. */
-        if let Some((what, line)) = crate::ts::unsupported_construct(&src) {
-            let msg = crate::ts::unsupported_message(what, line);
+        if let Some((what, line, col)) = crate::ts::unsupported_construct(&src) {
+            let msg = crate::ts::unsupported_message(what, line, col);
             let escaped = msg.replace(char::from(92), "\\").replace('"', "\"");
             return format!("throw new Error(\"{escaped}\");");
         }

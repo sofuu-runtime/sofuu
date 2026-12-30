@@ -19,7 +19,6 @@
 use serde_json::{json, Map, Value};
 use sofuu_ffi::qjs::{self, JSContext, JSValue, JSValueConst};
 use std::ffi::CString;
-use std::io::Write as _;
 use std::os::raw::c_int;
 use std::path::PathBuf;
 
@@ -92,6 +91,19 @@ pub fn build(project: &str, sid: &str, meta: Option<&Value>) -> Result<Value, St
         .and_then(|m| m.get("turns"))
         .and_then(Value::as_array);
     if meta_turns.is_none() {
+        #[cfg(has_sqlite)]
+        if let Some(mut doc) = super::operational_store::get_session(&super::operational_store::project_path(project), "document", sid)? {
+            let errors = validate(&doc);
+            if !errors.is_empty() {
+                return Err(format!("E_CORRUPT: invalid stored session {}: {}", sid, errors.join("; ")));
+            }
+            if let Some(m) = meta {
+                apply_meta(&mut doc, m);
+                redact_in_place(&mut doc);
+            }
+            return Ok(doc);
+        }
+
         if let Ok(text) = std::fs::read_to_string(doc_path(project, sid)) {
             if let Ok(doc) = serde_json::from_str::<Value>(&text) {
                 let errs = validate(&doc);
@@ -427,28 +439,15 @@ pub fn redact_in_place(doc: &mut Value) {
 
 // ── Persist / import ─────────────────────────────────────────────────────────
 
-/// Write the doc as session.json (0600: turns may carry private text).
+/// Commit the portable document as one SQLite WAL record.
 pub fn persist(project: &str, sid: &str, doc: &Value) -> Result<PathBuf, String> {
-    let dir = events::sessions_dir(project, sid);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
-    let path = doc_path(project, sid);
-    let body = serde_json::to_string_pretty(doc).map_err(|e| format!("encode: {e}"))?;
-    #[cfg(unix)]
+    #[cfg(has_sqlite)]
+    { super::operational_store::put_session(&super::operational_store::project_path(project), "document", sid, doc) }
+    #[cfg(not(has_sqlite))]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        f.write_all(body.as_bytes())
-            .map_err(|e| format!("write: {e}"))?;
+        let _ = (project, sid, doc);
+        Err("E_CAPABILITY: SQLite session persistence is unavailable in this build".into())
     }
-    #[cfg(not(unix))]
-    std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(path)
 }
 
 /// Import a document: validate (typed refusal — silent data loss is a defect,
@@ -510,35 +509,42 @@ pub fn import(project: &str, doc_text: &str) -> Result<Value, String> {
 /// the sibling `<id>.qtsq` mesh payloads are not documents).
 pub fn list(project: &str) -> Value {
     let root = sessions_root(project);
-    let mut out: Vec<Value> = Vec::new();
+    let mut docs = std::collections::BTreeMap::new();
+    #[cfg(has_sqlite)]
+    match super::operational_store::sessions(&super::operational_store::project_path(project), "document") {
+        Ok(rows) => docs.extend(rows),
+        Err(e) => return json!({"ok": false, "code": "E_STORAGE", "message": e}),
+    }
     if let Ok(entries) = std::fs::read_dir(&root) {
-        for e in entries.flatten() {
-            if !e.path().is_dir() {
+        for entry in entries.flatten().filter(|entry| entry.path().is_dir()) {
+            let sid = entry.file_name().to_string_lossy().into_owned();
+            if docs.contains_key(&sid) {
                 continue;
             }
-            let sid = e.file_name().to_string_lossy().into_owned();
-            let dp = e.path().join("session.json");
-            let Ok(text) = std::fs::read_to_string(&dp) else { continue };
-            let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-                out.push(json!({"id": sid, "error": "session.json unparseable"}));
-                continue;
-            };
-            let mut item = json!({
-                "id": doc.pointer("/session/id").cloned().unwrap_or(json!(sid)),
-                "title": doc.pointer("/session/title").cloned().unwrap_or(json!("")),
-                "updated": doc.pointer("/session/updated").cloned().unwrap_or(json!("")),
-                "turns": doc.get("turns").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
-            });
-            if let Some(k) = doc.pointer("/session/kind") {
-                if let Some(o) = item.as_object_mut() { o.insert("kind".into(), k.clone()); }
-            }
-            if let Some(st) = doc.pointer("/session/status") {
-                if let Some(o) = item.as_object_mut() { o.insert("status".into(), st.clone()); }
-            }
-            out.push(item);
+            let Ok(text) = std::fs::read_to_string(entry.path().join("session.json")) else { continue };
+            let doc = serde_json::from_str(&text)
+                .unwrap_or_else(|_| json!({"error": "session.json unparseable"}));
+            docs.insert(sid, doc);
         }
     }
-    json!({"ok": true, "sessions": out})
+    let sessions: Vec<Value> = docs.into_iter().map(|(sid, doc)| {
+        if let Some(error) = doc.get("error") {
+            return json!({"id": sid, "error": error});
+        }
+        let mut item = json!({
+            "id": doc.pointer("/session/id").cloned().unwrap_or(json!(sid)),
+            "title": doc.pointer("/session/title").cloned().unwrap_or(json!("")),
+            "updated": doc.pointer("/session/updated").cloned().unwrap_or(json!("")),
+            "turns": doc.get("turns").and_then(Value::as_array).map_or(0, Vec::len),
+        });
+        for key in ["kind", "status"] {
+            if let Some(value) = doc["session"].get(key) {
+                item[key] = value.clone();
+            }
+        }
+        item
+    }).collect();
+    json!({"ok": true, "sessions": sessions})
 }
 
 // ── CLI helpers (called from the bin's `sofuu session` arm) ──────────────────
@@ -723,6 +729,106 @@ unsafe extern "C" fn js_session_sync(
     qjs::sofuu_js_new_string(ctx, cs.as_ptr())
 }
 
+unsafe extern "C" fn js_operational(
+    ctx: *mut JSContext, _this: JSValueConst, argc: c_int, argv: *const JSValueConst,
+) -> JSValue {
+    let result = match read_json_arg(ctx, argc, argv) {
+        Some(args) => operational(ctx, &args),
+        None => Err("E_INVALID: expected operational metadata arguments".into()),
+    };
+    let result = match result {
+        Ok(value) => json!({"ok": true, "value": value}),
+        Err(message) => json!({"ok": false, "message": message}),
+    };
+    qjs::sofuu_js_new_string(ctx, json_str(&result.to_string()).as_ptr())
+}
+
+#[cfg(has_sqlite)]
+unsafe fn operational(ctx: *mut JSContext, args: &Value) -> Result<Value, String> {
+    use super::operational_store as db;
+    let op = args["op"].as_str().unwrap_or("");
+    let id = args["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 512)
+        .ok_or("E_INVALID: missing operational record id")?;
+    let read = matches!(op, "session_get" | "session_list" | "approval_get" | "effect_read");
+    if matches!(op, "effect_read" | "effect_append" | "op_begin" | "op_commit") {
+        let project = project_arg(args);
+        let path = authorize_metadata_path(ctx, &db::project_path(&project), read)?;
+        return match op {
+            "effect_read" => Ok(json!(db::agent_effects(&path, id)?)),
+            "effect_append" => {
+                let legacy = args["legacy"].as_array().map_or(&[][..], Vec::as_slice);
+                let path = db::append_agent_effect(&path, id, &args["value"], legacy)?;
+                Ok(json!(path.to_string_lossy()))
+            }
+            _ => {
+                let payload = args["payload"].as_str().ok_or("E_INVALID: operation requires a payload")?;
+                let digest = super::wal::sha256_hex(payload.as_bytes());
+                Ok(json!(db::operation(&path, "W_MCP", id, op, &digest)?))
+            }
+        };
+    }
+    if op.starts_with("session_") {
+        let project = project_arg(args);
+        let path = authorize_metadata_path(ctx, &db::project_path(&project), read)?;
+        return match op {
+            "session_get" => Ok(db::get_session(&path, "serve", id)?.unwrap_or(Value::Null)),
+            "session_put" => db::put_session(&path, "serve", id, &args["value"]).map(|_| json!(true)),
+            "session_delete" => db::delete_session(&path, "serve", id).map(|_| json!(true)),
+            "session_list" => Ok(json!(db::sessions(&path, "serve")?.into_iter()
+                .map(|(_, row)| row).collect::<Vec<_>>())),
+            "session_append_turn" => db::append_serve_turn(
+                &path, id, args["tenant"].as_str().unwrap_or("default"), args["value"].clone(),
+            ),
+            _ => Err("E_INVALID: unknown session operation".into()),
+        };
+    }
+    let namespace = args["namespace"].as_str().unwrap_or("agent-approvals");
+    super::state::validate_namespace(namespace)?;
+    let root = args["root"].as_str().map(PathBuf::from).unwrap_or_else(super::state::default_root);
+    let path = authorize_metadata_path(ctx, &root.join("runtime.sqlite3"), read)?;
+    match op {
+        "approval_put" => {
+            let expires = args["value"]["expiresAt"].as_i64().ok_or("E_INVALID: approval expiry is required")?;
+            Ok(json!(db::store_approval(&path, namespace, id, &args["value"], expires)?))
+        }
+        "approval_get" => {
+            if let Some((consumed, value)) = db::get_approval(&path, namespace, id)? {
+                return Ok(if consumed { Value::Null } else { value });
+            }
+            // A pre-upgrade checkpoint may exist in the JSON state namespace.
+            // Import once. A consumed SQLite tombstone prevents resurrection.
+            if root.join(format!("{namespace}.json")).try_exists().map_err(|e| e.to_string())? {
+                authorize_metadata_path(ctx, &root.join(format!("{namespace}.json")), true)?;
+                let mut state = super::state::StateStore::open(&root, namespace)?;
+                if let Some(value) = state.get(id)? {
+                    if let Some(expires) = value["expiresAt"].as_i64() {
+                        let path = authorize_metadata_path(ctx, &path, false)?;
+                        db::store_approval(&path, namespace, id, &value, expires)?;
+                        return Ok(db::get_approval(&path, namespace, id)?
+                            .filter(|(consumed, _)| !consumed)
+                            .map_or(Value::Null, |(_, value)| value));
+                    }
+                }
+            }
+            Ok(Value::Null)
+        }
+        "approval_consume" => Ok(json!(db::consume_approval(&path, namespace, id, &args["value"])?)),
+        _ => Err("E_INVALID: unknown operational metadata operation".into()),
+    }
+}
+
+#[cfg(has_sqlite)]
+unsafe fn authorize_metadata_path(ctx: *mut JSContext, path: &std::path::Path, read: bool) -> Result<PathBuf, String> {
+    let kind = if read { super::policy::FsKind::Read } else { super::policy::FsKind::Write };
+    super::policy::gate_fs(ctx, kind, &path.to_string_lossy())
+        .map_err(|denied| format!("{}: {}", denied.code, denied.message))
+}
+
+#[cfg(not(has_sqlite))]
+unsafe fn operational(_ctx: *mut JSContext, _args: &Value) -> Result<Value, String> {
+    Err("E_CAPABILITY: SQLite operational metadata is unavailable in this build".into())
+}
+
 /// Register `sofuu.session.*`. Called from `engine_register_builtins`.
 pub unsafe fn mod_session_doc_register(ctx: *mut JSContext) {
     let global = qjs::sofuu_js_get_global_object(ctx);
@@ -743,11 +849,12 @@ pub unsafe fn mod_session_doc_register(ctx: *mut JSContext) {
         c"schemaVersion".as_ptr(),
         qjs::sofuu_js_new_int64(ctx, DOC_SCHEMA_VERSION as i64),
     );
-    let funcs: [(&std::ffi::CStr, unsafe extern "C" fn(*mut JSContext, JSValueConst, c_int, *const JSValueConst) -> JSValue); 4] = [
+    let funcs: [(&std::ffi::CStr, unsafe extern "C" fn(*mut JSContext, JSValueConst, c_int, *const JSValueConst) -> JSValue); 5] = [
         (c"list", js_session_list),
         (c"export", js_session_export),
         (c"import", js_session_import),
         (c"sync", js_session_sync),
+        (c"_operational", js_operational),
     ];
     for (name, f) in funcs {
         qjs::sofuu_js_set_property_str(

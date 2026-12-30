@@ -19,6 +19,7 @@
 //!   primitives the constructions are built from, each KAT-checked.
 
 #![deny(unsafe_op_in_unsafe_fn)]
+#![cfg(feature = "experimental-pqc-rust")]
 
 pub mod aead;
 pub mod curve25519;

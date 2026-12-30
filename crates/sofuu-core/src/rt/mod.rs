@@ -221,6 +221,10 @@ pub mod observability; // OBSERVABILITY: run logs, checkpoints, crash cards (rea
 pub mod async_contract; // P2 (R2): one error taxonomy, nested deadlines, queue bounds
 pub mod boundary; // PLAN-UNIVERSAL-BOUNDARY-CONTRACT: canonical outcomes, recovery matrix, ExecContext
 pub mod crypto; // sofuu.crypto: SHA-256/base64url + RS256 JWT verification
+pub(crate) mod crypto_backend;
+mod wasm_engine;
+#[cfg(has_sqlite)]
+mod operational_store;
 #[cfg(feature = "pqc-lan")]
 pub mod pqc_lan; // PQC3: hybrid PQC LAN tunnel native side (opt-in feature)
 pub mod digest; // MD5/SHA-1/SHA-256/SHA-512 + RFC 2104 HMAC (JR-053)
@@ -280,4 +284,34 @@ pub(crate) static TEST_LOOP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 #[cfg(test)]
 pub(crate) fn test_loop_lock() -> std::sync::MutexGuard<'static, ()> {
     TEST_LOOP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// Backend selections visible to both doctor and the runtime control socket.
+pub fn backend_posture() -> serde_json::Value {
+    let wasm = wasm_engine::active_engine().ok();
+    let alloc = sofuu_alloc::mode();
+    let memory_request = storage_backend::env_backend_pref();
+    serde_json::json!({
+        "storage": {
+            "memory_default": storage_backend::default_backend_name(),
+            "memory_requested": memory_request.as_ref().ok().copied().flatten().map(|kind| kind.as_str()),
+            "memory_request_error": memory_request.err().map(|error| error.to_string()),
+            "operational": if cfg!(has_sqlite) { "sqlite-wal" } else { "unavailable" },
+        },
+        "crypto": crypto_backend::CryptoBackend::posture(),
+        "tls": http_client::tls_posture(),
+        "wasm": { "engine": wasm, "available": wasm.is_some() },
+        "alloc": {
+            "alloc_mode": alloc.as_str(),
+            "os_vm_decommit": alloc.vm_decommit(),
+            "selection": match std::env::var("SOFUU_ALLOC_MODE").as_deref() {
+                Ok("metered" | "system") => "configured",
+                Err(std::env::VarError::NotPresent) => "platform-default",
+                _ => "invalid-setting-system-fallback",
+            },
+        },
+        "transpiler": {
+            "default": "builtin",
+            "external_selection": "explicit-per-build",
+        },
+    })
 }

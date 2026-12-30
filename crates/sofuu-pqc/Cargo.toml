@@ -5,7 +5,33 @@ edition.workspace = true
 license.workspace = true
 description = "Hybrid post-quantum primitives (ML-KEM, ML-DSA, X25519, Ed25519) for the sofuu UI and host boundary."
 
-# No dependencies: everything is in-tree so the crate builds offline and does
-# not move the CLI size cap. Vetted RustCrypto crates can be swapped in behind
-# the same API once the build environment can fetch them.
+[features]
+default = ["artifact-aws-lc"]
+artifact-aws-lc = ["dep:aws-lc-rs", "dep:ring", "dep:serde", "dep:serde_json"]
+experimental-pqc-rust = []
+
 [dependencies]
+aws-lc-rs = { version = "1.20", optional = true }
+ring = { version = "0.17.14", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[[bin]]
+name = "pqc-artifact"
+required-features = ["artifact-aws-lc"]
+
+[[test]]
+name = "kat"
+required-features = ["experimental-pqc-rust"]
+
+[[test]]
+name = "mldsa"
+required-features = ["experimental-pqc-rust"]
+
+[[test]]
+name = "mldsa87"
+required-features = ["experimental-pqc-rust"]
+
+[[test]]
+name = "release_script"
+required-features = ["experimental-pqc-rust", "artifact-aws-lc"]

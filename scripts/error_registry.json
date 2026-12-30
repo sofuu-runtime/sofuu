@@ -1062,6 +1062,94 @@
       "default_retryable": false,
       "default_recovery": "no_fallback",
       "http_status": 502
+    },
+    {
+      "code": "E_APPROVAL_PENDING",
+      "subsystem": 1,
+      "severity": "Rejection",
+      "reason": "an approval checkpoint for this action is already pending",
+      "hint": "resolve the pending approval before retrying the operation",
+      "outcome": "denied",
+      "default_retryable": false,
+      "default_recovery": "escalate",
+      "http_status": 409
+    },
+    {
+      "code": "E_APPROVAL_TOKEN_INVALID",
+      "subsystem": 1,
+      "severity": "Rejection",
+      "reason": "approval receipt was consumed, expired, or replaced",
+      "hint": "request a fresh approval bound to the exact tool and arguments",
+      "outcome": "denied",
+      "default_retryable": false,
+      "default_recovery": "no_fallback",
+      "http_status": 403
+    },
+    {
+      "code": "E_CRYPTO_RNG",
+      "subsystem": 0,
+      "severity": "Error",
+      "reason": "OS cryptographic entropy source is unavailable",
+      "hint": "verify platform CSPRNG availability before issuing tokens or approvals",
+      "outcome": "fatal",
+      "default_retryable": false,
+      "default_recovery": "fail_closed",
+      "http_status": 500
+    },
+    {
+      "code": "E_EFFECT_IO",
+      "subsystem": 10,
+      "severity": "Error",
+      "reason": "failed to persist or verify an idempotent effect ledger entry",
+      "hint": "inspect operational SQLite health before replaying mutating effects",
+      "outcome": "outcome_unknown",
+      "default_retryable": false,
+      "default_recovery": "halt_and_persist",
+      "http_status": 500
+    },
+    {
+      "code": "E_INVALID",
+      "subsystem": 3,
+      "severity": "Error",
+      "reason": "the input value or operation request is invalid",
+      "hint": "fix the reported argument, syntax, or idempotency key and retry",
+      "outcome": "invalid",
+      "default_retryable": false,
+      "default_recovery": "no_fallback",
+      "http_status": 400
+    },
+    {
+      "code": "E_MCP_ALREADY_COMPLETED",
+      "subsystem": 5,
+      "severity": "Rejection",
+      "reason": "an MCP operation with this idempotency key already completed",
+      "hint": "reuse the recorded result or supply a new idempotency key for a distinct action",
+      "outcome": "invalid",
+      "default_retryable": false,
+      "default_recovery": "no_fallback",
+      "http_status": 409
+    },
+    {
+      "code": "E_MCP_OUTCOME_UNKNOWN",
+      "subsystem": 5,
+      "severity": "Error",
+      "reason": "MCP call timed out or disconnected after request dispatch",
+      "hint": "reconcile remote state using the idempotency key before retrying",
+      "outcome": "outcome_unknown",
+      "default_retryable": false,
+      "default_recovery": "halt_and_persist",
+      "http_status": 502
+    },
+    {
+      "code": "E_STORAGE",
+      "subsystem": 4,
+      "severity": "Error",
+      "reason": "operational or memory storage operation failed",
+      "hint": "check filesystem permissions, disk space, and SQLite store integrity",
+      "outcome": "fatal",
+      "default_retryable": false,
+      "default_recovery": "fail_closed",
+      "http_status": 500
     }
   ]
 }

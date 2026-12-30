@@ -1231,7 +1231,7 @@
     return { ok: true, messages: messages, system: system, templated: templated };
   }
 
-  async function streamChat(cfg, res, data, modelPath) {
+  async function streamChat(cfg, res, data, modelPath, tenant) {
     var prepared = chatPrompt(cfg, data);
     if (!prepared.ok) {
       fail(res, 400, prepared.error, 'invalid_request_error', 'invalid_messages', 'messages');
@@ -1308,9 +1308,9 @@
           choices: [], usage: usage,
         });
       }
+      recordTurn(data, prepared, '', usage, tenant);
       res.write('data: [DONE]\n\n');
       res.end();
-      recordTurn(data, prepared, '', usage);
       return;
     }
 
@@ -1335,12 +1335,12 @@
         return { id: c.id, type: 'function', function: c.function };
       });
     }
+    recordTurn(data, prepared, text, usage2, tenant);
     send(res, 200, {
       id: id, object: 'chat.completion', created: created, model: modelName,
       choices: [{ index: 0, message: message, finish_reason: fr2 }],
       usage: usage2,
     });
-    recordTurn(data, prepared, text, usage2);
   }
 
   /* Legacy /v1/completions: the prompt is raw text (no chat template). */
@@ -1415,10 +1415,10 @@
     return sid || '';
   }
 
-  function recordTurn(data, prepared, answer, usage) {
+  function recordTurn(data, prepared, answer, usage, tenant) {
     var sid = str(data.session_id) || str(data.sessionId);
     var sess = sid ? h3Get(sid) : null;
-    if (!sess) return;
+    if (!sess || (sess.tenant || 'default') !== tenant.id) return;
     var promptText = '';
     var msgs = prepared.messages || [];
     for (var i = msgs.length - 1; i >= 0; i--) {
@@ -1427,13 +1427,13 @@
         break;
       }
     }
-    sess.turns.push({
-      index: sess.turns.length,
+    var saved = h3Metadata('session_append_turn', sid, {
       prompt: promptText,
       answer: answer,
       usage: usage,
       created_at: Math.floor(Date.now() / 1000),
-    });
+    }, tenant.id);
+    sess.turns = saved.turns;
     h3Touch(sess);
   }
 
@@ -1946,30 +1946,37 @@
     return h3SessionsDir() + '/' + encodeURIComponent(sid) + '.serve.json';
   }
 
+  function h3Metadata(op, sid, value, tenant) {
+    var project = (S.cfg && (S.cfg.project || S.cfg.workspace)) || '.';
+    var reply = JSON.parse(sofuu.session._operational(JSON.stringify({
+      op: op, id: sid, value: value, project: project, tenant: tenant,
+    })));
+    if (!reply.ok) throw new Error(reply.message || 'session storage failed');
+    return reply.value;
+  }
+
   function h3Persist(sid) {
     var sess = S.sessions[sid];
-    if (!sess) return;
+    if (!sess) return false;
     try {
-      var dir = h3SessionsDir();
-      try { sofuu.fs.mkdirSync(dir); } catch (eMkdir) { /* exists */ }
-      sofuu.fs.writeFileSync(h3SnapshotPath(sid), JSON.stringify({
-        id: sess.id,
-        object: 'session',
-        title: sess.title,
-        created_at: sess.created_at,
-        tenant: sess.tenant || 'default',
+      h3Metadata('session_put', sid, {
+        id: sess.id, object: 'session', title: sess.title,
+        created_at: sess.created_at, tenant: sess.tenant || 'default',
         turns: sess.turns || [],
-      }));
+      });
+      return true;
     } catch (eWrite) {
-      /* A read-only workspace must not take the live session down with it. */
+      return false;
     }
   }
 
   function h3Restore(sid) {
     try {
-      var raw = sofuu.fs.readFileSync(h3SnapshotPath(sid), 'utf8');
-      if (!raw) return null;
-      var o = JSON.parse(String(raw));
+      var o = h3Metadata('session_get', sid);
+      if (!o && sofuu.fs.existsSync(h3SnapshotPath(sid))) {
+        o = JSON.parse(String(sofuu.fs.readFileSync(h3SnapshotPath(sid), 'utf8')));
+        if (o && o.id === sid && Array.isArray(o.turns)) h3Metadata('session_put', sid, o);
+      }
       if (!o || o.id !== sid || !Array.isArray(o.turns)) return null;
       return {
         id: sid,
@@ -2018,7 +2025,6 @@
       /* Never evict a session whose turns are actively being written by a
        * running request: the handler touches it on entry. */
       if (!idle && !evictForCap) continue;
-      h3Persist(ids[i]);
       delete S.sessions[ids[i]];
       if (evictForCap) overCap = Object.keys(S.sessions).length > cap;
     }
@@ -2348,7 +2354,7 @@
               'invalid_request_error', 'model_not_found', 'model');
             return;
           }
-          await streamChat(cfg, res, data, mp);
+          await streamChat(cfg, res, data, mp, tenant);
           return;
         }
         if (method === 'POST' && (path === '/v1/completions' || path === '/completions' || path === '/infer')) {
@@ -2430,6 +2436,11 @@
             turns: [],
             __last_used: Date.now(),
           };
+          if (!h3Persist(sid)) {
+            delete S.sessions[sid];
+            fail(res, 500, 'failed to persist the session', 'server_error', 'session_storage');
+            return;
+          }
           send(res, 200, {
             id: sid,
             object: 'session',
@@ -2440,15 +2451,16 @@
         }
         if (!cfg.hostMode && method === 'GET' && path === '/v1/sessions') {
           var list = [];
-          for (var sk in S.sessions) {
-            if (!S.sessions[sk]) continue;
-            if ((S.sessions[sk].tenant || 'default') !== tenant.id) continue;
+          var savedSessions = h3Metadata('session_list', 'all');
+          for (var sk = 0; sk < savedSessions.length; sk++) {
+            var savedSession = savedSessions[sk];
+            if ((savedSession.tenant || 'default') !== tenant.id) continue;
             list.push({
-              id: S.sessions[sk].id,
+              id: savedSession.id,
               object: 'session',
-              title: S.sessions[sk].title,
-              created_at: S.sessions[sk].created_at,
-              turns: S.sessions[sk].turns.length,
+              title: savedSession.title,
+              created_at: savedSession.created_at,
+              turns: savedSession.turns.length,
             });
           }
           send(res, 200, { object: 'list', data: list });
@@ -2464,12 +2476,19 @@
         if (!cfg.hostMode && method === 'DELETE' && delSessMatch) {
           var delId = '';
           try { delId = decodeURIComponent(delSessMatch[1]); } catch (eDelDec) { delId = delSessMatch[1]; }
-          if (!S.sessions[delId] || (S.sessions[delId].tenant || 'default') !== tenant.id) {
+          var deleting = h3Get(delId);
+          if (!deleting || (deleting.tenant || 'default') !== tenant.id) {
             fail(res, 404, "no session '" + delId + "'", 'invalid_request_error', 'session_not_found');
             return;
           }
+          try {
+            if (sofuu.fs.existsSync(h3SnapshotPath(delId))) sofuu.fs.unlinkSync(h3SnapshotPath(delId));
+            h3Metadata('session_delete', delId);
+          } catch (eDelete) {
+            fail(res, 500, 'failed to delete the persisted session', 'server_error', 'session_storage');
+            return;
+          }
           delete S.sessions[delId];
-          try { sofuu.fs.unlinkSync(h3SnapshotPath(delId)); } catch (eUnlink) { /* no snapshot */ }
           send(res, 200, { id: delId, object: 'session', deleted: true });
           return;
         }
@@ -2892,7 +2911,7 @@
     },
     snapshotPath: h3SnapshotPath,
     snapshotExists: function (sid) {
-      try { return sofuu.fs.existsSync(h3SnapshotPath(sid)); } catch (e) { return false; }
+      try { return !!h3Metadata('session_get', sid); } catch (e) { return false; }
     },
   };
   sofuu.serve.VERSION = '1';

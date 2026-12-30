@@ -16,7 +16,7 @@
 //!   decapsulates, derives the session key with HKDF over the client
 //!   nonce, and dual-signs the transcript — a MITM swapping the server
 //!   key breaks the signature against the pinned identity key
-//! * frames: ChaCha20-Poly1305 (`sofuu-pqc::aead`) with direction-tagged
+//! * frames: ChaCha20-Poly1305 via ring with direction-tagged
 //!   counter nonces and replay rejection; sessions expire after 15 min
 //!
 //! Plaintexts cross the JS boundary as UTF-8 strings (the tunnel frames
@@ -27,7 +27,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sofuu_ffi::bridge::{js_new_string, js_to_string, register_global_fn, JSContext, JSValue};
-use sofuu_pqc::aead;
 use sofuu_pqc::envelope::{DualPublicKey, DualSecretKey, DUAL_PK_LEN, DUAL_SIG_LEN};
 use sofuu_pqc::hybrid::{
     HybridCiphertext, HybridPublicKey, HybridSecretKey, CT_LEN, PK_LEN as HYBRID_PK_LEN,
@@ -35,6 +34,7 @@ use sofuu_pqc::hybrid::{
 use sofuu_pqc::sha256::{hkdf, sha256};
 
 use crate::rt::crypto::{base64url_decode, base64url_encode};
+use crate::rt::crypto_backend::CryptoBackend;
 
 const CTX: &[u8] = b"sofuu-lan-pqc-v1";
 const SESSION_INFO: &[u8] = b"sofuu-lan-pqc-v1-session";
@@ -125,7 +125,7 @@ fn host_seed() -> Result<[u8; HOST_SEED_LEN], String> {
             eprintln!("[sofuu/pqc] ignoring malformed host seed file {}", p.display());
         }
     }
-    let seed = fresh_host_seed(|buf| sofuu_pqc::fill_os_random(buf).is_ok())?;
+    let seed = fresh_host_seed(|buf| CryptoBackend::random(buf).is_ok())?;
     if let Some(p) = &path {
         let _ = write_seed_file(p, &seed);
     }
@@ -271,13 +271,13 @@ fn seal_frame(session_id: &str, plaintext: &[u8], aad: &[u8]) -> Result<String, 
     let frame = with_session(session_id, |s| {
         let dir = if s.client { DIR_CLIENT } else { DIR_SERVER };
         let ctr = s.send_ctr;
-        s.send_ctr = s.send_ctr.wrapping_add(1);
+        s.send_ctr = s.send_ctr.checked_add(1).ok_or("frame counter exhausted")?;
         let nonce = frame_nonce(dir, ctr);
-        let (ct, tag) = aead::seal(&s.key, &nonce, aad, plaintext);
-        let mut frame = Vec::with_capacity(8 + ct.len() + 16);
+        let ct = CryptoBackend::seal_chacha20(&s.key, nonce, aad, plaintext)
+            .ok_or("frame encryption failed")?;
+        let mut frame = Vec::with_capacity(8 + ct.len());
         frame.extend_from_slice(&ctr.to_be_bytes());
         frame.extend_from_slice(&ct);
-        frame.extend_from_slice(&tag);
         Ok(frame)
     })?;
     Ok(base64url_encode(&frame))
@@ -289,16 +289,13 @@ fn open_frame(session_id: &str, frame_b64: &str, aad: &[u8]) -> Result<Vec<u8>, 
         return Err("frame too short".into());
     }
     let Ok(ctr) = frame[..8].try_into().map(u64::from_be_bytes) else { return Err("counter slice".into()) };
-    let ct = frame[8..frame.len() - 16].to_vec();
-    let mut tag_arr = [0u8; 16];
-    tag_arr.copy_from_slice(&frame[frame.len() - 16..]);
     with_session(session_id, |s| {
         if ctr <= s.recv_ctr {
             return Err("replayed frame".into());
         }
         let dir = if s.client { DIR_SERVER } else { DIR_CLIENT };
         let nonce = frame_nonce(dir, ctr);
-        let pt = aead::open(&s.key, &nonce, aad, &ct, &tag_arr)
+        let pt = CryptoBackend::open_chacha20(&s.key, nonce, aad, &frame[8..])
             .ok_or_else(|| "authentication failed".to_string())?;
         s.recv_ctr = ctr;
         Ok(pt)
@@ -409,7 +406,7 @@ fn client_hello_inner(server_hybrid_pub_hex: &str) -> Result<String, String> {
         .encapsulate_random()
         .map_err(|_| "encapsulation failed".to_string())?;
     let mut nonce = [0u8; 32];
-    sofuu_pqc::fill_os_random(&mut nonce).map_err(|_| {
+    CryptoBackend::random(&mut nonce).map_err(|_| {
         "E_CRYPTO_RNG: OS entropy unavailable for client nonce".to_string()
     })?;
     let (key, session_id) = derive_session(ss.as_bytes(), &nonce);

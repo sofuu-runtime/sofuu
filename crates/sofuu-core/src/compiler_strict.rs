@@ -150,6 +150,7 @@ pub struct ManifestSpec<'a> {
     /// `strict`, `relaxed`, or `dev-unverified`.
     pub mode: &'a str,
     pub entry: &'a str,
+    pub transpiler: Option<&'a Value>,
     /// SHA-256 of the bundled source the bytecode was compiled from. `None`
     /// when the artifact was recompiled from an earlier payload and the
     /// source is no longer on hand.
@@ -191,6 +192,7 @@ pub fn build_manifest(spec: &ManifestSpec<'_>) -> Vec<u8> {
         "profile": spec.profile,
         "mode": spec.mode,
         "entry": spec.entry,
+        "transpiler": spec.transpiler.cloned().unwrap_or_else(|| json!({"provider": "builtin"})),
         "sourceSha256": spec.source_sha256,
         "bytecode": {
             "sha256": spec.bytecode_sha256,
@@ -334,6 +336,7 @@ mod tests {
             ..Default::default()
         };
         let spec = || ManifestSpec {
+            transpiler: None,
             profile: "lean",
             mode: "strict",
             entry: "agent.js",

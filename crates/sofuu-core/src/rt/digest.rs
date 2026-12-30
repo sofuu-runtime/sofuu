@@ -1,14 +1,4 @@
-// rt/digest.rs — MD5 / SHA-1 / SHA-256 / SHA-512 and RFC 2104 HMAC.
-//
-// AUDIT-2026-11-08 JR-053: the Node crypto shim answered createHash("sha1")
-// and createHash("md5") with SHA-256, and createHmac ignored its key
-// entirely — a signature check written against node:crypto either failed or,
-// worse, accepted a forged MAC. These are the real algorithms, in-tree, so
-// the runtime keeps its no-OpenSSL posture and adds no dependency.
-//
-// Only the primitives live here; the JS surface is rt/crypto.rs
-// (sofuu.crypto.digest / sofuu.crypto.hmac) and the node:crypto shim in
-// src/js/compat.js picks the algorithm by name.
+//! Standard digests for the crypto API and Node compatibility shim.
 
 use crate::rt::wal::Sha256;
 
@@ -62,27 +52,21 @@ pub fn digest(alg: Alg, data: &[u8]) -> Vec<u8> {
 
 /// RFC 2104 HMAC of data under key, using alg as the hash.
 pub fn hmac(alg: Alg, key: &[u8], data: &[u8]) -> Vec<u8> {
-    let block = match alg {
-        Alg::Md5 | Alg::Sha1 | Alg::Sha256 => 64,
-        Alg::Sha512 => 128,
+    use ring::hmac;
+    let algorithm = match alg {
+        Alg::Md5 => {
+            use hmac_compat::{Hmac, Mac};
+            let Ok(mut mac) = Hmac::<md5::Md5>::new_from_slice(key) else {
+                unreachable!("HMAC supports keys of any length");
+            };
+            mac.update(data);
+            return mac.finalize().into_bytes().to_vec();
+        }
+        Alg::Sha1 => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        Alg::Sha256 => hmac::HMAC_SHA256,
+        Alg::Sha512 => hmac::HMAC_SHA512,
     };
-    /* RFC 2104: K is hashed when longer than the block size, then zero-padded
-     * to it. The inner and outer pads are K xor ipad / K xor opad. */
-    let mut k = if key.len() > block {
-        digest(alg, key)
-    } else {
-        key.to_vec()
-    };
-    k.resize(block, 0);
-    let mut inner = Vec::with_capacity(block + data.len());
-    let mut outer = Vec::with_capacity(block + 64);
-    for &b in k.iter() {
-        inner.push(b ^ 0x36);
-        outer.push(b ^ 0x5c);
-    }
-    inner.extend_from_slice(data);
-    outer.extend_from_slice(&digest(alg, &inner));
-    digest(alg, &outer)
+    hmac::sign(&hmac::Key::new(algorithm, key), data).as_ref().to_vec()
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -110,148 +94,23 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-// ── MD5 (RFC 1321) ──────────────────────────────────────────────────
-
-const MD5_S: [u32; 64] = [
-    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
-    14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
-    21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-];
-
-const MD5_K: [u32; 64] = [
-    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-];
-
 pub fn md5(data: &[u8]) -> [u8; 16] {
-    let mut a0: u32 = 0x67452301;
-    let mut b0: u32 = 0xefcdab89;
-    let mut c0: u32 = 0x98badcfe;
-    let mut d0: u32 = 0x10325476;
-
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-
-    for chunk in msg.chunks_exact(64) {
-        let mut m = [0u32; 16];
-        for (i, w) in m.iter_mut().enumerate() {
-            *w = u32::from_le_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let f = f.wrapping_add(a).wrapping_add(MD5_K[i]).wrapping_add(m[g]);
-            a = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(f.rotate_left(MD5_S[i]));
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-
-    let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&a0.to_le_bytes());
-    out[4..8].copy_from_slice(&b0.to_le_bytes());
-    out[8..12].copy_from_slice(&c0.to_le_bytes());
-    out[12..16].copy_from_slice(&d0.to_le_bytes());
-    out
+    use md5::Digest;
+    md5::Md5::digest(data).into()
 }
-
-// ── SHA-1 (FIPS 180-4) ─────────────────────────────────────────────
 
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i / 20 {
-                0 => ((b & c) | (!b & d), 0x5A827999u32),
-                1 => (b ^ c ^ d, 0x6ED9EBA1),
-                2 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
-                _ => (b ^ c ^ d, 0xCA62C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-
-    let mut out = [0u8; 20];
-    for (i, v) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
-    }
+    let mut out = [0; 20];
+    out.copy_from_slice(ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, data).as_ref());
     out
 }
 
-// ── SHA-512 / SHA-384 (delegated to the shared sofuu-pqc primitive) ──
-
-pub use sofuu_pqc::sha512::Sha512;
+pub use crate::rt::crypto_backend::Sha512;
 
 pub fn sha512(data: &[u8]) -> [u8; 64] {
-    sofuu_pqc::sha512::sha512(data)
-}
-
-/// SHA-384 (FIPS 180-4): SHA-512 compression with the SHA-384 IV, truncated
-/// to 48 bytes. Used by JOSE ES384 verification.
-pub fn sha384(data: &[u8]) -> [u8; 48] {
-    sofuu_pqc::sha512::sha384(data)
+    let mut digest = Sha512::new();
+    digest.update(data);
+    digest.finalize()
 }
 
 #[cfg(test)]

@@ -160,7 +160,7 @@ impl MmapBufferPool {
             None => {
                 let cap = round_to_page(size);
                 let charge = self.account.try_reserve(cap)?;
-                let region = Region::reserve_committed(cap, page_size(), "sofuu:pool")?;
+                let region = Region::reserve_runtime(cap, page_size(), "sofuu:pool")?;
                 self.note_live(cap);
                 Ok(PageBuf {
                     pool: None,
@@ -200,7 +200,7 @@ impl MmapBufferPool {
                 // 16 MiB + header -> 32 MiB).
                 let cap = round_to_page(size);
                 account.try_charge(cap)?;
-                let region = match Region::reserve_committed(cap, page_size(), "sofuu:pool") {
+                let region = match Region::reserve_runtime(cap, page_size(), "sofuu:pool") {
                     Ok(region) => region,
                     Err(err) => {
                         account.uncharge(cap);
@@ -289,7 +289,7 @@ impl MmapBufferPool {
             return Ok(hit);
         }
         let charge = account.try_reserve(CLASSES[class])?;
-        let region = Region::reserve_committed(CLASSES[class], page_size(), "sofuu:pool")?;
+        let region = Region::reserve_runtime(CLASSES[class], page_size(), "sofuu:pool")?;
         Ok((region, charge))
     }
 
@@ -321,7 +321,7 @@ impl MmapBufferPool {
         // SAFETY: the pointer came from `RawAlloc::into_raw_parts` with this
         // exact cap and has not been released yet.
         unsafe {
-            drop(Region::from_raw(ptr, cap));
+            drop(Region::from_runtime_pool_raw(ptr, cap));
         }
     }
 

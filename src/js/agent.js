@@ -757,19 +757,7 @@
    * run). Ids mix time + randomness so a guessable id can't
    * self-approve (the same hardening chat.js's js-3 review got). */
   var AGENT_PENDING_APPROVALS = {};
-  function approvalRand() {
-    try {
-      if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-        var b = new Uint8Array(8);
-        crypto.getRandomValues(b);
-        var r = '';
-        for (var i = 0; i < 8; i++) r += b[i].toString(16);
-        return r;
-      }
-    } catch (e) { /* the retry probe fell through: the caller rethrows the original error with its own context. */ }
-    return Math.floor(Math.random() * 0xffffffff).toString(36) +
-           Math.floor(Math.random() * 0xffffffff).toString(36);
-  }
+  function approvalRand() { return newApprovalToken().slice(0, 16); }
   /* ── P4 async HITL (PLAN-AUTONOMOUS-REACTIVE-RUNTIME) ────────────────
    * A background run that needs a human decision parks its exact
    * conversation state in the operational state store (`sofuu.state`,
@@ -793,27 +781,14 @@
     return mode;
   }
   function newApprovalToken() {
-    try {
-      if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-        var b = new Uint8Array(32);
-        crypto.getRandomValues(b);
-        var r = '';
-        for (var i = 0; i < b.length; i++) r += (b[i] < 16 ? '0' : '') + b[i].toString(16);
-        return r;
-      }
-    } catch (e) { /* fall through to the native crypto surface */ }
-    try {
-      if (typeof sofuu !== 'undefined' && sofuu.crypto && typeof sofuu.crypto.randomFill === 'function') {
-        var arr = new Uint8Array(32);
-        sofuu.crypto.randomFill(arr);
-        var out = '';
-        for (var j = 0; j < arr.length; j++) out += (arr[j] < 16 ? '0' : '') + arr[j].toString(16);
-        return out;
-      }
-    } catch (e2) { /* last resort below */ }
-    /* Two independent sources, still 128+ bits: a host without either
-     * binding is already outside the security envelope this token assumes. */
-    return approvalRand() + approvalRand() + approvalRand() + approvalRand();
+    if (!sofuu.crypto || typeof sofuu.crypto.randomFill !== 'function') {
+      throw makeError('E_CRYPTO_RNG', 'approval requires OS entropy');
+    }
+    var bytes = new Uint8Array(32);
+    sofuu.crypto.randomFill(bytes);
+    var token = '';
+    for (var i = 0; i < bytes.length; i++) token += bytes[i].toString(16).padStart(2, '0');
+    return token;
   }
   /* Constant-time equality: a length leak is unavoidable in JS, but no
    * early return may reveal the first differing byte. */
@@ -825,31 +800,29 @@
     for (var i = 0; i < x.length; i++) diff |= (x.charCodeAt(i) ^ y.charCodeAt(i));
     return diff === 0;
   }
-  function approvalStore(opts) {
-    try {
-      if (typeof sofuu !== 'undefined' && sofuu.state && typeof sofuu.state.open === 'function') {
-        var ns = (opts && opts.approvalNamespace) ? String(opts.approvalNamespace) : APPROVAL_NAMESPACE;
-        var root = (opts && opts.approvalStateRoot) ? { root: String(opts.approvalStateRoot) } : undefined;
-        return sofuu.state.open(ns, root);
-      }
-    } catch (e) { /* reported by the caller with the operation it needed */ }
-    return null;
+  function approvalMetadata(op, id, value, opts) {
+    if (!sofuu.session || typeof sofuu.session._operational !== 'function') {
+      throw makeError('E_CAPABILITY', 'approval requires SQLite operational metadata');
+    }
+    var request = { op: op, id: id, value: value,
+      namespace: (opts && opts.approvalNamespace) || APPROVAL_NAMESPACE,
+      root: opts && opts.approvalStateRoot };
+    var reply = JSON.parse(sofuu.session._operational(JSON.stringify(request)));
+    if (!reply.ok) {
+      var message = String(reply.message || 'approval storage failed');
+      throw makeError(message.indexOf('E_') === 0 ? message.split(':')[0] : 'E_STORAGE', message);
+    }
+    return reply.value;
   }
   function approvalKey(runId) { return 'run:' + String(runId); }
   function loadApprovalCheckpoint(runId, opts) {
-    var store = approvalStore(opts);
-    if (!store) return null;
-    try { return store.get(approvalKey(runId)); }
-    catch (e) { return null; }
+    if (!sofuu.session || typeof sofuu.session._operational !== 'function') return null;
+    return approvalMetadata('approval_get', approvalKey(runId), null, opts);
   }
   function saveApprovalCheckpoint(cp, opts) {
-    var store = approvalStore(opts);
-    if (!store) {
-      throw makeError('E_CAPABILITY',
-        'approvalMode:async needs sofuu.state (the operational state store is unavailable in this build)');
+    if (!approvalMetadata('approval_put', approvalKey(cp.runId), cp, opts)) {
+      throw makeError('E_APPROVAL_PENDING', 'the approval checkpoint was already stored');
     }
-    store.set(approvalKey(cp.runId), cp);
-    return store;
   }
   /* Permission profiles are ordered by reach: plan < edit < full. A resume
    * may only ever narrow the originating run's snapshot, never widen it. */
@@ -6522,7 +6495,7 @@
           }
           cappedR.text = gTool.text;
         }
-        if (effectId) {
+        if (effectId && !/^(?:E_MCP_OUTCOME_UNKNOWN|E_TIMEOUT|ETIMEDOUT|E_CANCELLED)$/.test(toolErrorCode || '')) {
           try {
             var effText = String(cappedR.text === undefined || cappedR.text === null ? '' : cappedR.text);
             await _fx_effectsAppend(String(runId), toolOk ? 'committed' : 'aborted', {
@@ -8366,8 +8339,6 @@
         'resume: approvalToken is invalid for run ' + runId);
     }
     if (!Number.isFinite(Number(cp.expiresAt)) || Date.now() > Number(cp.expiresAt)) {
-      var expStore = approvalStore(opts);
-      if (expStore) { try { expStore.delete(approvalKey(runId)); } catch (eDel) { /* already expired */ } }
       throw makeError('E_APPROVAL_EXPIRED',
         'resume: the approval for run ' + runId + ' expired at ' +
         new Date(Number(cp.expiresAt) || 0).toISOString());
@@ -8388,11 +8359,9 @@
     }
     /* Single-use: a consumed token cannot be replayed, even if the resumed
      * run then fails. The checkpoint payload is already in memory. */
-    var store = approvalStore(opts);
-    if (!store) {
-      throw makeError('E_CAPABILITY', 'resume: sofuu.state is unavailable in this build');
+    if (!approvalMetadata('approval_consume', approvalKey(runId), cp, opts)) {
+      throw makeError('E_APPROVAL_TOKEN_INVALID', 'approval was consumed, expired, or replaced');
     }
-    store.delete(approvalKey(runId));
 
     var profile = stricterProfile(cp.permissionProfile, PERMISSION_PROFILE);
     /* An explicit resume profile is only ever allowed to narrow further;
@@ -9816,6 +9785,9 @@
       expiresAt: now + APPROVAL_RECEIPT_TTL_MS,
       nonce: 'ar-' + obsRunId(runId) + '-' + APPROVAL_RECEIPT_SEQ + '-' + approvalRand(),
     };
+    if (!rec.argsHash || !approvalMetadata('approval_put', rec.nonce, rec, { approvalNamespace: 'agent-receipts' })) {
+      throw makeError('E_STORAGE', 'could not persist a scoped approval receipt');
+    }
     APPROVAL_RECEIPTS.push(rec);
     APPROVAL_RECEIPT_STATS.minted++;
     return { v: 1, runId: rec.runId, tool: rec.tool, argsHash: rec.argsHash,
@@ -9837,7 +9809,9 @@
        * Fail closed: an unverifiable receipt authorises nothing. */
       if (!r.argsHash || !h) { APPROVAL_RECEIPT_STATS.refused++; return false; }
       if (r.argsHash !== h) { APPROVAL_RECEIPT_STATS.mismatched++; continue; }
+      var spent = approvalMetadata('approval_consume', r.nonce, r, { approvalNamespace: 'agent-receipts' });
       r.consumed = true;
+      if (!spent) continue;
       APPROVAL_RECEIPT_STATS.consumed++;
       return true;
     }

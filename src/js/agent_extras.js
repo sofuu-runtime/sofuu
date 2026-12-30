@@ -31,7 +31,7 @@
 
   /* ── AGP-033: durable execution ────────────────────────────────────
    * Checkpoints already survive a restart; tool EFFECTS did not. The
-   * journal is append-only JSONL per run: an `intent` before a
+   * SQLite ledger holds an `intent` before a
    * side-effecting tool, a `committed` (or `aborted`) after. A resumed run
    * that finds an intent with no commit must reconcile — exactly-once is
    * only promised when the tool can be queried or takes an idempotency
@@ -56,24 +56,28 @@
     }
     return o;
   }
-  async function effectsAppend(runId, kind, rec) {
-    var path = effectsPath(runId);
-    var line = JSON.stringify(effectsRecord(kind, Object.assign({ runId: String(runId) }, rec))) + '\n';
-    try {
-      await sofuu.fs.mkdir(effectsDir(), { recursive: true });
-      await sofuu.fs.appendFile(path, line);
-      return { ok: true, path: path };
-    } catch (e) {
-      throw makeError('E_EFFECT_IO', 'effect journal write failed: ' + String((e && e.message) || e));
+  function effectMetadata(op, runId, value, legacy) {
+    if (!sofuu.session || typeof sofuu.session._operational !== 'function') {
+      throw makeError('E_CAPABILITY', 'durable effects require SQLite WAL');
     }
+    var reply = JSON.parse(sofuu.session._operational(JSON.stringify({
+      op: op, project: obsProject(), id: String(runId), value: value, legacy: legacy,
+    })));
+    if (!reply.ok) throw makeError('E_EFFECT_IO', reply.message);
+    return reply.value;
   }
-  async function effectsRead(runId) {
-    var path = effectsPath(runId);
+  async function effectsAppend(runId, kind, rec) {
+    var record = effectsRecord(kind, Object.assign({}, rec, { runId: String(runId) }));
+    var rows = effectMetadata('effect_read', runId);
+    var legacy = rows.length ? [] : (await readLegacyEffects(runId)).records;
+    return { ok: true, path: effectMetadata('effect_append', runId, record, legacy) };
+  }
+  async function readLegacyEffects(runId) {
     var text = '';
-    try { text = await sofuu.fs.readFile(path, 'utf8'); }
+    try { text = await sofuu.fs.readFile(effectsPath(runId), 'utf8'); }
     catch (e) {
       if (String((e && e.message) || e).indexOf('no such file') >= 0) {
-        return { runId: String(runId), path: path, records: [], byEffect: {}, intents: [], unknown: [] };
+        return { records: [], bad: 0 };
       }
       throw makeError('E_EFFECT_IO', 'effect journal read failed: ' + String((e && e.message) || e));
     }
@@ -86,7 +90,19 @@
         var r = JSON.parse(lines[i]);
         if (r && typeof r === 'object' && r.kind) records.push(r);
         else bad++;
-      } catch (eP) { bad++; }   /* a torn final line is expected after a crash */
+      } catch (eP) { bad++; }
+    }
+    return { records: records, bad: bad };
+  }
+  async function effectsRead(runId) {
+    var records = effectMetadata('effect_read', runId);
+    var path = obsProject().replace(/\/+$/, '') + '/.sofuu/runtime.sqlite3';
+    var bad = 0;
+    if (!records.length) {
+      var legacy = await readLegacyEffects(runId);
+      records = legacy.records;
+      bad = legacy.bad;
+      if (records.length) path = effectsPath(runId);
     }
     var byEffect = {};
     for (var j = 0; j < records.length; j++) {
@@ -95,7 +111,7 @@
       if (!id) continue;
       if (r2.kind === 'intent') {
         if (!byEffect[id]) byEffect[id] = { intent: r2, commit: null, abort: null };
-        else byEffect[id].intent = r2;
+        else { byEffect[id].intent = r2; byEffect[id].abort = null; }
       } else if (r2.kind === 'committed') {
         if (!byEffect[id]) byEffect[id] = { intent: null, commit: null, abort: null };
         byEffect[id].commit = r2;

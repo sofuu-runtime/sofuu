@@ -70,3 +70,9 @@ name = "mavlink"
 path = "fuzz_targets/mavlink.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "wasm_plugin"
+path = "fuzz_targets/wasm_plugin.rs"
+test = false
+doc = false

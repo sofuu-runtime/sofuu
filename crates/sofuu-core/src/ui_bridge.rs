@@ -477,6 +477,16 @@ fn verify_ui_lib_pqc_with(
             }
         }
     };
+    let provider = std::process::Command::new(&helper)
+        .arg("provider")
+        .output()
+        .map_err(|e| format!(
+            "E_UI_SIG_INVALID: could not run {}: {e} (build with `cargo build -p sofuu-pqc --bin pqc-artifact`)",
+            helper.display()
+        ))?;
+    if !provider.status.success() || String::from_utf8_lossy(&provider.stdout).trim() != "ring+aws-lc" {
+        return Err("E_UI_SIG_INVALID: pqc-artifact must use the ring and AWS-LC release provider".into());
+    }
     let output = std::process::Command::new(&helper)
         .arg("verify")
         .arg("--artifact")
@@ -489,11 +499,6 @@ fn verify_ui_lib_pqc_with(
         .arg(params)
         .output();
     match output {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
-            "E_UI_SIG_INVALID: pqc-artifact helper not found (looked for {}; build with \
-             `cargo build -p sofuu-pqc --bin pqc-artifact` or set SOFUU_PQC_BIN)",
-            helper.display()
-        )),
         Err(e) => Err(format!(
             "E_UI_SIG_INVALID: could not run {}: {e}",
             helper.display()
@@ -2510,7 +2515,6 @@ mod tests {
             seed.trim(),
             "--out",
             manifest.to_str().expect("utf8 manifest"),
-            "--deterministic",
         ]);
         let policy = PqcPolicy::Verify {
             pubkey_hex: pubkey.trim().to_string(),

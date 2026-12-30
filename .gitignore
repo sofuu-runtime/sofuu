@@ -149,7 +149,8 @@ sofuu-desktop/src-tauri/icons/StoreLogo.png
 # tests/ holds the JS + shell test corpus and run_js_tests.sh (the runner
 # behind `make test`); examples/ holds the demo scripts and the five
 # headless/ C samples behind `make headless-test`.
-/tests/
+/tests/*
+!/tests/ts_compat/
 /examples/
 test_*.js
 # The `sofuu test` harness is shipped driver source, not a scratch test:

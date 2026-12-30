@@ -78,6 +78,7 @@ pub struct Region {
     len: usize,
     base: *mut u8,
     alloc_len: usize,
+    system_layout: Option<std::alloc::Layout>,
 }
 
 // The region is ownership of address space, not of aliased Rust references.
@@ -113,6 +114,36 @@ impl Region {
         Ok(region)
     }
 
+    /// Runtime heap regions use the configured provider. Direct VM requests
+    /// such as guarded reservations continue to use the VM-specific API.
+    pub(crate) fn reserve_runtime(len: usize, align: usize, tag: &'static str) -> Result<Self, AllocError> {
+        if crate::mode().vm_decommit() {
+            return Self::reserve_committed(len, align, tag);
+        }
+        let align = align.max(page_size());
+        let len = round_up(len, page_size()).ok_or(AllocError::InvalidLayout { size: len, align })?;
+        if len == 0 {
+            return Err(AllocError::ZeroSize);
+        }
+        let layout = std::alloc::Layout::from_size_align(len, align)
+            .map_err(|_| AllocError::InvalidLayout { size: len, align })?;
+        use std::alloc::{GlobalAlloc, System};
+        let ptr = NonNull::new(unsafe { System.alloc_zeroed(layout) })
+            .ok_or(AllocError::Os { op: "system allocation", code: 0 })?;
+        Ok(Self { ptr, len, base: ptr.as_ptr(), alloc_len: len, system_layout: Some(layout) })
+    }
+
+    /// The raw C heap pool uses only page alignment and a stable process mode.
+    pub(crate) unsafe fn from_runtime_pool_raw(ptr: *mut u8, len: usize) -> Self {
+        let mut region = unsafe { Self::from_raw(ptr, len) };
+        if !crate::mode().vm_decommit() {
+            region.system_layout = Some(unsafe {
+                std::alloc::Layout::from_size_align_unchecked(len, page_size())
+            });
+        }
+        region
+    }
+
     pub fn ptr(&self) -> *mut u8 {
         self.ptr.as_ptr()
     }
@@ -128,29 +159,32 @@ impl Region {
     /// Make the whole region readable/writable. Pages are zero-filled by the
     /// OS on first touch.
     pub fn commit_all(&self) -> Result<(), AllocError> {
-        platform_commit(self.ptr.as_ptr(), self.len)
+        self.commit_range(0, self.len)
     }
 
     pub fn commit_range(&self, offset: usize, len: usize) -> Result<(), AllocError> {
         let (ptr, len) = self.subrange(offset, len)?;
-        platform_commit(ptr, len)
+        if self.system_layout.is_some() { Ok(()) } else { platform_commit(ptr, len) }
     }
 
     /// Return pages to the OS without unmapping them. The range reads as
     /// zeroes after the next commit/touch.
     pub fn decommit_all(&self) -> Result<(), AllocError> {
-        platform_decommit(self.ptr.as_ptr(), self.len)
+        self.decommit_range(0, self.len)
     }
 
     pub fn decommit_range(&self, offset: usize, len: usize) -> Result<(), AllocError> {
         let (ptr, len) = self.subrange(offset, len)?;
+        if self.system_layout.is_some() {
+            return Err(AllocError::Os { op: "VM decommit in system allocator mode", code: 0 });
+        }
         platform_decommit(ptr, len)
     }
 
     /// Make one page inaccessible (Kaze/WASM/sandbox bounds).
     pub fn guard_page(&self, offset: usize) -> Result<(), AllocError> {
         let page = page_size();
-        if !offset.is_multiple_of(page) || offset + page > self.len {
+        if self.system_layout.is_some() || !offset.is_multiple_of(page) || page > self.len.saturating_sub(offset) {
             return Err(AllocError::InvalidLayout {
                 size: offset,
                 align: page,
@@ -162,10 +196,18 @@ impl Region {
 
     /// Drop every page and the mapping. Consumes the region.
     pub fn release(self) -> Result<(), AllocError> {
-        let base = self.base;
-        let len = self.alloc_len;
-        std::mem::forget(self);
-        platform_release(base, len)
+        let this = std::mem::ManuallyDrop::new(self);
+        this.release_backing()
+    }
+
+    fn release_backing(&self) -> Result<(), AllocError> {
+        if let Some(layout) = self.system_layout {
+            use std::alloc::{GlobalAlloc, System};
+            unsafe { System.dealloc(self.base, layout) };
+            Ok(())
+        } else {
+            platform_release(self.base, self.alloc_len)
+        }
     }
 
     /// Give up ownership: the caller must eventually call `from_raw` with the
@@ -190,6 +232,7 @@ impl Region {
             len,
             base: ptr,
             alloc_len: len,
+            system_layout: None,
         }
     }
 
@@ -203,9 +246,9 @@ impl Region {
 
     fn subrange(&self, offset: usize, len: usize) -> Result<(*mut u8, usize), AllocError> {
         let page = page_size();
-        if !offset.is_multiple_of(page) || len == 0 || offset + len > self.len {
+        if !offset.is_multiple_of(page) || len == 0 || len > self.len.saturating_sub(offset) {
             return Err(AllocError::InvalidLayout {
-                size: offset + len,
+                size: offset.saturating_add(len),
                 align: page,
             });
         }
@@ -220,7 +263,7 @@ impl Region {
 
 impl Drop for Region {
     fn drop(&mut self) {
-        let _ = platform_release(self.base, self.alloc_len);
+        let _ = self.release_backing();
     }
 }
 
@@ -428,6 +471,7 @@ fn platform_reserve(len: usize, align: usize, _tag: &'static str) -> Result<Regi
         len,
         base: aligned as *mut u8,
         alloc_len: len,
+        system_layout: None,
     })
 }
 
@@ -650,6 +694,7 @@ fn platform_reserve(len: usize, align: usize, _tag: &'static str) -> Result<Regi
             len,
             base: raw as *mut u8,
             alloc_len: total,
+            system_layout: None,
         });
     }
     Ok(Region {
@@ -657,6 +702,7 @@ fn platform_reserve(len: usize, align: usize, _tag: &'static str) -> Result<Regi
         len,
         base: raw as *mut u8,
         alloc_len: total,
+        system_layout: None,
     })
 }
 

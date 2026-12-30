@@ -16,6 +16,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod cheap;
+mod mode;
 mod slots;
 
 pub mod account;
@@ -40,6 +41,7 @@ pub use account::{
 };
 pub use arena::{ArenaBuf, ArenaMode, SofuuArena};
 pub use error::AllocError;
+pub use mode::{mode, AllocMode};
 pub use os_vm::{MappedSegment, Region};
 pub use pool::{MmapBufferPool, PageBuf, PoolStats};
 pub use slab::SlabPool;

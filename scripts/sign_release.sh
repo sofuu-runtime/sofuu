@@ -50,6 +50,16 @@ pqc_bin() {
     fi
 }
 
+release_pqc_bin() {
+    helper="$(pqc_bin)" || return 1
+    if [ -x "$helper" ] && [ "$("$helper" provider)" = ring+aws-lc ]; then
+        printf '%s\n' "$helper"
+    else
+        echo "✗ Build the ring and AWS-LC helper with cargo build -p sofuu-pqc --bin pqc-artifact" >&2
+        return 1
+    fi
+}
+
 if [ "${1:-}" = "--sign-artifact" ]; then
     [ $# -eq 2 ] || usage
     ART="$2"
@@ -59,13 +69,12 @@ if [ "${1:-}" = "--sign-artifact" ]; then
         echo "✗ SOFUU_PQC_SEED_FILE must name the 64-byte dual signing seed file" >&2
         exit 1
     }
-    PQC_BIN="$(pqc_bin)"
+    PQC_BIN="$(release_pqc_bin)"
     [ -n "$PQC_BIN" ] && [ -x "$PQC_BIN" ] || {
         echo "✗ pqc-artifact helper not found" >&2
         exit 1
     }
-    SEED="$(tr -d '[:space:]' < "$SEED_FILE")"
-    "$PQC_BIN" sign --artifact "$ART" --seed "$SEED" --params "${SOFUU_PQC_PARAMS:-65}" \
+    "$PQC_BIN" sign --artifact "$ART" --seed-file "$SEED_FILE" --params "${SOFUU_PQC_PARAMS:-65}" \
         --out "${ART}.sig.pqc.json"
     echo "✓ wrote ${ART}.sig.pqc.json (Ed25519 + ML-DSA-${SOFUU_PQC_PARAMS:-65})"
     exit 0
@@ -78,7 +87,7 @@ if [ "${1:-}" = "--verify-artifact" ]; then
     [ -f "$ART" ] || { echo "✗ artifact not found: $ART" >&2; exit 1; }
     [ -f "${ART}.sig.pqc.json" ] || { echo "✗ signature not found: ${ART}.sig.pqc.json" >&2; exit 1; }
     [ -n "$PUB" ] || { echo "✗ public key required" >&2; exit 1; }
-    PQC_BIN="$(pqc_bin)"
+    PQC_BIN="$(release_pqc_bin)"
     [ -n "$PQC_BIN" ] && [ -x "$PQC_BIN" ] || { echo "✗ pqc-artifact helper not found" >&2; exit 1; }
     "$PQC_BIN" verify --artifact "$ART" --params "${SOFUU_PQC_PARAMS:-65}" \
         --manifest "${ART}.sig.pqc.json" --pubkey "$PUB"
@@ -95,7 +104,7 @@ if [ "${1:-}" = "--verify" ]; then
     minisign -Vm "$MANIFEST" -P "$PUBKEY" -x "${MANIFEST}.minisig"
     echo "✓ signature verifies against the published key"
     if [ -n "${SOFUU_PQC_PUBKEY:-}" ] && [ -f "${MANIFEST}.sig.pqc.json" ]; then
-        PQC_BIN="$(pqc_bin)"
+        PQC_BIN="$(release_pqc_bin)"
         "$PQC_BIN" verify --artifact "$MANIFEST" --params "${SOFUU_PQC_PARAMS:-65}" \
             --manifest "${MANIFEST}.sig.pqc.json" --pubkey "$SOFUU_PQC_PUBKEY"
     fi
@@ -140,13 +149,12 @@ if [ -n "${SOFUU_PQC_SEED_FILE:-}" ]; then
         echo "✗ SOFUU_PQC_SEED_FILE is not a file: $SOFUU_PQC_SEED_FILE" >&2
         exit 1
     }
-    PQC_BIN="$(pqc_bin)"
+    PQC_BIN="$(release_pqc_bin)"
     [ -n "$PQC_BIN" ] && [ -x "$PQC_BIN" ] || {
         echo "✗ pqc-artifact helper not found (build with: cargo build -p sofuu-pqc --bin pqc-artifact)" >&2
         exit 1
     }
-    SEED="$(tr -d '[:space:]' < "$SOFUU_PQC_SEED_FILE")"
-    "$PQC_BIN" sign --artifact "$MANIFEST" --seed "$SEED" --params "${SOFUU_PQC_PARAMS:-65}" \
+    "$PQC_BIN" sign --artifact "$MANIFEST" --seed-file "$SOFUU_PQC_SEED_FILE" --params "${SOFUU_PQC_PARAMS:-65}" \
         --out "${MANIFEST}.sig.pqc.json"
     echo "✓ wrote ${MANIFEST}.sig.pqc.json (Ed25519 + ML-DSA-${SOFUU_PQC_PARAMS:-65})"
 else

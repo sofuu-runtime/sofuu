@@ -385,7 +385,7 @@ fn print_subcommand_help(cmd: &str) -> bool {
                drain    Ask every running coordinator to stop its idle workers now\n"
         ),
         "bundle" => println!(
-            "Usage: sofuu bundle <entry.js> [-o <out.js>]\n\n\
+            "Usage: sofuu bundle <entry.js> [-o <out.js>] [--transpiler=esbuild|swc|oxc|auto]\n\n\
              Bundle an ES module entry (npm resolution included) into one file.\n\
                -o, --out <out.js>   output path (default: printed to stdout)\n"
         ),
@@ -413,7 +413,7 @@ fn print_subcommand_help(cmd: &str) -> bool {
              someone else built never runs their code.\n"
         ),
         "compile" => println!(
-            "Usage: sofuu compile <entry.ts|js|kaze> [-o <out>] [--profile <lean|full|micro>] [--lean] [--full] [--with-inference] [--micro] [--base <path>] [--embed-brain <file.qtsq>] [--policy <file>] [--dev] [--no-verify] [--no-strip]\n\n\
+            "Usage: sofuu compile <entry.ts|js|kaze> [-o <out>] [--profile <lean|full|micro>] [--lean] [--full] [--with-inference] [--micro] [--base <path>] [--embed-brain <file.qtsq>] [--policy <file>] [--dev] [--no-verify] [--no-strip] [--transpiler=esbuild|swc|oxc|auto]\n\n\
              Compile an agent into a standalone executable: an ultra-lean runtime base\n\
              plus the entry's bundled bytecode and, optionally, a `.qtsq` brain appended\n\
              behind a 32-byte trailer. The result runs on any host with zero dependencies.\n\
@@ -2090,8 +2090,12 @@ fn cmd_resume(rt: &SofuuRuntime, args: &[String]) -> i32 {
   if (decision) {{
     let parked = null;
     try {{
-      if (sofuu.state && typeof sofuu.state.open === 'function') {{
-        parked = sofuu.state.open('agent-approvals').get('run:' + runId);
+      if (sofuu.session && typeof sofuu.session._operational === 'function') {{
+        const reply = JSON.parse(sofuu.session._operational(JSON.stringify({{
+          op: 'approval_get', id: 'run:' + runId,
+        }})));
+        if (!reply.ok) throw new Error(reply.message);
+        parked = reply.value;
       }}
     }} catch (eState) {{
       console.error('resume: cannot read the approval state store: ' + String((eState && eState.message) || eState));
@@ -2135,16 +2139,27 @@ fn cmd_resume(rt: &SofuuRuntime, args: &[String]) -> i32 {
     return;
   }}
 
-  const loc = await locate();
-  if (!loc) {{
-    console.error('resume: no log for run ' + runId + ' (looked in .sofuu/logs and .sofuu/sessions)');
-    process.exit(1);
-  }}
+  const recovery = host('recoveryEvents', {{ project: '.', run_id: runId }});
   let events;
-  try {{ events = await readEvents(loc.path); }}
-  catch (e) {{
-    console.error('resume: cannot read ' + loc.path + ': ' + String((e && e.message) || e));
-    process.exit(1);
+  let loc;
+  if (recovery && recovery.ok && recovery.source === 'sqlite-wal') {{
+    loc = {{path: String(recovery.path), status: ''}};
+    events = recovery.events;
+  }} else {{
+    if (recovery && !recovery.ok && recovery.code === 'E_STORAGE') {{
+      console.error('resume: ' + String(recovery.message));
+      process.exit(1);
+    }}
+    loc = await locate();
+    if (!loc) {{
+      console.error('resume: no run history for ' + runId);
+      process.exit(1);
+    }}
+    try {{ events = await readEvents(loc.path); }}
+    catch (e) {{
+      console.error('resume: cannot read ' + loc.path + ': ' + String((e && e.message) || e));
+      process.exit(1);
+    }}
   }}
 
   /* A run that already reached run_complete is refused without --force:
@@ -2371,8 +2386,8 @@ fn cmd_run(rt: &SofuuRuntime, path: &str) -> i32 {
      * engine shim, so the check happens here, before it is handed over. */
     if path.ends_with(".ts") || path.ends_with(".tsx") {
         if let Ok(src) = std::fs::read_to_string(path) {
-            if let Some((what, line)) = sofuu_core::ts::unsupported_construct(&src) {
-                eprintln!("error: {}", sofuu_core::ts::unsupported_message(what, line));
+            if let Some((what, line, col)) = sofuu_core::ts::unsupported_construct(&src) {
+                eprintln!("error: {}", sofuu_core::ts::unsupported_message(what, line, col));
                 return 1;
             }
         }
@@ -2803,6 +2818,9 @@ fn cmd_inspect_binary(args: &[String]) -> ExitCode {
                 m.get("compiler").and_then(|c| c.get("version")).and_then(|v| v.as_str()).unwrap_or("-"),
                 m.get("compiler").and_then(|c| c.get("target")).and_then(|v| v.as_str()).unwrap_or("-"),
             );
+            if let Some(provider) = m["transpiler"]["provider"].as_str() {
+                println!("  Transpiler: {provider}");
+            }
             let caps = m
                 .get("capabilities")
                 .and_then(|v| v.as_array())
@@ -2972,6 +2990,10 @@ fn parse_compile_args(rest: &[String]) -> Result<CompileArgs, String> {
     while i < rest.len() {
         let a = rest[i].as_str();
         match a {
+            _ if a.starts_with("--transpiler=") => {
+                options.transpiler = Some(a["--transpiler=".len()..].to_owned());
+                i += 1;
+            }
             "-o" | "--output" => {
                 let v = rest
                     .get(i + 1)
@@ -4597,15 +4619,25 @@ fn cmd_bundle(_rt: &SofuuRuntime, args: &[String]) -> i32 {
         eprintln!("Usage: sofuu bundle <entry.js> [-o <out.js>]");
         return 1;
     }
-    while i + 1 < args.len() {
+    let mut selected = None;
+    while i < args.len() {
         if args[i] == "-o" || args[i] == "--out" {
             output = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(name) = args[i].strip_prefix("--transpiler=") {
+            selected = Some(name);
+            i += 1;
+        } else {
+            eprintln!("E_INVALID: unknown bundle option {}", args[i]);
+            return 1;
         }
-        i += 1;
     }
-
-    match sofuu_core::bundler::bundle(&entry, &sofuu_core::npm::npm_resolve) {
-        Ok(src) => match output.as_deref() {
+    let transpiler = match sofuu_core::frontend::external_transpiler::Transpiler::select(selected) {
+        Ok(transpiler) => transpiler,
+        Err(e) => { eprintln!("E_INVALID: {e}"); return 1; }
+    };
+    match sofuu_core::bundler::bundle_with_transpiler(&entry, &sofuu_core::npm::npm_resolve, false, transpiler.as_ref()) {
+        Ok((src, _)) => match output.as_deref() {
             None => {
                 /* stdout form: the code and nothing else, so it can be piped
                  * (sofuu bundle entry.js | sofuu run -). */

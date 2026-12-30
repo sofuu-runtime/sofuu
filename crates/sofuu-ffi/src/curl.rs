@@ -37,6 +37,12 @@ pub const CURLOPT_HTTPHEADER: c_int = 10023;
 // Pinned DNS result (curl.h SLISTPOINT(10000)+203): one "host:port:ip" entry
 // per host, used by http_client for post-DNS policy validation.
 pub const CURLOPT_RESOLVE: c_int = 10203;
+pub const CURLOPT_SSL_EC_CURVES: c_int = 10298;
+pub const CURLOPT_SSLVERSION: c_int = 32;
+pub const CURLOPT_SSL_SESSIONID_CACHE: c_int = 150;
+pub const CURL_SSLVERSION_TLSV1_3: c_long = 7;
+pub const CURLOPT_FRESH_CONNECT: c_int = 74;
+pub const CURLOPT_FORBID_REUSE: c_int = 75;
 pub const CURLOPT_HEADERDATA: c_int = 10029;
 pub const CURLOPT_CUSTOMREQUEST: c_int = 10036;
 pub const CURLOPT_FOLLOWLOCATION: c_long = 52;

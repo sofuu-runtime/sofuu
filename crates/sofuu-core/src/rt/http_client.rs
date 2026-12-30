@@ -189,6 +189,7 @@ struct FetchReq {
     /* libcurl handle + slist */
     easy: *mut Curl,
     req_headers: *mut CurlSlist,
+    require_pqc_tls: bool,
     /* Pins handed to CURLOPT_RESOLVE. libcurl stores this pointer and walks
      * it at pretransfer (Curl_loadhostpairs) — it does NOT copy the list, so
      * freeing it after setopt left a dangling pointer and crashed the next
@@ -1974,6 +1975,7 @@ pub fn tls_posture() -> serde_json::Value {
         "ssl": p.ssl_version,
         "x25519mlkem768": p.x25519mlkem768,
         "pqc_lan_built": cfg!(feature = "pqc-lan"),
+        "openssl_build": cfg!(feature = "tls-openssl"),
         "strict_require_pqc_tls": crate::rt::policy::env_truthy("SOFUU_REQUIRE_PQC_TLS"),
     })
 }
@@ -2359,6 +2361,21 @@ fn new_fetch_error(ctx: *mut JSContext, msg: &str) -> JSValue {
 /// method-conversion rules.
 const CURLOPT_HTTPGET: c_int = 80;
 
+const PQC_TLS_UNAVAILABLE: &str = "E_PQC_TLS_UNAVAILABLE: libcurl could not enforce X25519MLKEM768";
+
+unsafe fn set_pqc_tls(easy: *mut curl::Curl) -> Result<(), &'static str> {
+    if !sofuu_ffi::curl::tls_posture().x25519mlkem768
+        || curl::curl_easy_setopt(easy, curl::CURLOPT_SSL_EC_CURVES, c"X25519MLKEM768".as_ptr()) != 0
+        || curl::curl_easy_setopt(easy, curl::CURLOPT_SSLVERSION, curl::CURL_SSLVERSION_TLSV1_3) != 0
+        || curl::curl_easy_setopt(easy, curl::CURLOPT_SSL_SESSIONID_CACHE, 0 as c_long) != 0
+        || curl::curl_easy_setopt(easy, curl::CURLOPT_FRESH_CONNECT, 1 as c_long) != 0
+        || curl::curl_easy_setopt(easy, curl::CURLOPT_FORBID_REUSE, 1 as c_long) != 0
+    {
+        return Err(PQC_TLS_UNAVAILABLE);
+    }
+    Ok(())
+}
+
 /// Re-issue the transfer at the next redirect hop. On Err(reason) the
 /// caller rejects the fetch promise with that message.
 unsafe fn redirect_reissue(
@@ -2373,6 +2390,12 @@ unsafe fn redirect_reissue(
     }
     if let Some(reason) = ssrf_url_reject(next_url, policy_loopback_ok((*req).ctx)) {
         return Err(reason);
+    }
+    if (*req).require_pqc_tls {
+        if !url_parts(next_url).is_some_and(|(scheme, _, _)| scheme.eq_ignore_ascii_case("https")) {
+            return Err("E_PQC_TLS_UNAVAILABLE: strict HTTPS fetch refused an HTTP redirect");
+        }
+        set_pqc_tls(easy)?;
     }
     /* H-02(b): the policy's host rules bind every hop, not just the URL the
      * caller asked for — otherwise `net.deny: ["*.evil.example"]` is one 302
@@ -2497,8 +2520,9 @@ unsafe extern "C" fn js_sofuu_fetch(
     // fetch('http://127.0.0.1:…') local servers, so only the metadata
     // endpoint is denied here — the wire-level opensocket guard plus the
     // manual per-hop redirect re-issue below handle the rest (net-4).
+    let url_str = CStr::from_ptr(url_ptr).to_string_lossy();
+    let require_pqc_tls = crate::rt::policy::env_truthy("SOFUU_REQUIRE_PQC_TLS");
     {
-        let url_str = CStr::from_ptr(url_ptr).to_string_lossy();
         if let Some(reason) = ssrf_url_reject(&url_str, policy_loopback_ok(ctx)) {
             qjs::sofuu_js_free_cstring(ctx, url_ptr);
             /* JR-090: report the guard's own reason, not one fixed string
@@ -2514,20 +2538,16 @@ unsafe extern "C" fn js_sofuu_fetch(
             qjs::sofuu_js_free_cstring(ctx, url_ptr);
             return qjs::JS_ThrowTypeError(ctx, c"fetch blocked: http(s) only".as_ptr());
         }
+        if require_pqc_tls
+            && !url_parts(&url_str).is_some_and(|(scheme, _, _)| scheme.eq_ignore_ascii_case("https"))
+        {
+            qjs::sofuu_js_free_cstring(ctx, url_ptr);
+            return qjs::JS_ThrowTypeError(ctx, c"E_PQC_TLS_UNAVAILABLE: strict fetch requires HTTPS".as_ptr());
+        }
         if let Some(code) = crate::rt::fault_inject::take("fetch") {
             qjs::sofuu_js_free_cstring(ctx, url_ptr);
             let msg = CString::new(format!("{code}: injected fault at fetch")).unwrap_or_default();
             return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), msg.as_ptr());
-        }
-        if url_str.to_ascii_lowercase().starts_with("https://")
-            && crate::rt::policy::env_truthy("SOFUU_REQUIRE_PQC_TLS")
-            && !sofuu_ffi::curl::tls_posture().x25519mlkem768
-        {
-            qjs::sofuu_js_free_cstring(ctx, url_ptr);
-            return qjs::JS_ThrowTypeError(
-                ctx,
-                c"E_PQC_TLS_UNAVAILABLE: active libcurl TLS backend does not support X25519MLKEM768 (set SOFUU_REQUIRE_PQC_TLS=0 or pin an OpenSSL>=3.5 libcurl)".as_ptr(),
-            );
         }
         /* H-02(b) (AUDIT-2026-10-29): the policy's network rules used to be
          * advisory here — sofuu.policy.explain({'op':'net.fetch'}) answered
@@ -2559,6 +2579,7 @@ unsafe extern "C" fn js_sofuu_fetch(
      * that was in force when the caller asked (see FetchReq.policy_*). */
     let net_policy = crate::rt::policy::net_policy(ctx);
     let mut req = Box::new(FetchReq {
+        require_pqc_tls,
         magic: REQ_MAGIC,
         ctx,
         promise: ptr::null_mut(),
@@ -2590,6 +2611,15 @@ unsafe extern "C" fn js_sofuu_fetch(
         qjs::sofuu_js_free_cstring(ctx, url_ptr);
         let reason_c = CString::new(reason).unwrap_or_default();
         return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), reason_c.as_ptr());
+    }
+
+    if require_pqc_tls {
+        if let Err(reason) = set_pqc_tls(req.easy) {
+            let reason = CString::new(reason).unwrap_or_default();
+            curl::curl_easy_cleanup(req.easy);
+            qjs::sofuu_js_free_cstring(ctx, url_ptr);
+            return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), reason.as_ptr());
+        }
     }
 
     curl::curl_easy_setopt(req.easy, curl::CURLOPT_URL, url_ptr);
@@ -4041,6 +4071,7 @@ function go(f) {
             let easy = curl::curl_easy_init();
             assert!(!easy.is_null());
             let req = Box::into_raw(Box::new(FetchReq {
+                require_pqc_tls: false,
                 magic: REQ_MAGIC,
                 ctx,
                 promise: ptr::null_mut(),

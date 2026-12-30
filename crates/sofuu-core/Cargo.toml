@@ -27,7 +27,12 @@ web-legacy = []
 # ML-DSA-65 host identity + ChaCha20-Poly1305 frames in rt/pqc_lan.rs).
 # Off by default: the stripped crypto footprint (~345 KB) cannot fit the
 # lean release size cap, so only opt-in builds carry it.
-pqc-lan = []
+pqc-lan = ["experimental-pqc-rust"]
+experimental-pqc-rust = ["dep:sofuu-pqc", "sofuu-pqc/experimental-pqc-rust"]
+crypto-aws-lc = ["dep:aws-lc-rs"]
+alloc-system-default = ["sofuu-alloc/alloc-system-default"]
+tls-openssl = ["sofuu-ffi/tls-openssl"]
+wasm-wasmtime = ["dep:wasmtime"]
 
 [[bin]]
 name = "sofuu"
@@ -44,7 +49,12 @@ path = "src/micro_main.rs"
 [dependencies]
 sofuu-ffi = { path = "../sofuu-ffi" }
 sofuu-alloc = { path = "../sofuu-alloc" }
-sofuu-pqc = { path = "../sofuu-pqc" }
+sofuu-pqc = { path = "../sofuu-pqc", default-features = false, optional = true }
+ring = "0.17.14"
+aws-lc-rs = { version = "1.20", features = ["unstable"], optional = true }
+md-5 = "0.10.6"
+hmac-compat = { package = "hmac", version = "0.12.1" }
+wasmtime = { version = "43.0", default-features = false, features = ["cranelift", "runtime", "std"], optional = true }
 # MS2/MS4: hot pure-compute kernels compiled at opt-level 3 (see workspace
 # profile override); keeps them out of the size-optimized core crate.
 sofuu-kernels = { path = "../sofuu-kernels" }
@@ -56,9 +66,6 @@ libc = "0.2"
 # default-features off to keep the 5MB cap: no rayon, no extra format glue.
 png = { version = "0.17", default-features = false }
 jpeg-decoder = { version = "0.3", default-features = false }
-# sofuu.crypto: RS256 JWT verification (public-key modular exponentiation).
-# num-bigint is pure Rust and keeps the no-OpenSSL posture.
-num-bigint = { version = "0.4", default-features = false, features = ["std"] }
 # MS4.6: zero-copy request-head parsing. Replaces the vendored C http-parser
 # on the server read path; the parser borrows the connection buffer instead
 # of handing fragments to C callbacks.

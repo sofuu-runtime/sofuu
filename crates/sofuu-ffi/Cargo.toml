@@ -9,6 +9,9 @@ description = "Safe FFI bindings to the Sofuu C core (QuickJS, libuv, SIMD, QTSQ
 name = "sofuu_ffi"
 crate-type = ["staticlib", "rlib"]
 
+[features]
+tls-openssl = []
+
 [dependencies]
 sofuu-alloc = { path = "../sofuu-alloc" }
 libc = "0.2"

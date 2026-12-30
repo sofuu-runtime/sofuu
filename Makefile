@@ -397,7 +397,7 @@ DESKTOP_DIR = sofuu-desktop
 desktop:
 	@echo "  \033[36mTAURI\033[0m  sofuu-desktop (release .app/.dmg)"
 	cd $(DESKTOP_DIR) && npm install --no-audit --no-fund && npm run tauri build
-	@echo "  \033[32m✓\033[0m bundle: target/release/bundle/ (src-tauri is a workspace member)"
+	@echo "  \033[32m✓\033[0m bundle: target/release/bundle/ (Tauri app builds from sofuu-desktop/)"
 
 # U7 renamed the Tauri build to an explicit companion target; `desktop`
 # remains as the historical alias so PLAN-DESKTOP docs stay valid.

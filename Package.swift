@@ -9,7 +9,7 @@
 // executable-memory policy is satisfied by design (no JIT).
 //
 // Usage:
-//   .package(url: "https://github.com/sofuu-runtime/sofuu.git", from: "0.2.0")
+//   .package(url: "https://github.com/sofuu-runtime/sofuu.git", from: "0.3.0-beta")
 //   // then depend on the "Sofuu" product
 //
 // The binary target resolves the `libsofuu.xcframework` that the matching

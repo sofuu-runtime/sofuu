@@ -10,7 +10,7 @@
 # by design).
 #
 # Install:
-#   pod 'Sofuu', '~> 0.2'
+#   pod 'Sofuu', '~> 0.3.0-beta'
 #
 # Then `import Sofuu` (the binary module) or `import SofuuBridge` (the typed
 # Swift layer) — the same two products the Swift package exposes.

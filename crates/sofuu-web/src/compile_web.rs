@@ -369,20 +369,45 @@ fn encode_archive(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+fn is_safe_archive_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return false;
+    }
+    let mut saw_normal = false;
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(_) => saw_normal = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    saw_normal
+}
+
 fn decode_archive(buf: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     let mut at = 0usize;
-    let n = u32::from_le_bytes(buf.get(at..at + 4)?.try_into().ok()?) as usize;
-    at += 4;
+    let end = at.checked_add(4)?;
+    let n = u32::from_le_bytes(buf.get(at..end)?.try_into().ok()?) as usize;
+    at = end;
     let mut out = Vec::with_capacity(n.min(4096));
     for _ in 0..n {
-        let plen = u32::from_le_bytes(buf.get(at..at + 4)?.try_into().ok()?) as usize;
-        at += 4;
-        let path = String::from_utf8(buf.get(at..at + plen)?.to_vec()).ok()?;
-        at += plen;
-        let dlen = u32::from_le_bytes(buf.get(at..at + 4)?.try_into().ok()?) as usize;
-        at += 4;
-        let data = buf.get(at..at + dlen)?.to_vec();
-        at += dlen;
+        let end = at.checked_add(4)?;
+        let plen = u32::from_le_bytes(buf.get(at..end)?.try_into().ok()?) as usize;
+        at = end;
+        let end = at.checked_add(plen)?;
+        let path = String::from_utf8(buf.get(at..end)?.to_vec()).ok()?;
+        if !is_safe_archive_path(&path) {
+            return None;
+        }
+        at = end;
+        let end = at.checked_add(4)?;
+        let dlen = u32::from_le_bytes(buf.get(at..end)?.try_into().ok()?) as usize;
+        at = end;
+        let end = at.checked_add(dlen)?;
+        let data = buf.get(at..end)?.to_vec();
+        at = end;
         out.push((path, data));
     }
     Some(out)
@@ -599,7 +624,15 @@ pub fn try_serve_embedded() -> Option<i32> {
         if crate::aot::stopping() {
             return Some(0);
         }
+        if !is_safe_archive_path(rel) {
+            eprintln!("sofuu-web-server: refusing unsafe archive path: {}", rel);
+            return Some(1);
+        }
         let dest = dir.join(rel);
+        if !dest.starts_with(&dir) {
+            eprintln!("sofuu-web-server: refusing archive path outside target dir: {}", rel);
+            return Some(1);
+        }
         if let Some(parent) = dest.parent() {
             if let Err(e) = fs::create_dir_all(parent) {
                 eprintln!("sofuu-web-server: cannot extract: {}", e);
@@ -732,5 +765,22 @@ mod tests {
             assert!(dir.is_dir());
         }
         assert!(!dir.exists(), "ExtractGuard must remove the extracted dir");
+    }
+
+    #[test]
+    fn decode_archive_rejects_zip_slip_and_overflow() {
+        assert!(!is_safe_archive_path("../escape"));
+        assert!(!is_safe_archive_path("/etc/passwd"));
+        assert!(!is_safe_archive_path("a\\b"));
+        assert!(!is_safe_archive_path("a\0b"));
+        assert!(is_safe_archive_path("assets/app.js"));
+
+        let bad = encode_archive(&[("../evil".to_string(), b"x".to_vec())]);
+        assert!(decode_archive(&bad).is_none());
+
+        let mut overflow = Vec::new();
+        overflow.extend_from_slice(&1u32.to_le_bytes());
+        overflow.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_archive(&overflow).is_none());
     }
 }

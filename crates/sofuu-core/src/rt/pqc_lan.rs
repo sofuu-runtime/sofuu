@@ -163,16 +163,42 @@ fn host_seed_path() -> Option<std::path::PathBuf> {
 }
 
 fn write_seed_file(path: &std::path::Path, seed: &[u8; HOST_SEED_LEN]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    use std::io::Write;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, format!("{}\n", hex_encode(seed)))?;
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pqc-seed"),
+        std::process::id()
+    );
+    let tmp_path = match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => std::path::PathBuf::from(tmp_name),
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    Ok(())
+    let _ = std::fs::remove_file(&tmp_path);
+    let res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(format!("{}\n", hex_encode(seed)).as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res
 }
 
 fn host_identity() -> Result<&'static HostIdentity, String> {
@@ -302,10 +328,18 @@ fn open_frame(session_id: &str, frame_b64: &str, aad: &[u8]) -> Result<Vec<u8>, 
     })
 }
 
-fn arg_string(ctx: *mut JSContext, argv: *const sofuu_ffi::qjs::JSValueConst, i: i32) -> String {
-    // SAFETY: callers pass the QuickJS argv array; index is bounds-checked
-    // by the argc the shim received (all our globals require full arity).
-    unsafe { js_to_string(ctx, *argv.add(i as usize)) }.unwrap_or_default()
+fn arg_string(
+    ctx: *mut JSContext,
+    argc: std::os::raw::c_int,
+    argv: *const sofuu_ffi::qjs::JSValueConst,
+    i: i32,
+) -> Result<String, &'static str> {
+    if i < 0 || i >= argc || argv.is_null() {
+        return Err("E_INVALID_ARG: missing required argument");
+    }
+    // SAFETY: `0 <= i < argc` and `argv` is non-null.
+    unsafe { js_to_string(ctx, *argv.add(i as usize)) }
+        .ok_or("E_INVALID_ARG: argument must be a string")
 }
 
 unsafe extern "C" fn js_server_hello(
@@ -328,12 +362,15 @@ unsafe extern "C" fn js_server_hello(
 unsafe extern "C" fn js_handshake(
     ctx: *mut JSContext,
     _this: sofuu_ffi::qjs::JSValueConst,
-    _argc: std::os::raw::c_int,
+    argc: std::os::raw::c_int,
     argv: *const sofuu_ffi::qjs::JSValueConst,
 ) -> JSValue {
-    let reply = match handshake_inner(&arg_string(ctx, argv, 0), &arg_string(ctx, argv, 1)) {
-        Ok(v) => v,
-        Err(e) => err_json(&e),
+    let reply = match (arg_string(ctx, argc, argv, 0), arg_string(ctx, argc, argv, 1)) {
+        (Ok(ct), Ok(nonce)) => match handshake_inner(&ct, &nonce) {
+            Ok(v) => v,
+            Err(e) => err_json(&e),
+        },
+        (Err(e), _) | (_, Err(e)) => err_json(e),
     };
     js_new_string(ctx, &reply)
 }
@@ -381,12 +418,15 @@ fn handshake_inner(ct_hex: &str, nonce_hex: &str) -> Result<String, String> {
 unsafe extern "C" fn js_client_hello(
     ctx: *mut JSContext,
     _this: sofuu_ffi::qjs::JSValueConst,
-    _argc: std::os::raw::c_int,
+    argc: std::os::raw::c_int,
     argv: *const sofuu_ffi::qjs::JSValueConst,
 ) -> JSValue {
-    let reply = match client_hello_inner(&arg_string(ctx, argv, 0)) {
-        Ok(v) => v,
-        Err(e) => err_json(&e),
+    let reply = match arg_string(ctx, argc, argv, 0) {
+        Ok(pk) => match client_hello_inner(&pk) {
+            Ok(v) => v,
+            Err(e) => err_json(&e),
+        },
+        Err(e) => err_json(e),
     };
     js_new_string(ctx, &reply)
 }
@@ -422,17 +462,20 @@ fn client_hello_inner(server_hybrid_pub_hex: &str) -> Result<String, String> {
 unsafe extern "C" fn js_verify_identity(
     ctx: *mut JSContext,
     _this: sofuu_ffi::qjs::JSValueConst,
-    _argc: std::os::raw::c_int,
+    argc: std::os::raw::c_int,
     argv: *const sofuu_ffi::qjs::JSValueConst,
 ) -> JSValue {
-    let ok = verify_identity_inner(
-        &arg_string(ctx, argv, 0),
-        &arg_string(ctx, argv, 1),
-        &arg_string(ctx, argv, 2),
-        &arg_string(ctx, argv, 3),
-        &arg_string(ctx, argv, 4),
-        &arg_string(ctx, argv, 5),
-    );
+    let (Ok(a0), Ok(a1), Ok(a2), Ok(a3), Ok(a4), Ok(a5)) = (
+        arg_string(ctx, argc, argv, 0),
+        arg_string(ctx, argc, argv, 1),
+        arg_string(ctx, argc, argv, 2),
+        arg_string(ctx, argc, argv, 3),
+        arg_string(ctx, argc, argv, 4),
+        arg_string(ctx, argc, argv, 5),
+    ) else {
+        return js_new_string(ctx, "false");
+    };
+    let ok = verify_identity_inner(&a0, &a1, &a2, &a3, &a4, &a5);
     js_new_string(ctx, if ok { "true" } else { "false" })
 }
 
@@ -481,16 +524,19 @@ fn verify_identity_inner(
 unsafe extern "C" fn js_seal(
     ctx: *mut JSContext,
     _this: sofuu_ffi::qjs::JSValueConst,
-    _argc: std::os::raw::c_int,
+    argc: std::os::raw::c_int,
     argv: *const sofuu_ffi::qjs::JSValueConst,
 ) -> JSValue {
-    let reply = match seal_frame(
-        &arg_string(ctx, argv, 0),
-        arg_string(ctx, argv, 1).as_bytes(),
-        arg_string(ctx, argv, 2).as_bytes(),
+    let reply = match (
+        arg_string(ctx, argc, argv, 0),
+        arg_string(ctx, argc, argv, 1),
+        arg_string(ctx, argc, argv, 2),
     ) {
-        Ok(v) => v,
-        Err(e) => err_json(&e),
+        (Ok(sid), Ok(pt), Ok(aad)) => match seal_frame(&sid, pt.as_bytes(), aad.as_bytes()) {
+            Ok(v) => v,
+            Err(e) => err_json(&e),
+        },
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => err_json(e),
     };
     js_new_string(ctx, &reply)
 }
@@ -498,19 +544,22 @@ unsafe extern "C" fn js_seal(
 unsafe extern "C" fn js_open(
     ctx: *mut JSContext,
     _this: sofuu_ffi::qjs::JSValueConst,
-    _argc: std::os::raw::c_int,
+    argc: std::os::raw::c_int,
     argv: *const sofuu_ffi::qjs::JSValueConst,
 ) -> JSValue {
-    let reply = match open_frame(
-        &arg_string(ctx, argv, 0),
-        &arg_string(ctx, argv, 1),
-        arg_string(ctx, argv, 2).as_bytes(),
+    let reply = match (
+        arg_string(ctx, argc, argv, 0),
+        arg_string(ctx, argc, argv, 1),
+        arg_string(ctx, argc, argv, 2),
     ) {
-        Ok(pt) => match String::from_utf8(pt) {
-            Ok(text) => format!("{{\"text\":{:?}}}", text),
-            Err(_) => err_json("plaintext is not valid UTF-8"),
+        (Ok(sid), Ok(frame), Ok(aad)) => match open_frame(&sid, &frame, aad.as_bytes()) {
+            Ok(pt) => match String::from_utf8(pt) {
+                Ok(text) => format!("{{\"text\":{:?}}}", text),
+                Err(_) => err_json("plaintext is not valid UTF-8"),
+            },
+            Err(e) => err_json(&e),
         },
-        Err(e) => err_json(&e),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => err_json(e),
     };
     js_new_string(ctx, &reply)
 }
@@ -571,5 +620,19 @@ mod tests {
         let got = host_seed().expect("explicit hex seed must be accepted");
         std::env::remove_var("SOFUU_PQC_HOST_SEED");
         assert_eq!(got, [0xab; HOST_SEED_LEN]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_seed_file_creates_mode_0600_atomically() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sofuu-pqc-seed-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("pqc-host-seed.hex");
+        let seed = [0x42u8; HOST_SEED_LEN];
+        write_seed_file(&path, &seed).expect("write_seed_file");
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "seed file must be mode 0600, got {mode:o}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

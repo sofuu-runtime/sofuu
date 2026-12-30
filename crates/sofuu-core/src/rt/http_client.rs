@@ -2435,10 +2435,15 @@ unsafe fn redirect_reissue(
             (*req).req_headers = ptr::null_mut();
         }
         for (k, v) in &(*req).headers_vec {
-            if k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie") {
+            if k.eq_ignore_ascii_case("authorization")
+                || k.eq_ignore_ascii_case("proxy-authorization")
+                || k.eq_ignore_ascii_case("cookie")
+            {
                 continue;
             }
-            let hc = CString::new(format!("{}: {}", k, v)).unwrap_or_default();
+            let Ok(hc) = CString::new(format!("{}: {}", k, v)) else {
+                continue;
+            };
             /* P3 (AUDIT-2026-09-07): append returns NULL on OOM and the old
              * code assigned it straight over the live list — the rebuilt
              * header set was lost (and the partial list leaked), so the

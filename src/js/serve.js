@@ -376,12 +376,15 @@
         var raw = sofuu.policy.get();
         return raw ? JSON.parse(raw) : {};
       }
-    } catch (e) { /* a policy document that does not parse falls back to '{}', which policyVerdict reads as no rule. */ }
+    } catch (e) {
+      return { __corrupt: true, __error: String((e && e.message) || e) };
+    }
     return {};
   }
 
   function authMode() {
     var p = policy();
+    if (p && p.__corrupt) return 'bearer';
     var a = p && p.http && p.http.auth;
     return (a === 'none') ? 'none' : 'bearer';
   }
@@ -389,16 +392,25 @@
   function policyVerdict(path, method, tenantPolicy) {
     try {
       if (sofuu.policy && typeof sofuu.policy.evaluate === 'function') {
-        var g = JSON.parse(sofuu.policy.evaluate({ op: 'http.request', path: path, method: method }));
-        if (g && g.decision === 'deny') return g;
+        var raw = sofuu.policy.evaluate({ op: 'http.request', path: path, method: method });
+        var g = JSON.parse(raw);
+        if (!g || typeof g.decision !== 'string') {
+          return { decision: 'deny', rule: 'R7/http.policy', reason: 'invalid policy verdict' };
+        }
+        if (g.decision === 'deny') return g;
         if (tenantPolicy) {
           var t = JSON.parse(sofuu.policy.evaluate({ op: 'http.request', path: path, method: method }, tenantPolicy));
-          if (t && t.decision === 'deny') return t;
+          if (!t || typeof t.decision !== 'string') {
+            return { decision: 'deny', rule: 'R7/http.policy', reason: 'invalid tenant policy verdict' };
+          }
+          if (t.decision === 'deny') return t;
         }
-        return g || { decision: 'allow', rule: '', reason: '' };
+        return g;
       }
-    } catch (e) { /* an unreadable verdict is treated as no verdict below; the caller decides, not this parse. */ }
-    return { decision: 'allow', rule: '', reason: '' };
+    } catch (e) {
+      return { decision: 'deny', rule: 'R7/http.policy', reason: 'policy evaluation failed' };
+    }
+    return { decision: 'deny', rule: 'R7/http.policy', reason: 'policy evaluator unavailable' };
   }
 
   /* ── response helpers ────────────────────────────────────────── */

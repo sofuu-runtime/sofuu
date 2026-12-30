@@ -531,6 +531,72 @@ fn fs_mode_and_roots(policy: &serde_json::Value, key: &str) -> (String, Vec<Stri
 }
 
 /// Glob match with `*` (any run, including empty) and `?` (one char).
+/// Boundary-anchored command prefix match: requires exact equality or a
+/// whitespace argument separator so `/usr/bin/mcp` never allows
+/// `/usr/bin/mcp-evil` or `/usr/bin/mcp;curl`.
+fn cmd_prefix_matches(command: &str, allowed: &str) -> bool {
+    let command = command.trim();
+    let allowed = allowed.trim();
+    if allowed.is_empty() {
+        return false;
+    }
+    command == allowed
+        || command
+            .strip_prefix(allowed)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+/// Normalize an HTTP request path for policy prefix checks: percent-decode
+/// (two passes for double-encoding), drop query/fragment, collapse `//` and
+/// `.`/`..` segments.
+fn normalize_http_path(raw: &str) -> String {
+    fn pct_decode(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    fn hex_val(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    if raw.is_empty() {
+        return String::new();
+    }
+    let decoded = pct_decode(&pct_decode(raw));
+    let no_q = decoded.split(['?', '#']).next().unwrap_or("");
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in no_q.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s),
+        }
+    }
+    if segs.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segs.join("/"))
+    }
+}
+
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -907,9 +973,13 @@ pub fn evaluate(req: &serde_json::Value, policy: &serde_json::Value) -> serde_js
     }
 
     /* ── inbound HTTP (serve routes; H1) ───────────────────────── */
-    if op == "http.request" && !path.is_empty() {
+    let norm_path = normalize_http_path(path);
+    if op == "http.request" && !norm_path.is_empty() {
         let deny = list_at(policy, &["http", "deny"]);
-        if deny.iter().any(|p| path.starts_with(p.as_str())) {
+        if deny.iter().any(|p| {
+            let dp = normalize_http_path(p.as_str());
+            norm_path.starts_with(dp.as_str())
+        }) {
             return decision(
                 "deny",
                 "R7.6/http.deny",
@@ -998,7 +1068,7 @@ pub fn evaluate(req: &serde_json::Value, policy: &serde_json::Value) -> serde_js
                 if let Some(a) = entry.as_str() {
                     return a == requested
                         || glob_match(a, requested)
-                        || (!command.is_empty() && command.starts_with(a));
+                        || (!command.is_empty() && cmd_prefix_matches(command, a));
                 }
                 if let Some(obj) = entry.as_object() {
                     if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
@@ -2336,7 +2406,7 @@ pub(crate) unsafe fn gate_mcp_server(
         if let Some(s) = entry.as_str() {
             if s == requested
                 || glob_match(s, requested)
-                || command.starts_with(s)
+                || cmd_prefix_matches(&command, s)
                 || resolved
                     .as_ref()
                     .is_some_and(|p| p.to_string_lossy() == s)
@@ -2802,9 +2872,26 @@ mod tests {
             "R7.6/http.deny"
         );
         assert_eq!(
-            eval(serde_json::json!({"op":"http.request","path":"/v1/chat/completions"}), p),
+            eval(serde_json::json!({"op":"http.request","path":"/v1/chat/completions"}), p.clone()),
             "allow"
         );
+        assert_eq!(
+            eval(serde_json::json!({"op":"http.request","path":"/v1/foo/../tools/bash"}), p.clone()),
+            "deny"
+        );
+        assert_eq!(
+            eval(serde_json::json!({"op":"http.request","path":"//v1/%2e%2e/v1/tools"}), p),
+            "deny"
+        );
+    }
+
+    #[test]
+    fn mcp_connect_prefix_requires_token_boundary() {
+        assert!(cmd_prefix_matches("/usr/local/bin/my-mcp", "/usr/local/bin/my-mcp"));
+        assert!(cmd_prefix_matches("/usr/local/bin/my-mcp --stdio", "/usr/local/bin/my-mcp"));
+        assert!(!cmd_prefix_matches("/usr/local/bin/my-mcp-evil", "/usr/local/bin/my-mcp"));
+        assert!(!cmd_prefix_matches("npx @safe/mcp; curl evil", "npx @safe/mcp"));
+        assert!(!cmd_prefix_matches("/usr/bin/anything", ""));
     }
 
     #[test]

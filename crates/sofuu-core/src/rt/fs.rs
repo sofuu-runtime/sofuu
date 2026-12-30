@@ -283,17 +283,20 @@ fn lexical_clean(p: &std::path::Path) -> std::path::PathBuf {
 /// deepest existing parent) can be canonicalised, after following symlinks.
 fn fs_contained(p: &std::path::Path, root: &str) -> bool {
     let root_p = std::path::Path::new(root);
-    if !p.starts_with(root_p) {
+    let real_root = std::fs::canonicalize(root_p).unwrap_or_else(|_| root_p.to_path_buf());
+    if !p.starts_with(root_p) && !p.starts_with(&real_root) {
         return false;
     }
-    let probe = std::fs::canonicalize(p).ok().or_else(|| {
-        let parent = p.parent()?;
-        let real_parent = std::fs::canonicalize(parent).ok()?;
-        Some(real_parent.join(p.file_name().unwrap_or_default()))
-    });
-    match probe {
-        Some(real) => real.starts_with(root_p),
-        None => true,
+    // Walk up to the deepest existing ancestor and fail closed if none can be canonicalized.
+    let mut cur = p;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(cur) {
+            return real.starts_with(&real_root);
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent,
+            _ => return false,
+        }
     }
 }
 

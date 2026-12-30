@@ -173,8 +173,15 @@ pub fn parse_target(target: &str) -> (String, HashMap<String, String>) {
     (path, query)
 }
 
-fn read_chunked(stream: &mut TcpStream, first: &[u8]) -> io::Result<Vec<u8>> {
-    // Small chunked reader. "first" holds bytes already read past the head.
+const MAX_HEAD_BYTES: usize = 128 * 1024;
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+fn has_header_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+fn read_chunked(stream: &mut impl Read, first: &[u8]) -> io::Result<Vec<u8>> {
+    // Bounded chunked reader. "first" holds bytes already read past the head.
     let mut pending: Vec<u8> = first.to_vec();
     let mut body = Vec::new();
     let mut pos = 0usize;
@@ -183,13 +190,30 @@ fn read_chunked(stream: &mut TcpStream, first: &[u8]) -> io::Result<Vec<u8>> {
         loop {
             if let Some(rel) = pending[pos..].windows(2).position(|w| w == b"\r\n") {
                 let line = String::from_utf8_lossy(&pending[pos..pos + rel]).to_string();
-                let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
-                    .unwrap_or(0);
-                pos += rel + 2;
+                let size_str = line.split(';').next().unwrap_or("").trim();
+                let size = usize::from_str_radix(size_str, 16).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size")
+                })?;
+                pos = pos
+                    .checked_add(rel + 2)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk offset overflow"))?;
                 if size == 0 {
                     return Ok(body);
                 }
-                while pending.len() < pos + size + 2 {
+                let next_total = body.len().checked_add(size).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "request body too large")
+                })?;
+                if next_total > MAX_BODY_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "request body too large",
+                    ));
+                }
+                let need = pos
+                    .checked_add(size)
+                    .and_then(|v| v.checked_add(2))
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk size overflow"))?;
+                while pending.len() < need {
                     let n = stream.read(&mut tmp)?;
                     if n == 0 {
                         break;
@@ -207,7 +231,15 @@ fn read_chunked(stream: &mut TcpStream, first: &[u8]) -> io::Result<Vec<u8>> {
                 if pending.get(pos..pos + 2) == Some(b"\r\n") {
                     pos += 2;
                 }
+                pending.drain(..pos);
+                pos = 0;
                 break;
+            }
+            if pending.len().saturating_sub(pos) > MAX_HEAD_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "chunk header too large",
+                ));
             }
             let n = stream.read(&mut tmp)?;
             if n == 0 {
@@ -282,7 +314,7 @@ pub fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
             .trim()
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad Content-Length"))?;
-        if len > 32 * 1024 * 1024 {
+        if len > MAX_BODY_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "request body too large",
@@ -292,7 +324,10 @@ pub fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         while body.len() < len {
             let n = stream.read(&mut tmp)?;
             if n == 0 {
-                break;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "request body truncated",
+                ));
             }
             body.extend_from_slice(&tmp[..n]);
         }
@@ -325,6 +360,12 @@ impl Response {
         let mut has_ct = false;
         let mut has_conn = false;
         for (k, v) in &self.headers {
+            if has_header_ctl(k) || has_header_ctl(v) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "response header contains invalid control characters",
+                ));
+            }
             if k.eq_ignore_ascii_case("content-type") {
                 has_ct = true;
             }
@@ -353,6 +394,7 @@ impl Response {
 
 /// Read a raw head from a stream (used by the websocket upgrade path).
 pub fn read_request_head_only(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
     loop {
@@ -363,6 +405,12 @@ pub fn read_request_head_only(stream: &mut TcpStream) -> io::Result<Option<Vec<u
         buf.extend_from_slice(&tmp[..n]);
         if find_header_end(&buf).is_some() {
             return Ok(Some(buf));
+        }
+        if buf.len() > MAX_HEAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP head too large",
+            ));
         }
     }
 }
@@ -377,5 +425,31 @@ mod tests {
         assert_eq!(p, "/a b");
         assert_eq!(q.get("x").map(String::as_str), Some("1"));
         assert_eq!(q.get("y").map(String::as_str), Some("hello world"));
+    }
+
+    #[test]
+    fn read_chunked_rejects_bad_size_and_overflow() {
+        let mut bad = io::Cursor::new(b"nothex\r\nabc\r\n0\r\n\r\n".to_vec());
+        let err = read_chunked(&mut bad, &[]).expect_err("must reject invalid hex");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let mut ok = io::Cursor::new(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec());
+        assert_eq!(read_chunked(&mut ok, &[]).expect("valid chunked"), b"hello world");
+
+        let mut big = io::Cursor::new(b"2000001\r\n".to_vec());
+        let err = read_chunked(&mut big, &[]).expect_err("must enforce 32 MiB cap");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn response_write_to_rejects_crlf_headers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let (_server, _) = listener.accept().expect("accept");
+        let mut resp = Response::new(200);
+        resp.set_header("X-Test", "ok\r\nX-Evil: 1");
+        let err = resp.write_to(&mut client, false).expect_err("must reject CRLF header");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

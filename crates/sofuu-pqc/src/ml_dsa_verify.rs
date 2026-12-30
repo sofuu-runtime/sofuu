@@ -29,6 +29,7 @@ pub(crate) struct Params {
     pub(crate) omega: usize,
     pub(crate) ctilde_bytes: usize,
     pub(crate) tau: usize,
+    pub(crate) beta: i32,
 }
 
 #[inline]
@@ -336,7 +337,7 @@ pub(crate) fn verify(p: &Params, pk: &[u8], msg: &[u8], sig: &[u8], ctx: &[u8]) 
     for i in 0..p.l {
         let mut z = [0i32; N];
         unpack_poly(&mut z, &sig[p.ctilde_bytes + i * 640..], 20, true);
-        if !poly_chknorm(&z, GAMMA1 - 1) {
+        if !poly_chknorm(&z, GAMMA1 - p.beta) {
             return false;
         }
         poly_ntt(&mut z);

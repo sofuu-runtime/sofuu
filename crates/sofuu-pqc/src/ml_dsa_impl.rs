@@ -920,6 +920,7 @@ const VERIFY_PARAMS: crate::ml_dsa_verify::Params = crate::ml_dsa_verify::Params
     omega: OMEGA,
     ctilde_bytes: CTILDE_BYTES,
     tau: TAU,
+    beta: BETA,
 };
 
 /// Verify a signature. `ctx` must match the signing context.

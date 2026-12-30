@@ -350,7 +350,7 @@ pub(crate) fn dispatch_dev_request(
     // middleware.{ts,js}: runs before page/API/static dispatch except for
     // framework-internal module requests. A rewrite re-dispatches once without
     // re-running middleware, so a rewrite can never loop.
-    if allow_middleware && !path.starts_with("/_sofuu/") {
+    if allow_middleware && (!path.starts_with("/_sofuu/") || path.starts_with("/_sofuu/action/")) {
         match api::run_middleware(cfg, routes, req) {
             api::MiddlewareOutcome::Next => {}
             api::MiddlewareOutcome::Response(out) => return api_outcome_response(out),

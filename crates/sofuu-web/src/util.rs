@@ -301,11 +301,19 @@ pub fn normalize_url_path(p: &str) -> String {
 
 /// True when child stays inside parent (both canonicalized first if possible).
 pub fn is_within(parent: &Path, child: &Path) -> bool {
-    let p = parent
-        .canonicalize()
-        .unwrap_or_else(|_| parent.to_path_buf());
-    let c = child.canonicalize().unwrap_or_else(|_| child.to_path_buf());
-    c.starts_with(&p)
+    let Ok(p) = parent.canonicalize() else {
+        return false;
+    };
+    let mut cur = child;
+    loop {
+        if let Ok(real) = cur.canonicalize() {
+            return real.starts_with(&p);
+        }
+        match cur.parent() {
+            Some(next) if next != cur => cur = next,
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]

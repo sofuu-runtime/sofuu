@@ -218,7 +218,7 @@ pub(crate) fn dispatch_preview_request(
     let method = req.method.to_ascii_uppercase();
     let path = req.path.clone();
 
-    if allow_middleware && !path.starts_with("/_sofuu/") {
+    if allow_middleware && (!path.starts_with("/_sofuu/") || path.starts_with("/_sofuu/action/")) {
         match crate::api::run_middleware(cfg, routes, req) {
             crate::api::MiddlewareOutcome::Next => {}
             crate::api::MiddlewareOutcome::Response(out) => return dev::api_outcome_response(out),

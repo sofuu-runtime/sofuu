@@ -139,6 +139,12 @@ fn parse_upstream(raw: &[u8]) -> Option<Response> {
     Some(r)
 }
 
+const MAX_PROXY_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn has_header_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
 fn forward(prefix: &str, target: &str, req: &Request) -> Response {
     if target.trim().to_ascii_lowercase().starts_with("https://") {
         return Response::json_error(
@@ -167,6 +173,13 @@ fn forward(prefix: &str, target: &str, req: &Request) -> Response {
     if let Some(i) = req.target.find('?') {
         path.push_str(&req.target[i..]);
     }
+    if has_header_ctl(&req.method) || has_header_ctl(&path) || has_header_ctl(&authority) {
+        return Response::json_error(
+            400,
+            "E_PROXY_BAD_REQUEST",
+            "Proxy request line or target contains invalid control characters",
+        );
+    }
     let mut head = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\n",
         req.method, path, authority
@@ -174,6 +187,13 @@ fn forward(prefix: &str, target: &str, req: &Request) -> Response {
     for (k, v) in &req.headers {
         if is_hop_by_hop(k) {
             continue;
+        }
+        if has_header_ctl(k) || has_header_ctl(v) {
+            return Response::json_error(
+                400,
+                "E_PROXY_BAD_REQUEST",
+                "Proxy request header contains invalid control characters",
+            );
         }
         head.push_str(&format!("{}: {}\r\n", k, v));
     }
@@ -200,8 +220,15 @@ fn forward(prefix: &str, target: &str, req: &Request) -> Response {
         return Response::json_error(502, "E_PROXY_WRITE", &format!("Proxy write failed: {}", e));
     }
     let mut raw = Vec::new();
-    if let Err(e) = stream.read_to_end(&mut raw) {
+    if let Err(e) = stream.take(MAX_PROXY_RESPONSE_BYTES + 1).read_to_end(&mut raw) {
         return Response::json_error(502, "E_PROXY_READ", &format!("Proxy read failed: {}", e));
+    }
+    if raw.len() as u64 > MAX_PROXY_RESPONSE_BYTES {
+        return Response::json_error(
+            502,
+            "E_PROXY_RESPONSE_TOO_LARGE",
+            "Proxy target response exceeded maximum allowed size",
+        );
     }
     match parse_upstream(&raw) {
         Some(r) => r,
@@ -222,6 +249,24 @@ pub fn try_proxy(cfg: &LoadedConfig, req: &Request) -> Option<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_crlf_in_target_path_and_headers() {
+        assert!(has_header_ctl("/api/\r\nX-Injected: 1"));
+        assert!(has_header_ctl("val\0ue"));
+        assert!(!has_header_ctl("/api/v1/users?id=1"));
+        let req = Request {
+            method: "GET".into(),
+            target: "/api/%0d%0aX-Injected:%201".into(),
+            path: "/api/\r\nX-Injected: 1".into(),
+            query: std::collections::HashMap::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            version: "HTTP/1.1".into(),
+        };
+        let resp = forward("/api", "http://127.0.0.1:9", &req);
+        assert_eq!(resp.status, 400);
+    }
 
     #[test]
     fn split_and_hop_helpers() {

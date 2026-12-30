@@ -1743,6 +1743,45 @@ unsafe fn check_multi_info_global() {
                 };
                 let err = qjs::JS_NewError(ctx);
                 qjs::sofuu_js_set_property_str(ctx, err, c"message".as_ptr(), qjs::sofuu_js_new_string(ctx, msg_c.as_ptr()));
+                // boundary-v1: classify pre-dispatch vs post-dispatch curl failures
+                // so drops after bytes may have left the process never trigger silent retries.
+                let env = if (*req).refused != 0 {
+                    crate::rt::boundary::BoundaryEnvelope::from_code(
+                        "E_PERMISSION_DENIED",
+                        crate::rt::boundary::SideEffectClass::ReadOnly,
+                        "",
+                    )
+                } else if (*req).cap_hit != 0 {
+                    crate::rt::boundary::BoundaryEnvelope::from_code(
+                        "E_SCHEMA",
+                        crate::rt::boundary::SideEffectClass::ReadOnly,
+                        "",
+                    )
+                } else {
+                    let pre_dispatch = matches!(
+                        return_code,
+                        3 | 5 | 6 | curl::CURLE_COULDNT_CONNECT // URL_MALFORMAT | RESOLVE_PROXY | RESOLVE_HOST | CONNECT
+                    );
+                    let se = if (*req).resp.is_null() {
+                        crate::rt::boundary::SideEffectClass::NonIdempotentWrite
+                    } else {
+                        crate::rt::boundary::SideEffectClass::ReadOnly
+                    };
+                    let code = if return_code == curl::CURLE_OPERATION_TIMEDOUT {
+                        "E_NETWORK_TIMEOUT"
+                    } else {
+                        "E_NETWORK"
+                    };
+                    crate::rt::boundary::classify_dispatch_failure(!pre_dispatch, code, se, "")
+                };
+                if let Ok(oc) = CString::new(env.outcome.as_str()) {
+                    qjs::sofuu_js_set_property_str(ctx, err, c"outcome".as_ptr(), qjs::sofuu_js_new_string(ctx, oc.as_ptr()));
+                }
+                qjs::sofuu_js_set_property_str(ctx, err, c"retryable".as_ptr(), qjs::sofuu_js_new_bool(ctx, i32::from(env.retryable)));
+                qjs::sofuu_js_set_property_str(ctx, err, c"degraded".as_ptr(), qjs::sofuu_js_new_bool(ctx, 0));
+                if env.outcome == crate::rt::boundary::Outcome::OutcomeUnknown {
+                    qjs::sofuu_js_set_property_str(ctx, err, c"outcome_unknown".as_ptr(), qjs::sofuu_js_new_bool(ctx, 1));
+                }
                 if !(*req).resp.is_null() {
                     /* Transfer error: end the stream with done. */
                     qjs::sofuu_js_free_value(ctx, err); /* not consumed below */

@@ -128,15 +128,29 @@ impl CliFailure {
     fn json(&self) -> serde_json::Value {
         match self {
             CliFailure::Kaze(err) => kaze_error_json(err, ""),
-            CliFailure::Bridge { code, message, diagnostic } => serde_json::json!({
-                "ok": false,
-                "status": Outcome::of_code(code).as_str(),
-                "code": code,
-                "error": crate::rt::diag_contract::redact_event_text(
-                    &crate::rt::diag_contract::truncate_chars(message, 64 * 1024),
-                ),
-                "diagnostic": diagnostic.clone().unwrap_or(serde_json::Value::Null),
-            }),
+            CliFailure::Bridge { code, message, diagnostic } => {
+                let env = crate::rt::boundary::BoundaryEnvelope::from_code(
+                    code,
+                    crate::rt::boundary::SideEffectClass::IrreversibleExternal,
+                    message,
+                );
+                let mut v = serde_json::json!({
+                    "ok": false,
+                    "status": Outcome::of_code(code).as_str(),
+                    "outcome": env.outcome.as_str(),
+                    "retryable": env.retryable,
+                    "degraded": env.degraded,
+                    "code": code,
+                    "error": crate::rt::diag_contract::redact_event_text(
+                        &crate::rt::diag_contract::truncate_chars(message, 64 * 1024),
+                    ),
+                    "diagnostic": diagnostic.clone().unwrap_or(serde_json::Value::Null),
+                });
+                if env.outcome == crate::rt::boundary::Outcome::OutcomeUnknown {
+                    v["outcome_unknown"] = serde_json::json!(true);
+                }
+                v
+            }
         }
     }
 
@@ -704,13 +718,21 @@ fn kaze_error_json(err: &sfs::KazeError, _path: &str) -> serde_json::Value {
     let error = crate::rt::diag_contract::redact_event_text(
         &crate::rt::diag_contract::truncate_chars(&err.message, 64 * 1024),
     );
-    serde_json::json!({
+    let env = err.to_boundary(false);
+    let mut v = serde_json::json!({
         "ok": false,
         "status": Outcome::of_code(&err.code).as_str(),
+        "outcome": env.outcome.as_str(),
+        "retryable": env.retryable,
+        "degraded": env.degraded,
         "code": &err.code,
         "error": error,
         "diagnostic": err.diagnostic(None).to_json(),
-    })
+    });
+    if env.outcome == crate::rt::boundary::Outcome::OutcomeUnknown {
+        v["outcome_unknown"] = serde_json::json!(true);
+    }
+    v
 }
 
 fn cmd_run(argv: &[String]) -> i32 {

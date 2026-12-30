@@ -32,10 +32,34 @@ impl ApiOutcome {
         }
     }
     pub fn error(status: u16, code: &str, message: &str) -> Self {
-        ApiOutcome::json(
-            status,
-            &json!({ "ok": false, "error": { "code": code, "message": message } }),
-        )
+        let outcome = if code.contains("OUTCOME_UNKNOWN") {
+            "outcome_unknown"
+        } else if matches!(status, 401 | 403) {
+            "denied"
+        } else if matches!(status, 408 | 499) {
+            "cancelled"
+        } else if matches!(status, 429 | 503 | 504) {
+            "transient"
+        } else if status == 502 {
+            "outcome_unknown"
+        } else if status >= 500 {
+            "fatal"
+        } else if status >= 400 {
+            "invalid"
+        } else {
+            "ok"
+        };
+        let mut err = json!({
+            "code": code,
+            "message": message,
+            "outcome": outcome,
+            "retryable": outcome == "transient",
+            "degraded": false,
+        });
+        if outcome == "outcome_unknown" {
+            err["outcome_unknown"] = json!(true);
+        }
+        ApiOutcome::json(status, &json!({ "ok": false, "error": err }))
     }
 }
 

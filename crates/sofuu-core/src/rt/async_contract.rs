@@ -17,22 +17,31 @@
 
 use serde_json::{json, Value};
 
-/// The §1.4 taxonomy with the retryability each code carries by default.
-pub const CODES: [(&str, bool, &str); 10] = [
-    ("E_CAPABILITY", false, "absent feature (R1)"),
-    ("E_TIMEOUT", true, "deadline exceeded (R2)"),
-    ("E_CANCELLED", false, "caller cancelled (R2)"),
-    ("E_BACKPRESSURE", true, "consumer too slow (R2)"),
-    ("E_RATE_LIMIT", true, "provider throttled"),
-    ("E_AUTH", false, "credential rejected/expired"),
-    ("E_NETWORK", true, "transport failure"),
-    ("E_PROTOCOL", false, "wire format violation"),
-    ("E_SCHEMA", true, "structured output invalid"),
-    ("E_INTERNAL", false, "engine bug"),
+/// The §1.4 taxonomy names and descriptions. Default retryability is read from
+/// the unified schema-v2 error registry (`diag_contract::classify`) so there is
+/// zero dual maintenance between `async_contract`, `diag_contract`, and `boundary`.
+pub const CODES: [(&str, &str); 10] = [
+    ("E_CAPABILITY", "absent feature (R1)"),
+    ("E_TIMEOUT", "deadline exceeded (R2)"),
+    ("E_CANCELLED", "caller cancelled (R2)"),
+    ("E_BACKPRESSURE", "consumer too slow (R2)"),
+    ("E_RATE_LIMIT", "provider throttled"),
+    ("E_AUTH", "credential rejected/expired"),
+    ("E_NETWORK", "transport failure"),
+    ("E_PROTOCOL", "wire format violation"),
+    ("E_SCHEMA", "structured output invalid"),
+    ("E_INTERNAL", "engine bug"),
 ];
 
 fn default_retryable(code: &str) -> Option<bool> {
-    CODES.iter().find(|(c, _, _)| *c == code).map(|(_, r, _)| *r)
+    if !CODES.iter().any(|(c, _)| *c == code) {
+        return None;
+    }
+    Some(
+        crate::rt::diag_contract::classify(code)
+            .map(|info| info.retryable)
+            .unwrap_or(false),
+    )
 }
 
 /// Build the §1.4 error shape. An unknown code wraps as E_INTERNAL rather
@@ -194,7 +203,12 @@ unsafe extern "C" fn js_async_codes(
 ) -> JSValue {
     let codes: Vec<Value> = CODES
         .iter()
-        .map(|(c, r, d)| json!({"code": c, "retryable": r, "description": d}))
+        .map(|(c, d)| {
+            let r = crate::rt::diag_contract::classify(c)
+                .map(|i| i.retryable)
+                .unwrap_or(false);
+            json!({"code": c, "retryable": r, "description": d})
+        })
         .collect();
     let cs = json_str(&serde_json::to_string(&json!({ "codes": codes }))
         .unwrap_or_else(|_| "{}".into()));

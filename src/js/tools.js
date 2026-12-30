@@ -288,12 +288,50 @@
    * AND as properties so a driver can branch without parsing text. The shape
    * keeps the pre-existing "denied by policy (<rule>)" substring the contract
    * harnesses assert on (t72/t75, tests/policy_test.js). */
+  /* boundary-v1 §3.2: explicit side-effect classification for every built-in
+   * tool. Missing/undeclared tools fail closed to 'irreversible_external'. */
+  var TOOL_SIDE_EFFECTS = {
+    read_file: 'read_only',
+    grep: 'read_only',
+    glob: 'read_only',
+    list_dir: 'read_only',
+    system_info: 'read_only',
+    memory_search: 'read_only',
+    doc_read: 'read_only',
+    doc_chunk: 'pure',
+    image_embed: 'pure',
+    audio_transcribe: 'read_only',
+    tools_discover: 'read_only',
+    todo_write: 'idempotent_write',
+    memory_remember: 'idempotent_write',
+    write_file: 'idempotent_write',
+    edit_file: 'non_idempotent_write',
+    apply_patch: 'non_idempotent_write',
+    speech: 'non_idempotent_write',
+    bash: 'irreversible_external',
+    code_eval: 'irreversible_external',
+  };
+
+  function sideEffectOf(name) {
+    var k = String(name == null ? '' : name);
+    var spec = (typeof TOOLS !== 'undefined' && TOOLS) ? TOOLS[k] : null;
+    if (spec && typeof spec.side_effect === 'string' && spec.side_effect) {
+      return spec.side_effect;
+    }
+    return Object.prototype.hasOwnProperty.call(TOOL_SIDE_EFFECTS, k)
+      ? TOOL_SIDE_EFFECTS[k]
+      : 'irreversible_external';
+  }
+
   function policyDeniedError(name, d) {
     var rule = (d && d.rule) || 'R7/default';
     var reason = (d && d.reason) || '';
     var err = new Error('E_POLICY_DENIED: Tool \'' + name + '\' is denied by policy (' +
       rule + ')' + (reason ? ': ' + reason : ''));
     err.code = 'E_POLICY_DENIED';
+    err.outcome = 'denied';
+    err.side_effect = sideEffectOf(name);
+    err.retryable = false;
     err.decision = 'deny';
     err.rule = rule;
     err.tool = name;
@@ -356,6 +394,10 @@
        * receipt bound to this tool and these arguments. */
       if (approvalReceiptAllows(name, params)) return;
       var approval = makeError('E_POLICY_APPROVAL_REQUIRED', 'Tool requires approval, but this dispatch has no verifiable approval receipt');
+      approval.outcome = 'denied';
+      approval.side_effect = sideEffectOf(name);
+      approval.retryable = false;
+      approval.escalation_required = true;
       approval.rule = d.rule || 'R7';
       approval.decision = 'ask';
       throw approval;
@@ -5101,6 +5143,7 @@
         return function (params, ctx) { return executeWithPolicy(toolName, params, ctx); };
       })(n);
     }
+    sofuu.tools.sideEffect = sideEffectOf;
     sofuu.tools.execute = function (name, params, ctx) {
       return executeWithPolicy(name, params, ctx);
     };

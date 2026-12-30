@@ -409,16 +409,33 @@
     res.end(body);
   }
 
-  /* OpenAI error envelope (H1): {error:{message,type,param,code}}. */
+  /* boundary-v1 §3.1: map HTTP status deterministically to canonical outcome. */
+  function boundaryOutcomeForStatus(status, code) {
+    if (code && /OUTCOME_UNKNOWN/i.test(String(code))) return 'outcome_unknown';
+    if (status === 401 || status === 403) return 'denied';
+    if (status === 408 || status === 499) return 'cancelled';
+    if (status === 429 || status === 503 || status === 504) return 'transient';
+    if (status === 502) return 'outcome_unknown';
+    if (status >= 500) return 'fatal';
+    if (status >= 400) return 'invalid';
+    return 'ok';
+  }
+
+  /* OpenAI error envelope (H1): {error:{message,type,param,code}} plus additive
+   * boundary-v1 fields (outcome, retryable, degraded). */
   function fail(res, status, message, type, code, param) {
-    send(res, status, {
-      error: {
-        message: String(message || 'error'),
-        type: type || (status === 401 ? 'authentication_error' : 'invalid_request_error'),
-        param: param === undefined ? null : param,
-        code: code || null,
-      },
-    });
+    var outcome = boundaryOutcomeForStatus(status, code);
+    var errObj = {
+      message: String(message || 'error'),
+      type: type || (status === 401 ? 'authentication_error' : 'invalid_request_error'),
+      param: param === undefined ? null : param,
+      code: code || null,
+      outcome: outcome,
+      retryable: outcome === 'transient',
+      degraded: false,
+    };
+    if (outcome === 'outcome_unknown') errObj.outcome_unknown = true;
+    send(res, status, { error: errObj });
   }
 
   function failPolicy(res, verdict) {

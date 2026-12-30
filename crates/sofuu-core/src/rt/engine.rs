@@ -703,6 +703,7 @@ unsafe fn engine_register_builtins(eng: *mut SofuuEngine) -> Result<(), &'static
         // cache. Sensitive envelopes stay in L1 without an audited sealer.
         crate::rt::continuity::mod_continuity_register(ctx);
         crate::rt::async_contract::mod_async_contract_register(ctx);
+        crate::rt::boundary::mod_boundary_register(ctx);
         // PLAN-UNIFIED-DIAGNOSTICS: the versioned view over existing codes.
         crate::rt::diag_contract::mod_diag_contract_register(ctx);
         // Hosted-auth primitive: RS256 JWT verification against a JWKS
@@ -984,6 +985,7 @@ unsafe fn engine_register_micro_builtins(eng: *mut SofuuEngine) {
         crate::capabilities::mod_capabilities_register(ctx);
         crate::rt::events::mod_events_register(ctx);
         crate::rt::async_contract::mod_async_contract_register(ctx);
+        crate::rt::boundary::mod_boundary_register(ctx);
         crate::rt::diag_contract::mod_diag_contract_register(ctx);
         crate::rt::async_context::mod_async_context_register(ctx);
         crate::rt::sandbox::mod_sandbox_register(ctx);

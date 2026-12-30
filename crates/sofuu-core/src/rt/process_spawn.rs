@@ -784,7 +784,14 @@ unsafe extern "C" fn js_sofuu_spawn(
     if let Some(code) = crate::rt::fault_inject::take("spawn") {
         drop(req);
         let msg = CString::new(format!("{code}: injected fault at spawn")).unwrap_or_default();
-        return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), msg.as_ptr());
+        let _ = qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), msg.as_ptr());
+        let err = qjs::sofuu_js_get_exception(ctx);
+        if qjs::is_object(err) {
+            qjs::sofuu_js_set_property_str(ctx, err, c"outcome".as_ptr(), qjs::sofuu_js_new_string(ctx, c"denied".as_ptr()));
+            qjs::sofuu_js_set_property_str(ctx, err, c"retryable".as_ptr(), qjs::sofuu_js_new_bool(ctx, 0));
+            qjs::sofuu_js_set_property_str(ctx, err, c"degraded".as_ptr(), qjs::sofuu_js_new_bool(ctx, 0));
+        }
+        return qjs::JS_Throw(ctx, err);
     }
     if let Err(denied) = crate::rt::policy::gate_process_spawn(ctx, &cmdlines) {
         drop(req);

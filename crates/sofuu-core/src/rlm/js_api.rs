@@ -953,7 +953,7 @@ unsafe fn install_lazy_drivers(ctx: *mut JSContext) {
       'pinProjectFact','prompts','pruneRuns','redact','register','rememberGist','remove',
       'renderTrace','requireParts','resolveApproval','resume','resumeEvents','routeBustsBudget',
       'routeFallbackCodes','routePlan','run','runEvents','runInfo','runMany','runs',
-      'scoreCase','setEventSinkMode','setPermissions','sinkBackpressure','sinkStats','synthesize','timers','tui','update',
+      'scoreCase','setEventSinkMode','setPermissions','sinkBackpressure','sinkStats','step','synthesize','timers','tui','update',
       'validateParts','workflow'];
     for (var i = 0; i < names.length; i++) {{
       (function (name) {{

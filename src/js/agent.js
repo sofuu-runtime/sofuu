@@ -11138,6 +11138,183 @@
    * fact lands in BOTH stores — the brain (semantic recall) and the
    * project context file (explicit standing context). */
   A.pinProjectFact = pinProjectFact;
+  /* boundary-v1 Choke Point 4: pure transition kernel decoupled from I/O,
+   * timers, and providers. Given (state, event), returns { nextState, effects,
+   * decisions } using the shared boundary recovery evaluator so every scenario
+   * (denial, ask->receipt, 429 retry, failover degrade, OutcomeUnknown halt,
+   * cancellation, budget ceiling, compaction, delegation) is deterministic. */
+  function agentStep(state, event) {
+    var st = Object.assign({
+      phase: 'idle',
+      step: 0,
+      maxSteps: 8,
+      tokens: 0,
+      maxTokens: 100000,
+      degraded: false,
+      pinned: [],
+      pending: null,
+      haltedReason: null,
+      attemptsLeft: 1,
+      hasFallback: false,
+    }, state || {});
+    var ev = event || {};
+    var effects = [];
+    var decisions = [];
+    var decide = function (outcome, sideEffect, attemptsLeft, hasFallback, hasApproval) {
+      if (typeof sofuu !== 'undefined' && sofuu.boundary && typeof sofuu.boundary.decide === 'function') {
+        try {
+          var r = JSON.parse(sofuu.boundary.decide(JSON.stringify({
+            outcome: outcome,
+            side_effect: sideEffect || 'irreversible_external',
+            attempts_left: attemptsLeft | 0,
+            has_fallback: !!hasFallback,
+            has_approval: !!hasApproval,
+          })));
+          return r.recovery || 'fail_closed';
+        } catch (e) { /* fall through to fail-closed table */ }
+      }
+      if (outcome === 'fatal') return 'fail_closed';
+      if (outcome === 'outcome_unknown' && (sideEffect === 'non_idempotent_write' || sideEffect === 'irreversible_external')) return 'halt_and_persist';
+      if (outcome === 'denied') return hasApproval ? 'escalate' : 'no_fallback';
+      if (outcome === 'transient' && (sideEffect === 'pure' || sideEffect === 'read_only' || sideEffect === 'idempotent_write')) {
+        if (attemptsLeft > 0) return 'retry';
+        if (hasFallback) return 'fallback_route';
+        return sideEffect === 'idempotent_write' ? 'no_fallback' : 'degrade';
+      }
+      return 'no_fallback';
+    };
+    var sideEffectOf = function (name) {
+      if (typeof sofuu !== 'undefined' && sofuu.tools && typeof sofuu.tools.sideEffect === 'function') {
+        return sofuu.tools.sideEffect(name);
+      }
+      return 'irreversible_external';
+    };
+
+    if (ev.type === 'cancel') {
+      st.phase = 'stopped';
+      st.haltedReason = 'cancelled';
+      effects.push({ kind: 'abort_and_cleanup' });
+      decisions.push({ outcome: 'cancelled', recovery: 'no_fallback' });
+    } else if (ev.type === 'llm_answer') {
+      st.tokens += ev.tokens | 0;
+      if (st.tokens > st.maxTokens) {
+        st.phase = 'stopped';
+        st.haltedReason = 'budget';
+        effects.push({ kind: 'emit_stop', reason: 'budget' });
+        decisions.push({ outcome: 'cancelled', recovery: 'no_fallback' });
+      } else {
+        st.phase = 'done';
+        effects.push({ kind: 'emit_answer', text: String(ev.text || '') });
+        decisions.push({ outcome: 'ok', recovery: 'no_fallback' });
+      }
+    } else if (ev.type === 'tool_call') {
+      st.step += 1;
+      if (st.step > st.maxSteps) {
+        st.phase = 'stopped';
+        st.haltedReason = 'budget';
+        effects.push({ kind: 'emit_stop', reason: 'budget' });
+        decisions.push({ outcome: 'cancelled', recovery: 'no_fallback' });
+      } else {
+        var se = ev.side_effect || sideEffectOf(ev.tool);
+        st.phase = 'awaiting_tool';
+        st.pending = { tool: ev.tool, side_effect: se };
+        effects.push({ kind: 'dispatch_tool', tool: ev.tool, side_effect: se });
+        decisions.push({ outcome: 'ok', recovery: 'no_fallback' });
+      }
+    } else if (ev.type === 'tool_result') {
+      var outcome = String(ev.outcome || 'fatal');
+      var tse = (st.pending && st.pending.side_effect) || ev.side_effect || sideEffectOf(ev.tool);
+      var rec = decide(outcome, tse, ev.attempts_left != null ? ev.attempts_left : st.attemptsLeft, !!(ev.has_fallback || st.hasFallback), !!ev.escalation_required);
+      decisions.push({ outcome: outcome, side_effect: tse, recovery: rec });
+      if (outcome === 'ok') {
+        st.pending = null;
+        st.phase = 'thinking';
+        effects.push({ kind: 'continue_llm' });
+      } else if (outcome === 'denied') {
+        st.pending = null;
+        if (rec === 'escalate') {
+          st.phase = 'awaiting_approval';
+          effects.push({ kind: 'request_approval', tool: ev.tool, rule: ev.rule || 'R7' });
+        } else {
+          // Non-throwing structured denial: loop keeps control.
+          st.phase = 'thinking';
+          effects.push({ kind: 'record_denial', tool: ev.tool, code: ev.code || 'E_POLICY_DENIED' });
+        }
+      } else if (rec === 'retry') {
+        st.attemptsLeft = Math.max(0, (ev.attempts_left != null ? ev.attempts_left : st.attemptsLeft) - 1);
+        effects.push({ kind: 'retry_tool', tool: ev.tool, side_effect: tse });
+      } else if (rec === 'fallback_route') {
+        st.degraded = true;
+        st.phase = 'thinking';
+        st.pending = null;
+        effects.push({ kind: 'fallback_route', tool: ev.tool, degraded: true, original_code: ev.code || '' });
+      } else if (rec === 'halt_and_persist') {
+        st.phase = 'halted';
+        st.haltedReason = 'outcome_unknown';
+        effects.push({ kind: 'persist_reconcile', tool: ev.tool, outcome_unknown: true });
+      } else if (rec === 'fail_closed') {
+        st.phase = 'halted';
+        st.haltedReason = 'fatal';
+        effects.push({ kind: 'fail_closed', code: ev.code || 'E_INTERNAL' });
+      } else {
+        st.pending = null;
+        st.phase = 'thinking';
+        effects.push({ kind: 'record_error', code: ev.code || 'E_TOOL', outcome: outcome });
+      }
+    } else if (ev.type === 'provider_error') {
+      var po = String(ev.outcome || 'transient');
+      var pr = decide(po, 'read_only', ev.attempts_left != null ? ev.attempts_left : st.attemptsLeft, !!(ev.has_fallback || st.hasFallback), false);
+      decisions.push({ outcome: po, side_effect: 'read_only', recovery: pr });
+      if (pr === 'retry') {
+        st.attemptsLeft = Math.max(0, (ev.attempts_left != null ? ev.attempts_left : st.attemptsLeft) - 1);
+        effects.push({ kind: 'retry_provider', backoff_ms: ev.backoff_ms || 500 });
+      } else if (pr === 'fallback_route') {
+        st.degraded = true;
+        effects.push({ kind: 'switch_provider', degraded: true, fallback_kind: 'failover_route', original_code: ev.code || 'E_RATE_LIMIT' });
+      } else {
+        st.phase = 'halted';
+        st.haltedReason = po;
+        effects.push({ kind: 'fail_closed', code: ev.code || 'E_INTERNAL' });
+      }
+    } else if (ev.type === 'approval_resolved') {
+      if (ev.allow) {
+        st.phase = 'awaiting_tool';
+        effects.push({ kind: 'dispatch_tool', tool: ev.tool, receipt: ev.receipt || 'receipt' });
+        decisions.push({ outcome: 'ok', recovery: 'no_fallback' });
+      } else {
+        st.phase = 'thinking';
+        st.pending = null;
+        effects.push({ kind: 'record_denial', tool: ev.tool, code: 'E_POLICY_DENIED' });
+        decisions.push({ outcome: 'denied', recovery: 'no_fallback' });
+      }
+    } else if (ev.type === 'compact') {
+      // Preserve pinned items across context compaction.
+      st.tokens = Math.min(st.tokens, ev.target_tokens | 0);
+      effects.push({ kind: 'compact_history', preserved_pinned: st.pinned.slice() });
+      decisions.push({ outcome: 'ok', recovery: 'no_fallback' });
+    } else if (ev.type === 'delegate') {
+      var childMs = (typeof sofuu !== 'undefined' && sofuu.boundary && typeof sofuu.boundary.childContext === 'function')
+        ? JSON.parse(sofuu.boundary.childContext(JSON.stringify({
+            parent: { run_id: ev.run_id || 'r', span_id: ev.span_id || 's', deadline_ms: ev.parent_ms || 10000 },
+            span_id: ev.child_span || 'sub',
+            child_ms: ev.child_ms || 5000,
+            margin_ms: ev.margin_ms || 1000,
+          })))
+        : { ok: true, context: { deadline_ms: Math.min(ev.child_ms || 5000, Math.max(0, (ev.parent_ms || 10000) - (ev.margin_ms || 1000))) } };
+      if (childMs.ok) {
+        effects.push({ kind: 'spawn_subagent', deadline_ms: childMs.context.deadline_ms });
+        decisions.push({ outcome: 'ok', recovery: 'no_fallback' });
+      } else {
+        st.phase = 'halted';
+        st.haltedReason = 'cancelled';
+        effects.push({ kind: 'emit_stop', reason: 'budget' });
+        decisions.push({ outcome: 'cancelled', recovery: 'no_fallback' });
+      }
+    }
+    return { nextState: st, effects: effects, decisions: decisions };
+  }
+
+  A.step = agentStep;
   A.renderTrace = renderTrace;
   /* Read-only: the per-model context-window lookup used for RLM routing
    * (def.ctx_window / /ctx overrides still win at the gate). */

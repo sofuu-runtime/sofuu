@@ -830,6 +830,42 @@ unsafe fn mcp_error_value(
         None => qjs::sofuu_js_null(),
     };
     qjs::sofuu_js_set_property_str(ctx, err, c"data".as_ptr(), data_v);
+    // boundary-v1: stamp additive outcome/retryable/degraded (and
+    // outcome_unknown for post-dispatch timeout/transport-loss failures).
+    let (outcome, retryable) = match code {
+        MCP_ERR_POLICY_DENIED => ("denied", false),
+        MCP_ERR_PAYLOAD_TOO_LARGE => ("invalid", false),
+        MCP_ERR_CONNECT_FAILED | MCP_ERR_TRANSPORT_UNAVAILABLE => ("transient", true),
+        MCP_ERR_TIMEOUT | MCP_ERR_TRANSPORT_LOST => ("outcome_unknown", false),
+        _ => ("invalid", false),
+    };
+    let oc = cstr_text(outcome);
+    qjs::sofuu_js_set_property_str(
+        ctx,
+        err,
+        c"outcome".as_ptr(),
+        qjs::sofuu_js_new_string(ctx, oc.as_ptr()),
+    );
+    qjs::sofuu_js_set_property_str(
+        ctx,
+        err,
+        c"retryable".as_ptr(),
+        qjs::sofuu_js_new_bool(ctx, i32::from(retryable)),
+    );
+    qjs::sofuu_js_set_property_str(
+        ctx,
+        err,
+        c"degraded".as_ptr(),
+        qjs::sofuu_js_new_bool(ctx, 0),
+    );
+    if outcome == "outcome_unknown" {
+        qjs::sofuu_js_set_property_str(
+            ctx,
+            err,
+            c"outcome_unknown".as_ptr(),
+            qjs::sofuu_js_new_bool(ctx, 1),
+        );
+    }
     err
 }
 
@@ -867,6 +903,42 @@ unsafe fn mcp_type_error_value(ctx: *mut JSContext, message: &str, code: i32) ->
     qjs::sofuu_js_set_property_str(ctx, err, c"code".as_ptr(), code_v);
     let data_v = qjs::sofuu_js_null();
     qjs::sofuu_js_set_property_str(ctx, err, c"data".as_ptr(), data_v);
+    // boundary-v1: stamp additive outcome/retryable/degraded (and
+    // outcome_unknown for post-dispatch timeout/transport-loss failures).
+    let (outcome, retryable) = match code {
+        MCP_ERR_POLICY_DENIED => ("denied", false),
+        MCP_ERR_PAYLOAD_TOO_LARGE => ("invalid", false),
+        MCP_ERR_CONNECT_FAILED | MCP_ERR_TRANSPORT_UNAVAILABLE => ("transient", true),
+        MCP_ERR_TIMEOUT | MCP_ERR_TRANSPORT_LOST => ("outcome_unknown", false),
+        _ => ("invalid", false),
+    };
+    let oc = cstr_text(outcome);
+    qjs::sofuu_js_set_property_str(
+        ctx,
+        err,
+        c"outcome".as_ptr(),
+        qjs::sofuu_js_new_string(ctx, oc.as_ptr()),
+    );
+    qjs::sofuu_js_set_property_str(
+        ctx,
+        err,
+        c"retryable".as_ptr(),
+        qjs::sofuu_js_new_bool(ctx, i32::from(retryable)),
+    );
+    qjs::sofuu_js_set_property_str(
+        ctx,
+        err,
+        c"degraded".as_ptr(),
+        qjs::sofuu_js_new_bool(ctx, 0),
+    );
+    if outcome == "outcome_unknown" {
+        qjs::sofuu_js_set_property_str(
+            ctx,
+            err,
+            c"outcome_unknown".as_ptr(),
+            qjs::sofuu_js_new_bool(ctx, 1),
+        );
+    }
     err
 }
 

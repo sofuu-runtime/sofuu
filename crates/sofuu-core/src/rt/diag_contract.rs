@@ -455,11 +455,17 @@ pub struct CodeInfo {
     pub reason: &'static str,
     pub hint: &'static str,
     pub severity: Severity,
+    pub outcome: u8,
+    pub default_recovery: u8,
+    pub retryable: bool,
+    pub http_status: u16,
 }
 
 struct CodeEntry {
     code: &'static str,
     subsystem: u8,
+    meta: u8,
+    http_off: u8,
     severity: Severity,
     reason: &'static str,
     hint: &'static str,
@@ -495,6 +501,14 @@ pub fn classify(code: &str) -> Option<CodeInfo> {
         reason: e.reason,
         hint: e.hint,
         severity: e.severity,
+        outcome: e.meta & 0x07,
+        default_recovery: (e.meta >> 3) & 0x07,
+        retryable: (e.meta >> 6) & 0x01 != 0,
+        http_status: if e.http_off == 0 {
+            0
+        } else {
+            399 + e.http_off as u16
+        },
     })
 }
 

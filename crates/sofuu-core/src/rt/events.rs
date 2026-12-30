@@ -223,6 +223,45 @@ pub fn validate(ev: &Value) -> Vec<String> {
             errs.push(format!("served.by {by:?} must be local|cloud"));
         }
     }
+    // Additive boundary-v1 fields (optional; existing NDJSON stays valid).
+    if let Some(o) = obj.get("outcome") {
+        if o.as_str()
+            .and_then(crate::rt::boundary::Outcome::parse)
+            .is_none()
+        {
+            errs.push(format!("invalid boundary `outcome`: {o}"));
+        }
+    }
+    if let Some(se) = obj.get("side_effect") {
+        if se
+            .as_str()
+            .and_then(crate::rt::boundary::SideEffectClass::parse)
+            .is_none()
+        {
+            errs.push(format!("invalid boundary `side_effect`: {se}"));
+        }
+    }
+    if let Some(rec) = obj.get("recovery") {
+        if rec
+            .as_str()
+            .and_then(crate::rt::boundary::RecoveryAction::parse)
+            .is_none()
+        {
+            errs.push(format!("invalid boundary `recovery`: {rec}"));
+        }
+    }
+    if let Some(deg) = obj.get("degraded") {
+        if !deg.is_boolean() {
+            errs.push("`degraded` must be a boolean".into());
+        }
+    }
+    for k in ["parent_span_id", "run_id"] {
+        if let Some(v) = obj.get(k) {
+            if !v.is_string() && !v.is_null() {
+                errs.push(format!("`{k}` must be a string or null"));
+            }
+        }
+    }
     errs
 }
 
@@ -917,6 +956,9 @@ pub fn schema() -> Value {
         "surfaces": SURFACES,
         "stop_reasons": STOP_REASONS,
         "required_payload": payload,
+        "optional_boundary_fields": [
+            "outcome", "side_effect", "recovery", "degraded", "parent_span_id", "run_id"
+        ],
         "log_format": "ndjson",
         "log_path": "<project>/.sofuu/sessions/<sid>/events.ndjson",
     })

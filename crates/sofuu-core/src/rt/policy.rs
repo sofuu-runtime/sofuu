@@ -666,6 +666,49 @@ fn decision(kind: &str, rule: &str, reason: &str) -> serde_json::Value {
     })
 }
 
+/// Non-throwing boundary wrapper over `evaluate()` (Choke Point 2).
+/// `deny` -> `Outcome::Denied`, `ask` without receipt -> `Outcome::Denied`
+/// with `escalation_required: true`, `allow` -> `Outcome::Ok`.
+/// Unknown/unparseable decisions fail closed to `Outcome::Denied`.
+pub fn evaluate_boundary(
+    req: &serde_json::Value,
+    policy: &serde_json::Value,
+    side_effect: crate::rt::boundary::SideEffectClass,
+    has_receipt: bool,
+) -> crate::rt::boundary::BoundaryEnvelope {
+    use crate::rt::boundary::{BoundaryEnvelope, Outcome, RecoveryAction};
+    let d = evaluate(req, policy);
+    let decision_str = d.get("decision").and_then(|v| v.as_str()).unwrap_or("deny");
+    let rule = d.get("rule").and_then(|v| v.as_str()).unwrap_or("R7/unknown");
+    let reason = d.get("reason").and_then(|v| v.as_str()).unwrap_or("denied by policy");
+    match decision_str {
+        "allow" => BoundaryEnvelope::ok(side_effect, Some(d)),
+        "ask" if has_receipt => BoundaryEnvelope::ok(side_effect, Some(d)),
+        "ask" => {
+            let mut env = BoundaryEnvelope::error(
+                Outcome::Denied,
+                side_effect,
+                "E_POLICY_DENIED",
+                reason,
+            );
+            env.escalation_required = true;
+            env.recovery = RecoveryAction::Escalate;
+            env.rule = Some(rule.to_string());
+            env
+        }
+        _ => {
+            let mut env = BoundaryEnvelope::error(
+                Outcome::Denied,
+                side_effect,
+                "E_POLICY_DENIED",
+                reason,
+            );
+            env.rule = Some(rule.to_string());
+            env
+        }
+    }
+}
+
 /// The evaluator. `req.op` is one of tool.run | shell.run | fs.read |
 /// fs.write | net.fetch | mcp.connect. Unknown ops are allowed (the
 /// evaluator is a floor, not a gate on unmodeled operations).
@@ -1662,6 +1705,56 @@ unsafe extern "C" fn js_policy_load(
 ///
 /// # Safety
 /// `ctx` must be a live `JSContext` on this thread.
+unsafe extern "C" fn js_policy_evaluate_boundary(
+    ctx: *mut JSContext,
+    _this: JSValueConst,
+    argc: c_int,
+    argv: *const JSValueConst,
+) -> JSValue {
+    use crate::rt::boundary::{BoundaryEnvelope, Outcome, SideEffectClass};
+    let deny = |msg: &str| {
+        let env = BoundaryEnvelope::error(
+            Outcome::Denied,
+            SideEffectClass::IrreversibleExternal,
+            "E_POLICY_DENIED",
+            msg,
+        );
+        let cs = json_str(&env.to_json().to_string());
+        qjs::sofuu_js_new_string(ctx, cs.as_ptr())
+    };
+    let Some(raw) = read_json_arg(ctx, argc, argv) else {
+        return deny("request is not serializable");
+    };
+    let Ok(req) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return deny("request must be a JSON object");
+    };
+    if !req.is_object() {
+        return deny("request must be a JSON object");
+    }
+    let policy = if argc >= 2 {
+        match read_json_arg_at(ctx, 1, argc, argv)
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        {
+            Some(v) if v.is_object() => v,
+            _ => return deny("policy override is invalid"),
+        }
+    } else {
+        policy_json(ctx)
+    };
+    let se = req
+        .get("side_effect")
+        .and_then(|v| v.as_str())
+        .and_then(SideEffectClass::parse)
+        .unwrap_or_default();
+    let has_receipt = req
+        .get("has_receipt")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let env = evaluate_boundary(&req, &policy, se, has_receipt);
+    let cs = json_str(&env.to_json().to_string());
+    qjs::sofuu_js_new_string(ctx, cs.as_ptr())
+}
+
 pub unsafe fn mod_policy_register(ctx: *mut JSContext) {
     let global = qjs::sofuu_js_get_global_object(ctx);
     let mut sofuu_obj = qjs::sofuu_js_get_property_str(ctx, global, c"sofuu".as_ptr());
@@ -1671,10 +1764,11 @@ pub unsafe fn mod_policy_register(ctx: *mut JSContext) {
     }
 
     let policy = qjs::sofuu_js_new_object(ctx);
-    let funcs: [(&std::ffi::CStr, unsafe extern "C" fn(*mut JSContext, JSValueConst, c_int, *const JSValueConst) -> JSValue); 7] = [
+    let funcs: [(&std::ffi::CStr, unsafe extern "C" fn(*mut JSContext, JSValueConst, c_int, *const JSValueConst) -> JSValue); 8] = [
         (c"set", js_policy_set),
         (c"get", js_policy_get),
         (c"evaluate", js_policy_evaluate),
+        (c"evaluateBoundary", js_policy_evaluate_boundary),
         (c"explain", js_policy_explain),
         (c"secret", js_policy_secret),
         (c"load", js_policy_load),
@@ -3043,6 +3137,7 @@ mod tests {
 
     /* ── PLAN-DRONES-MAVLINK §4.3: evaluate() vs the gate ────────── */
 
+    #[cfg(feature = "robotics")]
     #[test]
     fn evaluate_hardware_send_names_the_same_rule_the_gate_enforces() {
         let p = serde_json::json!({
@@ -3090,6 +3185,7 @@ mod tests {
         assert_eq!(d["rule"], "R-HW/devices.allow");
     }
 
+    #[cfg(feature = "robotics")]
     #[test]
     fn evaluate_hardware_send_reads_the_supplied_state() {
         let p = serde_json::json!({

@@ -23,6 +23,7 @@ use std::sync::Mutex;
 
 use sofuu_ffi::qjs::{self, JSContext, JSRuntime};
 
+use crate::rt::boundary::ExecContext;
 use crate::rt::deadline::DeadlineState;
 use crate::rt::interrupt::RegexState;
 use crate::rt::scouter::ScouterState;
@@ -30,6 +31,7 @@ use crate::rt::scouter::ScouterState;
 pub struct RuntimeState {
     pub regex: RegexState,
     pub deadline: DeadlineState,
+    exec_ctx: Mutex<ExecContext>,
     scouter: Mutex<HashMap<usize, Box<ScouterState>>>,
 }
 
@@ -38,8 +40,20 @@ impl RuntimeState {
         Self {
             regex: RegexState::new(),
             deadline: DeadlineState::new(),
+            exec_ctx: Mutex::new(ExecContext::default()),
             scouter: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn exec_context(&self) -> ExecContext {
+        self.exec_ctx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_exec_context(&self, next: ExecContext) {
+        *self.exec_ctx.lock().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     /// Return (creating on first use) this context's scouter state. The boxed

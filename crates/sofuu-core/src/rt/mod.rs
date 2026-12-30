@@ -80,46 +80,132 @@ pub use crate::domains::robotics::{
 };
 #[cfg(not(feature = "robotics"))]
 pub mod hardware {
-    //! Fail-closed stub when the preview robotics module (`--features robotics`)
-    //! is excluded from the build.
+    //! Domain-agnostic Kaze/host capability gate when the preview robotics
+    //! module (`--features robotics`) is excluded from the build. Enforces
+    //! declarations, host policy (`tools.allow`/`tools.deny`/`approval`), and
+    //! embedding runtime policy identically to the full build while refusing
+    //! robotics-only families with `E_CAPABILITY`.
     #[derive(Clone, Debug)]
     pub struct Denial {
         pub code: &'static str,
         pub rule: &'static str,
         pub reason: String,
     }
+    impl Denial {
+        fn new(code: &'static str, rule: &'static str, reason: String) -> Self {
+            Self { code, rule, reason }
+        }
+    }
+    fn is_robotics_family(family: &str) -> bool {
+        matches!(family.trim(), "drone" | "mavlink" | "gpio" | "device" | "robotics")
+    }
     fn disabled(what: &str) -> Denial {
-        Denial {
-            code: "E_CAPABILITY",
-            rule: "feature/robotics",
-            reason: format!(
+        Denial::new(
+            "E_CAPABILITY",
+            "feature/robotics",
+            format!(
                 "{what} requires the preview robotics module (rebuild with --features robotics)"
             ),
+        )
+    }
+    fn evaluate_verdict(decision: &serde_json::Value, family: &str, op: &str) -> Result<(), Denial> {
+        let verdict = decision.get("decision").and_then(|v| v.as_str()).unwrap_or("");
+        match verdict {
+            "allow" => Ok(()),
+            "deny" => {
+                let rule = decision.get("rule").and_then(|v| v.as_str()).unwrap_or("R7.6");
+                let reason = decision
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("the host policy denies this capability");
+                Err(Denial::new("E_CAP_DENIED", "H-3/policy", format!("{reason} ({rule})")))
+            }
+            "ask" => Err(Denial::new(
+                "E_CAP_APPROVAL_REQUIRED",
+                "H-3/approval",
+                format!(
+                    "the host policy requires approval for kaze.{family}.{op}; a control loop has no approver, so the call is refused"
+                ),
+            )),
+            other => Err(Denial::new(
+                "E_CAP_DENIED",
+                "H-3/policy",
+                format!(
+                    "the policy returned an unreadable decision ({}); refusing rather than permitting",
+                    if other.is_empty() { "<missing>" } else { other }
+                ),
+            )),
         }
     }
     pub fn validate_grant(family: &str, _backend: &str) -> Result<(), Denial> {
-        let f = family.trim();
-        if matches!(f, "drone" | "mavlink" | "gpio" | "device" | "robotics") {
-            Err(disabled(f))
+        if is_robotics_family(family) {
+            Err(disabled(family.trim()))
         } else {
             Ok(())
         }
     }
     pub fn authorise(
-        _declared: &[String],
+        declared: &[String],
         _grants: &[String],
-        _policy: Option<&serde_json::Value>,
+        policy: Option<&serde_json::Value>,
         family: &str,
-        _verb: &str,
+        verb: &str,
     ) -> Result<(), Denial> {
-        validate_grant(family, "")
+        validate_grant(family, "")?;
+        let is_declared = declared.iter().any(|d| {
+            d == family
+                || crate::sfs::caps::family_of(d) == family
+                || d.strip_prefix("mcp(")
+                    .or_else(|| d.strip_prefix("plugin("))
+                    .is_some_and(|r| r.trim_end_matches(')').trim_matches('"') == family)
+        });
+        if !is_declared {
+            return Err(Denial::new(
+                "E_CAP_UNDECLARED",
+                "H-1/needs",
+                format!("'{family}' is not declared. Add it to the script's first line: needs: {family}"),
+            ));
+        }
+        let p = policy.ok_or_else(|| {
+            Denial::new("E_CAP_DENIED", "H-3/policy", format!("no policy is configured for {family}.{verb}"))
+        })?;
+        crate::rt::policy::validate_policy(p)
+            .map_err(|e| Denial::new("E_CAP_DENIED", "H-3/policy", format!("invalid policy: {e}")))?;
+        let has_tool_rules = p
+            .get("tools")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|t| t.contains_key("allow") || t.contains_key("deny"));
+        if !has_tool_rules {
+            return Err(Denial::new(
+                "E_CAP_DENIED",
+                "H-3/policy",
+                format!("policy needs tools.allow or tools.deny to authorize {family}.{verb}"),
+            ));
+        }
+        if p.pointer("/tools/allow")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            return Err(Denial::new(
+                "E_CAP_DENIED",
+                "H-3/policy",
+                format!("tools.allow permits no capabilities, including {family}.{verb}"),
+            ));
+        }
+        let req = serde_json::json!({ "op": "tool.run", "tool": format!("kaze.{family}.{verb}") });
+        evaluate_verdict(&crate::rt::policy::evaluate(&req, p), family, verb)
     }
     pub fn authorise_runtime_policy(
-        _policy: &serde_json::Value,
+        policy: &serde_json::Value,
         family: &str,
-        _verb: &str,
+        verb: &str,
     ) -> Result<(), Denial> {
-        validate_grant(family, "")
+        validate_grant(family, "")?;
+        crate::rt::policy::validate_policy(policy).map_err(|e| {
+            Denial::new("E_CAP_DENIED", "H-3/policy", format!("invalid runtime policy: {e}"))
+        })?;
+        let req = serde_json::json!({ "op": "tool.run", "tool": format!("kaze.{family}.{verb}") });
+        evaluate_verdict(&crate::rt::policy::evaluate(&req, policy), family, verb)
     }
     pub fn validate_arguments(
         family: &str,
@@ -133,6 +219,7 @@ pub mod events; // P2 (R6): the unified event envelope + session event log
 pub mod state; // PLAN-AUTONOMOUS-REACTIVE-RUNTIME P1: `sofuu.state` operational KV/cooldowns
 pub mod observability; // OBSERVABILITY: run logs, checkpoints, crash cards (reads `events`)
 pub mod async_contract; // P2 (R2): one error taxonomy, nested deadlines, queue bounds
+pub mod boundary; // PLAN-UNIVERSAL-BOUNDARY-CONTRACT: canonical outcomes, recovery matrix, ExecContext
 pub mod crypto; // sofuu.crypto: SHA-256/base64url + RS256 JWT verification
 #[cfg(feature = "pqc-lan")]
 pub mod pqc_lan; // PQC3: hybrid PQC LAN tunnel native side (opt-in feature)

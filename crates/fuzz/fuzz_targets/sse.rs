@@ -11,14 +11,13 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    // The parser is lossy-decoding by design — any bytes are safe input.
-    let text = String::from_utf8_lossy(data);
+    // Raw bytes exercise both valid UTF-8 and malformed sequences directly.
     let mut parser = sofuu_core::http::sse::SseParser::new();
-    let events = parser.feed(&text);
+    let events = parser.feed(data);
     // Events must never panic; exercise their fields.
     for e in &events {
         let _ = e.event.len() + e.data.len();
     }
     // A second feed with the remainder must be safe too (state machine reuse).
-    let _ = parser.feed("data: tail\n\n");
+    let _ = parser.feed(b"data: tail\n\n");
 });

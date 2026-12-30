@@ -1,0 +1,104 @@
+{
+  "schema": 1,
+  "description": "12 normalized golden traces for AGP-008 agentStep boundary kernel (PLAN-UNIVERSAL-BOUNDARY-CONTRACT P4).",
+  "traces": [
+    {
+      "id": "01_plain_answer",
+      "state": { "phase": "thinking" },
+      "event": { "type": "llm_answer", "text": "ok", "tokens": 120 },
+      "expect_phase": "done",
+      "expect_effect": "emit_answer",
+      "expect_recovery": "no_fallback"
+    },
+    {
+      "id": "02_single_read_only_tool",
+      "state": { "phase": "thinking" },
+      "event": { "type": "tool_call", "tool": "read_file" },
+      "expect_phase": "awaiting_tool",
+      "expect_effect": "dispatch_tool",
+      "expect_recovery": "no_fallback"
+    },
+    {
+      "id": "03_multi_step_tool_result_ok",
+      "state": { "phase": "awaiting_tool", "step": 1, "pending": { "tool": "read_file", "side_effect": "read_only" } },
+      "event": { "type": "tool_result", "tool": "read_file", "outcome": "ok" },
+      "expect_phase": "thinking",
+      "expect_effect": "continue_llm",
+      "expect_recovery": "no_fallback"
+    },
+    {
+      "id": "04_policy_denied_non_throwing",
+      "state": { "phase": "awaiting_tool", "pending": { "tool": "bash", "side_effect": "irreversible_external" } },
+      "event": { "type": "tool_result", "tool": "bash", "outcome": "denied", "code": "E_POLICY_DENIED" },
+      "expect_phase": "thinking",
+      "expect_effect": "record_denial",
+      "expect_recovery": "no_fallback"
+    },
+    {
+      "id": "05_ask_to_approved_receipt",
+      "state": { "phase": "awaiting_approval", "pending": { "tool": "bash", "side_effect": "irreversible_external" } },
+      "event": { "type": "approval_resolved", "tool": "bash", "allow": true, "receipt": "rcpt-1" },
+      "expect_phase": "awaiting_tool",
+      "expect_effect": "dispatch_tool",
+      "expect_recovery": "no_fallback"
+    },
+    {
+      "id": "06_transient_429_retry",
+      "state": { "phase": "thinking", "attemptsLeft": 2 },
+      "event": { "type": "provider_error", "outcome": "transient", "code": "E_RATE_LIMIT", "attempts_left": 2 },
+      "expect_phase": "thinking",
+      "expect_effect": "retry_provider",
+      "expect_recovery": "retry"
+    },
+    {
+      "id": "07_failover_provider_degraded",
+      "state": { "phase": "thinking", "attemptsLeft": 0, "hasFallback": true },
+      "event": { "type": "provider_error", "outcome": "transient", "code": "E_RATE_LIMIT", "attempts_left": 0, "has_fallback": true },
+      "expect_phase": "thinking",
+      "expect_effect": "switch_provider",
+      "expect_recovery": "fallback_route",
+      "expect_degraded": true
+    },
+    {
+      "id": "08_outcome_unknown_irreversible_halts",
+      "state": { "phase": "awaiting_tool", "pending": { "tool": "bash", "side_effect": "irreversible_external" } },
+      "event": { "type": "tool_result", "tool": "bash", "outcome": "outcome_unknown", "attempts_left": 5 },
+      "expect_phase": "halted",
+      "expect_effect": "persist_reconcile",
+      "expect_recovery": "halt_and_persist"
+    },
+    {
+      "id": "09_cancel_mid_stream",
+      "state": { "phase": "streaming" },
+      "event": { "type": "cancel" },
+      "expect_phase": "stopped",
+      "expect_effect": "abort_and_cleanup",
+      "expect_recovery": "no_fallback"
+    },
+    {
+      "id": "10_step_budget_ceiling",
+      "state": { "phase": "thinking", "step": 8, "maxSteps": 8 },
+      "event": { "type": "tool_call", "tool": "read_file" },
+      "expect_phase": "stopped",
+      "expect_effect": "emit_stop",
+      "expect_recovery": "no_fallback"
+    },
+    {
+      "id": "11_compaction_preserves_pinned",
+      "state": { "phase": "thinking", "tokens": 90000, "pinned": ["fact-a", "fact-b"] },
+      "event": { "type": "compact", "target_tokens": 20000 },
+      "expect_phase": "thinking",
+      "expect_effect": "compact_history",
+      "expect_recovery": "no_fallback"
+    },
+    {
+      "id": "12_subagent_child_deadline",
+      "state": { "phase": "thinking" },
+      "event": { "type": "delegate", "parent_ms": 10000, "child_ms": 60000, "margin_ms": 1000 },
+      "expect_phase": "thinking",
+      "expect_effect": "spawn_subagent",
+      "expect_recovery": "no_fallback",
+      "expect_deadline_ms": 9000
+    }
+  ]
+}

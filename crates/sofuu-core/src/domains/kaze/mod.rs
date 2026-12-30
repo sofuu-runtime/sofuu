@@ -90,6 +90,61 @@ impl KazeError {
         format!("{}: {}", self.code, self.message)
     }
 
+    /// One-way adapter mapping Kaze errors onto Sofuu's canonical boundary-v1
+    /// envelope (§5 P6). Kaze never imports Sofuu types; this lives strictly
+    /// inside Sofuu's host adapter.
+    pub fn to_boundary(&self, dispatched: bool) -> crate::rt::boundary::BoundaryEnvelope {
+        use crate::rt::boundary::{BoundaryEnvelope, Outcome, SideEffectClass};
+        let se = SideEffectClass::IrreversibleExternal;
+        let outcome = match self.code.as_str() {
+            "E_KAZE_CAP_DENIED"
+            | "E_CAP_DENIED"
+            | "E_CAP_UNDECLARED"
+            | "E_CAP_MISSING"
+            | "E_CAP_APPROVAL_REQUIRED"
+            | "E_ARMING_DENIED"
+            | "E_COMMAND_REJECTED"
+            | "E_PERMISSION_DENIED"
+            | "E_PATH_OUTSIDE" => Outcome::Denied,
+            "E_KAZE_PARSE"
+            | "E_KAZE_CHECK"
+            | "E_KAZE_PARAM"
+            | "E_KAZE_ARGS"
+            | "E_KAZE_ENTRY"
+            | "E_KAZE_TYPE"
+            | "E_KAZE_RANGE"
+            | "E_KAZE_RESULT"
+            | "E_KAZE_SHAPE_MISMATCH"
+            | "E_KAZE_UNIT_MISMATCH" => Outcome::Invalid,
+            "E_KAZE_LINK_TIMEOUT" | "E_KAZE_LINK" => {
+                if dispatched {
+                    Outcome::OutcomeUnknown
+                } else {
+                    Outcome::Transient
+                }
+            }
+            "E_KAZE_OUTCOME_UNKNOWN" => Outcome::OutcomeUnknown,
+            "E_KAZE_DEADLINE_OVERRUN" | "E_KAZE_FUEL_EXHAUSTED" => Outcome::Cancelled,
+            "E_KAZE_OOM"
+            | "E_KAZE_MEMORY"
+            | "E_KAZE_BAD_OPCODE"
+            | "E_KAZE_TRAP"
+            | "E_KAZE_GUARD"
+            | "E_KAZE_CONTRACT"
+            | "E_KAZE_DIV0"
+            | "E_KAZE_BOUNDS" => Outcome::Fatal,
+            other => return BoundaryEnvelope::from_code(other, se, self.detail()),
+        };
+        let mut env = BoundaryEnvelope::error(outcome, se, self.code.clone(), self.detail());
+        env.op = Some("kaze".into());
+        if let Some(loc) = self.location.as_ref() {
+            if loc.line > 0 {
+                env.line = Some(loc.line);
+            }
+        }
+        env
+    }
+
     pub fn diagnostic(&self, source_text: Option<&str>) -> crate::rt::diag_contract::Diagnostic {
         let mut d = crate::rt::diag_contract::Diagnostic::from_code(&self.code, self.detail());
         if let Some(loc) = self.location.as_ref() {

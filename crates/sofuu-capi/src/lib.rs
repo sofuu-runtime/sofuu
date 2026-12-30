@@ -550,12 +550,40 @@ unsafe fn malloc_cstr(s: &str) -> *mut c_char {
     buf
 }
 
+/// Map a C-ABI error code to its canonical boundary-v1 outcome (additive,
+/// zero ABI breakage).
+fn boundary_outcome_for_code(code: &str) -> (&'static str, bool) {
+    let c = code.trim();
+    if c.contains("OUTCOME_UNKNOWN") {
+        ("outcome_unknown", false)
+    } else if matches!(c, "E_DENIED" | "E_CAP_DENIED" | "E_POLICY_DENIED" | "E_PERMISSION_DENIED" | "E_AUTH" | "E_PATH_OUTSIDE") {
+        ("denied", false)
+    } else if matches!(c, "E_TIMEOUT" | "E_RATE_LIMIT" | "E_NETWORK" | "E_BACKPRESSURE" | "E_SERVER_ERROR" | "E_LOCKED" | "busy") {
+        ("transient", true)
+    } else if matches!(c, "E_CANCELLED" | "cancelled") {
+        ("cancelled", false)
+    } else if matches!(c, "E_CAPABILITY" | "E_SCHEMA" | "E_PROTOCOL" | "invalid_config" | "bad_config" | "wrong_thread" | "E_COMPILE_STRICT" | "E_TOOL") {
+        ("invalid", false)
+    } else {
+        ("fatal", false)
+    }
+}
+
 /// Build the standard error envelope JSON and return it as a malloc'd C string.
 unsafe fn error_envelope(code: &str, message: &str) -> *mut c_char {
+    let (outcome, retryable) = boundary_outcome_for_code(code);
+    let extra = if outcome == "outcome_unknown" {
+        r#","outcome_unknown":true"#
+    } else {
+        ""
+    };
     let json = format!(
-        r#"{{"ok":false,"error":{{"code":{},"message":{}}}}}"#,
+        r#"{{"ok":false,"error":{{"code":{},"message":{},"outcome":"{}","retryable":{},"degraded":false{}}}}}"#,
         serde_json::to_string(code).unwrap_or_else(|_| "\"internal\"".into()),
         serde_json::to_string(message).unwrap_or_else(|_| "\"\"".into()),
+        outcome,
+        retryable,
+        extra,
     );
     malloc_cstr(&json)
 }
@@ -8444,9 +8472,18 @@ mod tests {
             .into_owned();
         unsafe { sofuu_free(out as *mut c_void) };
         assert_eq!(
-            json,
-            r#"{"ok":false,"error":{"code":"E_CAPABILITY","message":"isolated executionMode is not available on this target"}}"#,
-            "mobile/unsupported target must get the exact E_CAPABILITY envelope, never a fallback"
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": "E_CAPABILITY",
+                    "message": "isolated executionMode is not available on this target",
+                    "outcome": "invalid",
+                    "retryable": false,
+                    "degraded": false
+                }
+            }),
+            "mobile/unsupported target must get the E_CAPABILITY envelope with additive boundary fields, never a fallback"
         );
     }
 

@@ -183,6 +183,9 @@ impl SqliteStorageManager {
             .store
             .table_scan(table_name)
             .map_err(|e| format!("E_STORAGE: scan '{table_name}': {e}"))?;
+        if raw_rows.is_empty() && !self.next_id.contains_key(table_name) {
+            return Err(format!("E_STORAGE: table '{table_name}' not found"));
+        }
         let mut rows = Vec::new();
         for r in raw_rows {
             let val: serde_json::Value = serde_json::from_str(&r.row_json)
@@ -224,6 +227,9 @@ impl SqliteStorageManager {
             .store
             .table_scan(table_name)
             .map_err(|e| format!("E_STORAGE: count '{table_name}': {e}"))?;
+        if rows.is_empty() && !self.next_id.contains_key(table_name) {
+            return Err(format!("E_STORAGE: table '{table_name}' not found"));
+        }
         Ok(rows.len())
     }
 

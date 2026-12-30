@@ -49,6 +49,15 @@ jobs:
         # the same script also covers docs/.
         run: ./scripts/check-doc-metrics.sh
 
+      - name: Fast hygiene gates
+        # Sub-second checks requiring no Rust toolchain or build artifacts.
+        run: |
+          set -euo pipefail
+          python3 scripts/check-js-swallow.py
+          python3 scripts/check-panic-ratchet.py
+          python3 scripts/gen-error-codes.py --check
+          bash scripts/check-size-cap-sync.sh
+
       - name: Install dependencies
         # libuv is installed because Homebrew's curl links it transitively
         # (via libssh2). sofuu-ffi links that curl dynamically, so the

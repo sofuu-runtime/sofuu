@@ -22,7 +22,8 @@ ifeq ($(ARCH), aarch64)
     ARCH = arm64
 endif
 
-# QTSQ codec checkout (mandatory core component).
+# QTSQ codec checkout (optional — SQLite WAL is the default backend).
+# Only needed if you want legacy `.qtsq` container support or migration.
 # The cargo build reads SOFUU_QTSQ_DIR; point at a checkout, or let the
 # default local checkout resolve:
 #   SOFUU_QTSQ_DIR=~/projects/<checkout> make

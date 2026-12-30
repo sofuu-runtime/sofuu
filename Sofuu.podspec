@@ -22,7 +22,7 @@
 Pod::Spec.new do |s|
   s.name             = 'Sofuu'
   s.version          = '0.3.0-beta'
-  s.summary          = 'The private, offline AI runtime for apps — 2MB, no JIT, no key to ship.'
+  s.summary          = 'The private, offline AI runtime for apps — no JIT, no key to ship.'
 
   s.description      = <<-DESC
     Sofuu embeds a complete agent runtime in your app: offline embeddings

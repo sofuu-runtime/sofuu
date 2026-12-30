@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install nightly toolchain (size-cap build)
-        # U1: the 6,186,598 B cap does not fit a stable-std macOS build. The
+        # U1: the 6,291,456 B (6.0 MiB) cap does not fit a stable-std macOS build. The
         # release path rebuilds std with panic=abort, which needs nightly plus
         # rust-src; scripts/build_release_host.sh fails with install guidance
         # when either is missing.
@@ -78,12 +78,8 @@ jobs:
           ls -l build/libuv.a
 
       - name: Build Sofuu (Rust-first)
-        # SOFUU_ALLOW_NO_QTSQ comes from the job-level env. The flag is the
-        # documented escape hatch: the Makefile guard hard-fails on a build
-        # that would silently no-op memory (that is what shipped the
-        # brain-less 2026-09-22 tarball), and an empty dir is NOT an opt-out
-        # -- only this flag is. build.rs then degrades gracefully: the memory
-        # module registers as a no-op and sessions do not persist.
+        # SQLite WAL is the default backend, so builds work with or without QTSQ.
+        # Set SOFUU_QTSQ_DIR to optionally link QTSQ for legacy `.qtsq` migration.
         run: make
 
       - name: Kaze embedded boundary checks

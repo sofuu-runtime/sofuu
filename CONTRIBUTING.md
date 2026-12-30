@@ -10,7 +10,7 @@ The runtime is 100% open source under the permissive **MIT License** — you are
 
 To maintain:
 1. **Airtight Architectural Cohesion**: A single unified design vision across memory, event loops, sandboxes, and agent loops.
-2. **Strict Binary Size Cap**: Keeping the uncompressed stripped binary strictly $\le 5.5\text{ MB}$ with zero external shared libraries.
+2. **Strict Binary Size Cap**: Keeping the uncompressed stripped CLI binary strictly $\le 6.0\text{ MiB}$ (`6,291,456` bytes; see `Makefile` `SIZE_LIMIT` and `RULES.md §3.1`).
 3. **High Security Standards**: Avoiding external supply-chain vulnerabilities in core execution paths.
 
 **All core code is developed, audited, and maintained exclusively by the creator.** 
@@ -43,15 +43,13 @@ If you run into an unexpected crash, edge case in JavaScript execution, or platf
 
 ## 🛠️ Building & Testing Locally (For Your Own Fork)
 
-`make` on its own does not build: the runtime links QTSQ (the codec behind
-`sofuu.memory`) statically, and both build scripts refuse to configure without
-it. The prerequisite list, in the order the failures appear:
+SQLite WAL is the default storage/memory backend, so `make` builds cleanly without QTSQ. To also link the optional QTSQ codec (for legacy `.qtsq` migration), set `SOFUU_QTSQ_DIR`. The prerequisite list:
 
 ```bash
 # 1. libuv — vendored, but cargo needs a build tree of it first
 make deps
 
-# 2. QTSQ — a separate checkout that has to produce libqtsq.a
+# 2. (Optional) QTSQ — only needed for legacy .qtsq migration
 git clone https://github.com/haruhito2666/qtsq ~/projects/qtsq
 #    building it needs zlib headers (Debian/Ubuntu: zlib1g-dev)
 cd ~/projects/qtsq
@@ -66,9 +64,9 @@ make CPPFLAGS="-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE"
 # 3. Link dependencies of the engine: libcurl and libssl headers
 #    Debian/Ubuntu: sudo apt-get install -y libcurl4-openssl-dev libssl-dev
 
-# 4. Build and gate (SOFUU_QTSQ_DIR points at the checkout from step 2)
-SOFUU_QTSQ_DIR=~/projects/qtsq make
-SOFUU_QTSQ_DIR=~/projects/qtsq make size-check   # hard cap: 5,767,168 B (RULES.md 3.1)
+# 4. Build and gate (add SOFUU_QTSQ_DIR=~/projects/qtsq to link QTSQ)
+make
+make size-check   # hard cap: 6,291,456 B (6.0 MiB, RULES.md 3.1)
 
 # Run the test suite
 make test

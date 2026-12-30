@@ -907,10 +907,22 @@
       parameters: def.parameters,
       execute: function (args) {
         if (S.alwaysAllowed[name]) return execute(args);
-        /* Command-scoped always-allow (bash): the exact string the user
-         * approved auto-runs; anything else still gates. */
-        if (name === 'bash' && S.alwaysAllowedCommands[String(args && args.command)]) {
-          return execute(args);
+        /* Command-scoped always-allow (bash): supports exact matches AND
+         * scoped prefix patterns like "Bash(cargo test *)" while rejecting
+         * unguarded shell chaining (&&, ||, ;, |, $(, backticks). */
+        if (name === 'bash') {
+          var bCmd = String((args && args.command) || '');
+          var allowedKeys = Object.keys(S.alwaysAllowedCommands || {});
+          var matchFn = (sofuu.tools && typeof sofuu.tools.matchCommandRule === 'function')
+            ? sofuu.tools.matchCommandRule
+            : null;
+          for (var ak = 0; ak < allowedKeys.length; ak++) {
+            var rulePat = allowedKeys[ak];
+            if (!S.alwaysAllowedCommands[rulePat]) continue;
+            if (rulePat === bCmd || (matchFn && matchFn(rulePat, bCmd))) {
+              return execute(args);
+            }
+          }
         }
         return requestApproval(name, args).then(function (allowed) {
           if (!allowed) return 'denied by user';
@@ -1005,12 +1017,23 @@
         names[t.name] = 1;
       }
     }
+    /* CLI-5: Deferred MCP tool schema discovery. When >5 external MCP tools
+     * are present (unless opted out via alwaysInclude or activated), expose a
+     * compact catalog index + activate_tools instead of full schemas on turn 1. */
+    var alwaysInc = (S.session && Array.isArray(S.session.alwaysIncludeTools)) ? S.session.alwaysIncludeTools : [];
+    var activeMcp = S.activatedMcpTools || (S.activatedMcpTools = {});
+    var deferMcp = S.mcpTools.length > 5;
+    var deferredCatalog = [];
     for (var i = 0; i < S.mcpTools.length; i++) {
       var mt = S.mcpTools[i];
       var toolName = mt.name;
       if (names[toolName]) {
         toolName = mt.server + '__' + mt.name;
         if (names[toolName]) continue;
+      }
+      if (deferMcp && !activeMcp[toolName] && !activeMcp[mt.name] && alwaysInc.indexOf(toolName) < 0 && alwaysInc.indexOf(mt.name) < 0) {
+        deferredCatalog.push({ name: toolName, server: mt.server, desc: String(mt.description || '').split(/[\r\n.]/)[0].slice(0, 60) });
+        continue;
       }
       var desc = mt.description || ('MCP tool from ' + mt.server);
       var schema = mt.schema || { type: 'object', properties: {} };
@@ -1028,6 +1051,28 @@
         })(mt.name),
       }));
       names[toolName] = 1;
+    }
+    if (deferredCatalog.length > 0 && !names.activate_tools) {
+      var catSummary = deferredCatalog.slice(0, 40).map(function (c) { return c.name + (c.desc ? ' (' + c.desc + ')' : ''); }).join(', ');
+      defs.push(gateTool({
+        name: 'activate_tools',
+        description: 'Activate deferred MCP tools by name or query before calling them. Available: ' + catSummary,
+        parameters: { type: 'object', properties: { names: { type: 'array', items: { type: 'string' } }, query: { type: 'string' } } },
+        execute: function (args) {
+          var want = (args && Array.isArray(args.names)) ? args.names : [];
+          var q = (args && args.query) ? String(args.query).toLowerCase() : '';
+          var added = [];
+          for (var d = 0; d < deferredCatalog.length; d++) {
+            var item = deferredCatalog[d];
+            if (want.indexOf(item.name) >= 0 || (q && (item.name.toLowerCase().indexOf(q) >= 0 || item.desc.toLowerCase().indexOf(q) >= 0))) {
+              activeMcp[item.name] = true;
+              added.push(item.name);
+            }
+          }
+          return { ok: true, activated: added, totalDeferred: deferredCatalog.length };
+        },
+      }));
+      names.activate_tools = 1;
     }
     if (sofuu.plugins && sofuu.plugins.TOOLS) {
       var pKeys = Object.keys(sofuu.plugins.TOOLS);
@@ -2930,6 +2975,82 @@
     return out;
   }
 
+  /* CLI-1 / CLI-2 / CLI-4: Shared paste collapse, /rewind, command registry,
+   * fuzzy suggestions, and generalized @mention resolver. */
+  var pasteSeq = 0;
+  var pasteStore = Object.create(null);
+  function collapsePaste(text) {
+    var s = String(text == null ? '' : text);
+    var n = s.split('\n').length;
+    if (n <= 6) return { collapsed: false, text: s, lines: n };
+    pasteSeq += 1;
+    var token = '[Pasted #' + pasteSeq + ': ' + n + ' lines]';
+    pasteStore[token] = s;
+    return { collapsed: true, token: token, text: token, lines: n };
+  }
+  function expandPastes(text) {
+    return String(text == null ? '' : text).replace(/\[Pasted #\d+: \d+ lines\]/g, function (tok) {
+      return pasteStore[tok] !== undefined ? pasteStore[tok] : tok;
+    });
+  }
+  function rewindSession(turnNum) {
+    var sid = (S.info && S.info.id) || globalThis.__sofuu_session_id || 'default';
+    if (!sofuu.tools || typeof sofuu.tools.rewindTurn !== 'function') {
+      return { ok: false, code: 'E_CAPABILITY', message: 'rewind unavailable' };
+    }
+    if (turnNum === 'list' || turnNum === undefined || turnNum === null || turnNum === '') {
+      return { ok: true, snapshots: sofuu.tools.listSnapshots(sid) };
+    }
+    return sofuu.tools.rewindTurn(sid, parseInt(turnNum, 10) | 0);
+  }
+  function getCommands() {
+    return ['help', 'model', 'provider', 'effort', 'compact', 'resume', 'rewind', 'clear', 'policy', 'doctor', 'exit'];
+  }
+  function suggestCommand(input) {
+    var q = String(input || '').replace(/^\//, '').toLowerCase();
+    var cmds = getCommands();
+    var best = null, bestScore = 0;
+    for (var i = 0; i < cmds.length; i++) {
+      var c = cmds[i];
+      if (c === q) return c;
+      var common = 0;
+      for (var k = 0; k < Math.min(c.length, q.length); k++) {
+        if (c[k] === q[k]) common++;
+        else break;
+      }
+      if (c.indexOf(q) >= 0) common += 2;
+      if (common > bestScore) { bestScore = common; best = c; }
+    }
+    return bestScore >= 2 ? best : null;
+  }
+  function resolveMention(token, maxBytes) {
+    var cap = maxBytes > 0 ? maxBytes : 32768;
+    var t = String(token || '').replace(/^@/, '').trim();
+    if (!t) return { ok: false, code: 'E_INVALID', message: 'empty @mention' };
+    if (t === 'git:diff' || t === 'git:status') {
+      return { ok: true, kind: t, ref: t };
+    }
+    try {
+      var fsMod = require('fs');
+      if (!fsMod.existsSync(t)) return { ok: false, code: 'ENOENT', message: 'mention not found: ' + t };
+      var buf = fsMod.readFileSync(t);
+      if (buf && buf.length > 0 && buf.indexOf(0) >= 0) {
+        return { ok: false, code: 'E_BINARY', message: 'binary file skipped: ' + t };
+      }
+      var text = String(buf.toString ? buf.toString('utf8') : buf);
+      var truncated = text.length > cap;
+      return { ok: true, kind: 'file', path: t, truncated: truncated, content: truncated ? text.slice(0, cap) : text };
+    } catch (e) {
+      return { ok: false, code: 'E_FS_ERROR', message: String(e.message || e) };
+    }
+  }
+  function cacheHitRate(promptTokens, cacheReadTokens) {
+    var pt = Number(promptTokens || 0);
+    var cr = Number(cacheReadTokens || 0);
+    if (!(pt > 0)) return 0;
+    return Math.round((Math.min(cr, pt) / pt) * 1000) / 1000;
+  }
+
   sofuu.chat = {
     init: init,
     submit: submit,
@@ -2937,6 +3058,13 @@
     compact: compact,
     clear: clearHistory,
     resume: resume,
+    rewind: rewindSession,
+    collapsePaste: collapsePaste,
+    expandPastes: expandPastes,
+    getCommands: getCommands,
+    suggestCommand: suggestCommand,
+    resolveMention: resolveMention,
+    cacheHitRate: cacheHitRate,
     resolveApproval: resolveApproval,
     pendingApprovals: pendingApprovals,
     state: state,

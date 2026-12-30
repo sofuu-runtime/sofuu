@@ -3296,7 +3296,12 @@
       if (!e2 || !e2.name) continue;
       var argsObj = {};
       if (e2.args) {
-        try { argsObj = JSON.parse(e2.args); } catch (er) { argsObj = { _raw: e2.args }; }
+        var rec = recoverTruncatedToolArgs(e2.args);
+        if (rec.ok) {
+          argsObj = rec.value;
+        } else {
+          argsObj = { _raw: e2.args, _truncated: true, _error: rec.message };
+        }
       }
       out.push({ id: e2.id, name: e2.name, arguments: argsObj });
     }
@@ -5160,20 +5165,31 @@
             return left > nextDelayMs + 5000;
           }
           var delays = retryDelays();
+          // CLI-3: learn provider wire quirks automatically on 400 rejections.
+          if (/HTTP 400/i.test(msg) && !forwarded) {
+            var qOrigin = (opts && opts.baseUrl) || (d && d.baseUrl) || (d && d.provider) || '';
+            var qModel = (opts && opts.model) || (d && d.model) || '';
+            if (/cache_control/i.test(msg)) {
+              recordProviderQuirk(qOrigin, qModel, 'cache_control', false);
+            } else if (/reasoning_effort/i.test(msg)) {
+              recordProviderQuirk(qOrigin, qModel, 'reasoning_effort', false);
+            }
+          }
+          var raDelay = parseRetryAfter(e && e.headers);
           if (attempt < delays.length && !forwarded && isTransientProviderError(msg) &&
-              wallAllows(delays[attempt])) {
+              wallAllows(raDelay !== null ? raDelay : delays[attempt])) {
+            var waitMs = raDelay !== null ? raDelay : delays[attempt];
             emit('tool_result', { name: 'system',
                                   result: 'provider error (' + clip(msg, 100) + ') — retrying in ' +
-                                          (delays[attempt] / 1000) + 's' +
+                                          (waitMs / 1000) + 's' +
                                           ' (attempt ' + (attempt + 1) + '/' + delays.length + ')' });
             /* SPEC §3 retry event: the provider ladder is the retry path
              * most runs actually hit, so it logs the same shape the tool
-             * ladder does — one classifier, one vocabulary. The delays
-             * here are the ladder's own (fixed, not jittered). */
+             * ladder does — one classifier, one vocabulary. */
             obsEmit(runId, obsPath, 'retry', stepsTotal,
-                    { attempt: attempt + 1, delay_ms: delays[attempt],
+                    { attempt: attempt + 1, delay_ms: waitMs,
                       code: classifyError(msg).code, op: 'provider' }, false);
-            await new Promise(function (r) { setTimeout(r, delays[attempt]); });
+            await new Promise(function (r) { setTimeout(r, waitMs); });
             attempt++;
             if (state.cancelled) throw makeError('E_CANCELLED', 'cancelled');
             continue;
@@ -11307,6 +11323,176 @@
    * classifier the policy engine runs, the resolved policy mode (throws on
    * an unknown value so a typo cannot silently mean another policy), and
    * the run-log path a CLI or a test can compute without starting a run. */
+  /* CLI-3: Unified provider wire normalization, quirk cache, Retry-After,
+   * and truncated tool-call recovery helpers. */
+  function joinEndpoint(baseUrl, provider) {
+    var b = String(baseUrl || '').trim().replace(/\/+$/, '');
+    var p = String(provider || '').toLowerCase();
+    if (!b) {
+      if (p === 'anthropic') return 'https://api.anthropic.com/v1/messages';
+      if (p === 'ollama') return 'http://127.0.0.1:11434/api/chat';
+      if (p === 'openai') return 'https://api.openai.com/v1/chat/completions';
+      return '';
+    }
+    if (/\/(?:chat\/completions|messages|responses|api\/chat)$/i.test(b)) return b;
+    if (p === 'anthropic') return /\/v1$/i.test(b) ? (b + '/messages') : (b + '/v1/messages');
+    if (p === 'ollama') return /\/api$/i.test(b) ? (b + '/chat') : (b + '/api/chat');
+    return /\/v1$/i.test(b) ? (b + '/chat/completions') : (b + '/v1/chat/completions');
+  }
+
+  function validateWireResponse(contentType, body) {
+    var ct = String(contentType || '').toLowerCase();
+    var text = String(body == null ? '' : body).trim();
+    if (!text) {
+      return { ok: false, code: 'E_WIRE_INVALID_ENDPOINT', message: 'provider returned empty HTTP 200 body' };
+    }
+    if (ct.indexOf('text/html') >= 0 || /^<(?:!doctype|html|head|body)/i.test(text)) {
+      return { ok: false, code: 'E_WIRE_INVALID_ENDPOINT', message: 'provider returned HTML instead of JSON/SSE — check base URL' };
+    }
+    return { ok: true };
+  }
+
+  function parseRetryAfter(headers) {
+    if (!headers) return null;
+    var get = function (k) {
+      if (typeof headers.get === 'function') return headers.get(k);
+      var lk = k.toLowerCase();
+      var keys = Object.keys(headers);
+      for (var i = 0; i < keys.length; i++) {
+        if (keys[i].toLowerCase() === lk) return headers[keys[i]];
+      }
+      return null;
+    };
+    var ra = get('retry-after');
+    if (ra != null && String(ra).trim() !== '') {
+      var s = String(ra).trim();
+      if (/^\d+(?:\.\d+)?$/.test(s)) return Math.min(300000, Math.max(0, Math.round(Number(s) * 1000)));
+      var dt = Date.parse(s);
+      if (!isNaN(dt)) return Math.min(300000, Math.max(0, dt - Date.now()));
+    }
+    var reset = get('x-ratelimit-reset-requests') || get('x-ratelimit-reset-tokens') || get('x-ratelimit-reset');
+    if (reset != null && /^\d+(?:\.\d+)?$/.test(String(reset).trim())) {
+      var n = Number(String(reset).trim());
+      return Math.min(300000, Math.max(0, Math.round(n * 1000)));
+    }
+    return null;
+  }
+
+  function recoverTruncatedToolArgs(rawArgs) {
+    var s = String(rawArgs == null ? '' : rawArgs);
+    try {
+      return { ok: true, repaired: false, value: JSON.parse(s) };
+    } catch (e0) {
+      var t = s.trim();
+      if (!t || (t[0] !== '{' && t[0] !== '[')) {
+        return { ok: false, code: 'E_TOOL_ARGS_TRUNCATED', message: 'E_TOOL_ARGS_TRUNCATED: arguments cut at byte ' + s.length + '; retry with smaller chunk or write_file' };
+      }
+      var stack = [];
+      var inStr = false;
+      var esc = false;
+      for (var i = 0; i < t.length; i++) {
+        var ch = t[i];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (ch === '\\') esc = true;
+          else if (ch === '"') inStr = false;
+        } else {
+          if (ch === '"') inStr = true;
+          else if (ch === '{') stack.push('}');
+          else if (ch === '[') stack.push(']');
+          else if (ch === '}' || ch === ']') {
+            if (stack.length && stack[stack.length - 1] === ch) stack.pop();
+          }
+        }
+      }
+      var candidate = t.replace(/,\s*$/, '');
+      if (inStr) candidate += '"';
+      while (stack.length) candidate += stack.pop();
+      try {
+        return { ok: true, repaired: true, value: JSON.parse(candidate) };
+      } catch (e1) {
+        return { ok: false, code: 'E_TOOL_ARGS_TRUNCATED', message: 'E_TOOL_ARGS_TRUNCATED: arguments cut at byte ' + s.length + '; retry with smaller chunk or write_file' };
+      }
+    }
+  }
+
+  var QUIRKS_TTL_MS = 7 * 24 * 3600 * 1000;
+  function quirksPath() {
+    return '.sofuu/state/provider-quirks.json';
+  }
+  function loadQuirksStore() {
+    try {
+      var fsMod = require('fs');
+      if (!fsMod.existsSync(quirksPath())) return { schema: 1, entries: {} };
+      var j = JSON.parse(fsMod.readFileSync(quirksPath(), 'utf8'));
+      return (j && typeof j === 'object' && j.entries && typeof j.entries === 'object') ? j : { schema: 1, entries: {} };
+    } catch (e) {
+      return { schema: 1, entries: {} };
+    }
+  }
+  function quirkKey(origin, model) {
+    return String(origin || '').trim().toLowerCase().replace(/\/+$/, '') + '|' + String(model || '').trim().toLowerCase();
+  }
+  function getProviderQuirks(origin, model) {
+    var store = loadQuirksStore();
+    var entry = store.entries[quirkKey(origin, model)];
+    if (!entry || (entry.updatedAt && (Date.now() - entry.updatedAt) > QUIRKS_TTL_MS)) return {};
+    return Object.assign({}, entry.quirks || {});
+  }
+  function recordProviderQuirk(origin, model, key, value) {
+    var store = loadQuirksStore();
+    var k = quirkKey(origin, model);
+    var cur = store.entries[k] || { quirks: {}, updatedAt: 0 };
+    cur.quirks[String(key)] = value;
+    cur.updatedAt = Date.now();
+    store.entries[k] = cur;
+    try {
+      var fsMod = require('fs');
+      fsMod.mkdirSync('.sofuu/state', { recursive: true });
+      fsMod.writeFileSync(quirksPath(), JSON.stringify(store, null, 2) + '\n', 'utf8');
+    } catch (e) { /* best-effort cache persistence */ }
+    return cur.quirks;
+  }
+
+  /* CLI-5: Token-calibrated auto-compaction trigger & Working Set Manifest. */
+  function computeCompactTrigger(lastPromptTokens, pendingDeltaEst, windowTokens, ratio) {
+    var win = Number(windowTokens || 0);
+    var used = Math.max(0, Number(lastPromptTokens || 0)) + Math.max(0, Number(pendingDeltaEst || 0));
+    var r = (typeof ratio === 'number' && ratio > 0 && ratio < 1) ? ratio : 0.78;
+    if (!(win > 0)) return { trigger: false, utilization: 0, threshold: r };
+    var util = used / win;
+    return { trigger: util >= r, utilization: Math.round(util * 1000) / 1000, threshold: r, used: used, window: win };
+  }
+
+  function buildWorkingSetManifest(opts) {
+    var o = opts || {};
+    var lines = ['[Working Set Manifest]'];
+    if (o.goal) lines.push('Goal: ' + String(o.goal).slice(0, 300));
+    if (Array.isArray(o.files) && o.files.length) {
+      lines.push('Files: ' + o.files.slice(0, 20).map(function (f) {
+        return typeof f === 'string' ? f : (f.path + (f.sha256 ? '@' + String(f.sha256).slice(0, 8) : ''));
+      }).join(', '));
+    }
+    if (Array.isArray(o.failingTests) && o.failingTests.length) {
+      lines.push('Failing: ' + o.failingTests.slice(0, 10).join(' | '));
+    }
+    if (Array.isArray(o.constraints) && o.constraints.length) {
+      lines.push('Constraints: ' + o.constraints.slice(0, 10).join('; '));
+    }
+    if (Array.isArray(o.nextSteps) && o.nextSteps.length) {
+      lines.push('Next: ' + o.nextSteps.slice(0, 10).join(' -> '));
+    }
+    return lines.join('\n');
+  }
+
+  A.joinEndpoint = joinEndpoint;
+  A.validateWireResponse = validateWireResponse;
+  A.parseRetryAfter = parseRetryAfter;
+  A.recoverTruncatedToolArgs = recoverTruncatedToolArgs;
+  A.getProviderQuirks = getProviderQuirks;
+  A.recordProviderQuirk = recordProviderQuirk;
+  A.computeCompactTrigger = computeCompactTrigger;
+  A.buildWorkingSetManifest = buildWorkingSetManifest;
   A.classifyError = classifyError;
   A.onErrorMode = onErrorMode;
   A.obsRunPath = obsRunPath;

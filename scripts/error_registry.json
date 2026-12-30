@@ -1150,6 +1150,39 @@
       "default_retryable": false,
       "default_recovery": "fail_closed",
       "http_status": 500
+    },
+    {
+      "code": "E_WIRE_INVALID_ENDPOINT",
+      "subsystem": 8,
+      "severity": "Error",
+      "reason": "provider returned HTML or empty HTTP 200 body instead of JSON/SSE",
+      "hint": "verify base URL and endpoint path suffix (/v1/chat/completions or /v1/messages)",
+      "outcome": "invalid",
+      "default_retryable": false,
+      "default_recovery": "no_fallback",
+      "http_status": 502
+    },
+    {
+      "code": "E_TOOL_ARGS_TRUNCATED",
+      "subsystem": 10,
+      "severity": "Error",
+      "reason": "tool call JSON arguments were truncated before completion",
+      "hint": "retry with smaller chunks or write_file instead of one oversized call",
+      "outcome": "invalid",
+      "default_retryable": false,
+      "default_recovery": "no_fallback",
+      "http_status": 422
+    },
+    {
+      "code": "E_FILE_STALE",
+      "subsystem": 10,
+      "severity": "Rejection",
+      "reason": "file changed on disk since the last read in this session",
+      "hint": "re-read the file before retrying the edit",
+      "outcome": "invalid",
+      "default_retryable": false,
+      "default_recovery": "no_fallback",
+      "http_status": 409
     }
   ]
 }

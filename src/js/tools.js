@@ -782,6 +782,13 @@
       if (lines.length && lines[lines.length - 1] === '') lines.pop();
       var s = Math.max(1, ((a && a.start) | 0) || 1);
       var e = Math.min(lines.length, ((a && a.end) | 0) || lines.length);
+      var wantDedup = !!(a && a.dedup === true) || globalThis.__sofuu_read_dedup === true;
+      if (wantDedup) {
+        var dd = readDedup(p, s, e, text, { force: !!(a && a.force) });
+        if (dd.dedup) return rel(p) + ' ' + dd.content;
+      } else {
+        recordFileRead(p, text, s, e);
+      }
       var out = [];
       var total = 0;
       for (var i = s; i <= e; i++) {
@@ -939,9 +946,22 @@
       assertNotSensitive(p);
       await mkdirp(parentDir(p));
       var existed = await sofuu.fs.exists(p);
+      if (existed) {
+        var fresh = checkFileFresh(p);
+        if (!fresh.ok) throw makeError(fresh.code || 'E_FILE_STALE', fresh.message);
+      }
+      if (globalThis.__sofuu_session_id) {
+        try { snapshotTurn(globalThis.__sofuu_session_id, globalThis.__sofuu_turn_num | 0, [p]); }
+        catch (eSnap) { /* snapshot best-effort; never block write */ }
+      }
       await sofuu.fs.writeFile(p, a.content);
+      recordFileRead(p, a.content, 1, a.content.split('\n').length);
       setLastDiff('write_file', buildWritePreview(rel(p), a.content));
       var res = (existed ? 'overwrote ' : 'created ') + rel(p) + ' (' + a.content.length + ' chars)';
+      var syn = syntaxCheck(p, a.content);
+      if (syn && syn.ok === false) {
+        res += ' [syntax error: ' + oneLine(syn.error || 'parse failed') + (syn.line ? ' line ' + syn.line : '') + ']';
+      }
       try {
         res += anchorRider(await sofuu.fs.readFile(p, 'utf8'), 0, 2);
       } catch (eW) { /* the write above already succeeded; the anchor rider is
@@ -1108,6 +1128,12 @@
       if (!oldS) throw makeError('E_INVALID_ARGS', 'edit_file: old_string is required (quote it exactly from read_file)');
       var newS = String((a && a.new_string) == null ? '' : a.new_string);
       var replaceAll = !!(a && a.replace_all);
+      var freshE = checkFileFresh(p);
+      if (!freshE.ok) throw makeError(freshE.code || 'E_FILE_STALE', freshE.message);
+      if (globalThis.__sofuu_session_id) {
+        try { snapshotTurn(globalThis.__sofuu_session_id, globalThis.__sofuu_turn_num | 0, [p]); }
+        catch (eSnapE) { /* snapshot best-effort; never block edit */ }
+      }
       var text = await sofuu.fs.readFile(p, 'utf8');
       var count = 0, idx = 0, first = -1;
       while ((idx = text.indexOf(oldS, idx)) >= 0) { count++; if (first < 0) first = idx; idx += oldS.length; }
@@ -1174,6 +1200,7 @@
        * byte-identical on disk. */
       var gateWarn = syntaxGate(text, updated, p);
       await sofuu.fs.writeFile(p, updated);
+      recordFileRead(p, updated, 1, updated.split('\n').length);
       setLastDiff('edit_file', buildEditDiff(rel(p), text, first, removed, applied, nRep));
       var res = 'edited ' + rel(p) + ': ' + (nRep === 1 ? '1 replacement' : nRep + ' replacements') +
         ' (' + (updated.length - text.length >= 0 ? '+' : '') + (updated.length - text.length) + ' chars)' + how;
@@ -1334,8 +1361,14 @@
           done = true;
           if (tid !== null) clearTimeout(tid);
           var s = '$ ' + cmd + '\n' + (tag || '');
-          if (out) s += out;
-          if (errOut) s += '\n[stderr]\n' + errOut;
+          if (out) {
+            var dOut = distillOutput(out);
+            s += dOut.text;
+          }
+          if (errOut) {
+            var dErr = distillOutput(errOut, { maxBytes: 4096, maxLines: 80 });
+            s += '\n[stderr]\n' + dErr.text;
+          }
           if (!tag) s += '\n[exit ' + code + ']';
           resolve(s);
         }
@@ -5160,6 +5193,249 @@
 
     return selected;
   };
+
+  /* CLI-4 & CLI-5: Read-before-edit staleness ledger, turn /rewind snapshots,
+   * post-edit syntax check, scoped command matcher, read dedup pointer,
+   * pure-Rust symbol outline bridge, and domain-agnostic output distiller. */
+  var fileStateCache = Object.create(null);
+  var distillSeq = 0;
+
+  function sha256Of(text) {
+    if (typeof sofuu !== 'undefined' && sofuu.crypto && typeof sofuu.crypto.sha256 === 'function') {
+      return sofuu.crypto.sha256(String(text));
+    }
+    var h = 2166136261;
+    var s = String(text);
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return ('00000000' + (h >>> 0).toString(16)).slice(-8);
+  }
+
+  function recordFileRead(absPath, content, startLine, endLine) {
+    var hash = sha256Of(content);
+    var mtimeMs = 0;
+    var size = String(content).length;
+    try {
+      var fsMod = require('fs');
+      var st = fsMod.statSync(absPath);
+      mtimeMs = st.mtimeMs || 0;
+      size = st.size != null ? st.size : size;
+    } catch (e) { /* stat optional */ }
+    fileStateCache[absPath] = {
+      mtimeMs: mtimeMs,
+      size: size,
+      sha256: hash,
+      startLine: startLine || 1,
+      endLine: endLine || String(content).split('\n').length,
+    };
+    return fileStateCache[absPath];
+  }
+
+  function checkFileFresh(absPath) {
+    var prev = fileStateCache[absPath];
+    if (!prev) return { ok: true, tracked: false };
+    try {
+      var fsMod = require('fs');
+      if (!fsMod.existsSync(absPath)) {
+        return { ok: false, code: 'E_FILE_STALE', message: 'E_FILE_STALE: ' + absPath + ' was deleted externally; re-read before editing' };
+      }
+      var cur = fsMod.readFileSync(absPath, 'utf8');
+      var curHash = sha256Of(cur);
+      if (curHash !== prev.sha256) {
+        return {
+          ok: false,
+          code: 'E_FILE_STALE',
+          expected_sha256: prev.sha256.slice(0, 12),
+          actual_sha256: curHash.slice(0, 12),
+          message: 'E_FILE_STALE: ' + absPath + ' changed on disk (expected ' + prev.sha256.slice(0, 8) + ', got ' + curHash.slice(0, 8) + '); re-read before editing',
+        };
+      }
+      return { ok: true, tracked: true, sha256: curHash };
+    } catch (e) {
+      return { ok: false, code: 'E_FILE_STALE', message: 'E_FILE_STALE: could not verify ' + absPath + ': ' + e.message };
+    }
+  }
+
+  function readDedup(absPath, startLine, endLine, content, opts) {
+    if (opts && opts.force) {
+      recordFileRead(absPath, content, startLine, endLine);
+      return { dedup: false, content: content };
+    }
+    var prev = fileStateCache[absPath];
+    var curHash = sha256Of(content);
+    var sL = startLine || 1;
+    var eL = endLine || String(content).split('\n').length;
+    if (prev && prev.sha256 === curHash && prev.startLine === sL && prev.endLine === eL) {
+      return {
+        dedup: true,
+        sha256: curHash.slice(0, 12),
+        content: '[unchanged in active context (sha256:' + curHash.slice(0, 8) + ', lines ' + sL + '..' + eL + '); pass force:true to re-read]',
+      };
+    }
+    recordFileRead(absPath, content, sL, eL);
+    return { dedup: false, content: content };
+  }
+
+  function undoRoot(sessionId) {
+    var sid = String(sessionId || 'default').replace(/[^A-Za-z0-9._-]/g, '_');
+    return '.sofuu/sessions/' + sid + '/undo';
+  }
+
+  function snapshotTurn(sessionId, turnNum, filePaths) {
+    var fsMod = require('fs');
+    var pathMod = require('path');
+    var dir = pathMod.join(undoRoot(sessionId), 'turn_' + String(turnNum | 0));
+    fsMod.mkdirSync(dir, { recursive: true });
+    var mp = pathMod.join(dir, 'manifest.json');
+    var manifest = fsMod.existsSync(mp)
+      ? JSON.parse(fsMod.readFileSync(mp, 'utf8'))
+      : { turn: turnNum | 0, ts: Date.now(), files: [] };
+    var seen = Object.create(null);
+    for (var s = 0; s < manifest.files.length; s++) seen[manifest.files[s].path] = true;
+    var list = Array.isArray(filePaths) ? filePaths : [];
+    for (var i = 0; i < list.length; i++) {
+      var fp = String(list[i]);
+      if (seen[fp]) continue; // preserve pre-turn baseline on repeat edits in same turn
+      seen[fp] = true;
+      var existed = fsMod.existsSync(fp);
+      var backup = pathMod.join(dir, 'f_' + manifest.files.length + '.bak');
+      var sha = null;
+      if (existed) {
+        var data = fsMod.readFileSync(fp, 'utf8');
+        sha = sha256Of(data);
+        fsMod.writeFileSync(backup, data, 'utf8');
+      }
+      manifest.files.push({ path: fp, existed: existed, backup: existed ? backup : null, sha256: sha });
+    }
+    fsMod.writeFileSync(mp, JSON.stringify(manifest, null, 2), 'utf8');
+    return manifest;
+  }
+
+  function listSnapshots(sessionId) {
+    var fsMod = require('fs');
+    var root = undoRoot(sessionId);
+    if (!fsMod.existsSync(root)) return [];
+    return fsMod.readdirSync(root).filter(function (d) { return /^turn_\d+$/.test(d); }).sort();
+  }
+
+  function rewindTurn(sessionId, turnNum) {
+    var fsMod = require('fs');
+    var pathMod = require('path');
+    var mp = pathMod.join(undoRoot(sessionId), 'turn_' + String(turnNum | 0), 'manifest.json');
+    if (!fsMod.existsSync(mp)) {
+      return { ok: false, code: 'E_NOT_FOUND', message: 'snapshot not found for turn ' + turnNum };
+    }
+    var manifest = JSON.parse(fsMod.readFileSync(mp, 'utf8'));
+    var restored = [];
+    for (var i = 0; i < manifest.files.length; i++) {
+      var f = manifest.files[i];
+      if (f.existed && f.backup && fsMod.existsSync(f.backup)) {
+        var data = fsMod.readFileSync(f.backup, 'utf8');
+        fsMod.mkdirSync(pathMod.dirname(f.path), { recursive: true });
+        fsMod.writeFileSync(f.path, data, 'utf8');
+        recordFileRead(f.path, data, 1, data.split('\n').length);
+        restored.push(f.path);
+      } else if (!f.existed && fsMod.existsSync(f.path)) {
+        fsMod.unlinkSync(f.path);
+        delete fileStateCache[f.path];
+        restored.push(f.path);
+      }
+    }
+    return { ok: true, turn: manifest.turn, restored: restored };
+  }
+
+  function syntaxCheck(filePath, content) {
+    var fp = String(filePath || '');
+    if (/\.json$/i.test(fp)) {
+      try { JSON.parse(String(content)); return { ok: true }; }
+      catch (e) { return { ok: false, error: String(e.message || e), line: 1 }; }
+    }
+    if (/\.(?:js|mjs|cjs)$/i.test(fp) && typeof sofuu !== 'undefined' && typeof sofuu.parse === 'function') {
+      try { return sofuu.parse(String(content), fp); }
+      catch (e) { return { ok: false, error: String(e.message || e) }; }
+    }
+    return { ok: true, skipped: true };
+  }
+
+  function matchCommandRule(pattern, command) {
+    var pat = String(pattern || '').trim();
+    var cmd = String(command || '').trim();
+    // Reject unguarded shell chaining / command substitution so prefix rules cannot be bypassed.
+    if (/[;&|`]|(\$\()|\r|\n/.test(cmd)) return false;
+    var m = pat.match(/^Bash\((.+)\)$/i);
+    var inner = (m ? m[1] : pat).trim();
+    if (!inner) return false;
+    if (inner.slice(-2) === ' *') {
+      var prefix = inner.slice(0, -2);
+      return cmd === prefix || cmd.indexOf(prefix + ' ') === 0;
+    }
+    return cmd === inner;
+  }
+
+  function distillOutput(text, opts) {
+    var o = opts || {};
+    var maxBytes = o.maxBytes > 0 ? o.maxBytes : 12288;
+    var maxLines = o.maxLines > 0 ? o.maxLines : 200;
+    var raw = String(text == null ? '' : text);
+    // Strip ANSI CSI and collapse carriage-return spinner overwrites.
+    var cleaned = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/[^\n]*\r(?!\n)/g, '');
+    var lines = cleaned.split('\n');
+    var collapsed = [];
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      var prev = collapsed.length ? collapsed[collapsed.length - 1] : null;
+      if (prev && prev.text === ln) prev.count += 1;
+      else collapsed.push({ text: ln, count: 1 });
+    }
+    var flat = collapsed.map(function (c) { return c.count > 1 ? (c.text + ' (×' + c.count + ' repeated)') : c.text; });
+    if (raw.length <= maxBytes && flat.length <= maxLines) {
+      return { compacted: false, text: flat.join('\n'), rawBytes: raw.length, rawLines: lines.length, outLines: flat.length };
+    }
+    var spillPath = null;
+    if (!o.noSpill) {
+      try {
+        var fsMod = require('fs');
+        fsMod.mkdirSync('.sofuu/tmp', { recursive: true });
+        distillSeq += 1;
+        spillPath = '.sofuu/tmp/out_' + process.pid + '_' + distillSeq + '.log';
+        fsMod.writeFileSync(spillPath, raw, 'utf8');
+      } catch (e) { spillPath = null; }
+    }
+    var head = flat.slice(0, 20);
+    var tail = flat.slice(-20);
+    var diag = [];
+    for (var j = 20; j < flat.length - 20; j++) {
+      if (/\b(?:error|fail(?:ed|ure)?|warn(?:ing)?|panic|exception)\b/i.test(flat[j])) {
+        diag.push(flat[j]);
+        if (diag.length >= 50) break;
+      }
+    }
+    var merged = head.concat(diag.length ? ['--- diagnostics ---'].concat(diag) : []).concat(['--- tail ---']).concat(tail);
+    var note = '[output compacted: ' + lines.length + ' -> ' + merged.length + ' lines' + (spillPath ? ('; full log in ' + spillPath) : '') + ']';
+    return { compacted: true, text: note + '\n' + merged.join('\n'), spillPath: spillPath, rawBytes: raw.length, rawLines: lines.length, outLines: merged.length };
+  }
+
+  function toolOutline(filePath) {
+    var fsMod = require('fs');
+    var src = fsMod.readFileSync(String(filePath), 'utf8');
+    if (typeof sofuu !== 'undefined' && sofuu.parse && typeof sofuu.parse.outline === 'function') {
+      return JSON.parse(sofuu.parse.outline(src));
+    }
+    return [];
+  }
+
+  sofuu.tools.recordFileRead = recordFileRead;
+  sofuu.tools.checkFileFresh = checkFileFresh;
+  sofuu.tools.readDedup = readDedup;
+  sofuu.tools.snapshotTurn = snapshotTurn;
+  sofuu.tools.listSnapshots = listSnapshots;
+  sofuu.tools.rewindTurn = rewindTurn;
+  sofuu.tools.syntaxCheck = syntaxCheck;
+  sofuu.tools.matchCommandRule = matchCommandRule;
+  sofuu.tools.distillOutput = distillOutput;
+  sofuu.tools.outline = toolOutline;
 
   /* ── H-01: install the one policy wrapper on EVERY executor ──────────
    * Runs last, after every TOOLS.* definition in this file (todo_write,

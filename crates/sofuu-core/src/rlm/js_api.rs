@@ -944,17 +944,17 @@ unsafe fn install_lazy_drivers(ctx: *mut JSContext) {
       loaded = ok === true;
     }}
     var names = ['VERSION','CORE_PROMPT','_agents_loaded','_approvalAllows','_minifyToolSchema','_schemaCacheStats','_sinkEmit',
-      'approvalStats','brainFor','cancel','canonicalUsage','classifyError','contextWindow',
+      'approvalStats','brainFor','buildWorkingSetManifest','cancel','canonicalUsage','classifyError','computeCompactTrigger','contextWindow',
       'createTUI','current','define','describe','drainEvents','effects','evalSuite',
-      'getModelConfig','getPermissions','getTrace','guard','handoff','handoffPlan','inspectMemory',
+      'getModelConfig','getPermissions','getProviderQuirks','getTrace','guard','handoff','handoffPlan','inspectMemory',
       'inspectModel','inspectSession','inspectTool','interact',
-      'isTransientProviderError','list','loadDir','mapContext','maxOutputFor','mintApproval',
-      'modelCaps','obsRunPath','onErrorMode','onEvent','otel','pauseEvents','pendingApprovals',
-      'pinProjectFact','prompts','pruneRuns','redact','register','rememberGist','remove',
+      'isTransientProviderError','joinEndpoint','list','loadDir','mapContext','maxOutputFor','mintApproval',
+      'modelCaps','obsRunPath','onErrorMode','onEvent','otel','parseRetryAfter','pauseEvents','pendingApprovals',
+      'pinProjectFact','prompts','pruneRuns','recordProviderQuirk','recoverTruncatedToolArgs','redact','register','rememberGist','remove',
       'renderTrace','requireParts','resolveApproval','resume','resumeEvents','routeBustsBudget',
       'routeFallbackCodes','routePlan','run','runEvents','runInfo','runMany','runs',
       'scoreCase','setEventSinkMode','setPermissions','sinkBackpressure','sinkStats','step','synthesize','timers','tui','update',
-      'validateParts','workflow'];
+      'validateParts','validateWireResponse','workflow'];
     for (var i = 0; i < names.length; i++) {{
       (function (name) {{
         var d = Object.getOwnPropertyDescriptor(agent, name);

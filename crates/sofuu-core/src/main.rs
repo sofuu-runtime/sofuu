@@ -3396,6 +3396,334 @@ fn value_arg(args: &[String], i: usize) -> Option<String> {
 
 /// `sofuu chat` — interactive chat UI (Rust, Phase 1).
 /// Shared body of `sofuu chat ...` and of a bare `sofuu --provider ...`.
+/// CLI-2 headless `--print` / `sofuu ask` runner:
+/// - Supports `-C`/`--cwd`, `--continue`/`-c`, `--resume <id>`,
+///   `--output-format text|json|stream-json`,
+///   `--permission-mode plan|edit|prompt|full` (`--read-only`, `--yes`),
+///   `--max-turns`, `--max-budget-usd`, `--append-system-prompt <text|@file>`,
+///   `--worktree [name]`, `-m`/`--model`, `-p`/`--provider`, `--base-url`, `--policy`.
+/// - Composes piped stdin (`!isatty(0)`) cleanly with positional prompts.
+/// - Deterministic exit codes: `0` success, `1` runtime/model error, `2` usage/policy deny.
+fn run_print_headless(args: &[String]) -> ExitCode {
+    let mut i = 1;
+    if args.get(1).map(String::as_str) == Some("ask")
+        || args.get(1).map(String::as_str) == Some("chat")
+    {
+        i = 2;
+    }
+    let mut cwd: Option<String> = None;
+    let mut output_fmt = "text".to_string();
+    let mut perm_mode = "prompt".to_string();
+    let mut max_turns: Option<u32> = None;
+    let mut max_budget_usd: Option<f64> = None;
+    let mut append_sys: Option<String> = None;
+    let mut resume: Option<String> = None;
+    let mut cont = false;
+    let mut worktree: Option<String> = None;
+    let mut policy: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut provider: Option<String> = None;
+    let mut base_url: Option<String> = None;
+    let mut prompt_parts: Vec<String> = Vec::new();
+
+    let usage_err = |msg: &str, fmt: &str| -> ExitCode {
+        if fmt == "json" || fmt == "stream-json" {
+            let v = serde_json::json!({
+                "ok": false,
+                "kind": "error",
+                "outcome": "invalid",
+                "code": "E_USAGE",
+                "message": msg,
+                "cli_exit": 2,
+            });
+            println!("{}", v);
+        } else {
+            eprintln!("Error: {msg}");
+        }
+        ExitCode::from(2)
+    };
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |idx: usize| args.get(idx + 1).cloned();
+        match a {
+            "--print" | "--ask" => i += 1,
+            "--read-only" => { perm_mode = "plan".into(); i += 1; }
+            "--yes" => { perm_mode = "prompt".into(); i += 1; }
+            "-c" | "--continue" => { cont = true; i += 1; }
+            "-C" | "--cwd" => match next(i) {
+                Some(v) => { cwd = Some(v); i += 2; }
+                None => return usage_err("--cwd requires a directory", &output_fmt),
+            },
+            "--output-format" => match next(i) {
+                Some(v) if matches!(v.as_str(), "text" | "json" | "stream-json") => {
+                    output_fmt = v; i += 2;
+                }
+                _ => return usage_err("--output-format must be text|json|stream-json", &output_fmt),
+            },
+            "--permission-mode" => match next(i) {
+                Some(v) if matches!(v.as_str(), "plan" | "edit" | "prompt" | "full") => {
+                    perm_mode = v; i += 2;
+                }
+                _ => return usage_err("--permission-mode must be plan|edit|prompt|full", &output_fmt),
+            },
+            "--max-turns" => match next(i).and_then(|v| v.parse::<u32>().ok()) {
+                Some(n) if n >= 1 => { max_turns = Some(n); i += 2; }
+                _ => return usage_err("--max-turns must be a positive integer", &output_fmt),
+            },
+            "--max-budget-usd" => match next(i).and_then(|v| v.parse::<f64>().ok()) {
+                Some(n) if n.is_finite() && n >= 0.0 => { max_budget_usd = Some(n); i += 2; }
+                _ => return usage_err("--max-budget-usd must be a non-negative finite number", &output_fmt),
+            },
+            "--append-system-prompt" => match next(i) {
+                Some(v) => {
+                    if let Some(fp) = v.strip_prefix('@') {
+                        match std::fs::read_to_string(fp) {
+                            Ok(text) => append_sys = Some(text),
+                            Err(e) => return usage_err(&format!("cannot read {fp}: {e}"), &output_fmt),
+                        }
+                    } else {
+                        append_sys = Some(v);
+                    }
+                    i += 2;
+                }
+                None => return usage_err("--append-system-prompt requires text or @file", &output_fmt),
+            },
+            "--resume" => match next(i) {
+                Some(v) => { resume = Some(v); i += 2; }
+                None => return usage_err("--resume requires a session id", &output_fmt),
+            },
+            "--worktree" => {
+                if let Some(v) = next(i).filter(|s| !s.starts_with('-')) {
+                    worktree = Some(v); i += 2;
+                } else {
+                    worktree = Some(format!("sofuu-wt-{}", std::process::id())); i += 1;
+                }
+            }
+            "--policy" => match next(i) {
+                Some(v) => { policy = Some(v); i += 2; }
+                None => return usage_err("--policy requires a file path", &output_fmt),
+            },
+            "-m" | "--model" => match next(i) {
+                Some(v) => { model = Some(v); i += 2; }
+                None => return usage_err("--model requires a value", &output_fmt),
+            },
+            "-p" | "--provider" => match next(i) {
+                Some(v) => { provider = Some(v); i += 2; }
+                None => return usage_err("--provider requires a value", &output_fmt),
+            },
+            "--base-url" => match next(i) {
+                Some(v) => { base_url = Some(v); i += 2; }
+                None => return usage_err("--base-url requires a value", &output_fmt),
+            },
+            "--json" => { output_fmt = "json".into(); i += 1; }
+            _ if a.starts_with("--output-format=") => {
+                let v = &a["--output-format=".len()..];
+                if !matches!(v, "text" | "json" | "stream-json") {
+                    return usage_err("--output-format must be text|json|stream-json", &output_fmt);
+                }
+                output_fmt = v.to_string(); i += 1;
+            }
+            _ if a.starts_with("--permission-mode=") => {
+                let v = &a["--permission-mode=".len()..];
+                if !matches!(v, "plan" | "edit" | "prompt" | "full") {
+                    return usage_err("--permission-mode must be plan|edit|prompt|full", &output_fmt);
+                }
+                perm_mode = v.to_string(); i += 1;
+            }
+            _ if a.starts_with('-') => {
+                return usage_err(&format!("unrecognized flag '{a}'"), &output_fmt);
+            }
+            _ => { prompt_parts.push(a.to_string()); i += 1; }
+        }
+    }
+
+    if let Some(ref dir) = cwd {
+        if let Err(e) = std::env::set_current_dir(dir) {
+            return usage_err(&format!("cannot enter directory '{dir}': {e}"), &output_fmt);
+        }
+    }
+
+    let mut piped = String::new();
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        // SAFETY: querying fd 0 tty state has no side effects.
+        if unsafe { libc::isatty(0) } == 0 {
+            let mut buf = Vec::new();
+            let _ = std::io::stdin().take(4 * 1024 * 1024).read_to_end(&mut buf);
+            piped = String::from_utf8_lossy(&buf).trim().to_string();
+        }
+    }
+
+    let pos_prompt = prompt_parts.join(" ").trim().to_string();
+    let prompt = match (piped.is_empty(), pos_prompt.is_empty()) {
+        (true, true) => return usage_err("no prompt supplied (pass text or pipe stdin)", &output_fmt),
+        (false, true) => piped,
+        (true, false) => pos_prompt,
+        (false, false) => format!("{pos_prompt}\n\n{piped}"),
+    };
+
+    if let Some(ref wt_name) = worktree {
+        let wt_dir = std::path::PathBuf::from(".sofuu").join("worktrees").join(wt_name);
+        let _ = std::fs::create_dir_all(wt_dir.parent().unwrap_or(std::path::Path::new(".")));
+        let st = std::process::Command::new("git")
+            .args(["worktree", "add", "--detach", &wt_dir.to_string_lossy(), "HEAD"])
+            .output();
+        match st {
+            Ok(out) if out.status.success() => {
+                if let Err(e) = std::env::set_current_dir(&wt_dir) {
+                    return usage_err(&format!("cannot enter worktree: {e}"), &output_fmt);
+                }
+            }
+            Ok(out) => {
+                return usage_err(
+                    &format!("--worktree failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
+                    &output_fmt,
+                );
+            }
+            Err(e) => return usage_err(&format!("--worktree git unavailable: {e}"), &output_fmt),
+        }
+    }
+
+    std::env::set_var("SOFUU_PERMISSION_MODE", &perm_mode);
+    std::env::set_var("SOFUU_OUTPUT_FORMAT", &output_fmt);
+    if let Some(n) = max_turns { std::env::set_var("SOFUU_MAX_TURNS", n.to_string()); }
+    if let Some(b) = max_budget_usd { std::env::set_var("SOFUU_MAX_BUDGET_USD", b.to_string()); }
+    if let Some(ref s) = append_sys { std::env::set_var("SOFUU_APPEND_SYSTEM_PROMPT", s); }
+
+    let rt = match SofuuRuntime::init() {
+        Some(rt) => rt,
+        None => {
+            eprintln!("Fatal: runtime init failed");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(ref p) = policy {
+        if let Err(e) = apply_policy_file(&rt, p) {
+            return usage_err(&e, &output_fmt);
+        }
+    }
+    let cfg = chat::ChatConfig::load();
+    let eff_provider = provider.unwrap_or(cfg.provider);
+    let eff_model = model.unwrap_or(cfg.model);
+    let eff_base = base_url.unwrap_or(cfg.base_url);
+
+    let payload = serde_json::json!({
+        "prompt": prompt,
+        "provider": eff_provider,
+        "model": eff_model,
+        "baseUrl": eff_base,
+        "outputFormat": output_fmt,
+        "permissionMode": perm_mode,
+        "maxTurns": max_turns,
+        "maxBudgetUsd": max_budget_usd,
+        "appendSystemPrompt": append_sys,
+        "continueSession": cont,
+        "resume": resume,
+        "worktree": worktree,
+    });
+    let js = format!(
+        r#"(function() {{
+            const req = {req};
+            const emit = (ev) => {{
+                if (req.outputFormat === 'stream-json') {{
+                    console.log(JSON.stringify(ev));
+                }}
+            }};
+            emit({{ kind: 'start', schema_version: 1, surface: 'cli', permission_mode: req.permissionMode, provider: req.provider, model: req.model }});
+            if (!req.provider || !req.model) {{
+                const err = {{ ok: false, kind: 'error', outcome: 'invalid', code: 'E_PROVIDER_UNCONFIGURED', message: 'configure a provider/model or pass --provider and --model', cli_exit: 1 }};
+                if (req.outputFormat === 'text') console.error('Error [' + err.code + ']: ' + err.message);
+                else console.log(JSON.stringify(err));
+                process.exit(1);
+            }}
+            const base = (typeof sofuu !== 'undefined' && sofuu.agent && sofuu.agent.joinEndpoint)
+                ? sofuu.agent.joinEndpoint(req.baseUrl || '', req.provider)
+                : (req.baseUrl || '');
+            const sysParts = ['You are a concise, helpful coding assistant.'];
+            if (req.appendSystemPrompt) sysParts.push(req.appendSystemPrompt);
+            const run = async () => {{
+                const fsMod = require('fs');
+                const sessDir = '.sofuu/sessions';
+                let prior = [];
+                let sid = req.resume || ('print_' + Date.now());
+                try {{
+                    if (req.continueSession && !req.resume && fsMod.existsSync(sessDir)) {{
+                        const files = fsMod.readdirSync(sessDir).filter((f) => /^print_.*\.json$/.test(f)).sort();
+                        if (files.length) sid = files[files.length - 1].replace(/\.json$/, '');
+                    }}
+                    const sp = sessDir + '/' + sid + '.json';
+                    if ((req.continueSession || req.resume) && fsMod.existsSync(sp)) {{
+                        const saved = JSON.parse(fsMod.readFileSync(sp, 'utf8'));
+                        if (Array.isArray(saved.messages)) prior = saved.messages;
+                    }}
+                }} catch (eS) {{ /* start fresh if session file unreadable */ }}
+                const msgs = [{{ role: 'system', content: sysParts.join('\n\n') }}]
+                    .concat(prior)
+                    .concat([{{ role: 'user', content: req.prompt }}]);
+                const body = {{
+                    model: req.model,
+                    messages: msgs,
+                    stream: false,
+                }};
+                const res = await fetch(base, {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify(body),
+                }});
+                const ct = (res.headers && res.headers.get && res.headers.get('content-type')) || '';
+                const text = await res.text();
+                if (!res.ok) {{
+                    const err = {{ ok: false, kind: 'error', outcome: res.status === 429 || res.status >= 500 ? 'transient' : 'invalid', code: 'E_HTTP_' + res.status, message: text.slice(0, 400), http_status: res.status, cli_exit: 1 }};
+                    if (req.outputFormat === 'text') console.error('Error [' + err.code + ']: ' + err.message);
+                    else console.log(JSON.stringify(err));
+                    process.exit(1);
+                }}
+                if (typeof sofuu.agent.validateWireResponse === 'function') {{
+                    const v = sofuu.agent.validateWireResponse(ct, text);
+                    if (!v.ok) {{
+                        const err = {{ ok: false, kind: 'error', outcome: 'invalid', code: v.code, message: v.message, cli_exit: 1 }};
+                        if (req.outputFormat === 'text') console.error('Error [' + err.code + ']: ' + err.message);
+                        else console.log(JSON.stringify(err));
+                        process.exit(1);
+                    }}
+                }}
+                const j = JSON.parse(text);
+                const answer = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content)
+                    || (j.content && j.content[0] && j.content[0].text)
+                    || (j.message && j.message.content)
+                    || '';
+                try {{
+                    fsMod.mkdirSync(sessDir, {{ recursive: true }});
+                    const updated = prior.concat([{{ role: 'user', content: req.prompt }}, {{ role: 'assistant', content: answer }}]);
+                    fsMod.writeFileSync(sessDir + '/' + sid + '.json', JSON.stringify({{ id: sid, model: req.model, provider: req.provider, messages: updated, updated_at: Date.now() }}, null, 2));
+                }} catch (eW) {{ /* best-effort session save */ }}
+                if (req.outputFormat === 'json') {{
+                    console.log(JSON.stringify({{ ok: true, outcome: 'ok', session_id: sid, text: answer, model: req.model, provider: req.provider, usage: j.usage || null }}));
+                }} else if (req.outputFormat === 'stream-json') {{
+                    emit({{ kind: 'delta', text: answer }});
+                    emit({{ kind: 'done', ok: true, outcome: 'ok', session_id: sid, usage: j.usage || null }});
+                }} else {{
+                    console.log(answer);
+                }}
+                process.exit(0);
+            }};
+            run().catch((e) => {{
+                const msg = (e && e.message) ? String(e.message) : String(e);
+                const code = (e && e.code) ? String(e.code) : 'E_RUNTIME';
+                const err = {{ ok: false, kind: 'error', outcome: (e && e.outcome) || 'fatal', code: code, message: msg, cli_exit: 1 }};
+                if (req.outputFormat === 'text') console.error('Error [' + code + ']: ' + msg);
+                else console.log(JSON.stringify(err));
+                process.exit(1);
+            }});
+        }})();"#,
+        req = payload,
+    );
+    let rc = rt.eval_string(&js, "<sofuu-print>");
+    if rc == 0 { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
 fn run_chat(args: &[String]) -> ExitCode {
     let (policy, clean) = take_policy_arg(args);
     let (guard, clean) = take_guard_flags(&clean);
@@ -6209,7 +6537,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        "chat" => run_chat(&args),
+        "ask" => run_print_headless(&args),
+        "chat" => {
+            if args.iter().any(|a| a == "--print" || a == "--ask") {
+                run_print_headless(&args)
+            } else {
+                run_chat(&args)
+            }
+        }
         /* PLAN §4 Phase 2 spells provider selection as
          * `sofuu --provider ollama --model llama3.2` — a bare CLI whose first
          * token is a flag is a chat invocation, not an unknown command.
@@ -6229,13 +6564,19 @@ fn main() -> ExitCode {
                 "--system", "--brain", "--json", "--read-only", "--no-net",
                 "--confirm-all", "--policy", "--config", "--on-error", "--tools",
                 "--max-steps", "--session", "--resume", "--no-color", "--quiet", "-q",
+                "--print", "--ask", "--cwd", "-C", "--continue", "-c",
+                "--output-format", "--permission-mode", "--yes", "--max-turns",
+                "--max-budget-usd", "--append-system-prompt", "--worktree",
             ];
             let known = CHAT_FLAGS
                 .iter()
                 .any(|f| flag == *f || flag.strip_prefix(f).map(|r| r.starts_with('=')).unwrap_or(false));
             if !known {
                 eprintln!("Error: Unrecognized flag '{}'", flag);
-                return ExitCode::FAILURE;
+                return ExitCode::from(2);
+            }
+            if args.iter().any(|a| a == "--print" || a == "--ask") {
+                return run_print_headless(&args);
             }
             let mut chat_args: Vec<String> = args.clone();
             chat_args.insert(1, "chat".to_string());

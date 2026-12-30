@@ -1089,6 +1089,13 @@ unsafe extern "C" fn exec_timer_cb(timer: *mut UvTimer) {
         uv::uv_timer_stop(timer);
         return;
     }
+    #[cfg(unix)]
+    {
+        let pid = uv::uv_process_get_pid((*req).process as *const uv::UvProcess);
+        if pid > 1 {
+            libc::kill(-pid, libc::SIGTERM);
+        }
+    }
     uv::uv_process_kill((*req).process, libc::SIGTERM);
 }
 

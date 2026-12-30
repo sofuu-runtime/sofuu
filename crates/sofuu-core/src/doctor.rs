@@ -1068,6 +1068,16 @@ pub fn run(rt: &sofuu_ffi::SofuuRuntime, args: &[String]) -> i32 {
         backends["alloc"]["alloc_mode"].as_str().unwrap_or("unavailable"),
         backends["alloc"]["os_vm_decommit"],
     ));
+    // CLI-3 pre-flight: git binary & .sofuu/ directory check.
+    let git_ok = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if git_ok {
+        ok("git binary available (worktrees + diff context enabled)");
+    } else {
+        warn("git binary not found (worktrees and @git:diff unavailable)");
+    }
 
     // ── 6c. GPU UI backend tiers (GPU-REL-4) ────────────────────────
     // Mirrors `sofuu_gpu::contract::backend_tier`: Tier 1 is certified locally /

@@ -236,6 +236,112 @@ unsafe extern "C" fn js_parse(
 
 // -- Module Registration ------------------------------------------
 
+/// Pure-Rust lightweight symbol outline scanner (CLI-5) across Rust, JS/TS,
+/// Swift, Python, Kaze, Go, and C/C++. Returns `{kind, name, line, end_line}`.
+pub fn outline(src: &str, max_items: usize) -> Vec<serde_json::Value> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut items: Vec<(String, String, usize)> = Vec::new();
+    for (idx, raw) in lines.iter().enumerate() {
+        if items.len() >= max_items {
+            break;
+        }
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("//") || line.starts_with('#') || line.starts_with("/*") {
+            continue;
+        }
+        let matched = extract_symbol(line);
+        if let Some((kind, name)) = matched {
+            items.push((kind.to_string(), name.to_string(), idx + 1));
+        }
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (pos, (kind, name, start)) in items.iter().enumerate() {
+        let end = items
+            .get(pos + 1)
+            .map(|(_, _, next_start)| next_start.saturating_sub(1).max(*start))
+            .unwrap_or_else(|| lines.len().max(*start));
+        out.push(serde_json::json!({
+            "kind": kind,
+            "name": name,
+            "line": start,
+            "end_line": end,
+        }));
+    }
+    out
+}
+
+fn take_ident(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    if end == 0 {
+        None
+    } else {
+        Some(&s[..end])
+    }
+}
+
+fn extract_symbol(line: &str) -> Option<(&'static str, &str)> {
+    // Strip common visibility/modifier prefixes.
+    let mut s = line;
+    for prefix in [
+        "pub(crate) ", "pub(super) ", "pub ", "export default ", "export ",
+        "async ", "default ", "static ", "unsafe ", "extern \"C\" ", "extern ",
+        "private ", "public ", "internal ", "fileprivate ", "open ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+        }
+    }
+    for (kw, kind) in [
+        ("fn ", "fn"),
+        ("function* ", "fn"),
+        ("function ", "fn"),
+        ("func ", "fn"),
+        ("def ", "fn"),
+        ("action ", "action"),
+        ("struct ", "struct"),
+        ("enum ", "enum"),
+        ("trait ", "trait"),
+        ("interface ", "interface"),
+        ("class ", "class"),
+        ("impl ", "impl"),
+        ("mod ", "mod"),
+        ("type ", "type"),
+        ("protocol ", "protocol"),
+    ] {
+        if let Some(rest) = s.strip_prefix(kw) {
+            if let Some(name) = take_ident(rest) {
+                if !matches!(name, "if" | "for" | "while" | "match" | "return") {
+                    return Some((kind, name));
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe extern "C" fn js_outline(
+    ctx: *mut JSContext,
+    _this: JSValueConst,
+    argc: c_int,
+    argv: *const JSValueConst,
+) -> JSValue {
+    let src = if argc >= 1 && !argv.is_null() {
+        unsafe { js_string(ctx, *argv) }
+    } else {
+        String::new()
+    };
+    let cap = 256usize;
+    let items = outline(&src, cap);
+    let json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+    match CString::new(json) {
+        Ok(cs) => unsafe { qjs::sofuu_js_new_string(ctx, cs.as_ptr()) },
+        Err(_) => unsafe { qjs::sofuu_js_new_string(ctx, c"[]".as_ptr()) },
+    }
+}
+
 /// Install sofuu.parse on the engine's sofuu namespace.
 ///
 /// # Safety
@@ -256,8 +362,32 @@ pub unsafe fn mod_syntax_register(ctx: *mut JSContext) {
     }
 
     let parse_fn = unsafe { qjs::sofuu_js_new_cfunction(ctx, js_parse, c"parse".as_ptr(), 2) };
+    let outline_fn = unsafe { qjs::sofuu_js_new_cfunction(ctx, js_outline, c"outline".as_ptr(), 1) };
+    unsafe { qjs::sofuu_js_set_property_str(ctx, parse_fn, c"outline".as_ptr(), outline_fn) };
     unsafe { qjs::sofuu_js_set_property_str(ctx, sofuu_obj, c"parse".as_ptr(), parse_fn) };
 
     unsafe { qjs::sofuu_js_free_value(ctx, sofuu_obj) };
     unsafe { qjs::sofuu_js_free_value(ctx, global) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outline_extracts_symbols_across_languages() {
+        let src = r#"
+pub async fn load_item(id: u32) {}
+struct Config { a: u8 }
+export function renderView() {}
+def compute():
+    pass
+action main():
+    return 1
+"#;
+        let out = outline(src, 32);
+        let names: Vec<&str> = out.iter().filter_map(|v| v["name"].as_str()).collect();
+        assert_eq!(names, vec!["load_item", "Config", "renderView", "compute", "main"]);
+        assert!(out[0]["line"].as_u64().unwrap() < out[1]["line"].as_u64().unwrap());
+    }
 }

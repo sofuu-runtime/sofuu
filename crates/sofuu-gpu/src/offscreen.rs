@@ -998,28 +998,54 @@ pub unsafe extern "C" fn sofuu_gpu_offscreen_render(
     if handle.is_null() || uniforms.is_null() || out_rgba.is_null() {
         return -1;
     }
+    let Some(expected_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return -2;
+    };
+    if out_len != expected_len {
+        return -2;
+    }
     let renderer = &mut *(handle as *mut OffscreenRenderer);
     let uniforms = &*uniforms;
-    // Rebuild a DrawList view without copying: the arrays are `repr(C)` and
-    // owned by the caller for the duration of this call.
-    unsafe fn slice_or_empty<'a, T>(ptr: *const std::ffi::c_void, count: u32) -> &'a [T] {
+    // Copy the caller's `repr(C)` arrays into an owned DrawList; reject
+    // misaligned pointers instead of invoking UB in `slice::from_raw_parts`.
+    unsafe fn slice_or_empty<'a, T>(ptr: *const std::ffi::c_void, count: u32) -> Result<&'a [T], ()> {
         if count == 0 || ptr.is_null() {
-            &[]
+            Ok(&[])
+        } else if (ptr as usize) % std::mem::align_of::<T>() != 0 {
+            Err(())
         } else {
-            std::slice::from_raw_parts(ptr as *const T, count as usize)
+            Ok(std::slice::from_raw_parts(ptr as *const T, count as usize))
         }
     }
     let mut dl = DrawList::new();
-    dl.clips = slice_or_empty(clips, clips_count).to_vec();
-    dl.quads = slice_or_empty(quads, quads_count).to_vec();
-    dl.ribbons = slice_or_empty(ribbons, ribbons_count).to_vec();
-    dl.strokes = slice_or_empty(strokes, strokes_count).to_vec();
-    dl.glyphs = slice_or_empty(glyphs, glyphs_count).to_vec();
-    dl.sprites = slice_or_empty(sprites, sprites_count).to_vec();
-    dl.effects = slice_or_empty(effects, effects_count).to_vec();
-    dl.particles = slice_or_empty(particles, particles_count).to_vec();
-    dl.backdrops = slice_or_empty(backdrops, backdrops_count).to_vec();
-    dl.cmds = slice_or_empty(cmds, cmds_count).to_vec();
+    let (Ok(s_clips), Ok(s_quads), Ok(s_ribbons), Ok(s_strokes), Ok(s_glyphs),
+         Ok(s_sprites), Ok(s_effects), Ok(s_particles), Ok(s_backdrops), Ok(s_cmds)) = (
+        slice_or_empty(clips, clips_count),
+        slice_or_empty(quads, quads_count),
+        slice_or_empty(ribbons, ribbons_count),
+        slice_or_empty(strokes, strokes_count),
+        slice_or_empty(glyphs, glyphs_count),
+        slice_or_empty(sprites, sprites_count),
+        slice_or_empty(effects, effects_count),
+        slice_or_empty(particles, particles_count),
+        slice_or_empty(backdrops, backdrops_count),
+        slice_or_empty(cmds, cmds_count),
+    ) else {
+        return -1;
+    };
+    dl.clips = s_clips.to_vec();
+    dl.quads = s_quads.to_vec();
+    dl.ribbons = s_ribbons.to_vec();
+    dl.strokes = s_strokes.to_vec();
+    dl.glyphs = s_glyphs.to_vec();
+    dl.sprites = s_sprites.to_vec();
+    dl.effects = s_effects.to_vec();
+    dl.particles = s_particles.to_vec();
+    dl.backdrops = s_backdrops.to_vec();
+    dl.cmds = s_cmds.to_vec();
 
     let out = std::slice::from_raw_parts_mut(out_rgba, out_len);
     match renderer.render(uniforms, &dl, width, height) {

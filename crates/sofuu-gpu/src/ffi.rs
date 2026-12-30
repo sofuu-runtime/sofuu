@@ -34,17 +34,22 @@ pub const SOFUU_UI_ABI_VERSION: u32 = 2;
 /// closes.
 static HOST_EVENT_TX: Mutex<Option<mpsc::Sender<UIEvent>>> = Mutex::new(None);
 
-/// Serialized event that did not fit the caller's buffer on a previous
-/// `sofuu_ui_wait_event_json` call. Preserved so a large payload is retried
-/// instead of being silently dropped.
-static PENDING_EVENT_JSON: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+/// Serialized events that did not fit the caller's buffer on a previous
+/// `sofuu_ui_wait_event_json` call. Bounded FIFO so large payloads are retried
+/// in order instead of overwriting each other or growing without bound.
+const MAX_PENDING_EVENTS: usize = 64;
+static PENDING_EVENT_JSON: Mutex<std::collections::VecDeque<Vec<u8>>> =
+    Mutex::new(std::collections::VecDeque::new());
 
 /// Copy one serialized event into the caller's buffer, or stash it when the
 /// buffer is too small. Returns the byte count or `-needed`.
 unsafe fn copy_event_json(json: &[u8], out_buf: *mut u8, out_cap: usize) -> i64 {
     if out_buf.is_null() || json.len() > out_cap {
-        if let Ok(mut slot) = PENDING_EVENT_JSON.lock() {
-            *slot = Some(json.to_vec());
+        if let Ok(mut queue) = PENDING_EVENT_JSON.lock() {
+            if queue.len() >= MAX_PENDING_EVENTS {
+                queue.pop_front();
+            }
+            queue.push_back(json.to_vec());
         }
         return -(json.len() as i64);
     }
@@ -660,9 +665,9 @@ pub unsafe extern "C" fn sofuu_ui_wait_event_json(
     if session.is_null() {
         return -1;
     }
-    if let Ok(mut slot) = PENDING_EVENT_JSON.lock() {
-        if let Some(json) = slot.take() {
-            drop(slot);
+    if let Ok(mut queue) = PENDING_EVENT_JSON.lock() {
+        if let Some(json) = queue.pop_front() {
+            drop(queue);
             return copy_event_json(&json, out_buf, out_cap);
         }
     }

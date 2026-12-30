@@ -129,7 +129,11 @@ pub struct RgbaImage {
 
 impl RgbaImage {
     pub fn new(width: u32, height: u32, fill: [u8; 4]) -> Self {
-        let mut pixels = PixelBuf::zeroed(width as usize * height as usize * 4);
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .expect("RgbaImage byte size overflow");
+        let mut pixels = PixelBuf::zeroed(len);
         if fill != TRANSPARENT {
             for px in pixels.as_mut_slice().chunks_exact_mut(4) {
                 px.copy_from_slice(&fill);
@@ -144,7 +148,7 @@ impl RgbaImage {
 
     #[inline]
     pub fn idx(&self, x: u32, y: u32) -> usize {
-        ((y * self.width + x) * 4) as usize
+        (y as usize * self.width as usize + x as usize) * 4
     }
 
     #[inline]

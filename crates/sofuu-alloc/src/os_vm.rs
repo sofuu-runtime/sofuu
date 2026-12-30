@@ -212,19 +212,26 @@ impl Region {
 
     /// Give up ownership: the caller must eventually call `from_raw` with the
     /// same pointer and length and drop the result.
+    ///
+    /// Note: callers that reconstruct via [`Region::from_raw`] must only pass
+    /// OS-VM regions whose allocation base equals `ptr` and whose allocation
+    /// length equals `len` (no over-aligned padding). System-backed runtime pool
+    /// regions must be reconstructed via `from_runtime_pool_raw`.
     pub fn into_raw(self) -> (*mut u8, usize) {
+        debug_assert_eq!(self.base, self.ptr.as_ptr(), "into_raw loses over-aligned base");
+        debug_assert_eq!(self.alloc_len, self.len, "into_raw loses over-aligned alloc_len");
         let ptr = self.ptr.as_ptr();
         let len = self.len;
         std::mem::forget(self);
         (ptr, len)
     }
 
-    /// Reconstruct a region previously produced by `into_raw`. The pointer
-    /// must be the region base (page-aligned) and `len` the mapped length.
+    /// Reconstruct a region previously produced by `into_raw`.
     ///
     /// # Safety
-    /// `ptr`/`len` must come from `Region::into_raw` and must not be aliased
-    /// by another owner.
+    /// `ptr`/`len` must come from `Region::into_raw` on a non-system OS-VM
+    /// region where `base == ptr` and `alloc_len == len` (no over-aligned
+    /// padding), and must not be aliased by another owner.
     pub unsafe fn from_raw(ptr: *mut u8, len: usize) -> Self {
         let nn = unsafe { NonNull::new_unchecked(ptr) };
         Region {

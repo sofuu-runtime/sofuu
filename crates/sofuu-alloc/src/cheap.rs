@@ -164,7 +164,7 @@ pub unsafe fn usable(ptr: *mut u8) -> usize {
     let h = header(ptr);
     // SAFETY: `ptr` is 16-aligned and 16 bytes past an allocated header.
     let (magic, usable, cap) = unsafe { ((*h).magic, (*h).usable as usize, (*h).cap as usize) };
-    if magic != MAGIC || cap < HEADER_SIZE || usable > cap {
+    if magic != MAGIC || cap < HEADER_SIZE || usable > cap - HEADER_SIZE {
         return 0;
     }
     usable
@@ -181,7 +181,7 @@ pub unsafe fn set_usable(ptr: *mut u8, usable_bytes: usize) {
     let h = header(ptr);
     // SAFETY: same contract as `usable`.
     let (magic, cap) = unsafe { ((*h).magic, (*h).cap as usize) };
-    if magic == MAGIC && cap >= HEADER_SIZE && usable_bytes <= cap {
+    if magic == MAGIC && cap >= HEADER_SIZE && usable_bytes <= cap - HEADER_SIZE {
         // SAFETY: `h` points at a live block header.
         unsafe { (*h).usable = usable_bytes as u32 };
     }
@@ -278,6 +278,23 @@ mod tests {
             MemoryAccount::new(AccountId::QuickJs(77)),
             MmapBufferPool::new_shared(MemoryAccount::new(AccountId::SharedPool)),
         )
+    }
+
+    #[test]
+    fn usable_rejects_values_exceeding_payload_capacity() {
+        let (acct, pool) = heap();
+        let p = unsafe { alloc(64, &acct, &pool) };
+        assert!(!p.is_null());
+        let cap = unsafe { (*header(p)).cap as usize };
+        let payload_cap = cap - HEADER_SIZE;
+        assert_eq!(unsafe { usable(p) }, 64);
+        unsafe { set_usable(p, payload_cap + 1) };
+        assert_eq!(unsafe { usable(p) }, 64, "must reject usable > cap - HEADER_SIZE");
+        unsafe { set_usable(p, payload_cap) };
+        assert_eq!(unsafe { usable(p) }, payload_cap);
+        unsafe { (*header(p)).usable = (payload_cap + 1) as u32 };
+        assert_eq!(unsafe { usable(p) }, 0, "corrupt usable > cap - HEADER_SIZE must return 0");
+        unsafe { free(p) };
     }
 
     #[test]

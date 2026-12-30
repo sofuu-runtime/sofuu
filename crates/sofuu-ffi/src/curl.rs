@@ -128,7 +128,6 @@ pub struct CurlSlist {
 #[derive(Clone, Copy)]
 pub struct CurlMsg {
     pub msg: c_int,
-    _pad: [u8; 4],
     pub easy_handle: *mut Curl,
     pub result: c_int,
 }
@@ -370,4 +369,19 @@ pub fn ssl_supports_x25519mlkem768(ssl_version: &str) -> bool {
     let major = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
     let minor = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
     major > 3 || (major == 3 && minor >= 5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CurlMsg;
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn curl_msg_matches_platform_c_abi_layout() {
+        let ptr_size = size_of::<*mut super::Curl>();
+        assert_eq!(offset_of!(CurlMsg, msg), 0);
+        assert_eq!(offset_of!(CurlMsg, easy_handle), ptr_size);
+        assert_eq!(offset_of!(CurlMsg, result), ptr_size * 2);
+        assert_eq!(align_of::<CurlMsg>(), align_of::<*mut super::Curl>());
+    }
 }

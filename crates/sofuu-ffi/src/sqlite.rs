@@ -203,6 +203,22 @@ pub struct SqliteDb {
 // and `SqliteDb` has exclusive ownership (`&mut self` for operations).
 unsafe impl Send for SqliteDb {}
 
+fn encode_immutable_uri(raw_path: &str) -> String {
+    let mut uri = String::with_capacity(raw_path.len() + 32);
+    uri.push_str("file:");
+    for ch in raw_path.chars() {
+        match ch {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3F"),
+            '#' => uri.push_str("%23"),
+            ' ' => uri.push_str("%20"),
+            _ => uri.push(ch),
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    uri
+}
+
 impl SqliteDb {
     /// Open or create a read-write SQLite database with serialized threading.
     pub fn open_rw(path: &Path) -> Result<Self, SqliteError> {
@@ -229,18 +245,7 @@ impl SqliteDb {
             ));
         }
         let raw_path = path.to_string_lossy();
-        let mut uri = String::with_capacity(raw_path.len() + 32);
-        uri.push_str("file:");
-        for b in raw_path.as_bytes() {
-            match b {
-                b'%' => uri.push_str("%25"),
-                b'?' => uri.push_str("%3F"),
-                b'#' => uri.push_str("%23"),
-                b' ' => uri.push_str("%20"),
-                _ => uri.push(*b as char),
-            }
-        }
-        uri.push_str("?mode=ro&immutable=1");
+        let uri = encode_immutable_uri(&raw_path);
         let cp = CString::new(uri)
             .map_err(|_| SqliteError::new(SQLITE_CANTOPEN, SQLITE_CANTOPEN, "path contains NUL"))?;
         let mut raw: *mut sqlite3 = ptr::null_mut();
@@ -596,6 +601,36 @@ mod tests {
         let err = SqliteDb::open_ro(&path).err().expect("missing file must fail");
         assert!(err.is_io(), "expected io/cantopen error, got {err}");
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn open_ro_immutable_handles_utf8_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "sofuu-sqlite-utf8-café-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("日本語-test 100%#?.db");
+        let rw = SqliteDb::open_rw(&path).expect("open_rw");
+        rw.exec_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('ok');")
+            .expect("seed");
+        drop(rw);
+        let ro = SqliteDb::open_ro_immutable(&path).expect("open_ro_immutable utf8");
+        let mut stmt = ro.prepare("SELECT v FROM t;").expect("prepare");
+        assert!(stmt.step().expect("step"));
+        assert_eq!(stmt.column_text(0), "ok");
+        drop(stmt);
+        drop(ro);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_immutable_uri_preserves_utf8_and_escapes_delimiters() {
+        assert_eq!(
+            encode_immutable_uri("/tmp/café 日本語/a%b?c#d e.db"),
+            "file:/tmp/café%20日本語/a%25b%3Fc%23d%20e.db?mode=ro&immutable=1"
+        );
     }
 
     #[test]

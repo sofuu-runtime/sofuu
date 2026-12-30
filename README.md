@@ -134,5 +134,5 @@ See [TESTING.md](TESTING.md) and [SECURITY.md](SECURITY.md) for verification sui
 
 Open source under the **MIT License** ([LICENSE](LICENSE)); [QTSQ](https://github.com/haruhito2666/qtsq) is licensed under Apache 2.0.
 
-* **Author & Maintainer:** Built and maintained exclusively by **Haruhito** (external pull requests are not accepted).
+* **Author & Maintainer:** Built and maintained exclusively by **Haruhito** (external pull requests are not accepted; bug reports and feedback via [GitHub Issues](https://github.com/sofuu-runtime/sofuu/issues) are welcome).
 * **Links:** [sofuu.xyz](https://sofuu.xyz) · [docs.sofuu.xyz](https://docs.sofuu.xyz/) · [@sofuu_runtime](https://x.com/sofuu_runtime)

@@ -39,11 +39,30 @@ Send a private report to:
 
 ### Encrypted reports
 
-**No security PGP key is published yet.** We will not pretend otherwise: until
-a key is generated and its fingerprint published in this file, reports travel as
-ordinary email. If your report is sensitive and you need encryption, say so
-first and we will publish a key fingerprint for you to verify out-of-band before
-you send details. Never send a working exploit to an unverified key.
+Encrypt sensitive reports to the Sofuu Security PGP key:
+
+* **UID:** `Sofuu Security <security@sofuu.xyz>`
+* **Key ID:** `71C15F6EF3326C8B` (`ed25519` sign/certify, `cv25519` encrypt)
+* **Fingerprint:** `37A9 BB9C BB48 956B 2A26  AB41 71C1 5F6E F332 6C8B`
+* **Expires:** `2028-12-29`
+
+```text
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEazTk3BYJKwYBBAHaRw8BAQdAvLqkhWyBuw+C8o22AO4P5EUh0YUxMYfniaa7
+qoSJAb20I1NvZnV1IFNlY3VyaXR5IDxzZWN1cml0eUBzb2Z1dS54eXo+iLUEExYK
+AF0WIQQ3qbucu0iVayomq0FxwV9u8zJsiwUCazTk3BsUgAAAAAAEAA5tYW51Miwy
+LjUrMS4xMiwwLDMCGwMFCQPCZwAFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AA
+CgkQccFfbvMybIvMoAEApwIAjL+MlWhdHtLacNPIFMR81Oxok08SKSBanvVgUGUA
+/1z9IfC1vNHDKoO4BXA9bE8mqHiPhw2BJDL7xuwId6YLuDgEazTk3BIKKwYBBAGX
+VQEFAQEHQMXMrLne0D98970XQDIkCuDNGXaMpKH7NwxH15W9X8xmAwEIB4iaBBgW
+CgBCFiEEN6m7nLtIlWsqJqtBccFfbvMybIsFAms05NwbFIAAAAAABAAObWFudTIs
+Mi41KzEuMTIsMCwzAhsMBQkDwmcAAAoJEHHBX27zMmyLqcQBAO2nhcf8NPRQj6L1
+qPi1tGL9KKMPO+vz1SqONoURZ4cHAQCnZJlWWDw6sMFV/sx6YKsDSn9Ip8NNn7aO
+GoiDZ5opCA==
+=U1hh
+-----END PGP PUBLIC KEY BLOCK-----
+```
 
 ### What to include
 

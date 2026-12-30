@@ -18,11 +18,13 @@ pub fn accept_key(sec_key: &str) -> String {
     base64_encode(&sha1(&data))
 }
 
+#[derive(Clone)]
 enum ClientKind {
-    Ws(TcpStream),
-    Sse(TcpStream),
+    Ws(Arc<Mutex<TcpStream>>),
+    Sse(Arc<Mutex<TcpStream>>),
 }
 
+#[derive(Clone)]
 struct Client {
     id: u64,
     kind: ClientKind,
@@ -47,7 +49,7 @@ impl HmrHub {
         self.clients.lock().map(|c| c.len()).unwrap_or(0)
     }
 
-    pub fn add_ws(&self, stream: TcpStream) -> u64 {
+    pub fn add_ws(&self, stream: Arc<Mutex<TcpStream>>) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut c) = self.clients.lock() {
             c.push(Client {
@@ -63,7 +65,7 @@ impl HmrHub {
         if let Ok(mut c) = self.clients.lock() {
             c.push(Client {
                 id,
-                kind: ClientKind::Sse(stream),
+                kind: ClientKind::Sse(Arc::new(Mutex::new(stream))),
             });
         }
         id
@@ -75,28 +77,40 @@ impl HmrHub {
         }
     }
 
-    /// Broadcast one JSON event to every live client. Dead sockets are dropped.
+    /// Broadcast one JSON event to every live client without holding the client
+    /// list lock during blocking socket I/O. Dead sockets are removed afterward.
     pub fn broadcast(&self, msg: &str) {
         self.version.fetch_add(1, Ordering::SeqCst);
-        let Ok(mut clients) = self.clients.lock() else {
-            return;
+        let snapshot: Vec<Client> = match self.clients.lock() {
+            Ok(clients) => clients.clone(),
+            Err(_) => return,
         };
-        let mut alive: Vec<Client> = Vec::with_capacity(clients.len());
-        for mut c in clients.drain(..) {
-            let ok = match &mut c.kind {
-                ClientKind::Ws(s) => write_ws_text(s, msg).is_ok(),
-                ClientKind::Sse(s) => {
-                    let payload = format!("data: {msg}\n\n");
-                    s.write_all(payload.as_bytes())
-                        .and_then(|_| s.flush())
-                        .is_ok()
-                }
+        let mut dead: Vec<u64> = Vec::new();
+        for c in snapshot {
+            let ok = match &c.kind {
+                ClientKind::Ws(s) => s
+                    .lock()
+                    .map(|mut sock| write_ws_text(&mut sock, msg).is_ok())
+                    .unwrap_or(false),
+                ClientKind::Sse(s) => s
+                    .lock()
+                    .map(|mut sock| {
+                        let payload = format!("data: {msg}\n\n");
+                        sock.write_all(payload.as_bytes())
+                            .and_then(|_| sock.flush())
+                            .is_ok()
+                    })
+                    .unwrap_or(false),
             };
-            if ok {
-                alive.push(c);
+            if !ok {
+                dead.push(c.id);
             }
         }
-        *clients = alive;
+        if !dead.is_empty() {
+            if let Ok(mut clients) = self.clients.lock() {
+                clients.retain(|x| !dead.contains(&x.id));
+            }
+        }
     }
 }
 
@@ -198,30 +212,36 @@ pub fn handle_ws(mut stream: TcpStream, req: &Request, hub: Arc<HmrHub>) {
     }
     let _ = stream.set_read_timeout(None);
     let writer = match stream.try_clone() {
-        Ok(s) => s,
+        Ok(s) => Arc::new(Mutex::new(s)),
         Err(_) => return,
     };
-    let id = hub.add_ws(writer);
-    // Greet with a hello so the client knows the socket is live.
+    let id = hub.add_ws(Arc::clone(&writer));
+    // Greet only the newly connected socket so existing tabs do not receive duplicate hellos.
     let hello =
         serde_json::json!({"type":"connected","version":hub.version.load(Ordering::SeqCst)})
             .to_string();
-    hub.broadcast(&hello);
+    if let Ok(mut sock) = writer.lock() {
+        if write_ws_text(&mut sock, &hello).is_err() {
+            drop(sock);
+            hub.remove(id);
+            return;
+        }
+    }
     loop {
         match read_ws_frame(&mut stream) {
             Ok(WsInbound::Close) => break,
             Ok(WsInbound::Ping(p)) => {
-                // pong frames carry the same application data
-                let mut out = Vec::new();
-                out.push(0x80 | 0xA);
-                if p.len() < 126 {
-                    out.push(p.len() as u8);
-                } else {
-                    out.push(126);
-                    out.extend_from_slice(&(p.len() as u16).to_be_bytes());
+                // RFC 6455 §5.5: control frame payloads must not exceed 125 bytes.
+                if p.len() > 125 {
+                    break;
                 }
-                out.extend_from_slice(&p);
-                let _ = stream.write_all(&out).and_then(|_| stream.flush());
+                if let Ok(mut sock) = writer.lock() {
+                    if write_ws_frame(&mut sock, 0xA, &p).is_err() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
             }
             Ok(_) => {}
             Err(_) => break,

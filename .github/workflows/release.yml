@@ -164,7 +164,6 @@ jobs:
       # on an iOS packaging decision that README already discloses would trade
       # one silent problem for a louder one the release cannot fix by itself.
       - name: Report whether the tagged manifests are publishable
-        continue-on-error: true
         env:
           SOFUU_VERSION: ${{ github.ref_name }}
         run: |
@@ -181,7 +180,6 @@ jobs:
           exit 0
 
       - name: Validate the SDK manifests against the built artifact
-        continue-on-error: true
         if: hashFiles('dist/libsofuu.xcframework.zip') != ''
         run: |
           set -euo pipefail
@@ -192,27 +190,29 @@ jobs:
           grep -q "$(shasum -a 256 dist/libsofuu.xcframework.zip | awk '{print $1}')" Package.swift
 
       - name: Upload to Release (SDK payload)
-        continue-on-error: true
         if: hashFiles('dist/libsofuu.xcframework.zip') != ''
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          overwrite: true
-          files: |
-            dist/libsofuu.xcframework.zip
-            dist/libsofuu.xcframework.zip.sha256
-
-      # The stamped Package.swift is the thing consumers actually resolve, so
-      # commit it back: otherwise the next release ships a manifest pinned to
-      # the *previous* artifact's checksum.
-      - name: Commit the stamped Package.swift
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if git diff --quiet -- Package.swift; then
-            echo "Package.swift unchanged."
+          gh release upload "${GITHUB_REF_NAME}" \
+            dist/libsofuu.xcframework.zip \
+            dist/libsofuu.xcframework.zip.sha256 \
+            --clobber
+
+      # The stamped Package.swift / Sofuu.podspec are what consumers resolve.
+      # Only commit and push when running on a branch; tag checkouts are detached HEAD.
+      - name: Commit the stamped SDK manifests
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- Package.swift Sofuu.podspec; then
+            echo "SDK manifests unchanged."
+          elif ! git symbolic-ref -q HEAD >/dev/null; then
+            echo "::warning title=Detached HEAD::Stamped Package.swift/Sofuu.podspec cannot be pushed from tag checkout ${GITHUB_REF_NAME}; stamp and commit on main before tagging."
           else
             git config user.name  "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add Package.swift
+            git add Package.swift Sofuu.podspec
             git commit -m "chore(pkg): pin SwiftPM xcframework checksum for ${GITHUB_REF_NAME}"
             git push
           fi
@@ -320,7 +320,7 @@ jobs:
           cd bindings/android
           # A committed gradle wrapper is not in this repo; use the runner's
           # gradle. This job is the one place the AAR is built.
-          gradle --no-daemon -PsofuuVersion=0.3.1 :sofuu:verifyAarContents
+          gradle --no-daemon -PsofuuVersion="${GITHUB_REF_NAME#v}" :sofuu:verifyAarContents
           cd ../..
           # Fail closed on the three 0.3.0 regressions: missing libc++,
           # absolute DT_NEEDED, and 4 KiB LOAD alignment.
@@ -337,12 +337,14 @@ jobs:
             || { echo "AAR contains no jni .so files"; exit 1; }
 
       - name: Upload to Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          overwrite: true
-          files: |
-            dist/libsofuu-android.tar.gz
-            dist/libsofuu-android.tar.gz.sha256
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "${GITHUB_REF_NAME}" \
+            dist/libsofuu-android.tar.gz \
+            dist/libsofuu-android.tar.gz.sha256 \
+            --clobber
 
   # ── Generate install manifest ─────────────────────────────────
   release-manifest:

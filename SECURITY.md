@@ -154,8 +154,8 @@ Until the maintainer generates offline root keys and pins their public halves:
 1. `SOFUU_MINISIGN_PUBKEY` in `install.sh` remains empty and the installer
    refuses with an explicit "release signing keys are not pinned" diagnostic.
 2. `SOFUU_PQC_PUBKEY` in `install.sh` remains empty for the same reason.
-3. No security PGP key fingerprint is published in this document (see
-   "Encrypted reports" above).
+3. Security PGP key fingerprint is published in "Encrypted reports" above
+   (`37A9 BB9C BB48 956B 2A26  AB41 71C1 5F6E F332 6C8B`, added `2026-12-30`).
 
 **Maintainer provisioning procedure (required before the next public
 release):**
@@ -167,8 +167,7 @@ release):**
 2. Pin the public values in `install.sh`:
    `PINNED_MINISIGN_PUBKEY="RW…"` (base64) and `PINNED_PQC_PUBKEY="<hex>"`
    (3968 hex chars for ML-DSA-65 or 5248 hex chars for ML-DSA-87).
-3. Generate and publish a security PGP key; record its full fingerprint in the
-   "Encrypted reports" section above.
+3. *(Done `2026-12-30`)* Security PGP key published in "Encrypted reports" above.
 4. Sign each release manifest with `scripts/sign_release.sh` so the release
    hosts `SHA256SUMS`, `SHA256SUMS.minisig`, and `SHA256SUMS.sig.pqc.json`.
 5. Verify a clean install end-to-end with real keys before publishing; the

@@ -30,7 +30,7 @@ If you run into an unexpected crash, edge case in JavaScript execution, or platf
 
 ### 2. Feature Requests & Architectural Feedback
 - Share how you are using Sofuu and what capabilities or APIs would make your agent workflows smoother.
-- Propose ideas via GitHub Issues or Discussions.
+- Propose ideas via [GitHub Issues](https://github.com/sofuu-runtime/sofuu/issues).
 
 ### 3. Build & Share Plugins
 - Build custom tools, MCP integrations, or plugins using the official plugin API.

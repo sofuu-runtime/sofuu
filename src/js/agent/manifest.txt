@@ -1,0 +1,10 @@
+# Ordered source parts bundled verbatim into src/js/agent.js by scripts/bundle-drivers.py
+00_core_observability.js
+10_hitl_context_defs.js
+20_memory_agentsmd.js
+30_mcp_tools_handoff.js
+40_run_loop.js
+45_trace_resume.js
+50_worker_warm_fanout.js
+60_agp_runtime.js
+70_exports.js

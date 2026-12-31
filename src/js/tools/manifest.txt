@@ -1,0 +1,6 @@
+# Ordered source parts bundled verbatim into src/js/tools.js by scripts/bundle-drivers.py
+00_policy_fs.js
+10_edit_patch.js
+20_mcp_client.js
+30_envelope_docs_media.js
+40_schema_registry_export.js

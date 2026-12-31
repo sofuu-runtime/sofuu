@@ -16,6 +16,9 @@ if [ ! -f "$SOFUU" ]; then
 fi
 
 cd "$ROOT" || exit 1
+if [ -f "$ROOT/scripts/bundle-drivers.py" ]; then
+    python3 "$ROOT/scripts/bundle-drivers.py"
+fi
 for js in src/js/*.js; do
     # Keep source-only files out of the snapshot lane (same marker the check
     # script uses; see memory_api.js).

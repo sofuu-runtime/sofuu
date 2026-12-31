@@ -38,6 +38,11 @@ cd "$ROOT" || exit 1
 
 fail=0
 n=0
+if [ -f "$ROOT/scripts/bundle-drivers.py" ]; then
+    if ! python3 "$ROOT/scripts/bundle-drivers.py" --check; then
+        fail=1
+    fi
+fi
 for js in src/js/*.js; do
     # Source-only files (marker in the header) are eval'd at registration and
     # intentionally have no snapshot — e.g. memory_api.js, which the engine

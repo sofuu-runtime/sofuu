@@ -1772,6 +1772,8 @@ unsafe fn read_bridge_ids(ctx: *mut JSContext, data: *mut JSValue) -> Option<(u6
     }
 }
 
+/// # Safety
+/// `ctx` is live and `argv` has `argc` items when non-null.
 unsafe fn args_to_json(
     ctx: *mut JSContext,
     argc: c_int,
@@ -1779,9 +1781,11 @@ unsafe fn args_to_json(
 ) -> Result<String, String> {
     unsafe {
         let arr = qjs::JS_NewArray(ctx);
-        for i in 0..argc {
-            let v = qjs::sofuu_js_dup_value(ctx, *argv.add(i as usize));
-            qjs::JS_SetPropertyUint32(ctx, arr, i as u32, v);
+        if !argv.is_null() {
+            for i in 0..argc {
+                let v = qjs::sofuu_js_dup_value(ctx, *argv.add(i as usize));
+                qjs::JS_SetPropertyUint32(ctx, arr, i as u32, v);
+            }
         }
         let json = qjs::JS_JSONStringify(
             ctx,
@@ -2583,8 +2587,10 @@ unsafe fn throw_sandbox_failure(ctx: *mut JSContext, result: &SandboxRunResult) 
 
 // ── Native JS Functions: sofuu.sandbox.run & sofuu.sandbox.eval ──
 
+/// # Safety
+/// `ctx` is live and `argv` has `argc` items when non-null.
 unsafe fn read_code_arg(ctx: *mut JSContext, argc: c_int, argv: *const JSValueConst) -> Result<String, JSValue> {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return Err(unsafe { throw_error_msg(ctx, "sofuu.sandbox.run requires a code string") });
     }
     let cstr = unsafe { qjs::sofuu_js_to_cstring(ctx, *argv) };
@@ -2596,6 +2602,8 @@ unsafe fn read_code_arg(ctx: *mut JSContext, argc: c_int, argv: *const JSValueCo
     Ok(code)
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_sandbox_run(
     ctx: *mut JSContext,
     _this_val: JSValueConst,
@@ -2610,7 +2618,7 @@ unsafe extern "C" fn js_sandbox_run(
     let mut parsed = match unsafe {
         parse_options(
             ctx,
-            if argc > 1 { *argv.add(1) } else { qjs::sofuu_js_undefined() },
+            if argc > 1 && !argv.is_null() { *argv.add(1) } else { qjs::sofuu_js_undefined() },
             &SandboxConfig::default(),
         )
     } {
@@ -2669,6 +2677,8 @@ unsafe extern "C" fn js_sandbox_run(
     }
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_sandbox_eval(
     ctx: *mut JSContext,
     _this_val: JSValueConst,
@@ -2683,7 +2693,7 @@ unsafe extern "C" fn js_sandbox_eval(
     let mut parsed = match unsafe {
         parse_options(
             ctx,
-            if argc > 1 { *argv.add(1) } else { qjs::sofuu_js_undefined() },
+            if argc > 1 && !argv.is_null() { *argv.add(1) } else { qjs::sofuu_js_undefined() },
             &SandboxConfig::default(),
         )
     } {
@@ -2890,6 +2900,8 @@ unsafe extern "C" fn js_sandbox_instance_close(
     qjs::sofuu_js_undefined()
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_sandbox_create(
     ctx: *mut JSContext,
     _this_val: JSValueConst,
@@ -2899,7 +2911,7 @@ unsafe extern "C" fn js_sandbox_create(
     let mut parsed = match unsafe {
         parse_options(
             ctx,
-            if argc > 0 { *argv } else { qjs::sofuu_js_undefined() },
+            if argc > 0 && !argv.is_null() { *argv } else { qjs::sofuu_js_undefined() },
             &SandboxConfig::default(),
         )
     } {

@@ -1103,11 +1103,14 @@ unsafe extern "C" fn mcp_timeout_tick(timer: *mut UvTimer) {
 }
 
 /// Called by libuv when data arrives from child stdout.
+///
+/// # Safety
+/// Invoked by libuv for an `McpClient` stdout pipe with `buf` from `mcp_on_alloc`.
 unsafe extern "C" fn mcp_on_read(stream: *mut UvStream, nread: isize, buf: *const uv::UvBuf) {
     // SAFETY: stdout pipe's data set at connect.
     let client = *(stream as *mut *mut McpClient);
 
-    if nread > 0 {
+    if !client.is_null() && nread > 0 && !buf.is_null() && !(*buf).base.is_null() {
         let chunk = std::slice::from_raw_parts((*buf).base as *const u8, nread as usize);
         /* Append to line buffer */
         let c = &mut *client;
@@ -1191,12 +1194,9 @@ unsafe extern "C" fn mcp_on_stderr(
     buf: *const uv::UvBuf,
 ) {
     let client = *(stream as *mut *mut McpClient);
-    if client.is_null() || buf.is_null() {
-        return;
-    }
-    if nread > 0 {
+    if !client.is_null() && nread > 0 && !buf.is_null() && !(*buf).base.is_null() {
         let chunk = std::slice::from_raw_parts((*buf).base as *const u8, nread as usize);
-        let room = MCP_STDERR_CAP - (*client).stderr_len;
+        let room = MCP_STDERR_CAP.saturating_sub((*client).stderr_len);
         let take = chunk.len().min(room);
         if take > 0 {
             let at = (*client).stderr_len;
@@ -1207,11 +1207,16 @@ unsafe extern "C" fn mcp_on_stderr(
         /* EOF (child closed stderr) or read error: nothing more to learn. */
         uv::uv_read_stop(stream);
     }
+    if !buf.is_null() && !(*buf).base.is_null() {
+        libc::free((*buf).base as *mut c_void);
+    }
 }
 
+/// # Safety
+/// Invoked by libuv; `buf` must be a valid writable `UvBuf`.
 unsafe extern "C" fn mcp_on_alloc(_h: *mut UvHandle, suggested: usize, buf: *mut uv::UvBuf) {
     (*buf).base = libc::malloc(suggested) as *mut c_char;
-    (*buf).len = suggested;
+    (*buf).len = if (*buf).base.is_null() { 0 } else { suggested };
 }
 
 unsafe extern "C" fn mcp_on_exit(_proc: *mut UvProcess, exit_status: i64, term_signal: c_int) {
@@ -1303,6 +1308,8 @@ unsafe extern "C" fn mcp_on_exit(_proc: *mut UvProcess, exit_status: i64, term_s
 
 // ── JS: client.call / listTools / listResources / disconnect ────────
 
+/// # Safety
+/// QuickJS C callback; `ctx` and `this_val` are live, and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_mcp_call(
     ctx: *mut JSContext,
     this_val: JSValueConst,
@@ -1313,7 +1320,7 @@ unsafe extern "C" fn js_mcp_call(
     if client.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"Invalid MCPClient".as_ptr());
     }
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"call: method required".as_ptr());
     }
 
@@ -1520,6 +1527,9 @@ unsafe extern "C" fn js_mcp_protocol_version(
 /// AGP-035: answer a forwarded server request. The result is validated as
 /// JSON before it is framed — a malformed reply would corrupt every later
 /// message on the pipe, not just this one.
+///
+/// # Safety
+/// QuickJS C callback; `ctx` and `this_val` are live, and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_mcp_respond(
     ctx: *mut JSContext,
     this_val: JSValueConst,
@@ -1530,7 +1540,7 @@ unsafe extern "C" fn js_mcp_respond(
     if client.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"Invalid MCPClient".as_ptr());
     }
-    if argc < 2 {
+    if argc < 2 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"respond(id, result): id and result required".as_ptr());
     }
     let mut rid: i32 = 0;
@@ -1555,6 +1565,9 @@ unsafe extern "C" fn js_mcp_respond(
 }
 
 /// AGP-035: answer a forwarded server request with a JSON-RPC error.
+///
+/// # Safety
+/// QuickJS C callback; `ctx` and `this_val` are live, and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_mcp_respond_error(
     ctx: *mut JSContext,
     this_val: JSValueConst,
@@ -1565,7 +1578,7 @@ unsafe extern "C" fn js_mcp_respond_error(
     if client.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"Invalid MCPClient".as_ptr());
     }
-    if argc < 3 {
+    if argc < 3 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"respondError(id, code, message): all three required".as_ptr());
     }
     let mut rid: i32 = 0;
@@ -1803,13 +1816,15 @@ unsafe fn mcp_url_argument(ctx: *mut JSContext, opts: JSValueConst, cmd: &str) -
     None
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_mcp_connect(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"mcp.connect: command required".as_ptr());
     }
 
@@ -2030,6 +2045,22 @@ unsafe extern "C" fn js_mcp_connect(
     let stderr_pipe = libc::malloc(uv::sofuu_uv_pipe_size()) as *mut UvPipe;
     let process = libc::malloc(uv::sofuu_uv_process_size()) as *mut UvProcess;
     let timeout_timer = libc::malloc(uv::sofuu_uv_timer_size()) as *mut UvTimer;
+    if stdin_pipe.is_null()
+        || stdout_pipe.is_null()
+        || stderr_pipe.is_null()
+        || process.is_null()
+        || timeout_timer.is_null()
+    {
+        libc::free(stdin_pipe as *mut c_void);
+        libc::free(stdout_pipe as *mut c_void);
+        libc::free(stderr_pipe as *mut c_void);
+        libc::free(process as *mut c_void);
+        libc::free(timeout_timer as *mut c_void);
+        qjs::JS_SetOpaque(client.self_val, ptr::null_mut());
+        qjs::sofuu_js_free_value(ctx, client.self_val);
+        let err = mcp_type_error_value(ctx, "mcp.connect: out of memory", MCP_ERR_TRANSPORT_LOST);
+        return mcp_rejected_promise(ctx, err);
+    }
     client.stdin_pipe = stdin_pipe;
     client.stdout_pipe = stdout_pipe;
     client.stderr_pipe = stderr_pipe;
@@ -3499,11 +3530,13 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+/// # Safety
+/// Invoked by libuv for an `McpServer` stdin pipe with `buf` from `mcp_server_on_alloc`.
 unsafe extern "C" fn mcp_server_on_read(stream: *mut UvStream, nread: isize, buf: *const uv::UvBuf) {
     // SAFETY: stdin pipe's data set at start().
     let srv = *(stream as *mut *mut McpServer);
 
-    if nread > 0 {
+    if !srv.is_null() && nread > 0 && !buf.is_null() && !(*buf).base.is_null() {
         let chunk = std::slice::from_raw_parts((*buf).base as *const u8, nread as usize);
         let s = &mut *srv;
         if !reserve_line_buf(&mut s.read_buf, s.read_len, chunk.len()) {
@@ -3552,13 +3585,17 @@ unsafe extern "C" fn mcp_server_on_read(stream: *mut UvStream, nread: isize, buf
     }
 }
 
+/// # Safety
+/// Invoked by libuv; `buf` must be a valid writable `UvBuf`.
 unsafe extern "C" fn mcp_server_on_alloc(_h: *mut UvHandle, sz: usize, buf: *mut uv::UvBuf) {
     (*buf).base = libc::malloc(sz) as *mut c_char;
-    (*buf).len = sz;
+    (*buf).len = if (*buf).base.is_null() { 0 } else { sz };
 }
 
 // ── JS: server.tool(name, { description, schema }, handler) ─────────
 
+/// # Safety
+/// QuickJS C callback; `ctx` and `this_val` are live, and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_server_tool(
     ctx: *mut JSContext,
     this_val: JSValueConst,
@@ -3569,7 +3606,7 @@ unsafe extern "C" fn js_server_tool(
     if srv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"Invalid MCPServer".as_ptr());
     }
-    if argc < 3 {
+    if argc < 3 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"tool: name, opts, handler required".as_ptr());
     }
     if (*srv).tool_count >= MAX_TOOLS {
@@ -3655,6 +3692,8 @@ unsafe extern "C" fn js_server_tool(
 
 // ── JS: server.resource(uri, { name, mimeType }, handler) ───────────
 
+/// # Safety
+/// QuickJS C callback; `ctx` and `this_val` are live, and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_server_resource(
     ctx: *mut JSContext,
     this_val: JSValueConst,
@@ -3665,7 +3704,7 @@ unsafe extern "C" fn js_server_resource(
     if srv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"Invalid MCPServer".as_ptr());
     }
-    if argc < 3 {
+    if argc < 3 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"resource: uri, opts, handler required".as_ptr());
     }
     if (*srv).resources.len() >= 512 {
@@ -3709,6 +3748,8 @@ unsafe extern "C" fn js_server_resource(
 
 // ── JS: server.prompt(name, { description }, handler) ───────────────
 
+/// # Safety
+/// QuickJS C callback; `ctx` and `this_val` are live, and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_server_prompt(
     ctx: *mut JSContext,
     this_val: JSValueConst,
@@ -3719,7 +3760,7 @@ unsafe extern "C" fn js_server_prompt(
     if srv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"Invalid MCPServer".as_ptr());
     }
-    if argc < 3 {
+    if argc < 3 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"prompt: name, opts, handler required".as_ptr());
     }
     if (*srv).prompts.len() >= 512 {
@@ -3770,6 +3811,11 @@ unsafe extern "C" fn js_server_start(
     let loop_ = sofuu_loop_get();
     let stdin_pipe = libc::malloc(uv::sofuu_uv_pipe_size()) as *mut UvPipe;
     let stdout_pipe = libc::malloc(uv::sofuu_uv_pipe_size()) as *mut UvPipe;
+    if stdin_pipe.is_null() || stdout_pipe.is_null() {
+        libc::free(stdin_pipe as *mut c_void);
+        libc::free(stdout_pipe as *mut c_void);
+        return qjs::JS_ThrowTypeError(ctx, c"mcp server start: out of memory".as_ptr());
+    }
     (*srv).stdin_pipe = stdin_pipe;
     (*srv).stdout_pipe = stdout_pipe;
     uv::uv_pipe_init(loop_, stdin_pipe, 0);
@@ -3822,6 +3868,9 @@ unsafe extern "C" fn js_server_stop(
 
 /// AGP-035: raw JSON-RPC line writer used by the JS `server.request()` API
 /// for server-initiated sampling/elicitation/roots requests over stdio.
+///
+/// # Safety
+/// QuickJS C callback; `ctx` and `this_val` are live, and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_server_send_line(
     ctx: *mut JSContext,
     this_val: JSValueConst,
@@ -3832,7 +3881,7 @@ unsafe extern "C" fn js_server_send_line(
     if srv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"Invalid MCPServer".as_ptr());
     }
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"_sendLine: a JSON string is required".as_ptr());
     }
     let ptr = qjs::sofuu_js_to_cstring(ctx, *argv);
@@ -3899,6 +3948,8 @@ thread_local! {
 
 // ── JS: sofuu.mcp.serve(opts?) → MCPServer ──────────────────────────
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_mcp_serve(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -3910,7 +3961,7 @@ unsafe extern "C" fn js_mcp_serve(
      * historical default, so existing callers see no change. */
     let mut name = String::from("sofuu-mcp");
     let mut version = String::from("0.1.0");
-    if argc > 0 && qjs::is_object(*argv) {
+    if argc > 0 && !argv.is_null() && qjs::is_object(*argv) {
         for (key, slot) in [(c"name", &mut name), (c"version", &mut version)] {
             let v = qjs::sofuu_js_get_property_str(ctx, *argv, key.as_ptr());
             if qjs::sofuu_js_is_string(v) != 0 {

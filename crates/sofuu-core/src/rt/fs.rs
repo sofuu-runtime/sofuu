@@ -95,6 +95,9 @@ fn uv_err_str(err: c_int) -> CString {
 }
 
 /// Reject a promise synchronously created for an openat error (M3.2).
+///
+/// # Safety
+/// `ctx` must be a live QuickJS context.
 unsafe fn rejected_promise(ctx: *mut JSContext, errno: c_int) -> JSValue {
     let mut out: *mut PromiseHandle = ptr::null_mut();
     let promise = sofuu_promise_new(ctx, &mut out);
@@ -129,6 +132,8 @@ struct ReadReq {
     fsize: u64,
 }
 
+/// # Safety
+/// Invoked by libuv; `req_fs->data` holds the uniquely owned `Box<ReadReq>`.
 unsafe extern "C" fn rf_close_cb(req_fs: *mut UvFs) {
     // SAFETY: req_fs is a live uv_fs_t whose data points at the Box.
     uv::uv_fs_req_cleanup(req_fs);
@@ -137,6 +142,8 @@ unsafe extern "C" fn rf_close_cb(req_fs: *mut UvFs) {
     drop(Box::from_raw(r)); /* frees path + buf */
 }
 
+/// # Safety
+/// Invoked by libuv; `req_fs->data` holds the live `ReadReq` pointer.
 unsafe extern "C" fn rf_read_cb(req_fs: *mut UvFs) {
     // SAFETY: live request; result read via shim BEFORE cleanup.
     let r = *(req_fs as *mut *mut ReadReq);
@@ -315,6 +322,9 @@ fn fs_contained(p: &std::path::Path, root: &str) -> bool {
 
 /// Resolve a JS path argument under the active root and the active POLICY.
 /// Err carries a THROWN JS value (the caller returns it verbatim).
+///
+/// # Safety
+/// `ctx` must be a live QuickJS context for `v`.
 pub(crate) unsafe fn fs_path_arg(
     ctx: *mut JSContext,
     v: JSValueConst,
@@ -371,13 +381,15 @@ pub(crate) unsafe fn fs_path_arg(
     })
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_fs_set_root(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"setRoot: path required".as_ptr());
     }
     let p = qjs::sofuu_js_to_cstring(ctx, *argv);
@@ -405,13 +417,16 @@ unsafe extern "C" fn js_fs_set_root(
 
 /// `fs.chmod(path, mode)` — used by the tool-result spill to keep full
 /// outputs 0600. Unix only (a no-op true elsewhere).
+///
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_chmod(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 2 {
+    if argc < 2 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"chmod: path and mode required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "chmod", crate::rt::policy::FsKind::Write) { Ok(p) => p, Err(e) => return e };
@@ -446,6 +461,8 @@ unsafe extern "C" fn js_chmod(
     }
 }
 
+/// # Safety
+/// QuickJS C callback; no raw arguments are dereferenced.
 unsafe extern "C" fn js_fs_clear_root(
     _ctx: *mut JSContext,
     _this: JSValueConst,
@@ -456,6 +473,8 @@ unsafe extern "C" fn js_fs_clear_root(
     qjs::sofuu_js_undefined()
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` must be live.
 unsafe extern "C" fn js_fs_get_root(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -471,13 +490,15 @@ unsafe extern "C" fn js_fs_get_root(
     }
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_read_file(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"readFile: path required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "readFile", crate::rt::policy::FsKind::Read) { Ok(p) => p, Err(e) => return e };
@@ -527,6 +548,8 @@ struct WriteReq {
     path: CString,
 }
 
+/// # Safety
+/// Invoked by libuv; `req_fs->data` holds the uniquely owned `Box<WriteReq>`.
 unsafe extern "C" fn wf_close_cb(req_fs: *mut UvFs) {
     uv::uv_fs_req_cleanup(req_fs);
     let r = *(req_fs as *mut *mut WriteReq);
@@ -534,6 +557,8 @@ unsafe extern "C" fn wf_close_cb(req_fs: *mut UvFs) {
     drop(Box::from_raw(r));
 }
 
+/// # Safety
+/// Invoked by libuv; `req_fs->data` holds the live `WriteReq` pointer.
 unsafe extern "C" fn wf_write_cb(req_fs: *mut UvFs) {
     let r = *(req_fs as *mut *mut WriteReq);
     let ctx = (*(*r).promise).ctx;
@@ -565,6 +590,8 @@ unsafe extern "C" fn wf_write_cb(req_fs: *mut UvFs) {
     uv::uv_fs_close(sofuu_loop_get(), cr, (*r).fd as u64, Some(wf_close_cb));
 }
 
+/// # Safety
+/// Invoked by libuv; `req_fs->data` holds the live `WriteReq` pointer.
 unsafe extern "C" fn wf_open_cb(req_fs: *mut UvFs) {
     let r = *(req_fs as *mut *mut WriteReq);
     let result = uv::sofuu_uv_fs_result(req_fs);
@@ -580,6 +607,8 @@ unsafe extern "C" fn wf_open_cb(req_fs: *mut UvFs) {
     wf_after_open(r);
 }
 
+/// # Safety
+/// `r` must be a uniquely owned `Box::into_raw(WriteReq)` with a valid open `fd`.
 unsafe fn wf_after_open(r: *mut WriteReq) {
     let wr = fs_req_alloc();
     *(wr as *mut *mut WriteReq) = r;
@@ -590,6 +619,8 @@ unsafe fn wf_after_open(r: *mut WriteReq) {
     uv::uv_fs_write(sofuu_loop_get(), wr, (*r).fd as u64, &buf, 1, -1, Some(wf_write_cb));
 }
 
+/// # Safety
+/// `ctx`, `path_val`, and `data_val` must be live QuickJS values for this call.
 unsafe fn write_impl(
     ctx: *mut JSContext,
     path_val: JSValueConst,
@@ -655,25 +686,29 @@ unsafe fn write_impl(
     promise
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_write_file(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 2 {
+    if argc < 2 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"writeFile: 2 args required".as_ptr());
     }
     write_impl(ctx, *argv, *argv.add(1), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC)
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_append_file(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 2 {
+    if argc < 2 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"appendFile: 2 args required".as_ptr());
     }
     write_impl(ctx, *argv, *argv.add(1), libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND)
@@ -681,13 +716,15 @@ unsafe extern "C" fn js_append_file(
 
 // ── exists — sync stat wrapped in a resolved promise ─────────────────
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_exists(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::sofuu_js_new_bool(ctx, 0);
     }
     /* A path outside the native root is "not present" to a probe — no throw. */
@@ -708,13 +745,15 @@ unsafe extern "C" fn js_exists(
 
 // ── readdir — sync scandir wrapped in a resolved promise ─────────────
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_readdir(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"readdir: path required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "readdir", crate::rt::policy::FsKind::Read) { Ok(p) => p, Err(e) => return e };
@@ -759,13 +798,15 @@ unsafe extern "C" fn js_readdir(
 // ── mkdir — sync uv calls wrapped in a pre-resolved promise ──────────
 // Recursive: creates missing parents when opts.recursive is truthy.
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_mkdir(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"mkdir: path required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "mkdir", crate::rt::policy::FsKind::Write) { Ok(p) => p, Err(e) => return e };
@@ -840,13 +881,15 @@ unsafe extern "C" fn js_mkdir(
 // ── rm — sync unlink with rmdir fallback, in a pre-resolved promise ──
 // Does not recurse into non-empty dirs. UV_ENOENT is success (no-op).
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_rm(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"rm: path required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "rm", crate::rt::policy::FsKind::Write) { Ok(p) => p, Err(e) => return e };
@@ -883,6 +926,8 @@ struct RfbReq {
     path: CString,
 }
 
+/// # Safety
+/// Invoked by libuv; `req_fs->data` holds the uniquely owned `Box<RfbReq>`.
 unsafe extern "C" fn rfb_close_cb(req_fs: *mut UvFs) {
     uv::uv_fs_req_cleanup(req_fs);
     let r = *(req_fs as *mut *mut RfbReq);
@@ -890,6 +935,8 @@ unsafe extern "C" fn rfb_close_cb(req_fs: *mut UvFs) {
     drop(Box::from_raw(r));
 }
 
+/// # Safety
+/// Invoked by libuv; `req_fs->data` holds the live `RfbReq` pointer.
 unsafe extern "C" fn rfb_read_cb(req_fs: *mut UvFs) {
     let r = *(req_fs as *mut *mut RfbReq);
     let n = uv::sofuu_uv_fs_result(req_fs);
@@ -939,6 +986,8 @@ unsafe extern "C" fn rfb_read_cb(req_fs: *mut UvFs) {
     uv::uv_fs_close(sofuu_loop_get(), cr, (*r).fd as u64, Some(rfb_close_cb));
 }
 
+/// # Safety
+/// Invoked by libuv; `req_fs->data` holds the live `RfbReq` pointer.
 unsafe extern "C" fn rfb_open_cb(req_fs: *mut UvFs) {
     let r = *(req_fs as *mut *mut RfbReq);
     let result = uv::sofuu_uv_fs_result(req_fs);
@@ -954,6 +1003,8 @@ unsafe extern "C" fn rfb_open_cb(req_fs: *mut UvFs) {
     rfb_after_open(r);
 }
 
+/// # Safety
+/// `r` must be a uniquely owned `Box::into_raw(RfbReq)` with a valid open `fd`.
 unsafe fn rfb_after_open(r: *mut RfbReq) {
     let st = fs_req_alloc();
     uv::uv_fs_fstat(sofuu_loop_get(), st, (*r).fd as u64, None);
@@ -980,13 +1031,15 @@ unsafe fn rfb_after_open(r: *mut RfbReq) {
     uv::uv_fs_read(sofuu_loop_get(), rr, (*r).fd as u64, &buf, 1, 0, Some(rfb_read_cb));
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_read_file_bytes(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"readFileBytes: path required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "readFileBytes", crate::rt::policy::FsKind::Read) { Ok(p) => p, Err(e) => return e };
@@ -1036,13 +1089,15 @@ unsafe extern "C" fn js_read_file_bytes(
 // path / failure (a jail check on a nonexistent target falls back to the
 // lexical result in the JS caller).
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_realpath(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"realpath: path required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "realpath", crate::rt::policy::FsKind::Read) { Ok(p) => p, Err(e) => return e };
@@ -1062,7 +1117,9 @@ unsafe extern "C" fn js_realpath(
             }
             let s = canonical.to_string_lossy().into_owned();
             let c = CString::new(s).unwrap_or_default();
-            sofuu_promise_resolve(out, qjs::sofuu_js_new_string(ctx, c.as_ptr()));
+            let sv = qjs::sofuu_js_new_string(ctx, c.as_ptr());
+            sofuu_promise_resolve(out, sv);
+            qjs::sofuu_js_free_value(ctx, sv); /* resolve borrows; caller frees */
         }
         Err(e) => {
             let msg = format!("realpath: {e}");
@@ -1079,13 +1136,15 @@ unsafe extern "C" fn js_realpath(
 // lstat tells the walker whether canonicalisation is needed at all. Missing
 // or unreadable paths answer false (the following read/report handles them).
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_is_symlink(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"isSymlink: path required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "isSymlink", crate::rt::policy::FsKind::Read) { Ok(p) => p, Err(_) => return qjs::sofuu_js_new_bool(ctx, 0) };
@@ -1095,13 +1154,15 @@ unsafe extern "C" fn js_is_symlink(
     qjs::sofuu_js_new_bool(ctx, if is_link { 1 } else { 0 })
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_read_file_sync(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"readFileSync: path required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "readFileSync", crate::rt::policy::FsKind::Read) {
@@ -1179,13 +1240,15 @@ unsafe extern "C" fn js_read_file_sync(
     }
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_write_file_sync(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 2 {
+    if argc < 2 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"writeFileSync: path and data required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "writeFileSync", crate::rt::policy::FsKind::Write) {
@@ -1250,13 +1313,15 @@ unsafe extern "C" fn js_write_file_sync(
     qjs::sofuu_js_undefined()
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_exists_sync(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::sofuu_js_new_bool(ctx, 0);
     }
     let path = match fs_path_arg(ctx, *argv, "existsSync", crate::rt::policy::FsKind::Read) {
@@ -1268,13 +1333,15 @@ unsafe extern "C" fn js_exists_sync(
     qjs::sofuu_js_new_bool(ctx, if exists { 1 } else { 0 })
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_readdir_sync(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"readdirSync: path required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "readdirSync", crate::rt::policy::FsKind::Read) {
@@ -1300,13 +1367,15 @@ unsafe extern "C" fn js_readdir_sync(
     }
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_mkdir_sync(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"mkdirSync: path required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "mkdirSync", crate::rt::policy::FsKind::Write) {
@@ -1325,13 +1394,15 @@ unsafe extern "C" fn js_mkdir_sync(
 /// needs to swap a fully-written temp file into place. Both ends are jailed
 /// as writes, so a rename can never move data out of (or into) the native
 /// root. Kept generic on purpose: no caller-specific semantics live here.
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_rename_sync(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 2 {
+    if argc < 2 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"renameSync: from and to required".as_ptr());
     }
     let from = match fs_path_arg(ctx, *argv, "renameSync", crate::rt::policy::FsKind::Write) {
@@ -1358,13 +1429,15 @@ unsafe extern "C" fn js_rename_sync(
     qjs::sofuu_js_undefined()
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_unlink_sync(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"unlinkSync: path required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "unlinkSync", crate::rt::policy::FsKind::Write) {
@@ -1378,13 +1451,15 @@ unsafe extern "C" fn js_unlink_sync(
     qjs::sofuu_js_undefined()
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_stat_sync(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"statSync: path required".as_ptr());
     }
     let path = match fs_path_arg(ctx, *argv, "statSync", crate::rt::policy::FsKind::Read) {

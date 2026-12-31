@@ -252,6 +252,10 @@ fn spawn_class(command: &CStr, args: &[CString]) -> crate::rt::budget_governor::
     WorkerClass::Subprocess
 }
 
+/// # Safety
+/// `req` must be a valid, uniquely owned `Box::into_raw(SpawnReq)` whose
+/// four libuv handles have all completed their close callbacks (or were never
+/// initialized).
 unsafe fn spawn_free(req: *mut SpawnReq) {
     if (*req).child_pid > 0 {
         crate::rt::orphan_guard::untrack((*req).child_pid as u32);
@@ -276,9 +280,12 @@ unsafe fn spawn_free(req: *mut SpawnReq) {
 }
 
 /// The last of the 4 handle close callbacks owns the req free.
+///
+/// # Safety
+/// Invoked by libuv once per closed handle belonging to `SpawnReq`.
 unsafe extern "C" fn spawn_close_cb(handle: *mut UvHandle) {
     crate::rt::event_loop::untrack_handle(handle);
-    // SAFETY: data set at init; handle is fully closed here.
+    // SAFETY: `handle->data` (offset 0) stores the `SpawnReq` pointer set at init.
     let req = *(handle as *mut *mut SpawnReq);
     if req.is_null() {
         return;
@@ -291,26 +298,30 @@ unsafe extern "C" fn spawn_close_cb(handle: *mut UvHandle) {
     }
 }
 
+/// # Safety
+/// Invoked by libuv; `buf` must be a valid writable `UvBuf`.
 unsafe extern "C" fn alloc_buffer(
     _handle: *mut UvHandle,
     suggested_size: usize,
     buf: *mut UvBuf,
 ) {
-    // SAFETY: buf is libuv-provided storage for this allocation.
+    // SAFETY: `buf` is libuv-provided storage for this allocation.
     (*buf).base = libc::malloc(suggested_size) as *mut c_char;
     /* On OOM libuv delivers nread > 0 with a NULL base — len must be 0 so
      * the read callbacks never build a slice from NULL. */
     (*buf).len = if (*buf).base.is_null() { 0 } else { suggested_size };
 }
 
+/// # Safety
+/// Invoked by libuv for a `SpawnReq` stdout pipe with `buf` from `alloc_buffer`.
 unsafe extern "C" fn on_stdout_read(
     pipe: *mut UvStream,
     nread: isize,
     buf: *const UvBuf,
 ) {
-    // SAFETY: pipe->data set at init.
+    // SAFETY: `pipe->data` (offset 0) was set to the live `SpawnReq` at init.
     let req = *(pipe as *mut *mut SpawnReq);
-    if nread > 0 {
+    if !req.is_null() && nread > 0 && !buf.is_null() && !(*buf).base.is_null() {
         if qjs::JS_IsFunction((*req).ctx, (*req).on_stdout) != 0 {
             let str_v = qjs::JS_NewStringLen((*req).ctx, (*buf).base, nread as usize);
             if qjs::is_exception(str_v) {
@@ -332,19 +343,22 @@ unsafe extern "C" fn on_stdout_read(
     } else if nread < 0 {
         uv::uv_read_stop(pipe);
     }
-    // SAFETY: buf.base was malloc'd by alloc_buffer.
-    if !(*buf).base.is_null() {
+    // SAFETY: `buf.base` was malloc'd by `alloc_buffer`.
+    if !buf.is_null() && !(*buf).base.is_null() {
         libc::free((*buf).base as *mut c_void);
     }
 }
 
+/// # Safety
+/// Invoked by libuv for a `SpawnReq` stderr pipe with `buf` from `alloc_buffer`.
 unsafe extern "C" fn on_stderr_read(
     pipe: *mut UvStream,
     nread: isize,
     buf: *const UvBuf,
 ) {
+    // SAFETY: `pipe->data` (offset 0) was set to the live `SpawnReq` at init.
     let req = *(pipe as *mut *mut SpawnReq);
-    if nread > 0 {
+    if !req.is_null() && nread > 0 && !buf.is_null() && !(*buf).base.is_null() {
         if qjs::JS_IsFunction((*req).ctx, (*req).on_stderr) != 0 {
             let str_v = qjs::JS_NewStringLen((*req).ctx, (*buf).base, nread as usize);
             if qjs::is_exception(str_v) {
@@ -361,11 +375,14 @@ unsafe extern "C" fn on_stderr_read(
     } else if nread < 0 {
         uv::uv_read_stop(pipe);
     }
-    if !(*buf).base.is_null() {
+    // SAFETY: `buf.base` was malloc'd by `alloc_buffer`.
+    if !buf.is_null() && !(*buf).base.is_null() {
         libc::free((*buf).base as *mut c_void);
     }
 }
 
+/// # Safety
+/// Invoked by libuv when a `SpawnReq` child exits; `process->data` points at `SpawnReq`.
 unsafe extern "C" fn on_process_exit(
     process: *mut UvProcess,
     exit_status: i64,
@@ -422,6 +439,8 @@ unsafe extern "C" fn on_process_exit(
 
 static SUBPROCESS_CLASS_ID: AtomicU32 = AtomicU32::new(0);
 
+/// # Safety
+/// Invoked by QuickJS GC for a `Subprocess` instance.
 unsafe extern "C" fn js_subprocess_finalizer(_rt: *mut qjs::JSRuntime, val: JSValue) {
     let req = qjs::JS_GetOpaque(val, SUBPROCESS_CLASS_ID.load(Ordering::Relaxed));
     if req.is_null() {
@@ -467,6 +486,7 @@ pub fn kill_all_live_children() {
     if let Ok(mut lock) = LIVE_CHILD_PIDS.lock() {
         for &pid in lock.iter() {
             if pid > 1 {
+                // SAFETY: `pid > 1`, so `-pid` targets only the child's detached process group.
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                     libc::kill(pid, libc::SIGKILL);
@@ -477,6 +497,8 @@ pub fn kill_all_live_children() {
     }
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` and `this_val` are live, and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_subprocess_kill(
     ctx: *mut JSContext,
     this_val: JSValueConst,
@@ -534,15 +556,30 @@ struct WriteReq {
     data: *mut c_char,
 }
 
+struct WriteReqPool(Vec<*mut UvWriteReq>);
+
+impl Drop for WriteReqPool {
+    fn drop(&mut self) {
+        for req in self.0.drain(..) {
+            // SAFETY: every entry in the pool was allocated by `libc::malloc`
+            // in `write_req_alloc` and has no pending libuv operation.
+            unsafe { libc::free(req as *mut c_void) };
+        }
+    }
+}
+
 thread_local! {
-    static WRITE_REQ_POOL: std::cell::RefCell<Vec<*mut UvWriteReq>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WRITE_REQ_POOL: std::cell::RefCell<WriteReqPool> = const { std::cell::RefCell::new(WriteReqPool(Vec::new())) };
 }
 const WRITE_REQ_POOL_MAX: usize = 64;
 
+/// # Safety
+/// Allocates or reuses a zeroed `uv_write_t`-sized buffer from the thread-local pool.
 unsafe fn write_req_alloc() -> *mut UvWriteReq {
-    let req = WRITE_REQ_POOL.with(|p| p.borrow_mut().pop());
+    let req = WRITE_REQ_POOL.with(|p| p.borrow_mut().0.pop());
     match req {
         Some(r) => {
+            // SAFETY: pooled pointers came from `malloc(sofuu_uv_write_size())` and are unused.
             std::ptr::write_bytes(r as *mut u8, 0, uv::sofuu_uv_write_size());
             r
         }
@@ -550,14 +587,16 @@ unsafe fn write_req_alloc() -> *mut UvWriteReq {
     }
 }
 
+/// # Safety
+/// `req` must be null or a `uv_write_t` buffer from `write_req_alloc` with no pending libuv work.
 unsafe fn write_req_free(req: *mut UvWriteReq) {
     if req.is_null() {
         return;
     }
     let pooled = WRITE_REQ_POOL.with(|p| {
         let mut p = p.borrow_mut();
-        if p.len() < WRITE_REQ_POOL_MAX {
-            p.push(req);
+        if p.0.len() < WRITE_REQ_POOL_MAX {
+            p.0.push(req);
             true
         } else {
             false
@@ -568,21 +607,25 @@ unsafe fn write_req_free(req: *mut UvWriteReq) {
     }
 }
 
+/// # Safety
+/// Invoked by libuv once a `uv_write` request completes.
 unsafe extern "C" fn on_write_done(req: *mut UvWriteReq, _status: c_int) {
-    // SAFETY: req->data (first field of uv_req_t) was set at write time.
+    // SAFETY: `req->data` (first field of `uv_req_t`) was set at write time.
     let wr = *(req as *mut *mut WriteReq);
     libc::free((*wr).data as *mut c_void);
     write_req_free(req);
     drop(Box::from_raw(wr));
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` and `this_val` are live, and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_subprocess_write(
     ctx: *mut JSContext,
     this_val: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return qjs::JS_ThrowTypeError(ctx, c"write expects 1 arg".as_ptr());
     }
     let req = qjs::JS_GetOpaque(this_val, SUBPROCESS_CLASS_ID.load(Ordering::Relaxed));
@@ -668,13 +711,15 @@ thread_local! {
     ];
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_sofuu_spawn(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 || !qjs::is_object(*argv) {
+    if argc < 1 || argv.is_null() || !qjs::is_object(*argv) {
         return qjs::JS_ThrowTypeError(ctx, c"spawn requires options object".as_ptr());
     }
 
@@ -807,7 +852,24 @@ unsafe extern "C" fn js_sofuu_spawn(
         return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), msg.as_ptr());
     }
 
-    /* Callbacks: read AFTER args (C peeks JS props in the same order) */
+    /* Validate and copy `cwd` BEFORE allocating or initializing any libuv
+     * handles so a non-string `cwd` cannot leak initialized handles into the
+     * event loop. */
+    let cwd_val = qjs::sofuu_js_get_property_str(ctx, opts, c"cwd".as_ptr());
+    if !qjs::is_undefined(cwd_val) {
+        let cwd_ptr = qjs::sofuu_js_to_cstring(ctx, cwd_val);
+        if cwd_ptr.is_null() {
+            qjs::sofuu_js_free_value(ctx, cwd_val);
+            drop(req);
+            return qjs::JS_ThrowTypeError(ctx, c"cwd must be a string".as_ptr());
+        }
+        req.cwd = Some(CString::new(CStr::from_ptr(cwd_ptr).to_bytes()).unwrap_or_default());
+        qjs::sofuu_js_free_cstring(ctx, cwd_ptr);
+    }
+    qjs::sofuu_js_free_value(ctx, cwd_val);
+    req.opts.cwd = req.cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+
+    /* Callbacks: read AFTER args/cwd (no libuv handles exist yet) */
     let _ = &mut args_val; // (args_val already freed — C frees it at the same point)
     req.on_stdout = qjs::sofuu_js_get_property_str(ctx, opts, c"onStdout".as_ptr());
     req.on_stderr = qjs::sofuu_js_get_property_str(ctx, opts, c"onStderr".as_ptr());
@@ -815,11 +877,22 @@ unsafe extern "C" fn js_sofuu_spawn(
 
     // ── uv side ─────────────────────────────────────────────────────
     let loop_ = sofuu_loop_get();
-    // SAFETY: pipe/process storages malloc'd at their true size.
+    // SAFETY: pipe/process storages malloc'd at their true size and checked for NULL.
     let stdin_pipe = libc::malloc(uv::sofuu_uv_pipe_size()) as *mut UvPipe;
     let stdout_pipe = libc::malloc(uv::sofuu_uv_pipe_size()) as *mut UvPipe;
     let stderr_pipe = libc::malloc(uv::sofuu_uv_pipe_size()) as *mut UvPipe;
     let process = libc::malloc(uv::sofuu_uv_process_size()) as *mut UvProcess;
+    if stdin_pipe.is_null() || stdout_pipe.is_null() || stderr_pipe.is_null() || process.is_null() {
+        libc::free(stdin_pipe as *mut c_void);
+        libc::free(stdout_pipe as *mut c_void);
+        libc::free(stderr_pipe as *mut c_void);
+        libc::free(process as *mut c_void);
+        qjs::sofuu_js_free_value(ctx, req.on_stdout);
+        qjs::sofuu_js_free_value(ctx, req.on_stderr);
+        qjs::sofuu_js_free_value(ctx, req.on_exit);
+        drop(req);
+        return qjs::JS_ThrowTypeError(ctx, c"spawn: out of memory".as_ptr());
+    }
     req.stdin_pipe = stdin_pipe;
     req.stdout_pipe = stdout_pipe;
     req.stderr_pipe = stderr_pipe;
@@ -860,20 +933,6 @@ unsafe extern "C" fn js_sofuu_spawn(
     };
     req.opts.stdio_count = 3;
     req.opts.stdio = req.stdio.as_mut_ptr();
-
-    let cwd_val = qjs::sofuu_js_get_property_str(ctx, opts, c"cwd".as_ptr());
-    if !qjs::is_undefined(cwd_val) {
-        let cwd_ptr = qjs::sofuu_js_to_cstring(ctx, cwd_val);
-        if cwd_ptr.is_null() {
-            qjs::sofuu_js_free_value(ctx, cwd_val);
-            drop(req);
-            return qjs::JS_ThrowTypeError(ctx, c"cwd must be a string".as_ptr());
-        }
-        req.cwd = Some(CString::new(CStr::from_ptr(cwd_ptr).to_bytes()).unwrap_or_default());
-        qjs::sofuu_js_free_cstring(ctx, cwd_ptr);
-    }
-    qjs::sofuu_js_free_value(ctx, cwd_val);
-    req.opts.cwd = req.cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr());
 
     let req_ptr = Box::into_raw(req);
     // (re-pointer the pipes now that the Box is stable)
@@ -937,6 +996,8 @@ unsafe extern "C" fn js_sofuu_spawn(
      * must close them. Their lifetime is fence-based (spawn_close_cb's
      * counter frees everything), so they track with a None close cb: the
      * shutdown just requests the close, parity with the last-engine walk. */
+    // SAFETY: all four handles are initialized on the current engine's loop and
+    // their close fence (`spawn_close_cb`) frees storage after all four close.
     unsafe {
         crate::rt::event_loop::track_handle(ctx, process as *mut UvHandle, None);
         crate::rt::event_loop::track_handle(ctx, stdin_pipe as *mut UvHandle, None);
@@ -1006,7 +1067,7 @@ fn exec_capture(buf: &mut Vec<u8>, trunc: &mut c_int, data: &[u8]) {
     if data.is_empty() {
         return;
     }
-    if buf.len() + data.len() + 1 > EXEC_CAP {
+    if buf.len().saturating_add(data.len()).saturating_add(1) > EXEC_CAP {
         /* proc-1: the drop is now recorded — exec_on_exit surfaces it as
          * stdoutTruncated/stderrTruncated instead of silently shortening
          * the captured output. */
@@ -1016,6 +1077,9 @@ fn exec_capture(buf: &mut Vec<u8>, trunc: &mut c_int, data: &[u8]) {
     buf.extend_from_slice(data);
 }
 
+/// # Safety
+/// `req` must be a valid, uniquely owned `Box::into_raw(ExecReq)` whose
+/// three libuv handles have all completed their close callbacks.
 unsafe fn exec_free(req: *mut ExecReq) {
     if (*req).child_pid > 0 {
         crate::rt::orphan_guard::untrack((*req).child_pid as u32);
@@ -1028,8 +1092,11 @@ unsafe fn exec_free(req: *mut ExecReq) {
     drop(Box::from_raw(req));
 }
 
+/// # Safety
+/// Invoked by libuv once per closed handle belonging to `ExecReq`.
 unsafe extern "C" fn exec_close_cb(handle: *mut UvHandle) {
     crate::rt::event_loop::untrack_handle(handle);
+    // SAFETY: `handle->data` (offset 0) stores the `ExecReq` pointer set at init.
     let req = *(handle as *mut *mut ExecReq);
     if req.is_null() {
         return;
@@ -1042,6 +1109,8 @@ unsafe extern "C" fn exec_close_cb(handle: *mut UvHandle) {
     }
 }
 
+/// # Safety
+/// Invoked by libuv; `buf` must be a valid writable `UvBuf`.
 unsafe extern "C" fn exec_alloc_buffer(
     _handle: *mut UvHandle,
     suggested_size: usize,
@@ -1053,28 +1122,34 @@ unsafe extern "C" fn exec_alloc_buffer(
     (*buf).len = if (*buf).base.is_null() { 0 } else { suggested_size };
 }
 
+/// # Safety
+/// Invoked by libuv for an `ExecReq` stdout pipe with `buf` from `exec_alloc_buffer`.
 unsafe extern "C" fn exec_on_stdout(pipe: *mut UvStream, nread: isize, buf: *const UvBuf) {
+    // SAFETY: `pipe->data` (offset 0) stores the live `ExecReq` pointer.
     let req = *(pipe as *mut *mut ExecReq);
-    if nread > 0 {
+    if !req.is_null() && nread > 0 && !buf.is_null() && !(*buf).base.is_null() {
         let slice = std::slice::from_raw_parts((*buf).base as *const u8, nread as usize);
         exec_capture(&mut (*req).out_buf, &mut (*req).out_trunc, slice);
     } else if nread < 0 {
         uv::uv_read_stop(pipe);
     }
-    if !(*buf).base.is_null() {
+    if !buf.is_null() && !(*buf).base.is_null() {
         libc::free((*buf).base as *mut c_void);
     }
 }
 
+/// # Safety
+/// Invoked by libuv for an `ExecReq` stderr pipe with `buf` from `exec_alloc_buffer`.
 unsafe extern "C" fn exec_on_stderr(pipe: *mut UvStream, nread: isize, buf: *const UvBuf) {
+    // SAFETY: `pipe->data` (offset 0) stores the live `ExecReq` pointer.
     let req = *(pipe as *mut *mut ExecReq);
-    if nread > 0 {
+    if !req.is_null() && nread > 0 && !buf.is_null() && !(*buf).base.is_null() {
         let slice = std::slice::from_raw_parts((*buf).base as *const u8, nread as usize);
         exec_capture(&mut (*req).err_buf, &mut (*req).err_trunc, slice);
     } else if nread < 0 {
         uv::uv_read_stop(pipe);
     }
-    if !(*buf).base.is_null() {
+    if !buf.is_null() && !(*buf).base.is_null() {
         libc::free((*buf).base as *mut c_void);
     }
 }
@@ -1082,6 +1157,8 @@ unsafe extern "C" fn exec_on_stderr(pipe: *mut UvStream, nread: isize, buf: *con
 /* proc-3: exec(opts).timeout — fired once when the child outlives the
  * deadline; SIGTERM gives the child a real chance to clean up, and
  * exec_on_exit then settles the promise with signal 15. */
+/// # Safety
+/// Invoked by libuv; `timer->data` stores the `ExecReq` pointer (cleared before free).
 unsafe extern "C" fn exec_timer_cb(timer: *mut UvTimer) {
     let req = *(timer as *mut *mut ExecReq);
     if req.is_null() || (*req).done != 0 {
@@ -1101,11 +1178,15 @@ unsafe extern "C" fn exec_timer_cb(timer: *mut UvTimer) {
 /* The timer handle has its own close callback — it only frees the handle
  * storage and never touches the closing counter (which tracks the two
  * pipes + the process). */
+/// # Safety
+/// Invoked by libuv once the malloc'd `UvTimer` handle has finished closing.
 unsafe extern "C" fn exec_timer_close_cb(timer: *mut UvHandle) {
     crate::rt::event_loop::untrack_handle(timer);
     libc::free(timer as *mut c_void);
 }
 
+/// # Safety
+/// Invoked by libuv when an `ExecReq` child exits; `process->data` points at `ExecReq`.
 unsafe extern "C" fn exec_on_exit(
     process: *mut UvProcess,
     exit_status: i64,
@@ -1194,13 +1275,15 @@ unsafe extern "C" fn exec_on_exit(
     uv::uv_close(process as *mut UvHandle, Some(exec_close_cb));
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_sofuu_exec(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 || qjs::sofuu_js_is_string(*argv) == 0 {
+    if argc < 1 || argv.is_null() || qjs::sofuu_js_is_string(*argv) == 0 {
         return qjs::JS_ThrowTypeError(ctx, c"exec expects a command string".as_ptr());
     }
 
@@ -1286,6 +1369,11 @@ unsafe extern "C" fn js_sofuu_exec(
                 return qjs::JS_ThrowTypeError(ctx, c"exec args must be strings".as_ptr());
             }
             let s = qjs::sofuu_js_to_cstring(ctx, el);
+            if s.is_null() {
+                qjs::sofuu_js_free_value(ctx, el);
+                drop(req);
+                return qjs::sofuu_js_exception();
+            }
             req.argv.push(CString::new(CStr::from_ptr(s).to_bytes()).unwrap_or_default());
             qjs::sofuu_js_free_cstring(ctx, s);
             qjs::sofuu_js_free_value(ctx, el);
@@ -1298,8 +1386,10 @@ unsafe extern "C" fn js_sofuu_exec(
         let cwd_val = qjs::sofuu_js_get_property_str(ctx, *argv.add(2), c"cwd".as_ptr());
         if qjs::sofuu_js_is_string(cwd_val) != 0 {
             let cs = qjs::sofuu_js_to_cstring(ctx, cwd_val);
-            req.cwd = Some(CString::new(CStr::from_ptr(cs).to_bytes()).unwrap_or_default());
-            qjs::sofuu_js_free_cstring(ctx, cs);
+            if !cs.is_null() {
+                req.cwd = Some(CString::new(CStr::from_ptr(cs).to_bytes()).unwrap_or_default());
+                qjs::sofuu_js_free_cstring(ctx, cs);
+            }
         }
         qjs::sofuu_js_free_value(ctx, cwd_val);
 
@@ -1327,6 +1417,13 @@ unsafe extern "C" fn js_sofuu_exec(
     let stdout_pipe = libc::malloc(uv::sofuu_uv_pipe_size()) as *mut UvPipe;
     let stderr_pipe = libc::malloc(uv::sofuu_uv_pipe_size()) as *mut UvPipe;
     let process = libc::malloc(uv::sofuu_uv_process_size()) as *mut UvProcess;
+    if stdout_pipe.is_null() || stderr_pipe.is_null() || process.is_null() {
+        libc::free(stdout_pipe as *mut c_void);
+        libc::free(stderr_pipe as *mut c_void);
+        libc::free(process as *mut c_void);
+        drop(req);
+        return qjs::JS_ThrowTypeError(ctx, c"exec: out of memory".as_ptr());
+    }
     req.stdout_pipe = stdout_pipe;
     req.stderr_pipe = stderr_pipe;
     req.process = process;
@@ -1375,10 +1472,12 @@ unsafe extern "C" fn js_sofuu_exec(
      * handle->data. Fires once; exec_on_exit stops+closes it. */
     if timeout_ms > 0 {
         let timer = libc::malloc(uv::sofuu_uv_timer_size()) as *mut UvTimer;
-        uv::uv_timer_init(loop_, timer);
-        *(timer as *mut *mut ExecReq) = req_ptr;
-        (*req_ptr).timer = timer;
-        uv::uv_timer_start(timer, Some(exec_timer_cb), timeout_ms as u64, 0);
+        if !timer.is_null() {
+            uv::uv_timer_init(loop_, timer);
+            *(timer as *mut *mut ExecReq) = req_ptr;
+            (*req_ptr).timer = timer;
+            uv::uv_timer_start(timer, Some(exec_timer_cb), timeout_ms as u64, 0);
+        }
     }
 
     let r = uv::uv_spawn(loop_, process, &(*req_ptr).opts);
@@ -1419,6 +1518,8 @@ unsafe extern "C" fn js_sofuu_exec(
      * per-ctx — a multi-engine teardown must close them. The fence handles
      * track with None (parity with the last-engine walk); the timer's own
      * close cb frees its storage. */
+    // SAFETY: all initialized handles live on the current engine's loop; fence
+    // handles free via `exec_close_cb`, and the timer frees via `exec_timer_close_cb`.
     unsafe {
         crate::rt::event_loop::track_handle(ctx, process as *mut UvHandle, None);
         crate::rt::event_loop::track_handle(ctx, stdout_pipe as *mut UvHandle, None);

@@ -1261,14 +1261,17 @@ unsafe extern "C" fn js_get_exit_code(
 /// `process.exitCode = <int>` — Node semantics: an integer in 0..=255,
 /// `undefined` clears it, anything else is a RangeError (a typo'd exit code
 /// must never leave the default silently in place).
+///
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_set_exit_code(
     ctx: *mut qjs::JSContext,
     _this: qjs::JSValueConst,
     argc: c_int,
     argv: *const qjs::JSValueConst,
 ) -> qjs::JSValue {
-    // SAFETY: argv is valid for argc entries (checked).
-    if argc < 1 || unsafe { qjs::is_undefined(*argv) } || unsafe { qjs::is_null(*argv) } {
+    // SAFETY: argv is non-null and valid for argc entries (checked).
+    if argc < 1 || argv.is_null() || unsafe { qjs::is_undefined(*argv) } || unsafe { qjs::is_null(*argv) } {
         note_exit_code(ctx, None);
         return qjs::sofuu_js_undefined();
     }

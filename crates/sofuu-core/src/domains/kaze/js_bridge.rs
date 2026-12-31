@@ -919,6 +919,8 @@ pub(crate) fn opts_from_json(j: Option<serde_json::Value>) -> Result<RunOptions,
     Ok(opts)
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_sfs_run(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -926,7 +928,7 @@ unsafe extern "C" fn js_sfs_run(
     argv: *const JSValueConst,
 ) -> JSValue {
     unsafe {
-        if argc < 1 {
+        if argc < 1 || argv.is_null() {
             return error_to_js(
                 ctx,
                 &KazeError::new("E_KAZE_ARGS", "sfs.run(pathOrSource, args?, opts?) needs a script"),
@@ -981,12 +983,14 @@ unsafe extern "C" fn js_sfs_run(
     }
 }
 
+/// # Safety
+/// `ctx` is live and `argv` has `argc` items when non-null.
 unsafe fn js_async_prepare(
     ctx: *mut JSContext,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> Result<(Prepared, RunOptions), KazeError> {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return Err(KazeError::new(
             "E_KAZE_ARGS",
             "sfs.runAsync(pathOrSource, args?, opts?) needs a script",
@@ -1246,13 +1250,15 @@ fn async_backend_error_code(code: &str) -> &'static str {
     }
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_sfs_async_cancel(
     ctx: *mut JSContext,
     _this: JSValueConst,
     argc: c_int,
     argv: *const JSValueConst,
 ) -> JSValue {
-    if argc < 1 {
+    if argc < 1 || argv.is_null() {
         return unsafe { qjs::sofuu_js_new_bool(ctx, 0) };
     }
     let Some(run_id) = (unsafe { js_text(ctx, *argv) }).parse::<u64>().ok() else {
@@ -1273,6 +1279,8 @@ unsafe extern "C" fn js_sfs_async_cancel(
     unsafe { qjs::sofuu_js_new_bool(ctx, 1) }
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_sfs_check(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -1280,7 +1288,7 @@ unsafe extern "C" fn js_sfs_check(
     argv: *const JSValueConst,
 ) -> JSValue {
     unsafe {
-        if argc < 1 {
+        if argc < 1 || argv.is_null() {
             return error_to_js(
                 ctx,
                 &KazeError::new("E_KAZE_ARGS", "sfs.check(pathOrSource) needs a script"),
@@ -1298,6 +1306,8 @@ unsafe extern "C" fn js_sfs_check(
     }
 }
 
+/// # Safety
+/// QuickJS C callback; `ctx` is live and `argv` has `argc` items when non-null.
 unsafe extern "C" fn js_sfs_compile(
     ctx: *mut JSContext,
     _this: JSValueConst,
@@ -1305,7 +1315,7 @@ unsafe extern "C" fn js_sfs_compile(
     argv: *const JSValueConst,
 ) -> JSValue {
     unsafe {
-        if argc < 1 {
+        if argc < 1 || argv.is_null() {
             return error_to_js(
                 ctx,
                 &KazeError::new("E_KAZE_ARGS", "sfs.compile(pathOrSource) needs a script"),

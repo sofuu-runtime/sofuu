@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
+fuzzing = []
 # FROZEN (2026-12-06): custom in-process inference engine (`domains/infer/`).
 # Off by default so the lean `./sofuu` binary carries zero frozen infer bytes.
 # Enable via `--features infer` (or `--features infer-tests`).
@@ -54,7 +55,7 @@ ring = "0.17.14"
 aws-lc-rs = { version = "1.20", features = ["unstable"], optional = true }
 md-5 = "0.10.6"
 hmac-compat = { package = "hmac", version = "0.12.1" }
-wasmtime = { version = "43.0", default-features = false, features = ["cranelift", "runtime", "std"], optional = true }
+wasmtime = { version = "48.0.12", default-features = false, features = ["cranelift", "runtime", "std"], optional = true }
 # MS2/MS4: hot pure-compute kernels compiled at opt-level 3 (see workspace
 # profile override); keeps them out of the size-optimized core crate.
 sofuu-kernels = { path = "../sofuu-kernels" }

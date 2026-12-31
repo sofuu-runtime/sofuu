@@ -128,30 +128,30 @@
     h.toJSON = function () { return { handle: id, dim: dim, adapter: 'worker' }; };
     h.close = function () {
       if (handles[id] !== h) return true;
-      try { h.flush(); } catch (e) {}
-      delete handles[id];
-      return __sofuu_brain_close(id);
+      try { h.flush(); }
+      finally {
+        delete handles[id];
+        __sofuu_brain_close(id);
+      }
+      return true;
     };
     handles[id] = h;
     return h;
   }
 
-  M.open = function (a, dim, spaceId) {
-    var path = a, d = dim, sid = spaceId;
-    if (a && typeof a === 'object') {
-      path = a.path;
-      d = a.dim;
-      sid = a.embed_id !== undefined ? a.embed_id : a.space;
-    }
+  M.open = function (path, dim, sid, opts) {
     var p = String(path == null ? '' : path);
+    var space = sid == null ? '' : String(sid);
+    var d = dim | 0;
     try {
-      var id = reply(__sofuu_brain_open(p, d | 0, sid == null ? '' : String(sid)), 'open');
-      return wrap(id, p, d | 0, sid == null ? '' : String(sid));
+      var nativeModes = !!(opts && (opts.readonly || opts.verify_full || opts.plaintext));
+      var id = reply(__sofuu_brain_open(p, d, space, nativeModes), 'open');
+      return handles[id] || wrap(id, p, d, space);
     } catch (e) {
       if (e && e.code === 'E_USE_NATIVE_QTSQ') {
         var nat = loadNative();
         if (nat && typeof nat.open === 'function') {
-          return nat.open(a, dim, spaceId);
+          return nat.open(path, dim, Object.assign({ space: sid }, opts));
         }
       }
       throw e;
@@ -166,14 +166,6 @@
       var keys = Object.keys(handles);
       return keys.length ? reply(__sofuu_brain_info(handles[keys[0]].__handle), 'info') : null;
     };
-  }
-  if (typeof process !== 'undefined' && process && typeof process.on === 'function') {
-    process.on('exit', function () {
-      var keys = Object.keys(handles);
-      for (var i = 0; i < keys.length; i++) {
-        try { handles[keys[i]].flush(); } catch (e) {}
-      }
-    });
   }
   S.brain = M;
   if (C && C !== S) {

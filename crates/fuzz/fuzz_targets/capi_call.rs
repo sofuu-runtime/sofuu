@@ -13,21 +13,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use std::ffi::{CStr, CString};
-
-// We link against the static capi library. The symbols are declared in
-// include/sofuu_embed.h.
-extern "C" {
-    fn sofuu_rt_new(config_json: *const std::os::raw::c_char) -> *mut std::ffi::c_void;
-    fn sofuu_rt_free(rt: *mut std::ffi::c_void);
-    fn sofuu_rt_call(
-        rt: *mut std::ffi::c_void,
-        method: *const std::os::raw::c_char,
-        args_json: *const std::os::raw::c_char,
-        out_json: *mut *mut std::os::raw::c_char,
-    ) -> std::os::raw::c_int;
-    fn sofuu_free(ptr: *mut std::ffi::c_void);
-}
+use sofuu_capi::{sofuu_free, sofuu_rt_call, sofuu_rt_free, sofuu_rt_new};
+use std::ffi::CString;
 
 /// Split fuzzer input into a method string and an args JSON string.
 /// We use a simple split: the first NUL byte (or a fixed-length prefix)
@@ -52,7 +39,14 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // Create a runtime (QTSQ-free, no config).
+    // Exercise the funnel with real read-only methods and malformed lookups.
+    // The generated namespace cannot invoke subprocess, network or disk methods.
+    let method = match method.as_str() {
+        "diag.leakReport" | "ui.isAttached" => method,
+        _ => format!("__fuzz_method.{method}"),
+    };
+
+    // No model, network endpoint, or application state is configured.
     let rt = unsafe { sofuu_rt_new(std::ptr::null()) };
     if rt.is_null() {
         return; // init failed — acceptable, not a crash

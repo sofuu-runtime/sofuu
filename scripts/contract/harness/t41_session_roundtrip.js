@@ -68,7 +68,9 @@ async function main() {
     const im2 = P(sofuu.session.import(JSON.stringify(doc1)));
     assert("re-import: idempotent, not reported as an overwrite",
         im2.ok === true && im2.overwritten_existing === false);
-    assert("import: wrote the canonical path", String(path1).indexOf("session.json") > 0);
+    assert("import: wrote the same durable store on retry",
+        path1 === im2.path && /\/(runtime\.sqlite3|session\.json)$/.test(path1)
+        && (await sofuu.fs.readFileBytes(path1)).length > 0);
 
     // ── Round-trip identity: rebuild from disk and compare bytes ─────────
     const doc2 = P(sofuu.session.export(JSON.stringify({ project: ".", sid: SID })));

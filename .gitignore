@@ -172,7 +172,8 @@ logs/
 
 # first-party docs and tests are local-only (developer preference)
 /docs/
-/crates/sofuu-core/tests/
+/crates/sofuu-core/tests/*
+!/crates/sofuu-core/tests/hardening_contract.rs
 /sofuu-ios/docs/
 /docs-page-2/
 /landing-page-2/

@@ -105,8 +105,10 @@ pub fn wanted() -> bool {
 }
 
 fn read_line<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String> {
+    use std::io::Read;
     let mut buf = Vec::new();
     let n = reader
+        .take((MAX_FRAME_BYTES + 1) as u64)
         .read_until(b'\n', &mut buf)
         .map_err(|e| format!("read agent worker frame: {e}"))?;
     if n == 0 {
@@ -211,16 +213,25 @@ pub fn run_worker_cli(args: &[String]) -> i32 {
         return 2;
     }
 
-    let launch = {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    if let Err(e) = std::thread::Builder::new().name("agent-launch-frame".into()).spawn(move || {
         let stdin = std::io::stdin();
         let mut reader = BufReader::new(stdin.lock());
-        match read_line(&mut reader) {
-            Ok(Some(v)) => v,
-            Ok(None) => return 1,
-            Err(e) => {
-                eprintln!("E_AGENT_WORKER_PROTOCOL: {e}");
-                return 2;
-            }
+        let _ = send.send(read_line(&mut reader));
+    }) {
+        eprintln!("E_AGENT_WORKER_START: {e}");
+        return 1;
+    }
+    let launch = match receive.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(Some(v))) => v,
+        Ok(Ok(None)) => return 1,
+        Ok(Err(e)) => {
+            eprintln!("E_AGENT_WORKER_PROTOCOL: {e}");
+            return 2;
+        }
+        Err(e) => {
+            eprintln!("E_TIMEOUT: agent worker did not receive its launch frame: {e}");
+            return 2;
         }
     };
     if launch.get("t").and_then(Value::as_str) != Some("launch") {
@@ -243,7 +254,8 @@ pub fn run_worker_cli(args: &[String]) -> i32 {
         .get("timeout_ms")
         .and_then(Value::as_u64)
         .filter(|ms| *ms > 0)
-        .unwrap_or(DEFAULT_DEADLINE_MS);
+        .unwrap_or(DEFAULT_DEADLINE_MS)
+        .min(DEFAULT_DEADLINE_MS);
 
     let role = std::env::var("SOFUU_RUNTIME_ROLE").unwrap_or_default();
     log_event(

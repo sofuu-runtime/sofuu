@@ -293,18 +293,17 @@ pub fn record_crc(id: u32, meta: &serde_json::Value, vec: &[f32]) -> u32 {
     c.finish()
 }
 
-/// W3.5: per-record verification is ALWAYS on in production. The mutation
-/// test flips this off to prove the acceptance tests actually depend on
-/// the verification (and not on some accident of re-encoding) — see
-/// `mutation_proof_without_record_verification_the_flip_survives`.
+// W3.5: production always verifies per-record checksums. The mutation test
+// disables verification on its own thread to check that it detects damage.
 #[cfg(test)]
-static PER_RECORD_VERIFY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
+thread_local! {
+    static PER_RECORD_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
 
 fn per_record_verify_enabled() -> bool {
     #[cfg(test)]
     {
-        PER_RECORD_VERIFY.load(std::sync::atomic::Ordering::Relaxed)
+        PER_RECORD_VERIFY.get()
     }
     #[cfg(not(test))]
     {
@@ -1612,13 +1611,12 @@ pub unsafe fn read_manifest_ex(
     let Some(body) = body else {
         return Ok(None);
     };
-    let Ok(m) = serde_json::from_str::<Manifest>(&body) else {
-        return Ok(None);
-    };
-    if m.schema != SEGMENT_SCHEMA {
-        return Ok(None);
-    }
-    Ok(Some((m, legacy)))
+    Ok(decode_manifest(&body).map(|manifest| (manifest, legacy)))
+}
+
+pub(crate) fn decode_manifest(body: &str) -> Option<Manifest> {
+    let manifest = serde_json::from_str::<Manifest>(body).ok()?;
+    (manifest.schema == SEGMENT_SCHEMA).then_some(manifest)
 }
 
 /// Delete segment files the manifest does not reference — the leftovers a
@@ -2367,9 +2365,10 @@ mod tests {
             /* Mutant: verification OFF → the damaged record is handed out,
              * so the acceptance assertions (511 live / 1 dropped / victim
              * gone) all fail. */
-            PER_RECORD_VERIFY.store(false, std::sync::atomic::Ordering::Relaxed);
-            let (off, _) = read_segment_report(&a).expect("reads");
-            PER_RECORD_VERIFY.store(true, std::sync::atomic::Ordering::Relaxed);
+            PER_RECORD_VERIFY.set(false);
+            let off = read_segment_report(&a);
+            PER_RECORD_VERIFY.set(true);
+            let (off, _) = off.expect("reads");
 
             assert_eq!(off.dropped, 0, "MUTANT: nothing is detected");
             assert_eq!(off.records.len(), SEGMENT_CAP, "MUTANT: the segment is whole");
@@ -2681,6 +2680,18 @@ mod tests {
     /// reads one segment repeatedly and refuses a heap that climbs with it.
     #[test]
     fn reading_a_segment_repeatedly_does_not_grow_the_heap() {
+        // Peak RSS is process-wide. Other tests can raise it during either
+        // sampling window, so run the measurement in a fresh test process.
+        const CHILD: &str = "SOFUU_TEST_SEGMENT_RSS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "rt::brain_store::tests::reading_a_segment_repeatedly_does_not_grow_the_heap"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
         let dir = tmpdir("p2-4-leak");
         let path = dir.join(segment_file(1, 1)).to_string_lossy().to_string();
         let dim = 256usize;
@@ -2694,9 +2705,8 @@ mod tests {
         let tensor_bytes = SEGMENT_CAP * dim * 4;
         const READS: usize = 48;
 
-        // Two independent halves, and the SMALLER one decides: a parallel
-        // cargo test can inflate one half's high-water mark once, while a
-        // systematic per-read leak inflates both.
+        // Codec scratch allocation can raise the first high-water mark.
+        // A systematic per-read leak raises both.
         let mut halves = [0usize; 2];
         for half in halves.iter_mut() {
             let before = peak_rss_bytes();

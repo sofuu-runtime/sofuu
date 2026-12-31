@@ -18,19 +18,20 @@
 
 #[cfg(unix)]
 mod imp {
-    use std::ffi::c_void;
+    use std::collections::BTreeSet;
+    use std::fs::File;
     use std::io::{BufRead, Write};
     use std::os::unix::io::{FromRawFd, RawFd};
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
+    use std::time::Duration;
 
     struct Guard {
-        write_fd: RawFd,
+        pipe: File,
+        process: Child,
+        tracked: BTreeSet<u32>,
+        coordinator_key: Option<String>,
     }
-
-    // The fd is only written under `GUARD`'s mutex; it is closed when the
-    // process exits (never explicitly, so the guard sees EOF exactly once).
-    unsafe impl Send for Guard {}
 
     static GUARD: Mutex<Option<Guard>> = Mutex::new(None);
 
@@ -51,11 +52,7 @@ mod imp {
         }
     }
 
-    fn ensure_guard() -> Option<RawFd> {
-        let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(g) = guard.as_ref() {
-            return Some(g.write_fd);
-        }
+    fn spawn_guard() -> Option<Guard> {
         if !guard_enabled() {
             return None;
         }
@@ -66,12 +63,9 @@ mod imp {
         }
         set_cloexec(fds[0]);
         set_cloexec(fds[1]);
-        let read_file = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-        let Ok(exe) = std::env::current_exe() else {
-            // `read_file` drops and closes fds[0]; close the write end too.
-            unsafe { libc::close(fds[1]) };
-            return None;
-        };
+        let read_file = unsafe { File::from_raw_fd(fds[0]) };
+        let pipe = unsafe { File::from_raw_fd(fds[1]) };
+        let exe = std::env::current_exe().ok()?;
         let mut cmd = Command::new(exe);
         cmd.arg("__orphan-guard")
             .stdin(Stdio::from(read_file))
@@ -85,91 +79,75 @@ mod imp {
                 Ok(())
             });
         }
-        match cmd.spawn() {
-            Ok(child) => {
-                guard.replace(Guard { write_fd: fds[1] });
-                /* The guard is a real, live Sofuu-spawned process: register
-                 * it with the coordinator so `sofuu runtime status --json`
-                 * lists it instead of hiding it (Tier-2 I1: zero invisible
-                 * background execution). No-op for one-shot commands with no
-                 * coordinator. */
-                crate::rt::runtime_control::track_ephemeral(
-                    crate::rt::budget_governor::WorkerClass::Subprocess,
-                    "orphan-guard",
-                    child.id(),
-                );
-                Some(fds[1])
-            }
-            Err(_) => {
-                // SAFETY: both pipe ends are ours; read_file already closed 0.
-                unsafe { libc::close(fds[1]) };
-                None
-            }
-        }
-    }
-
-    fn write_msg(pid: u32, op: u8) {
-        let fd = match ensure_guard() {
-            Some(fd) => fd,
-            None => return,
-        };
-        let mut buf = [0u8; 13];
-        buf[0] = op;
-        let mut n = pid;
-        let mut i = 1usize;
-        let mut rev = [0u8; 10];
-        let mut rlen = 0usize;
-        while n > 0 {
-            rev[rlen] = b'0' + (n % 10) as u8;
-            rlen += 1;
-            n /= 10;
-        }
-        while rlen > 0 {
-            rlen -= 1;
-            buf[i] = rev[rlen];
-            i += 1;
-        }
-        buf[i] = b'\n';
-        let bytes = &buf[..i + 1];
-        let mut sent = 0usize;
-        // SAFETY: write on the guard pipe; EINTR is retried, EPIPE ignored.
-        unsafe {
-            while sent < bytes.len() {
-                let w = libc::write(
-                    fd,
-                    bytes[sent..].as_ptr() as *const c_void,
-                    bytes.len() - sent,
-                );
-                if w < 0 {
-                    if std::io::Error::last_os_error().kind()
-                        == std::io::ErrorKind::Interrupted
-                    {
-                        continue;
-                    }
-                    break;
-                }
-                sent += w as usize;
-            }
-        }
+        let process = cmd.spawn().ok()?;
+        let coordinator_key = crate::rt::runtime_control::track_ephemeral(
+            crate::rt::budget_governor::WorkerClass::Subprocess,
+            "orphan-guard",
+            process.id(),
+        );
+        Some(Guard {
+            pipe,
+            process,
+            tracked: BTreeSet::new(),
+            coordinator_key,
+        })
     }
 
     /// Announce a freshly spawned child (session/process-group leader).
     pub fn track(pid: u32) {
-        if pid > 1 {
-            write_msg(pid, b'+');
+        if pid <= 1 {
+            return;
+        }
+        let mut slot = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = spawn_guard();
+        }
+        if let Some(guard) = slot.as_mut() {
+            if guard.tracked.insert(pid) {
+                let _ = guard.pipe.write_all(format!("+{pid}\n").as_bytes());
+            }
         }
     }
 
     /// Forget an exited child so its PID cannot be reused in the kill list.
     pub fn untrack(pid: u32) {
-        if pid > 1 {
-            write_msg(pid, b'-');
+        let mut slot = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(guard) = slot.as_mut() else {
+            return;
+        };
+        if guard.tracked.remove(&pid) {
+            let _ = guard.pipe.write_all(format!("-{pid}\n").as_bytes());
         }
+        if !guard.tracked.is_empty() {
+            return;
+        }
+        let Some(Guard {
+            pipe,
+            mut process,
+            coordinator_key,
+            ..
+        }) = slot.take() else {
+            return;
+        };
+        // EOF ends the guard once the last child is gone. Reap it before
+        // the event loop reports an idle process tree.
+        drop(slot);
+        drop(pipe);
+        let timeout = Duration::from_millis(250);
+        if crate::rt::deadline::reap_child(&mut process, timeout).is_err() {
+            let _ = process.kill();
+            if let Err(e) = crate::rt::deadline::reap_child(&mut process, timeout) {
+                eprintln!("orphan guard {}: {e}", process.id());
+            }
+        }
+        crate::rt::runtime_control::untrack_ephemeral_opt(coordinator_key);
     }
 
     /// Entry point of `sofuu __orphan-guard`: read tracked PIDs from stdin
     /// until EOF, then SIGKILL every tracked process group.
     pub fn run_guard() -> i32 {
+        // SAFETY: getppid returns the real owner at guard startup.
+        let owner = unsafe { libc::getppid() } as u32;
         let stdin = std::io::stdin();
         let mut reader = std::io::BufReader::new(stdin.lock());
         let mut tracked: Vec<libc::pid_t> = Vec::new();
@@ -196,6 +174,7 @@ mod imp {
                 Err(_) => break,
             }
         }
+        let abandoned = !tracked.is_empty();
         for pid in tracked {
             // SAFETY: negative pid signals the process group led by the
             // DETACHED child; we also signal the leader itself.
@@ -203,6 +182,12 @@ mod imp {
                 libc::kill(-pid, libc::SIGKILL);
                 libc::kill(pid, libc::SIGKILL);
             }
+        }
+        // EOF with tracked children means that the owning process has
+        // abandoned them. Its PID may still be visible as a zombie.
+        if owner > 1 && abandoned {
+            crate::rt::brain_worker::remove_worker_sockets(owner);
+            let _ = std::fs::remove_dir(crate::rt::brain_worker::runtime_dir());
         }
         let _ = std::io::stdout().flush();
         0

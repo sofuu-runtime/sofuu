@@ -11,9 +11,12 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
+[features]
+robotics = ["sofuu-core/robotics"]
+
 [dependencies]
 libfuzzer-sys = "0.4"
-sofuu-core = { path = "../sofuu-core" }
+sofuu-core = { path = "../sofuu-core", features = ["fuzzing"] }
 sofuu-capi = { path = "../sofuu-capi" }
 serde_json = "1"
 
@@ -70,9 +73,28 @@ name = "mavlink"
 path = "fuzz_targets/mavlink.rs"
 test = false
 doc = false
+required-features = ["robotics"]
 
 [[bin]]
 name = "wasm_plugin"
 path = "fuzz_targets/wasm_plugin.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "policy_document"
+path = "fuzz_targets/policy_document.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "brain_format"
+path = "fuzz_targets/brain_format.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "agent_config"
+path = "fuzz_targets/agent_config.rs"
 test = false
 doc = false

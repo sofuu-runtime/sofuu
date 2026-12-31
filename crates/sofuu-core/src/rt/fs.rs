@@ -28,12 +28,23 @@ use crate::rt::promise::{
 // returning it to malloc. A readFile does 4 requests (open/fstat/read/close);
 // the old path paid 4 malloc/free pairs per file.
 thread_local! {
-    static FS_REQ_POOL: RefCell<Vec<*mut UvFs>> = const { RefCell::new(Vec::new()) };
+    static FS_REQ_POOL: RefCell<FsRequestPool> = const { RefCell::new(FsRequestPool(Vec::new())) };
 }
 const FS_REQ_POOL_MAX: usize = 128;
 
+struct FsRequestPool(Vec<*mut UvFs>);
+
+impl Drop for FsRequestPool {
+    fn drop(&mut self) {
+        for req in self.0.drain(..) {
+            // SAFETY: only completed, cleaned requests enter the pool.
+            unsafe { libc::free(req.cast()) };
+        }
+    }
+}
+
 fn fs_req_alloc() -> *mut UvFs {
-    let req = FS_REQ_POOL.with(|p| p.borrow_mut().pop());
+    let req = FS_REQ_POOL.with(|p| p.borrow_mut().0.pop());
     match req {
         Some(req) => {
             // SAFETY: pooled blocks are exactly sofuu_uv_fs_size() bytes and
@@ -43,6 +54,7 @@ fn fs_req_alloc() -> *mut UvFs {
             }
             req
         }
+        // SAFETY: libuv defines the size; the caller handles allocation failure.
         None => unsafe { libc::malloc(uv::sofuu_uv_fs_size()) as *mut UvFs },
     }
 }
@@ -58,14 +70,15 @@ unsafe fn fs_req_free(req: *mut UvFs) {
     }
     let pooled = FS_REQ_POOL.with(|p| {
         let mut p = p.borrow_mut();
-        if p.len() < FS_REQ_POOL_MAX {
-            p.push(req);
+        if p.0.len() < FS_REQ_POOL_MAX {
+            p.0.push(req);
             true
         } else {
             false
         }
     });
     if !pooled {
+        // SAFETY: req is either free here or owned by the pool.
         unsafe { libc::free(req as *mut c_void); }
     }
 }
@@ -312,10 +325,10 @@ pub(crate) unsafe fn fs_path_arg(
         crate::rt::policy::FsKind::Read => "fs.read",
         crate::rt::policy::FsKind::Write => "fs.write",
     };
-    if let Some(code) = crate::rt::fault_inject::take(fault_point) {
-        let msg = format!("{code}: injected fault at {fault_point}");
-        let cm = CString::new(msg).unwrap_or_default();
-        return Err(qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), cm.as_ptr()));
+    if let Some(fault) = crate::rt::fault_inject::take_boundary(fault_point) {
+        let code = if fault_point == "fs.write" { "E_ENOSPC" } else { "E_NETWORK" };
+        let denied = crate::rt::policy::PolicyDenied::new(code, fault_point, fault.message);
+        return Err(crate::rt::policy::throw_denied(ctx, &denied));
     }
     let path_ptr = qjs::sofuu_js_to_cstring(ctx, v);
     if path_ptr.is_null() {
@@ -1211,13 +1224,18 @@ unsafe extern "C" fn js_write_file_sync(
         let mut ab_len: usize = 0;
         let ptr = qjs::JS_GetArrayBuffer(ctx, &mut ab_len, ab);
         qjs::sofuu_js_free_value(ctx, ab);
-        if !ptr.is_null() && off + len <= ab_len {
+        if !ptr.is_null() && off.checked_add(len).is_some_and(|end| end <= ab_len) {
+            // SAFETY: the checked view lies entirely in the buffer. The
+            // synchronous write does not call JavaScript while borrowing it.
             let slice = std::slice::from_raw_parts(ptr.add(off), len);
             if !write_bytes(slice) {
                 return qjs::JS_ThrowInternalError(ctx, c"writeFileSync failed".as_ptr());
             }
             return qjs::sofuu_js_undefined();
         }
+    } else {
+        let exc = qjs::sofuu_js_get_exception(ctx);
+        qjs::sofuu_js_free_value(ctx, exc);
     }
 
     let str_ptr = qjs::sofuu_js_to_cstring(ctx, data_val);

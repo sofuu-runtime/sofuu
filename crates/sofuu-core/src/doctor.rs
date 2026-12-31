@@ -1599,17 +1599,18 @@ mod tests {
         use super::accepted_backends;
 
         let drone = accepted_backends("drone");
-        assert!(drone.contains(&"sim"), "{drone:?}");
-        assert!(drone.contains(&"real"), "{drone:?}");
-        assert!(drone.contains(&"mavlink"), "{drone:?}");
-        assert!(drone.contains(&"udp:127.0.0.1:14550"), "{drone:?}");
-
-        // Simulation is a drone/rover testing facility and nothing else.
-        assert_eq!(accepted_backends("rover"), vec!["sim"]);
+        if cfg!(feature = "robotics") {
+            for backend in ["sim", "real", "mavlink", "udp:127.0.0.1:14550"] {
+                assert!(drone.contains(&backend), "{drone:?}");
+            }
+            assert_eq!(accepted_backends("rover"), vec!["sim"]);
+            assert_eq!(accepted_backends("device"), vec!["gpio"]);
+        } else {
+            assert!(drone.is_empty(), "{drone:?}");
+            assert!(accepted_backends("rover").is_empty());
+            assert!(accepted_backends("device").is_empty());
+        }
         assert!(accepted_backends("sensor").is_empty());
-        // The device family's live backend is the GPIO line backend (ROB-1/2),
-        // probed from the same validator that accepts --cap device=gpio.
-        assert_eq!(accepted_backends("device"), vec!["gpio"]);
 
         assert_eq!(
             accepted_backends("memory"),

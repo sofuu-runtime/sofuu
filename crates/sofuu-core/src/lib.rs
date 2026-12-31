@@ -184,6 +184,30 @@ pub mod drone_cmd; // PLAN-DRONES §4.6: `sofuu drone observe|status|send|why|in
 pub mod rt; // M1: event loop + promise bridge (replaces src/io/loop.c + promises.c)
 pub mod shipped; // shipped JS drivers beyond RLM: agent.js + web.js (PLAN-AGENTS)
 pub mod ts;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    pub fn policy_document(text: &str) {
+        if let Ok(policy) = crate::rt::policy::parse_policy_strict(text) {
+            if crate::rt::policy::validate_policy_document(&policy).is_ok() {
+                let request = serde_json::json!({"tool": "probe", "path": "fixture.txt"});
+                let _ = crate::rt::policy::evaluate(&request, &policy);
+            }
+        }
+    }
+
+    pub fn brain_format(data: &[u8]) {
+        let _ = crate::rt::storage_backend::classify_brain_header(data, data.len() as u64);
+        #[cfg(has_sqlite)]
+        let _ = crate::rt::sqlite_store::valid_wal_header(data.get(..32).unwrap_or(data));
+        #[cfg(has_qtsq)]
+        if let Ok(text) = std::str::from_utf8(data) {
+            let _ = crate::rt::brain_store::decode_manifest(text);
+        }
+    }
+
+    pub use crate::script_cmd::fuzz_arguments as agent_config;
+}
 pub mod ui_bridge; // PLAN-CUSTOM-2D-GPU-UI-ENGINE: optional dynamic dlopen loader + sofuu.ui host bridge
 
 /// Whether THIS build linked the QTSQ brain/KV codec (sofuu-core/build.rs).

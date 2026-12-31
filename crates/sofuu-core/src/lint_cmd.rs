@@ -2665,7 +2665,8 @@ mod tests {
         let a = kaze_audit(src, None);
         assert!(a.blocking().is_none(), "{:?}", fatal_codes(&a));
         let targets: Vec<&str> = a.caps.iter().map(|c| c.target.as_str()).collect();
-        assert_eq!(targets, vec!["kaze.log.*", "kaze.sensor.*", "kaze.ai.*"]);
+        let lidar = if cfg!(feature = "robotics") { "kaze.sensor.*" } else { "kaze.device.*" };
+        assert_eq!(targets, vec!["kaze.log.*", lidar, "kaze.ai.*"]);
         assert!(a.caps.iter().all(|c| c.op == "tool.run"));
     }
 

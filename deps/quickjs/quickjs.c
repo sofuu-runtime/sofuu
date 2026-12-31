@@ -53198,6 +53198,12 @@ static JSValue js_typed_array_get_byteOffset(JSContext *ctx,
 /* Return the buffer associated to the typed array or an exception if
    it is not a typed array or if the buffer is detached. pbyte_offset,
    pbyte_length or pbytes_per_element can be NULL. */
+int sofuu_qjs_is_float32_array(JSValueConst obj)
+{
+    return JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT &&
+           JS_VALUE_GET_OBJ(obj)->class_id == JS_CLASS_FLOAT32_ARRAY;
+}
+
 JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj,
                                size_t *pbyte_offset,
                                size_t *pbyte_length,

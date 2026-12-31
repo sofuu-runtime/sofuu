@@ -19,7 +19,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use sofuu_ffi::qjs::JSContext;
 use sofuu_ffi::uv::{self, UvHandle, UvLoop, UV_RUN_NOWAIT, UV_RUN_ONCE};
@@ -29,6 +29,7 @@ use crate::rt::promise::{sofuu_flush_jobs, sofuu_flush_jobs_bounded, sofuu_flush
 /// The global libuv loop (`static uv_loop_t g_loop` in the retired loop.c).
 /// Sized via a C shim — uv_loop_t is opaque to Rust.
 static G_LOOP: AtomicPtr<UvLoop> = AtomicPtr::new(ptr::null_mut());
+static G_LOOP_CLEAN_CLOSE: AtomicBool = AtomicBool::new(false);
 /// How many engines currently hold the live loop (H1 multi-instance). The
 /// loop is process-global by design, so `sofuu_loop_init` is idempotent —
 /// a second engine in the same process reuses the existing loop and just
@@ -264,7 +265,13 @@ pub unsafe extern "C" fn sofuu_loop_init() {
     // uv_loop_init. A late install latches `replace_failed`, and the status
     // surface reports libuv as unmetered instead of pretending.
     unsafe { uv::install_metered_allocator() };
-    let lp = libc::malloc(sofuu_uv_loop_size()) as *mut UvLoop;
+    let prev = G_LOOP.swap(ptr::null_mut(), Ordering::Relaxed);
+    let lp = if !prev.is_null() && G_LOOP_CLEAN_CLOSE.swap(false, Ordering::Relaxed) {
+        prev
+    } else {
+        G_LOOP_CLEAN_CLOSE.store(false, Ordering::Relaxed);
+        libc::malloc(sofuu_uv_loop_size()) as *mut UvLoop
+    };
     if lp.is_null() {
         eprintln!("[sofuu] sofuu_loop_init: out of memory allocating uv loop");
         return;
@@ -668,23 +675,36 @@ unsafe extern "C" fn walk_close_cb(handle: *mut UvHandle, _arg: *mut c_void) {
     untrack_handle(handle);
 }
 
-/// Per-engine teardown (MS4.5): close every handle on `ctx`'s own loop and
-/// drop the ctx → loop mapping. The loop storage is intentionally left
-/// allocated for the same reason the global loop was: `mod_process_cleanup`
-/// still touches handles that reference it, and freeing it would turn those
-/// touches into use-after-free. Unlike the shared-loop teardown this never
-/// walks or drains another engine's loop.
+/// An already closed loop whose address must survive process handle cleanup.
+#[must_use = "the loop memory must outlive process handle cleanup"]
+pub(crate) struct ClosedEngineLoop(*mut UvLoop);
+
+impl Drop for ClosedEngineLoop {
+    fn drop(&mut self) {
+        CURRENT_LOOP.with(|current| {
+            if current.get() == self.0 {
+                current.set(ptr::null_mut());
+            }
+        });
+        // SAFETY: uv_loop_close succeeded and this owner is the only owner
+        // remaining after the context-to-loop mapping was removed.
+        unsafe { libc::free(self.0.cast()) };
+    }
+}
+
+/// Close the dedicated loop and remove its mapping. Keep the result alive
+/// while process cleanup may still visit its already closed handles.
 ///
 /// # Safety
 /// `ctx` must be the dying engine's context; loop thread, after
 /// sofuu_loop_shutdown_engine.
-pub unsafe fn sofuu_loop_close_engine(ctx: *mut JSContext) {
+pub(crate) unsafe fn sofuu_loop_close_engine(ctx: *mut JSContext) -> Option<ClosedEngineLoop> {
     let lp = engine_loop_for(ctx);
     if lp.is_null() {
         /* No dedicated loop (manual ctx / legacy C path): preserve the old
          * behavior and release one reference from the global loop. */
         sofuu_loop_close();
-        return;
+        return None;
     };
     // LC5: close curl timers/checks bound to this loop before the walk.
     crate::rt::http_client::close_loop_state(lp);
@@ -700,10 +720,18 @@ pub unsafe fn sofuu_loop_close_engine(ctx: *mut JSContext) {
     if let Ok(mut map) = ENGINE_LOOPS.lock() {
         map.retain(|(c, _)| *c != ctx as usize);
     }
-    /* Leave CURRENT_LOOP pointing at the (storage-retained) loop: the
-     * engine_destroy sequence still calls mod_process_cleanup, which may
-     * touch handles that reference it — exactly the old global-loop
-     * lifetime contract. The next engine_create overwrites the TLS. */
+    if rc == 0 {
+        Some(ClosedEngineLoop(lp))
+    } else {
+        // An unfinished request can still access libuv's loop allocation.
+        // No subsequent operation on the thread should select this loop.
+        CURRENT_LOOP.with(|current| {
+            if current.get() == lp {
+                current.set(ptr::null_mut());
+            }
+        });
+        None
+    }
 }
 
 /// Drain all remaining handles before closing the loop — prevents the GC
@@ -755,7 +783,10 @@ pub unsafe extern "C" fn sofuu_loop_close() {
      * of silent; the loop storage is intentionally left allocated either way
      * (see this function's docs). */
     let rc = uv::uv_loop_close(lp);
-    if rc != 0 {
+    if rc == 0 {
+        G_LOOP_CLEAN_CLOSE.store(true, Ordering::Relaxed);
+    } else {
+        G_LOOP_CLEAN_CLOSE.store(false, Ordering::Relaxed);
         eprintln!(
             "[sofuu] sofuu_loop_close: uv_loop_close returned {rc} \
              (UV_EBUSY) — a handle was still active at teardown"
@@ -953,7 +984,7 @@ setTimeout(function () { globalThis.__fired = 1; }, 30);";
             assert_eq!(fired_b, 1, "the second engine's timer must fire on its run");
 
             let b_loop = engine_loop_for(ctx_b);
-            sofuu_loop_close_engine(ctx_a);
+            let _ = sofuu_loop_close_engine(ctx_a);
             assert!(
                 engine_loop_for(ctx_a).is_null(),
                 "A's loop mapping must be dropped"
@@ -963,7 +994,7 @@ setTimeout(function () { globalThis.__fired = 1; }, 30);";
                 b_loop,
                 "closing A must leave B's loop mapped and untouched"
             );
-            sofuu_loop_close_engine(ctx_b);
+            let _ = sofuu_loop_close_engine(ctx_b);
             qjs::JS_FreeContext(ctx_a);
             qjs::JS_FreeRuntime(rt_a);
             qjs::JS_FreeContext(ctx_b);

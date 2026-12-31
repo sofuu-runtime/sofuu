@@ -30,6 +30,203 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Bound synchronous OS file-lock contention. The descriptor remains locked
+/// until its owner calls unlock or closes it.
+pub fn lock_file(
+    file: &std::fs::File,
+    exclusive: bool,
+) -> std::io::Result<()> {
+    use std::fs::TryLockError;
+    use std::io::{Error, ErrorKind};
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let result = if exclusive || cfg!(windows) {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(e)) if e.kind() != ErrorKind::Interrupted => return Err(e),
+            Err(_) => {}
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::new(ErrorKind::TimedOut, "[E_TIMEOUT] file lock deadline exceeded"));
+        }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
+pub fn reap_child(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    use std::io::{Error, ErrorKind};
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::new(ErrorKind::TimedOut, "[E_TIMEOUT] child exit deadline exceeded"));
+        }
+        std::thread::sleep(left.min(Duration::from_millis(2)));
+    }
+}
+
+/// Connect to a filesystem Unix socket within the caller's transaction budget,
+/// even when the server's accept queue is full.
+#[cfg(unix)]
+pub(crate) fn connect_unix(
+    path: &std::path::Path,
+    end: std::time::Instant,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::{ffi::OsStrExt, net::UnixStream};
+    use std::time::{Duration, Instant};
+
+    // SAFETY: sockaddr_un is valid with a zeroed pathname and family.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid Unix socket path"));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1)
+        as libc::socklen_t;
+    #[cfg(any(
+        target_vendor = "apple", target_os = "freebsd", target_os = "dragonfly",
+        target_os = "openbsd", target_os = "netbsd"
+    ))]
+    {
+        address.sun_len = len as u8;
+    }
+
+    // SAFETY: the descriptor is exclusively owned from socket() onward.
+    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw < 0 {
+        return Err(Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(true)?;
+    let fd = stream.as_raw_fd();
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(Error::last_os_error());
+    }
+    let mut pending = false;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::new(ErrorKind::TimedOut, "[E_TIMEOUT] Unix IPC connect deadline exceeded"));
+        }
+        if pending {
+            let mut pollfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+            let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let ready = unsafe { libc::poll(&mut pollfd, 1, ms) };
+            if ready > 0 {
+                if let Some(e) = stream.take_error()? {
+                    return Err(e);
+                }
+                break;
+            }
+            if ready < 0 {
+                let e = Error::last_os_error();
+                if e.kind() != ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        } else {
+            // SAFETY: address has the AF_UNIX layout and len covers its pathname.
+            if unsafe { libc::connect(fd, (&address as *const libc::sockaddr_un).cast(), len) } == 0 {
+                break;
+            }
+            let e = Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EISCONN) => break,
+                Some(libc::EINPROGRESS | libc::EALREADY | libc::EINTR) => pending = true,
+                Some(libc::EAGAIN) => std::thread::sleep(left.min(Duration::from_millis(10))),
+                _ => return Err(e),
+            }
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
+pub(crate) struct UnixIoDeadline<'a> {
+    stream: &'a std::os::unix::net::UnixStream,
+    end: std::time::Instant,
+    stop: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(unix)]
+impl<'a> UnixIoDeadline<'a> {
+    pub(crate) fn new(
+        stream: &'a std::os::unix::net::UnixStream,
+        end: std::time::Instant,
+        stop: Option<&'a std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self { stream, end, stop }
+    }
+
+    fn io<T>(&self, mut call: impl FnMut(std::time::Duration) -> std::io::Result<T>) -> std::io::Result<T> {
+        use std::io::{Error, ErrorKind};
+        use std::time::{Duration, Instant};
+        loop {
+            let left = self.end.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                return Err(Error::new(ErrorKind::TimedOut, "[E_TIMEOUT] Unix IPC deadline exceeded or cancelled"));
+            }
+            let wait = if self.stop.is_some() { left.min(Duration::from_millis(50)) } else { left };
+            match call(wait) {
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Read for UnixIoDeadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut stream = self.stream;
+        self.io(|wait| {
+            stream.set_read_timeout(Some(wait))?;
+            stream.read(buf)
+        })
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Write for UnixIoDeadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut stream = self.stream;
+        self.io(|wait| {
+            stream.set_write_timeout(Some(wait))?;
+            stream.write(buf)
+        })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 use sofuu_ffi::qjs::{self, JSContext, JSValue, JSValueConst};
 
 use crate::rt::runtime_state;

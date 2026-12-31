@@ -338,10 +338,10 @@ impl SofuuArena {
                 let used = state.chunks[idx].used;
                 let used_pages = used.div_ceil(page) * page;
                 let len = state.chunks[idx].region.len();
-                if used_pages < len {
-                    if state.chunks[idx].region.decommit_range(used_pages, len - used_pages).is_ok() {
-                        state.chunks[idx].committed = used_pages;
-                    }
+                if used_pages < len
+                    && state.chunks[idx].region.decommit_range(used_pages, len - used_pages).is_ok()
+                {
+                    state.chunks[idx].committed = used_pages;
                 }
                 state.used_bytes = used;
             }

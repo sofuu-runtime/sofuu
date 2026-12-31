@@ -1300,11 +1300,73 @@ pub fn install_remembered(rt: &sofuu_ffi::SofuuRuntime) -> Result<(), String> {
 
 /// Read and validate one policy file, then install it. Fail closed.
 pub fn install_file(rt: &sofuu_ffi::SofuuRuntime, path: &str) -> Result<(), String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("--policy {path}: {e}"))?;
-    let doc: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("--policy {path}: not valid JSON: {e}"))?;
-    validate_policy(&doc).map_err(|e| format!("--policy {path}: {e}"))?;
-    install_document(rt, &doc).map_err(|e| format!("--policy {path}: {e}"))
+    let doc = read_policy_file(Path::new(path))?;
+    install_document(rt, &doc).map_err(|e| format!("[E_POLICY_DENIED] --policy {path}: {e}"))
+}
+
+const MAX_POLICY_BYTES: u64 = 1024 * 1024;
+
+pub fn read_policy_file(path: &Path) -> Result<serde_json::Value, String> {
+    read_policy_layer(path, false, false)?
+        .ok_or_else(|| format!("[E_POLICY_DENIED] {}: policy missing", path.display()))
+}
+
+fn read_policy_layer(
+    path: &Path,
+    optional: bool,
+    strict: bool,
+) -> Result<Option<serde_json::Value>, String> {
+    use std::io::{ErrorKind, Read};
+    let denied = |reason: &str| format!("[E_POLICY_DENIED] {}: {reason}", path.display());
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A path can be replaced between lookup and open. Opening a FIFO
+        // must not wait for a writer even in that case.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if optional && e.kind() == ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                Err(probe) if probe.kind() == ErrorKind::NotFound => return Ok(None),
+                _ => return Err(denied(&e.to_string())),
+            }
+        }
+        Err(e) => return Err(denied(&e.to_string())),
+    };
+    let meta = file.metadata().map_err(|e| denied(&e.to_string()))?;
+    if !meta.is_file() {
+        return Err(denied("policy must be a regular file"));
+    }
+    if let Some(fault) = crate::rt::fault_inject::take_boundary("policy.corrupt") {
+        return Err(denied(&fault.message));
+    }
+    let too_large = || denied(&format!("policy exceeds {MAX_POLICY_BYTES} bytes"));
+    if meta.len() > MAX_POLICY_BYTES {
+        return Err(too_large());
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_POLICY_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| denied(&e.to_string()))?;
+    if raw.len() as u64 > MAX_POLICY_BYTES {
+        return Err(too_large());
+    }
+    let text = std::str::from_utf8(&raw).map_err(|e| denied(&format!("not valid UTF-8: {e}")))?;
+    let doc: serde_json::Value = if strict {
+        parse_policy_strict(text)
+    } else {
+        serde_json::from_str(text).map_err(|e| e.to_string())
+    }
+    .map_err(|e| denied(&format!("not valid JSON: {e}")))?;
+    if !doc.is_object() {
+        return Err(denied("policy must be a JSON object"));
+    }
+    validate_policy(&doc).map_err(|e| denied(&e))?;
+    Ok(Some(doc))
 }
 
 /// The layered policy from disk — `~/.sofuu/policy.json`, then
@@ -1359,27 +1421,11 @@ fn layered_policy_from_paths_inner(
         paths.push(("project", p));
     }
     for (label, path) in paths {
-        if strict {
-            match std::fs::symlink_metadata(&path) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("{label} policy {}: {e}", path.display())),
-            }
-        } else if !path.is_file() {
-            continue;
+        if let Some(v) = read_policy_layer(&path, true, strict)
+            .map_err(|e| format!("{label} policy: {e}"))?
+        {
+            layers.push(v);
         }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("{label} policy {}: {e}", path.display()))?;
-        let v = (if strict { parse_policy_strict(&text) } else { serde_json::from_str(&text).map_err(|e| e.to_string()) })
-            .map_err(|e| format!("{label} policy {}: not valid JSON: {e}", path.display()))?;
-        if !v.is_object() {
-            return Err(format!("{label} policy {}: must be a JSON object", path.display()));
-        }
-        /* AUDIT-2026-10-31 P1-15: the CLI audit reads the same files, so it
-         * has to refuse the same typos the runtime refuses. */
-        validate_policy(&v)
-            .map_err(|e| format!("{label} policy {}: {e}", path.display()))?;
-        layers.push(v);
     }
     Ok(merge_layers(&layers))
 }
@@ -1733,30 +1779,20 @@ unsafe extern "C" fn js_policy_load(
         paths.push(("project".into(), cwd.join(".sofuu/policy.json")));
     }
     for (label, path) in paths {
-        if !path.is_file() {
-            continue;
-        }
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(v) if v.is_object() => match validate_policy(&v) {
-                    Ok(()) => {
-                        layers.push(v);
-                        sources.push(label);
-                    }
-                    /* AUDIT-2026-10-31 P1-15: a malformed file is reported
-                     * and NOTHING is installed, so a reload can never turn a
-                     * working policy into a wider one. */
-                    Err(e) => errors.push(format!("{label}: {e}")),
-                },
-                Ok(_) => errors.push(format!("{label}: policy must be a JSON object")),
-                Err(e) => errors.push(format!("{label}: {e}")),
-            },
+        match read_policy_layer(&path, true, false) {
+            Ok(Some(v)) => {
+                layers.push(v);
+                sources.push(label);
+            }
+            Ok(None) => {}
             Err(e) => errors.push(format!("{label}: {e}")),
         }
     }
 
     if !errors.is_empty() {
-        let payload = serde_json::json!({ "ok": false, "error": errors.join("; "), "sources": sources });
+        let payload = serde_json::json!({
+            "ok": false, "code": "E_POLICY_DENIED", "error": errors.join("; "), "sources": sources
+        });
         let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{\"ok\":false}".into());
         let cs = json_str(&text);
         return qjs::sofuu_js_new_string(ctx, cs.as_ptr());
@@ -1901,7 +1937,7 @@ pub(crate) struct PolicyDenied {
 }
 
 impl PolicyDenied {
-    fn new(code: &'static str, rule: &str, message: String) -> Self {
+    pub(crate) fn new(code: &'static str, rule: &str, message: String) -> Self {
         Self { code, rule: rule.to_string(), message }
     }
 
@@ -2088,6 +2124,15 @@ pub(crate) unsafe fn gate_fs(
     kind: FsKind,
     path: &str,
 ) -> Result<PathBuf, PolicyDenied> {
+    for (point, code) in [
+        ("policy.deny", "E_POLICY_DENIED"),
+        ("policy.ask", "E_POLICY_DENIED"),
+        ("fs.symlink_escape", "E_PATH_OUTSIDE"),
+    ] {
+        if let Some(fault) = crate::rt::fault_inject::take_boundary(point) {
+            return Err(PolicyDenied::new(code, kind.rule(), fault.message));
+        }
+    }
     let given = PathBuf::from(path);
     if policy_is_empty(ctx) {
         return Ok(given);

@@ -1488,13 +1488,13 @@ unsafe fn easy_http_code(easy: *mut Curl) -> c_long {
 }
 
 /// Apply the provider-patience options shared by complete/stream/embed:
-/// a bounded connect phase, and the caller's explicit total cap ONLY when
-/// asked (opts.timeout_ms). Silence after that is policed by the stall
-/// watchdog (libcurl's LOW_SPEED check never self-wakes in the socket-API
-/// multi setup — verified empirically), not by curl.
+/// a bounded connect phase and an absolute cap shared by all provider
+/// transfers. The stall watchdog handles inactivity before the cap.
 unsafe fn ai_set_patience(easy: *mut Curl, timeout_ms: c_long) {
+    const MAX_PROVIDER_MS: c_long = 600_000;
     curl::curl_easy_setopt(easy, curl::CURLOPT_CONNECTTIMEOUT, 30 as c_long);
-    curl::curl_easy_setopt(easy, curl::CURLOPT_TIMEOUT_MS, if timeout_ms > 0 { timeout_ms } else { 0 });
+    let deadline = if timeout_ms > 0 { timeout_ms.min(MAX_PROVIDER_MS) } else { MAX_PROVIDER_MS };
+    curl::curl_easy_setopt(easy, curl::CURLOPT_TIMEOUT_MS, deadline);
 }
 
 /* ------------------------------------------------------------------ */
@@ -4476,11 +4476,11 @@ unsafe fn launch_local_stream(
     _max_tokens: usize,
     _temperature: f32,
     _threads: usize,
-    push_fn: JSValue,
-    done_fn: JSValue,
+    _push_fn: JSValue,
+    _done_fn: JSValue,
     error_fn: JSValue,
-    think_fn: JSValue,
-    tool_calls_fn: JSValue,
+    _think_fn: JSValue,
+    _tool_calls_fn: JSValue,
     _parse_tools: bool,
     iterator: JSValue,
     _sid: i64,
@@ -4495,11 +4495,7 @@ unsafe fn launch_local_stream(
     qjs::sofuu_js_free_value(ctx, ret);
     qjs::sofuu_js_free_value(ctx, err);
     qjs::sofuu_js_free_value(ctx, cd);
-    qjs::sofuu_js_free_value(ctx, push_fn);
-    qjs::sofuu_js_free_value(ctx, done_fn);
-    qjs::sofuu_js_free_value(ctx, error_fn);
-    qjs::sofuu_js_free_value(ctx, think_fn);
-    qjs::sofuu_js_free_value(ctx, tool_calls_fn);
+    // Callbacks are borrowed. The caller releases them after this returns.
     iterator
 }
 
@@ -4859,10 +4855,7 @@ unsafe extern "C" fn js_ai_complete(
     curl::curl_easy_setopt(easy, curl::CURLOPT_WRITEDATA, &mut *req as *mut AiCompleteReq as *mut c_void);
     curl::curl_easy_setopt(easy, curl::CURLOPT_PRIVATE, &mut *req as *mut AiCompleteReq as *mut c_void);
     curl::curl_easy_setopt(easy, curl::CURLOPT_SSL_VERIFYPEER, 1 as c_long);
-    /* A remote endpoint must never hang the CLI forever — but an active
-     * generation must never be killed mid-thought either: stall guard
-     * (5 min of silence → abort with a clear error), bounded connect
-     * phase, no total cap unless the caller opts in (opts.timeout_ms). */
+    // Bound connection time, time without progress, and total transfer time.
     ai_set_patience(easy, cfg.timeout_ms);
     curl::curl_easy_setopt(easy, curl::CURLOPT_MAXFILESIZE, AI_MAX_RESPONSE as c_long);
 
@@ -5209,10 +5202,7 @@ unsafe extern "C" fn js_ai_stream(
     curl::curl_easy_setopt(easy, curl::CURLOPT_WRITEDATA, &mut *req as *mut AiStreamReq as *mut c_void);
     curl::curl_easy_setopt(easy, curl::CURLOPT_PRIVATE, &mut *req as *mut AiStreamReq as *mut c_void);
     curl::curl_easy_setopt(easy, curl::CURLOPT_SSL_VERIFYPEER, 1 as c_long);
-    /* A remote endpoint must never hang the CLI forever — but an active
-     * generation must never be killed mid-thought either: stall guard
-     * (5 min of silence → abort with a clear error), bounded connect
-     * phase, no total cap unless the caller opts in (opts.timeout_ms). */
+    // Bound connection time, time without progress, and total transfer time.
     ai_set_patience(easy, cfg.timeout_ms);
     curl::curl_easy_setopt(easy, curl::CURLOPT_MAXFILESIZE, AI_MAX_RESPONSE as c_long);
 

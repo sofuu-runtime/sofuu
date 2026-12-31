@@ -1114,8 +1114,8 @@ fn handle_slash(cfg: &mut ChatConfig, cmd: &str) -> &'static str {
         "/context" => {
             /* Lock order is SESS → WATCH → PROJECT (documented above) —
              * take them in that order, never nested reversed (P2-17). */
-            let own = SESS.lock().unwrap().as_ref().map(|s| s.id().to_string());
-            let project = PROJECT.lock().unwrap().clone();
+            let own = SESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.id().to_string());
+            let project = PROJECT.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match project {
                 Some(p) => {
                     let id = if arg.is_empty() {
@@ -2781,7 +2781,7 @@ unsafe extern "C" fn js_chat_slash(
                 let cfg = guard.get_or_insert_with(ChatConfig::defaults);
                 result = handle_slash(cfg, &cmd);
                 if result == "exit" {
-                    *EXIT_REQUESTED.lock().unwrap() = true;
+                    *EXIT_REQUESTED.lock().unwrap_or_else(|e| e.into_inner()) = true;
                 }
             }
         }
@@ -2796,7 +2796,7 @@ unsafe extern "C" fn js_chat_getcfg(
     _argv: *const JSValueConst,
 ) -> JSValue {
     let json = {
-        let guard = CFG.lock().unwrap();
+        let guard = CFG.lock().unwrap_or_else(|e| e.into_inner());
         /* P3 (AUDIT-2026-09-07): borrow instead of cloning the whole
          * ChatConfig (providers registry + pricing table included) on
          * every serialization; json! serializes through references. */
@@ -2872,7 +2872,7 @@ unsafe extern "C" fn js_chat_exit_check(
     _argc: c_int,
     _argv: *const JSValueConst,
 ) -> JSValue {
-    let b = *EXIT_REQUESTED.lock().unwrap();
+    let b = *EXIT_REQUESTED.lock().unwrap_or_else(|e| e.into_inner());
     js_new_bool(ctx, b)
 }
 
@@ -3160,8 +3160,8 @@ unsafe extern "C" fn js_chat_past_turns(
     _argv: *const JSValueConst,
 ) -> JSValue {
     let json = {
-        let s = SESS.lock().unwrap();
-        let p = PROJECT.lock().unwrap();
+        let s = SESS.lock().unwrap_or_else(|e| e.into_inner());
+        let p = PROJECT.lock().unwrap_or_else(|e| e.into_inner());
         match (s.as_ref(), p.as_ref()) {
             (Some(sess), Some(project)) => {
                 let turns = session::past_turns(project, sess.id());
@@ -3211,7 +3211,7 @@ unsafe extern "C" fn js_chat_set_recall(
                             })
                         })
                         .collect();
-                    *LAST_RECALL.lock().unwrap() = hits;
+                    *LAST_RECALL.lock().unwrap_or_else(|e| e.into_inner()) = hits;
                 }
             }
         }
@@ -3227,7 +3227,7 @@ unsafe extern "C" fn js_chat_get_recall(
     _argv: *const JSValueConst,
 ) -> JSValue {
     let json = {
-        let hits = LAST_RECALL.lock().unwrap();
+        let hits = LAST_RECALL.lock().unwrap_or_else(|e| e.into_inner());
         serde_json::to_string(&*hits).unwrap_or_else(|_| "[]".into())
     };
     js_new_string(ctx, &json)
@@ -3310,8 +3310,8 @@ unsafe extern "C" fn js_chat_sessions(
     _argv: *const JSValueConst,
 ) -> JSValue {
     let json = {
-        let own = SESS.lock().unwrap().as_ref().map(|s| s.id().to_string());
-        let project = PROJECT.lock().unwrap().clone();
+        let own = SESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.id().to_string());
+        let project = PROJECT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match project {
             Some(p) => {
                 let reg = session::Registry::read(&p);
@@ -3354,7 +3354,7 @@ unsafe extern "C" fn js_chat_resume_turns(
         return js_new_string(ctx, "[]");
     };
     let json = {
-        let project = PROJECT.lock().unwrap().clone();
+        let project = PROJECT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match project {
             Some(p) => {
                 /* /resume advertises the SHORT id in its picker (P1-10) —
@@ -3417,7 +3417,7 @@ unsafe extern "C" fn js_chat_report_usage(
         let key = format!("{}/{}", cfg.provider, model);
         let [in_p, out_p] = cfg.pricing.get(&key).cloned().unwrap_or([0.0, 0.0]);
         let cost = (pt as f64 / 1_000_000.0) * in_p + (ct as f64 / 1_000_000.0) * out_p;
-        SESSION_COST.lock().unwrap().push_turn((
+        SESSION_COST.lock().unwrap_or_else(|e| e.into_inner()).push_turn((
             model,
             pt as u64,
             ct as u64,
@@ -3425,8 +3425,8 @@ unsafe extern "C" fn js_chat_report_usage(
             cache_read as u64,
             cache_write as u64,
         ));
-        SESSION_COST.lock().unwrap().session_total += cost;
-        SESSION_COST.lock().unwrap().cache_read_total += cache_read as u64;
+        SESSION_COST.lock().unwrap_or_else(|e| e.into_inner()).session_total += cost;
+        SESSION_COST.lock().unwrap_or_else(|e| e.into_inner()).cache_read_total += cache_read as u64;
         cfg.spend_total_usd += cost;
         /* P3 (AUDIT-2026-09-07): this hook runs EVERY turn and save()
          * rewrites the whole config.json (all provider API keys) each
@@ -3436,7 +3436,7 @@ unsafe extern "C" fn js_chat_report_usage(
         if cfg.spend_total_usd - saved >= 0.01 {
             cfg.save();
         }
-        let session_total = SESSION_COST.lock().unwrap().session_total;
+        let session_total = SESSION_COST.lock().unwrap_or_else(|e| e.into_inner()).session_total;
         serde_json::json!({
             "cost_usd": (cost * 1e6).round() / 1e6,
             "session_total": (session_total * 1e6).round() / 1e6,
@@ -3457,7 +3457,7 @@ unsafe extern "C" fn js_chat_cost_breakdown(
     _argv: *const JSValueConst,
 ) -> JSValue {
     let json = {
-        let sc = SESSION_COST.lock().unwrap();
+        let sc = SESSION_COST.lock().unwrap_or_else(|e| e.into_inner());
         let turns: Vec<serde_json::Value> = sc
             .turns
             .iter()
@@ -3499,7 +3499,7 @@ unsafe extern "C" fn js_chat_budget_check(
     _argv: *const JSValueConst,
 ) -> JSValue {
     let json = {
-        let sc = SESSION_COST.lock().unwrap();
+        let sc = SESSION_COST.lock().unwrap_or_else(|e| e.into_inner());
         let budget = CFG
             .lock()
             .unwrap()
@@ -3534,7 +3534,7 @@ unsafe extern "C" fn js_chat_watch_add(
 ) -> JSValue {
     if argc >= 1 {
         if let Some(path) = js_to_string(ctx, *argv) {
-            FS_WATCHER.lock().unwrap().add(&path);
+            FS_WATCHER.lock().unwrap_or_else(|e| e.into_inner()).add(&path);
         }
     }
     js_new_bool(ctx, true)
@@ -3547,7 +3547,7 @@ unsafe extern "C" fn js_chat_watch_clear(
     _argc: c_int,
     _argv: *const JSValueConst,
 ) -> JSValue {
-    FS_WATCHER.lock().unwrap().clear();
+    FS_WATCHER.lock().unwrap_or_else(|e| e.into_inner()).clear();
     js_new_bool(ctx, true)
 }
 
@@ -3558,7 +3558,7 @@ unsafe extern "C" fn js_chat_watch_list(
     _argc: c_int,
     _argv: *const JSValueConst,
 ) -> JSValue {
-    let json = serde_json::json!(FS_WATCHER.lock().unwrap().list()).to_string();
+    let json = serde_json::json!(FS_WATCHER.lock().unwrap_or_else(|e| e.into_inner()).list()).to_string();
     js_new_string(ctx, &json)
 }
 
@@ -4273,8 +4273,8 @@ pub fn run_chat(rt: &SofuuRuntime, initial: ChatConfig) -> i32 {
     let theme_name = initial.theme.clone();
     let t = theme::lookup(&theme_name);
     sync_tui_theme(t);
-    *CFG.lock().unwrap() = Some(initial);
-    *EXIT_REQUESTED.lock().unwrap() = false;
+    *CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(initial);
+    *EXIT_REQUESTED.lock().unwrap_or_else(|e| e.into_inner()) = false;
 
     // ── Session mesh: join the project's session registry (same project =
     // same mesh). Sessions sync tasks/notes/criticals in near-real time and
@@ -4289,7 +4289,7 @@ pub fn run_chat(rt: &SofuuRuntime, initial: ChatConfig) -> i32 {
         match session::project_root() {
             Some(project) => {
                 let (model, provider) = {
-                    let guard = CFG.lock().unwrap();
+                    let guard = CFG.lock().unwrap_or_else(|e| e.into_inner());
                     let c = guard.as_ref().unwrap();
                     (c.model.clone(), c.provider.clone())
                 };
@@ -4299,23 +4299,23 @@ pub fn run_chat(rt: &SofuuRuntime, initial: ChatConfig) -> i32 {
                     sess.short_id(),
                     project.display()
                 ));
-                *SESS.lock().unwrap() = Some(sess);
-                *WATCH.lock().unwrap() = Some(session::PeerWatch::new());
-                *PROJECT.lock().unwrap() = Some(project);
+                *SESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(sess);
+                *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(session::PeerWatch::new());
+                *PROJECT.lock().unwrap_or_else(|e| e.into_inner()) = Some(project);
             }
             None => {
-                *SESS.lock().unwrap() = None;
-                *WATCH.lock().unwrap() = None;
-                *PROJECT.lock().unwrap() = None;
+                *SESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *PROJECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 chat_out(&format!(
                     "\x1b[90m  [sync] no project root found — mesh disabled\x1b[0m"
                 ));
             }
         }
     } else {
-        *SESS.lock().unwrap() = None;
-        *WATCH.lock().unwrap() = None;
-        *PROJECT.lock().unwrap() = None;
+        *SESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *PROJECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     register_bridge(rt);

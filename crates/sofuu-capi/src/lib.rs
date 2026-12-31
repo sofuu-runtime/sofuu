@@ -2596,10 +2596,12 @@ unsafe fn sofuu_rt_call_stream_impl(
     /* Exactly one terminal event, always. A host that waits for
      * `kind:"done"` to know the stream finished must never be left
      * hanging because the failure happened instead of the success. */
+    var code=e&&e.code;
+    var error={{code:typeof code==="string"&&code?code:"js_exception",message:(e&&e.message)||String(e)}};
     try{{
-      globalThis.__sofuu_stream_cb(JSON.stringify({{kind:"done",error:{{code:"js_exception",message:e.message||String(e)}}}}));
+      globalThis.__sofuu_stream_cb(JSON.stringify({{kind:"done",error:error}}));
     }}catch(e2){{}}
-    __capi_r={{ok:false,error:{{code:"js_exception",message:e.message||String(e)}}}}
+    __capi_r={{ok:false,error:error}}
   }}
 }})()"#,
         method_json = serde_json::to_string(&method_str).unwrap_or_default(),
@@ -5195,7 +5197,7 @@ mod tests {
         assert!(!rt.is_null());
 
         static DELTAS: Mutex<u32> = Mutex::new(0);
-        static DONE: Mutex<String> = Mutex::new(String::new());
+        static DONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
         *DELTAS.lock().unwrap() = 0;
         DONE.lock().unwrap().clear();
 
@@ -5204,7 +5206,7 @@ mod tests {
             if s.contains(r#""kind":"delta""#) {
                 *DELTAS.lock().unwrap() += 1;
             } else if s.contains(r#""kind":"done""#) {
-                *DONE.lock().unwrap() = s;
+                DONE.lock().unwrap().push(s);
             }
         }
 
@@ -5230,11 +5232,15 @@ mod tests {
 
         let deltas = *DELTAS.lock().unwrap();
         let done = DONE.lock().unwrap().clone();
-        assert!(
-            deltas >= 1,
-            "a SafeTensors directory should generate tokens locally, got {deltas} deltas, done: {done}"
-        );
-        assert!(!done.contains(r#""error""#), "stream must not fail: {done}");
+        assert_eq!(done.len(), 1, "expected one terminal event: {done:?}");
+        let event: JsonValue = serde_json::from_str(&done[0]).unwrap();
+        if eval_json(rt, "JSON.parse(sofuu.capabilities()).infer") == true {
+            assert!(deltas >= 1, "local model produced no deltas: {event}");
+            assert!(event.get("error").is_none(), "stream must not fail: {event}");
+        } else {
+            assert_eq!(deltas, 0);
+            assert_eq!(event["error"]["code"], "E_CAPABILITY", "{event}");
+        }
 
         unsafe { sofuu_rt_free(rt) };
     }

@@ -1417,20 +1417,23 @@ unsafe extern "C" fn js_server_listen(
 /// net-3: an embedder (e.g. `serve --infer`, whose local-inference prefill
 /// can legitimately stay silent for many minutes on large models) may widen
 /// the connection deadlines once, before the first server is created, via
-/// SOFUU_HTTP_HEADERS_MS / SOFUU_HTTP_IDLE_MS (milliseconds, "0" = never).
-/// Defaults stay 30000/75000 for every other embedding, so the slowloris
-/// posture is unchanged.
+/// SOFUU_HTTP_HEADERS_MS / SOFUU_HTTP_IDLE_MS. Both are bounded in
+/// milliseconds; zero uses the configured default.
 fn apply_deadline_env_once() {
     static DONE: std::sync::Once = std::sync::Once::new();
     DONE.call_once(|| {
         if let Ok(v) = std::env::var("SOFUU_HTTP_HEADERS_MS") {
             if let Ok(ms) = v.trim().parse::<u64>() {
-                HEADERS_TIMEOUT_MS.store(ms, Ordering::Relaxed);
+                if ms > 0 {
+                    HEADERS_TIMEOUT_MS.store(ms.min(600_000), Ordering::Relaxed);
+                }
             }
         }
         if let Ok(v) = std::env::var("SOFUU_HTTP_IDLE_MS") {
             if let Ok(ms) = v.trim().parse::<u64>() {
-                IDLE_TIMEOUT_MS.store(ms, Ordering::Relaxed);
+                if ms > 0 {
+                    IDLE_TIMEOUT_MS.store(ms.min(600_000), Ordering::Relaxed);
+                }
             }
         }
     });

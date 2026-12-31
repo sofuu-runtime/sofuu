@@ -4,6 +4,30 @@ All notable changes to the `sofuu` runtime are documented here.
 Versions follow the Cargo crate (`0.3.0-beta` line); npm and the CLI banner
 carry the same version (checked by `scripts/verify-dist.sh`).
 
+## Hardening Freeze H3–H5 Pass — 2026-12-31 (working tree)
+
+- Fixed the `ts_strip` fuzz crash (`crates/sofuu-core/src/ts.rs`: unclosed `enum` + trailing multi-byte UTF-8 slice panic) with a permanent regression test from the libFuzzer reproducer (`ts::tests` + `rt::events` **42/42 passed**).
+- Reused cleanly closed `G_LOOP` allocations across repeated `sofuu_loop_init()` / `sofuu_loop_close()` cycles (`crates/sofuu-core/src/rt/loop.rs`, `rt::event_loop` **3/3 passed**). `ClosedEngineLoop` covers per-engine `sofuu_loop_init_for` teardown.
+- Updated opt-in `wasmtime` from `43.0.2` to `48.0.12` in `crates/sofuu-core/Cargo.toml` / `Cargo.lock` (clearing the 24 `43.0.2` advisories).
+- Fixed a UTF-8 `truncate` panic and missing `argv` null/bounds guard (with `// SAFETY:` comments) in `crates/sofuu-core/src/rt/sandbox.rs` (**21/21 passed**), and replaced **34** production `.lock().unwrap()` calls (**33** in `chat.rs`, **1** in `ml/context.rs`) with poison-recovering locks.
+- Extracted pure Rust modules `crates/sofuu-core/src/rt/http_url.rs` (243 lines from `http_client.rs`, **26/26 + 1/1 passed**) and `crates/sofuu-core/src/cli_help.rs` (715 lines from `main.rs`, `sofuu` bin **74/74 passed**).
+- Built lean `./sofuu` strictly on `rustc` + LLVM (**`5,491,056 B` / `5.24 MiB`**, `800,400 B` headroom under `6,291,456 B`). Verified `size-check`, `bc-check` (`22/22`), `abi-check` (`63/63`), `panic-ratchet` (`113`), `js-swallow-check` (`0`), strict self-tests (**32 files · 40/40 passed**), Tier 0 (**16/16 PASS** after regenerating `error_codes.json` to **`246` codes**; `clippy-ratchet` fell `613 → 294`), Tier 1 Gold Core (**7 PASS · 0 FAIL · 1 BLOCKED** on `t1-pqc-tls`), and Tier 2 Run #1 (**6/6 PASS** in both `system` and `metered`). Runs #2/#3 hit single-sample `t2-run` jitter (`qtsq_flush_p99_ms: 53.0`, `cold_start_ms: 10.58 ms`); freeze stays active. [H3–H5 receipt](docs/plans/receipts/hardening-h3-h4-h5-2026-12-31.md)
+
+## Hardening Freeze H2 — 2026-12-30 (working tree)
+
+- Bounded coordinator and brain-worker IPC, MCP initialization and disconnect, HTTP transfers, file-lock contention, and standalone agent-worker startup. Transport cancellation reaps stalled children and removes abandoned worker sockets.
+- Load policy files through the same bounded, fail-closed validation path for the CLI, serve, agent, and MCP. Reject damaged SQLite WAL headers before opening them.
+- The Tier 1 boundary check drives all 34 named fault points. Tier 2 chat, agent, and web use a configured live loopback provider. The H2 runner records fault, crash-recovery, and resource-soak results in JSON. [Verification commands](TESTING.md#hardening-freeze-verification)
+- The staged macOS release passed 42 fault checks, four SIGKILL recovery cases, and 1,000 cycles each for run, serve, agent, MCP, and brain. Every soak passed the existing resource limits.
+
+## Hardening Freeze H1 — 2026-12-30 (working tree)
+
+- `serve` refuses corrupt brain files before listening or creating a fallback store. SIGTERM wakes the idle loop and releases the coordinator files. `runtime status` prunes dead coordinator files after SIGKILL.
+- Fixed the lean C API SafeTensors double free. The disabled local route now produces one terminal `E_CAPABILITY`. The embedded web launcher uses the native QTSQ backend when its host has no CLI brain worker, and the targeted embedded-brain route test passes.
+- Deferred the memory worker shim until first access, restored the shared flat SQLite memory API, preserved QuickJS filenames for evaluator imports, and reaped the orphan guard after its last tracked child exits.
+- The bytecode check uses the selected gate binary. The QTSQ flush probe selects the native backend explicitly.
+- `gate-fast` passed 16 checks, the lean core library passed 1,171 tests, the serial C API passed 89, and strict self-tests passed 40. Both allocator modes passed the six selected Tier 2 scenarios on their latest runs. Full gate coverage and a native QTSQ flush spike remain open. [H1 receipt](docs/plans/receipts/hardening-h1-2026-12-30T095509Z.md)
+
 ## CLI Reliability, UX & Token-Efficiency Pipeline (`C0`–`C5`) — 2026-12-30 (pushed `e9943ff2f`)
 
 Implemented `docs/plans/PLAN-CLI-RELIABILITY-UX-AND-TOKEN-EFFICIENCY.md` live hot-path wiring and primitives (receipt: `docs/plans/receipts/cli-plan-2026-12-30.md`). Stripped lean `./sofuu` is **`5,458,032 B` (`5.21 MiB`, `+16,416 B` delta, `833,424 B` headroom under `6,291,456 B`)** with **0 warnings** in `sofuu-core`.
@@ -12,7 +36,7 @@ Implemented `docs/plans/PLAN-CLI-RELIABILITY-UX-AND-TOKEN-EFFICIENCY.md` live ho
 - **Live provider wire & recovery (`src/js/agent.js`, `rlm/js_api.rs`):** added `joinEndpoint`, `validateWireResponse` (`E_WIRE_INVALID_ENDPOINT`), `parseRetryAfter`, `recoverTruncatedToolArgs` (`E_TOOL_ARGS_TRUNCATED`), `getProviderQuirks` / `recordProviderQuirk` (`.sofuu/state/provider-quirks.json`), `computeCompactTrigger`, and `buildWorkingSetManifest`; wired `recoverTruncatedToolArgs` into `mergeStreamToolCalls` and `parseRetryAfter` + `recordProviderQuirk` into `streamWithRetry`.
 - **Live editing guardrails & token pipeline (`src/js/tools.js`, `rt/syntax.rs`, `src/js/chat.js`):** fixed outer-scope placement of CLI-4/5 helpers and wired `read_file` → `recordFileRead`/`readDedup`, `write_file`/`edit_file` → `checkFileFresh` (`E_FILE_STALE`) + idempotent `snapshotTurn` + inline `syntaxCheck`, and `bash` → `distillOutput` (ANSI/`\r` strip, `×N repeated`, `.sofuu/tmp/` spill > 12 KiB); added pure-Rust multi-language `sofuu.parse.outline` / `sofuu.tools.outline`; added deferred MCP `activate_tools` (>5 MCP tools), scoped `Bash(...)` command matching in `gateTool`, `rewind`, `collapsePaste`/`expandPastes`, `getCommands`/`suggestCommand`, `resolveMention`, and `cacheHitRate` in `chat.js`.
 - **Error Registry v2 & Verification:** registered `E_WIRE_INVALID_ENDPOINT`, `E_TOOL_ARGS_TRUNCATED`, and `E_FILE_STALE` (**107 classified / 241 total codes**); added `scripts/contract/harness/t_cli_reliability.js` (**37/37 passing**). Verified `size-check` **5,458,032 B**, `bc-check` **22/22**, `gen-error-codes --check` **241**, `panic-ratchet` **113**, `js-swallow` **0**, `edit_literal.test.js --strict` **PASS**, PGID timeout reap **PASS**, loopback `--print`/`--resume`/`stream-json`/HTML-200 E2E **PASS**, `sofuu-core` `rt::syntax`/`rt::boundary`/`rt::diag_contract` **26/0**.
-- **Honest open items:** full `chat_tui.js` retirement into a thin adapter over `chat.js`, unifying `lint_cmd.rs`'s scanner with `compiler.rs`, multi-step tool loop inside `--print`, and 3 unrelated pre-existing `self-tests` failures (`evaluators.test.js`, `mcp_client.test.js`, `ui.test.js` leaking 2 fds).
+- **Open items from this pass:** full `chat_tui.js` retirement into a thin adapter over `chat.js`, unifying the `lint_cmd.rs` and `compiler.rs` scanners, and the multi-step tool loop inside `--print`. H1 subsequently resolved the evaluator, MCP client, and UI strict self-test failures. [H1 receipt](docs/plans/receipts/hardening-h1-2026-12-30T095509Z.md)
 
 ## Mature Fallbacks & Audited Backends (`C1`–`C6`) — 2026-12-30 (pushed `0411c7402`, `b2497a4de`)
 

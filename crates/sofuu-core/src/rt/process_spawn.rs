@@ -96,18 +96,37 @@ fn child_env_del(entries: &mut Vec<CString>, name: &str) {
     });
 }
 
-fn child_env_set(entries: &mut Vec<CString>, name: &str, value: &str) {
+fn child_env_set(entries: &mut Vec<CString>, name: &str, value: &str) -> Result<(), &'static CStr> {
+    let assignment = CString::new(format!("{name}={value}")).map_err(|_| CHILD_ENV_ERR)?;
     child_env_del(entries, name);
-    if let Ok(c) = CString::new(format!("{}={}", name, value)) {
-        entries.push(c);
+    entries.push(assignment);
+    Ok(())
+}
+
+/// Copy the actual JS string bytes so an embedded NUL can be rejected by the
+/// environment parser instead of truncating the assignment at that byte.
+unsafe fn env_string(ctx: *mut JSContext, value: JSValueConst) -> Result<String, &'static CStr> {
+    let mut len = 0;
+    // SAFETY: the caller supplies a live value of ctx and len is writable.
+    let raw = unsafe { qjs::JS_ToCStringLen2(ctx, &mut len, value, 0) };
+    if raw.is_null() {
+        return Err(CHILD_ENV_ERR);
     }
+    // SAFETY: QuickJS returned len initialized bytes in its owned allocation.
+    let value = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), len) }).into_owned();
+    // SAFETY: release the string in the context that allocated it.
+    unsafe { qjs::sofuu_js_free_cstring(ctx, raw) };
+    Ok(value)
 }
 
 /// Build the child environment for the three spawn sites. Returns the
 /// "NAME=VALUE" C strings; the caller builds the NULL-terminated pointer
 /// array and keeps the Vec alive across uv_spawn (libuv consumes env
 /// synchronously — posix_spawn/execve run inside the call).
-pub(crate) fn build_child_env(
+///
+/// # Safety
+/// `ctx` must be the live current-thread context for `opts`.
+pub(crate) unsafe fn build_child_env(
     ctx: *mut JSContext,
     opts: JSValueConst,
 ) -> Result<Vec<CString>, &'static CStr> {
@@ -124,60 +143,40 @@ pub(crate) fn build_child_env(
         }
     }
 
-    /* Caller overrides: opts.env — { NAME: "value" | null }. */
-    // SAFETY: ctx is live for the whole call (same contract as the js_*
-    // entry points); every JSValue produced is freed before return.
+    // SAFETY: ctx and opts are the caller's live values. Every property
+    // reference and the enumeration table are owned by guards.
     unsafe {
-        if qjs::is_object(opts) {
-            let env_val = qjs::sofuu_js_get_property_str(ctx, opts, c"env".as_ptr());
-            if qjs::is_object(env_val) {
-                let mut props: *mut qjs::JSPropertyEnum = ptr::null_mut();
-                let mut nprops: u32 = 0;
-                if qjs::JS_GetOwnPropertyNames(
-                    ctx,
-                    &mut props,
-                    &mut nprops,
-                    env_val,
-                    qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY,
-                ) != 0
-                {
-                    qjs::sofuu_js_free_value(ctx, env_val);
-                    return Err(CHILD_ENV_ERR);
-                }
-                let mut err: bool = false;
-                for p in 0..nprops as usize {
-                    // SAFETY: props array of nprops entries, malloc'd by quickjs.
-                    let atom = (*props.add(p)).atom;
-                    let k = qjs::JS_AtomToCString(ctx, atom);
-                    let v = qjs::sofuu_js_get_property(ctx, env_val, atom);
-                    qjs::JS_FreeAtom(ctx, atom);
-                    if !k.is_null() {
-                        let name = CStr::from_ptr(k).to_string_lossy().into_owned();
-                        qjs::sofuu_js_free_cstring(ctx, k);
-                        if qjs::sofuu_js_is_string(v) != 0 {
-                            let vs = qjs::sofuu_js_to_cstring(ctx, v);
-                            if !vs.is_null() {
-                                // SAFETY: vs is a live CString from QuickJS.
-                                let val = CStr::from_ptr(vs).to_string_lossy();
-                                child_env_set(&mut entries, &name, &val);
-                                qjs::sofuu_js_free_cstring(ctx, vs);
-                            }
-                        } else if !qjs::is_null(v) && !qjs::is_undefined(v) {
-                            err = true;
-                        }
-                    }
-                    qjs::sofuu_js_free_value(ctx, v);
-                    if err {
-                        break;
-                    }
-                }
-                qjs::js_free(ctx, props as *mut c_void);
-                if err {
-                    qjs::sofuu_js_free_value(ctx, env_val);
-                    return Err(CHILD_ENV_ERR);
-                }
+        if !qjs::is_object(opts) {
+            return Ok(entries);
+        }
+        let ctx_ptr = qjs::CtxPtr::new(ctx);
+        let env = qjs::Rooted::new(ctx_ptr, qjs::sofuu_js_get_property_str(ctx, opts, c"env".as_ptr()));
+        if qjs::is_exception(env.as_value()) {
+            return Err(CHILD_ENV_ERR);
+        }
+        if !qjs::is_object(env.as_value()) {
+            return Ok(entries);
+        }
+        let names = qjs::PropertyNames::get(ctx_ptr, env.as_value(), qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY)
+            .ok_or(CHILD_ENV_ERR)?;
+        for atom in names.atoms() {
+            let key = qjs::Rooted::new(ctx_ptr, qjs::JS_AtomToString(ctx, atom));
+            if qjs::is_exception(key.as_value()) {
+                return Err(CHILD_ENV_ERR);
             }
-            qjs::sofuu_js_free_value(ctx, env_val);
+            let name = env_string(ctx, key.as_value())?;
+            if name.is_empty() || name.contains(['=', '\0']) {
+                return Err(CHILD_ENV_ERR);
+            }
+            let value = qjs::Rooted::new(ctx_ptr, qjs::sofuu_js_get_property(ctx, env.as_value(), atom));
+            let value = value.as_value();
+            if qjs::sofuu_js_is_string(value) != 0 {
+                child_env_set(&mut entries, &name, &env_string(ctx, value)?)?;
+            } else if qjs::is_null(value) {
+                child_env_del(&mut entries, &name);
+            } else if !qjs::is_undefined(value) {
+                return Err(CHILD_ENV_ERR);
+            }
         }
     }
 

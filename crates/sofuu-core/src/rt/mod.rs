@@ -137,12 +137,17 @@ pub mod hardware {
             )),
         }
     }
-    pub fn validate_grant(family: &str, _backend: &str) -> Result<(), Denial> {
+    pub fn validate_grant(family: &str, backend: &str) -> Result<(), Denial> {
         if is_robotics_family(family) {
-            Err(disabled(family.trim()))
-        } else {
-            Ok(())
+            return Err(disabled(family.trim()));
         }
+        let name = backend.trim();
+        if name.is_empty() || crate::sfs::caps::supports_builtin_backend(crate::sfs::caps::family_of(family), name) {
+            return Ok(());
+        }
+        Err(Denial::new("E_CAP_INVALID", "H-2/backend", format!(
+            "'{name}' is not a supported backend for '{family}' in this build"
+        )))
     }
     pub fn authorise(
         declared: &[String],

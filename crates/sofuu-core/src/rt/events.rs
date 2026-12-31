@@ -302,36 +302,15 @@ struct LogLock(#[allow(dead_code)] std::fs::File);
 impl LogLock {
     fn acquire(file: &std::fs::File) -> Result<LogLock, String> {
         let handle = file.try_clone().map_err(|e| format!("lock clone: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            // SAFETY: the duplicated descriptor stays open for as long as the guard lives.
-            if unsafe { libc::flock(handle.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err("cannot lock the event log".into());
-            }
-        }
-        #[cfg(windows)]
-        {
-            if handle.lock().is_err() {
-                return Err("cannot lock the event log".into());
-            }
-        }
+        crate::rt::deadline::lock_file(&handle, true)
+            .map_err(|e| format!("cannot lock the event log: {e}"))?;
         Ok(LogLock(handle))
     }
 }
 
 impl Drop for LogLock {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            // SAFETY: same open file description that took the lock.
-            let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-        }
-        #[cfg(windows)]
-        {
-            let _ = self.0.unlock();
-        }
+        let _ = self.0.unlock();
     }
 }
 

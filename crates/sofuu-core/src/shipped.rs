@@ -446,17 +446,17 @@ pub unsafe fn compile_to_bytecode(ctx: *mut JSContext, src: &str, name: &str) ->
         return None;
     };
 
+    // Dynamic imports need QuickJS's filename table, even for absolute paths.
+    let mut flags = qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY;
+    if !src.starts_with("// @sofuu-preserve-filename:") {
+        flags |= qjs::JS_EVAL_FLAG_STRIP;
+    }
     let fun_obj = qjs::JS_Eval(
         ctx,
         c_src.as_ptr(),
         src.len(),
         c_name.as_ptr(),
-        /* JS_EVAL_FLAG_STRIP drops debug/source/vardef-name tables from the
-         * compiled bytecode: the shipped drivers carry no source fallback in
-         * release builds and the stripped snapshot is materially smaller
-         * (needed for the 6 MiB cap). Function names and runtime semantics
-         * are unchanged. */
-        qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY | qjs::JS_EVAL_FLAG_STRIP,
+        flags,
     );
 
     if qjs::is_exception(fun_obj) {

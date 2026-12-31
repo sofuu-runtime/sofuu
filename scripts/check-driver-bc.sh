@@ -15,11 +15,15 @@
 # after a driver edit the fix is always: scripts/gen-driver-bc.sh && make.
 #
 #   make bc-check
-#   scripts/check-driver-bc.sh
+#   scripts/check-driver-bc.sh [path/to/sofuu]
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SOFUU="$ROOT/sofuu"
+SOFUU="${1:-$ROOT/sofuu}"
+case "$SOFUU" in
+    /*) ;;
+    *) SOFUU="$PWD/$SOFUU" ;;
+esac
 if [ ! -f "$SOFUU" ]; then
     echo "sofuu binary not found - run 'make' first" >&2
     exit 1

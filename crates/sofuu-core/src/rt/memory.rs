@@ -1020,12 +1020,17 @@ mod impl_qtsq {
     }
 
     static CMA_CLASS_ID: AtomicU32 = AtomicU32::new(0);
+    type CmaCell = std::cell::RefCell<CmaShell>;
 
     unsafe extern "C" fn cma_finalizer(_rt: *mut qjs::JSRuntime, val: JSValue) {
-        let cma = qjs::JS_GetOpaque(val, CMA_CLASS_ID.load(Ordering::Relaxed)) as *mut CmaShell;
+        // SAFETY: this class installs a Box<CmaCell> once, and the finalizer
+        // runs only when there are no live references to the JS receiver.
+        let cma = qjs::JS_GetOpaque(val, CMA_CLASS_ID.load(Ordering::Relaxed)).cast::<CmaCell>();
         if !cma.is_null() {
+            let mut cma = Box::from_raw(cma);
+            let shell = cma.get_mut();
             if std::env::var_os("SOFUU_MEM_TRACE").is_some() {
-                eprintln!("[memtrace] cma finalizer: records={} resident={} B", (*cma).cma.len(), (*cma).cma.resident_bytes());
+                eprintln!("[memtrace] cma finalizer: records={} resident={} B", shell.cma.len(), shell.cma.resident_bytes());
             }
             /* Do NOT call cma.flush here — the JS context may already be
              * freed. JS code must call cma.flush() explicitly. (C comment,
@@ -1035,8 +1040,7 @@ mod impl_qtsq {
              * Writing those bytes touches no JSValue and no context, so it
              * is safe here and keeps the reopen without the snapshot from
              * rebuilding an entire 100k-node graph. */
-            write_pending_graph_snapshot(&mut *cma);
-            drop(Box::from_raw(cma));
+            write_pending_graph_snapshot(shell);
         }
     }
 
@@ -1874,12 +1878,15 @@ mod impl_qtsq {
                                 let read = crate::rt::brain_store::read_segment_report(path);
                                 local.push((name.clone(), (digest, read)));
                             }
-                            collected.lock().expect("segment preload").extend(local);
+                            if let Ok(mut results) = collected.lock() {
+                                results.extend(local);
+                            }
                         });
                     }
                 });
-                let map: std::collections::HashMap<_, _> =
-                    collected.into_inner().expect("segment preload").into_iter().collect();
+                let map: std::collections::HashMap<_, _> = collected.into_inner()
+                    .map(|results| results.into_iter().collect())
+                    .unwrap_or_default();
                 let suspicious = map.values().any(|(_, r)| match r {
                     Err(_) => true,
                     Ok((_, legacy)) => *legacy,
@@ -1900,7 +1907,7 @@ mod impl_qtsq {
                     seg.file, seg.records
                 );
                 scan.missing.push(seg.file.clone());
-                scan.dropped_versions += seg.records;
+                scan.dropped_versions = scan.dropped_versions.saturating_add(seg.records);
                 continue;
             }
             /* Verify the published digest BEFORE reading: the codec accepts
@@ -1944,7 +1951,7 @@ mod impl_qtsq {
                             seg.records
                         );
                         scan.left_in_place.push(seg.file.clone());
-                        scan.dropped_versions += seg.records;
+                        scan.dropped_versions = scan.dropped_versions.saturating_add(seg.records);
                         continue;
                     }
                     eprintln!(
@@ -1969,7 +1976,7 @@ mod impl_qtsq {
                             scan.missing.push(seg.file.clone());
                         }
                     }
-                    scan.dropped_versions += seg.records;
+                    scan.dropped_versions = scan.dropped_versions.saturating_add(seg.records);
                     continue;
                 }
             };
@@ -1999,7 +2006,7 @@ mod impl_qtsq {
                         seg.records
                     );
                     scan.left_in_place.push(seg.file.clone());
-                    scan.dropped_versions += seg.records;
+                    scan.dropped_versions = scan.dropped_versions.saturating_add(seg.records);
                     continue;
                 }
                 eprintln!(
@@ -2019,7 +2026,7 @@ mod impl_qtsq {
                         scan.missing.push(seg.file.clone());
                     }
                 }
-                scan.dropped_versions += seg.records;
+                scan.dropped_versions = scan.dropped_versions.saturating_add(seg.records);
                 continue;
             }
             if !verified {
@@ -3081,7 +3088,7 @@ mod impl_qtsq {
         let prof_arb = prof_t0.elapsed().as_secs_f64() * 1000.0 - prof_setup;
         let live = shell.cma.len();
         let versions: usize = layout.segments.iter().map(|s| s.records).sum();
-        let dead_ratio = versions > live.saturating_mul(2) + 64;
+        let dead_ratio = versions > live.saturating_mul(2).saturating_add(64);
         /* R-25: append-only publishing trades segment count for crash
          * safety (a published file is never rewritten), so bound what an
          * open has to read: compact once the store carries more than twice
@@ -3457,26 +3464,6 @@ mod impl_qtsq {
             .remember_entity(vec, text, name, entity_type.unwrap_or("unknown"))
     }
 
-    enum F32View {
-        Borrowed(*const f32, usize),
-        Owned(Vec<f32>),
-    }
-
-    impl F32View {
-        fn as_slice(&self) -> &[f32] {
-            match self {
-                F32View::Borrowed(p, n) => {
-                    if p.is_null() || *n == 0 {
-                        &[]
-                    } else {
-                        unsafe { std::slice::from_raw_parts(*p, *n) }
-                    }
-                }
-                F32View::Owned(v) => v.as_slice(),
-            }
-        }
-    }
-
     /* ══════════════════════════════════════════════════════════════
      * W1.7 (AUDIT-2026-10-29): coded errors on the JS memory surface.
      *
@@ -3675,43 +3662,6 @@ mod impl_qtsq {
         }
     }
 
-    /// W1.3 (AUDIT-2026-10-29): is this value a real Float32Array?
-    ///
-    /// `JS_GetTypedArrayBuffer` succeeds for EVERY ArrayBuffer view, so the
-    /// old bridge re-interpreted a Float64Array's bytes as f32 (a 768-element
-    /// Float64Array read as 1536 garbage floats, or a misleading "dimension
-    /// mismatch"). `JS_GetTypedArrayType` is not exported by this QuickJS, so
-    /// `JS_IsInstanceOf` against the realm's Float32Array is the check.
-    unsafe fn is_float32_array(ctx: *mut JSContext, v: JSValueConst) -> bool {
-        let global = qjs::sofuu_js_get_global_object(ctx);
-        if qjs::is_exception(global) {
-            let exc = qjs::sofuu_js_get_exception(ctx);
-            qjs::sofuu_js_free_value(ctx, exc);
-            return false;
-        }
-        let ctor = qjs::sofuu_js_get_property_str(ctx, global, c"Float32Array".as_ptr());
-        qjs::sofuu_js_free_value(ctx, global);
-        if qjs::is_exception(ctor) {
-            let exc = qjs::sofuu_js_get_exception(ctx);
-            qjs::sofuu_js_free_value(ctx, exc);
-            return false;
-        }
-        let ok = if qjs::JS_IsFunction(ctx, ctor) != 0 {
-            let r = qjs::JS_IsInstanceOf(ctx, v, ctor);
-            if r < 0 {
-                let exc = qjs::sofuu_js_get_exception(ctx);
-                qjs::sofuu_js_free_value(ctx, exc);
-                false
-            } else {
-                r == 1
-            }
-        } else {
-            false
-        };
-        qjs::sofuu_js_free_value(ctx, ctor);
-        ok
-    }
-
     /// The offending value's constructor name, for an E_TYPE message that
     /// names what the caller actually passed ("Float64Array", "Int32Array", …).
     unsafe fn view_ctor_name(ctx: *mut JSContext, v: JSValueConst) -> String {
@@ -3749,13 +3699,13 @@ mod impl_qtsq {
     ///
     /// Throws (with a code) and returns None on any refusal, so every caller
     /// just returns `sofuu_js_exception()`.
-    unsafe fn cma_vec_view(ctx: *mut JSContext, v: JSValueConst) -> Option<F32View> {
+    unsafe fn cma_vector(ctx: *mut JSContext, v: JSValueConst, allow_array: bool) -> Option<Vec<f32>> {
         let mut byte_length: usize = 0;
         let mut byte_offset: usize = 0;
         let ab = qjs::JS_GetTypedArrayBuffer(ctx, v, &mut byte_offset, &mut byte_length, ptr::null_mut());
         if !qjs::is_exception(ab) {
             /* It IS an ArrayBuffer view — that is NOT enough (W1.3). */
-            if !is_float32_array(ctx, v) {
+            if qjs::sofuu_qjs_is_float32_array(v) == 0 {
                 qjs::sofuu_js_free_value(ctx, ab);
                 let name = view_ctor_name(ctx, v);
                 throw_coded(
@@ -3787,14 +3737,30 @@ mod impl_qtsq {
                         return None;
                     }
                 };
-                let p = (buf as *const u8).add(window.offset) as *const f32;
-                let view = F32View::Borrowed(p, window.count);
-                /* W1.1: the one scan — ingest AND query arrive here. */
-                if let Some((at, val)) = first_non_finite(view.as_slice()) {
+                let p = buf.add(window.offset).cast::<f32>();
+                if !p.is_aligned() {
+                    throw_coded(ctx, E_TYPE, "memory: Float32Array backing address is not aligned");
+                    return None;
+                }
+                if !allow_array && window.count == 0 {
+                    throw_coded(ctx, E_TYPE, "memory: expected a non-empty Float32Array");
+                    return None;
+                }
+                // SAFETY: the live array argument pins the backing store,
+                // check_f32_view bounds its window, and no JS runs during
+                // the copy. Callers may then coerce other JS arguments.
+                let values = std::slice::from_raw_parts(p, window.count);
+                if let Some((at, val)) = first_non_finite(values) {
                     throw_coded(ctx, E_NONFINITE, &non_finite_message(at, val));
                     return None;
                 }
-                return Some(view);
+                let mut owned = Vec::new();
+                if owned.try_reserve_exact(values.len()).is_err() {
+                    throw_coded(ctx, E_TYPE, "memory: could not allocate the Float32Array snapshot");
+                    return None;
+                }
+                owned.extend_from_slice(values);
+                return Some(owned);
             }
             throw_coded(
                 ctx,
@@ -3807,18 +3773,34 @@ mod impl_qtsq {
         qjs::sofuu_js_free_value(ctx, exc);
 
         // Plain JavaScript Array fallback: [0.1, 0.2, ...]
-        if qjs::JS_IsArray(ctx, v) != 0 {
+        if allow_array && qjs::JS_IsArray(ctx, v) == 1 {
             let len_v = qjs::sofuu_js_get_property_str(ctx, v, c"length".as_ptr());
+            if qjs::is_exception(len_v) {
+                return None;
+            }
             let mut len32: u32 = 0;
-            qjs::sofuu_js_to_uint32(ctx, &mut len32, len_v);
+            let rc = qjs::sofuu_js_to_uint32(ctx, &mut len32, len_v);
             qjs::sofuu_js_free_value(ctx, len_v);
-            let mut out = vec![0.0f32; len32 as usize];
+            if rc != 0 {
+                return None;
+            }
+            let mut out = Vec::new();
+            if out.try_reserve_exact(len32 as usize).is_err() {
+                throw_coded(ctx, E_TYPE, "memory: could not allocate the Array snapshot");
+                return None;
+            }
             for i in 0..len32 {
                 let el = qjs::JS_GetPropertyUint32(ctx, v, i);
                 let mut d: f64 = 0.0;
-                qjs::JS_ToFloat64(ctx, &mut d, el);
+                if qjs::is_exception(el) {
+                    return None;
+                }
+                let rc = qjs::JS_ToFloat64(ctx, &mut d, el);
                 qjs::sofuu_js_free_value(ctx, el);
-                out[i as usize] = d as f32;
+                if rc != 0 {
+                    return None;
+                }
+                out.push(d as f32);
             }
             /* W1.1, folded into the conversion pass: `d as f32` overflows a
              * finite f64 (1e300) to +Inf, so the CHECK is on the f32. */
@@ -3826,11 +3808,11 @@ mod impl_qtsq {
                 throw_coded(ctx, E_NONFINITE, &non_finite_message(at, val));
                 return None;
             }
-            return Some(F32View::Owned(out));
+            return Some(out);
         }
 
         /* A Float32Array whose buffer could not be fetched (detached). */
-        if is_float32_array(ctx, v) {
+        if qjs::sofuu_qjs_is_float32_array(v) != 0 {
             throw_coded(
                 ctx,
                 E_TYPE,
@@ -3847,74 +3829,6 @@ mod impl_qtsq {
             ),
         );
         None
-    }
-
-    /* W1.3: Float32Array arg → borrowed float pointer + element count. The
-     * same type + finiteness gate as cma_vec_view; this raw-pointer shape is
-     * used by the kv save/search and agent prefetch paths.
-     * Null pointer on error (a CODED exception is already thrown). */
-    unsafe fn cma_vec_arg(ctx: *mut JSContext, v: JSValueConst) -> (*const f32, usize) {
-        let mut byte_length: usize = 0;
-        let mut byte_offset: usize = 0;
-        let ab = qjs::JS_GetTypedArrayBuffer(ctx, v, &mut byte_offset, &mut byte_length, ptr::null_mut());
-        if qjs::is_exception(ab) {
-            let exc = qjs::JS_GetException(ctx);
-            qjs::sofuu_js_free_value(ctx, exc);
-            let got = view_ctor_name(ctx, v);
-            throw_coded(
-                ctx,
-                E_TYPE,
-                &format!("memory: expected a Float32Array, got a {got}"),
-            );
-            return (ptr::null(), 0);
-        }
-        if !is_float32_array(ctx, v) {
-            qjs::sofuu_js_free_value(ctx, ab);
-            let name = view_ctor_name(ctx, v);
-            throw_coded(
-                ctx,
-                E_TYPE,
-                &format!(
-                    "memory: expected a Float32Array but received a {name} — a {name}'s bytes \
-                     cannot be re-interpreted as float32"
-                ),
-            );
-            return (ptr::null(), 0);
-        }
-        let mut ab_size: usize = 0;
-        let buf = qjs::JS_GetArrayBuffer(ctx, &mut ab_size, ab);
-        qjs::sofuu_js_free_value(ctx, ab);
-        if buf.is_null() {
-            throw_coded(
-                ctx,
-                E_TYPE,
-                "memory: the Float32Array's buffer is detached — pass a live Float32Array",
-            );
-            return (ptr::null(), 0);
-        }
-        /* R7.P2: same validated window as cma_vec_view. A zero-length vector
-         * is refused HERE because this shape returns a bare pointer and its
-         * callers read null as "already threw"; there is no empty kv key or
-         * query to represent, so the honest answer is a coded error. */
-        let window = match crate::rt::view_guard::check_f32_view(ab_size, byte_offset, byte_length, None) {
-            Ok(w) => w,
-            Err(e) => {
-                throw_view_refusal(ctx, e);
-                return (ptr::null(), 0);
-            }
-        };
-        if window.count == 0 {
-            throw_coded(ctx, E_TYPE, "memory: expected a non-empty Float32Array");
-            return (ptr::null(), 0);
-        }
-        let p = (buf as *const u8).add(window.offset) as *const f32;
-        let n = window.count;
-        /* W1.1: the same single scan, before the pointer escapes. */
-        if let Some((at, val)) = first_non_finite(std::slice::from_raw_parts(p, n)) {
-            throw_coded(ctx, E_NONFINITE, &non_finite_message(at, val));
-            return (ptr::null(), 0);
-        }
-        (p, n)
     }
 
     /// R7.P2: a view_guard refusal as a coded memory error (`E_TYPE`).
@@ -4060,10 +3974,10 @@ mod impl_qtsq {
          * the access that triggers the load (`shell_from_this`). */
         let mut shell = shell;
         flush_pending_recovery(ctx, &mut shell);
-        let shell = Box::into_raw(shell);
-
         let obj = qjs::JS_NewObjectClass(ctx, CMA_CLASS_ID.load(Ordering::Relaxed) as c_int);
-        qjs::JS_SetOpaque(obj, shell as *mut c_void);
+        if !qjs::is_exception(obj) {
+            qjs::JS_SetOpaque(obj, Box::into_raw(Box::new(CmaCell::new(*shell))).cast());
+        }
         obj
     }
 
@@ -4173,27 +4087,28 @@ mod impl_qtsq {
     unsafe fn shell_from_this<'a>(
         ctx: *mut JSContext,
         this_val: JSValueConst,
-    ) -> Option<&'a mut CmaShell> {
-        let p = qjs::JS_GetOpaque2(ctx, this_val, CMA_CLASS_ID.load(Ordering::Relaxed))
-            as *mut CmaShell;
-        if p.is_null() {
-            None
-        } else {
-            let shell = &mut *p;
-            if let Err(rc) = materialize(shell) {
-                throw_coded(
-                    ctx,
-                    E_CORRUPT,
-                    &format!(
-                        "memory: the brain store at {} could not be read (qtsq error {rc}) — see the sofuu/cma warnings for the reason",
-                        shell.mind_path
-                    ),
-                );
-                return None;
-            }
-            flush_pending_recovery(ctx, shell);
-            Some(shell)
+    ) -> Option<std::cell::RefMut<'a, CmaShell>> {
+        // SAFETY: the JS callback's rooted this_val keeps the opaque alive
+        // through the borrow. The guard refuses re-entry from JS callbacks.
+        let cell = qjs::JS_GetOpaque2(ctx, this_val, CMA_CLASS_ID.load(Ordering::Relaxed))
+            .cast::<CmaCell>().as_ref()?;
+        let Ok(mut shell) = cell.try_borrow_mut() else {
+            throw_coded(ctx, E_LOCKED, "the brain handle is already in use");
+            return None;
+        };
+        if let Err(rc) = materialize(&mut shell) {
+            throw_coded(
+                ctx,
+                E_CORRUPT,
+                &format!(
+                    "memory: the brain store at {} could not be read (qtsq error {rc}) — see the sofuu/cma warnings for the reason",
+                    shell.mind_path
+                ),
+            );
+            return None;
         }
+        flush_pending_recovery(ctx, &mut shell);
+        Some(shell)
     }
 
 
@@ -4222,9 +4137,10 @@ mod impl_qtsq {
         if argc < 1 {
             return throw_coded(ctx, E_TYPE, "Expected text or (vec, text[, role, kv_page_id, source])");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         if closed_refusal(ctx, cma) {
             return qjs::sofuu_js_exception();
         }
@@ -4311,8 +4227,8 @@ mod impl_qtsq {
             return qjs::sofuu_js_new_int32(ctx, outcome.map(|o| o.id as i32).unwrap_or(-1));
         }
 
-        let Some(vec_view) = cma_vec_view(ctx, *argv) else {
-            /* W1.3/W1.1/W1.7: cma_vec_view already threw a CODED refusal. */
+        let Some(vec_view) = cma_vector(ctx, *argv, true) else {
+            /* W1.3/W1.1/W1.7: cma_vector already threw a CODED refusal. */
             return qjs::sofuu_js_exception();
         };
         let vec_slice = vec_view.as_slice();
@@ -4390,9 +4306,10 @@ mod impl_qtsq {
         _argc: c_int,
         _argv: *const JSValueConst,
     ) -> JSValue {
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         remember_outcome_value(ctx, cma.last_outcome)
     }
 
@@ -4407,9 +4324,10 @@ mod impl_qtsq {
         if argc < 1 || qjs::sofuu_js_is_string(*argv) == 0 {
             return throw_coded(ctx, E_TYPE, "Expected text (string)");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
 
         let text_c = qjs::sofuu_js_to_cstring(ctx, *argv);
         let text_opt = cstr_opt(text_c);
@@ -4505,9 +4423,10 @@ mod impl_qtsq {
         if argc < 4 {
             return throw_coded(ctx, E_TYPE, "Expected vec, text, entityName, entityType");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         if closed_refusal(ctx, cma) {
             return qjs::sofuu_js_exception();
         }
@@ -4519,7 +4438,7 @@ mod impl_qtsq {
         }
 
 
-        let Some(vec_view) = cma_vec_view(ctx, *argv) else {
+        let Some(vec_view) = cma_vector(ctx, *argv, true) else {
             return qjs::sofuu_js_exception();
         };
         let vec_slice = vec_view.as_slice();
@@ -4564,9 +4483,10 @@ mod impl_qtsq {
         if argc < 1 {
             return throw_coded(ctx, E_TYPE, "Expected queryText or (queryVec, topK[, text])");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         if closed_refusal(ctx, cma) {
             return qjs::sofuu_js_exception();
         }
@@ -4675,7 +4595,7 @@ mod impl_qtsq {
             return throw_coded(ctx, E_TYPE, "Expected queryVec and topK");
         }
 
-        let Some(vec_view) = cma_vec_view(ctx, *argv) else {
+        let Some(vec_view) = cma_vector(ctx, *argv, true) else {
             return qjs::sofuu_js_exception();
         };
         let vec_slice = vec_view.as_slice();
@@ -4703,12 +4623,17 @@ mod impl_qtsq {
         let json = if argc >= 3 && qjs::sofuu_js_is_string(*argv.add(2)) != 0 {
             /* M1.3: optional query text — recall WITH the token re-rank. */
             let text = qjs::sofuu_js_to_cstring(ctx, *argv.add(2));
-            let text = std::ffi::CStr::from_ptr(text)
-                .to_string_lossy()
-                .into_owned();
-            cma_recall_text_json(cma, &vec_slice[..cma.vec_dim], top_k as usize, &text)
+            if text.is_null() {
+                return qjs::sofuu_js_exception();
+            }
+            // SAFETY: the non-null QuickJS string is live across recall,
+            // and is released in the context that allocated it.
+            let query_text = std::ffi::CStr::from_ptr(text).to_string_lossy();
+            let result = cma_recall_text_json(cma, vec_slice, top_k as usize, &query_text);
+            qjs::sofuu_js_free_cstring(ctx, text);
+            result
         } else {
-            cma_recall_json(cma, &vec_slice[..cma.vec_dim], top_k as usize)
+            cma_recall_json(cma, vec_slice, top_k as usize)
         };
         let cj = CString::new(json).unwrap_or_default();
         let mut arr = qjs::JS_ParseJSON(ctx, cj.as_ptr(), cj.as_bytes().len(), c"<cma-recall>".as_ptr());
@@ -4730,9 +4655,10 @@ mod impl_qtsq {
         if argc < 1 || qjs::sofuu_js_is_string(*argv) == 0 {
             return throw_coded(ctx, E_TYPE, "Expected queryText (string)");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
 
         let text_c = qjs::sofuu_js_to_cstring(ctx, *argv);
         let text = if !text_c.is_null() {
@@ -4773,11 +4699,12 @@ mod impl_qtsq {
         if argc < 2 {
             return throw_coded(ctx, E_TYPE, "Expected queryVec and n_hints");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
 
-        let Some(vec_view) = cma_vec_view(ctx, *argv) else {
+        let Some(vec_view) = cma_vector(ctx, *argv, true) else {
             return qjs::sofuu_js_exception();
         };
         let vec_slice = vec_view.as_slice();
@@ -4814,9 +4741,10 @@ mod impl_qtsq {
         if argc < 1 {
             return throw_coded(ctx, E_TYPE, "Expected id or Array of ids");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         let mut ids: Vec<u32> = Vec::new();
         if qjs::JS_IsArray(ctx, *argv) != 0 {
             let len_val = qjs::sofuu_js_get_property_str(ctx, *argv, c"length".as_ptr());
@@ -4852,9 +4780,10 @@ mod impl_qtsq {
         if argc < 1 {
             return throw_coded(ctx, E_TYPE, "Expected dt_seconds");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         /* W2.2: a readonly handle holds a SHARED lock. Buffering a write it
          * can never flush would be silent data loss, so refuse at the entry
          * point instead of at flush time. */
@@ -4888,9 +4817,10 @@ mod impl_qtsq {
         _argc: c_int,
         _argv: *const JSValueConst,
     ) -> JSValue {
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         /* W2.2: a readonly handle holds a SHARED lock. Buffering a write it
          * can never flush would be silent data loss, so refuse at the entry
          * point instead of at flush time. */
@@ -4912,9 +4842,10 @@ mod impl_qtsq {
         argc: c_int,
         argv: *const JSValueConst,
     ) -> JSValue {
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         let mut filter = crate::memory::cma::ListFilter::default();
         if argc >= 1 && qjs::is_object(*argv) {
             let opts = *argv;
@@ -5008,9 +4939,10 @@ mod impl_qtsq {
         if argc < 2 {
             return throw_coded(ctx, E_TYPE, "Expected vecs(Float32Array) and recordsJson");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         /* W2.2: a readonly handle holds a SHARED lock. Buffering a write it
          * can never flush would be silent data loss, so refuse at the entry
          * point instead of at flush time. */
@@ -5018,7 +4950,7 @@ mod impl_qtsq {
             return throw_coded(ctx, E_LOCKED, "this brain is open readonly (shared lock) — write refused");
         }
 
-        let Some(vec_view) = cma_vec_view(ctx, *argv) else {
+        let Some(vec_view) = cma_vector(ctx, *argv, true) else {
             return qjs::sofuu_js_exception();
         };
         let vec_slice = vec_view.as_slice();
@@ -5083,20 +5015,22 @@ mod impl_qtsq {
         if argc < 1 {
             return throw_coded(ctx, E_TYPE, "Expected the canonical sofuu.memory handle");
         }
-        let Some(this_shell) = shell_from_this(ctx, this_val) else {
+        let Some(mut this_shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
         let other = qjs::JS_GetOpaque2(ctx, *argv, CMA_CLASS_ID.load(Ordering::Relaxed))
-            as *mut CmaShell;
-        if other.is_null() {
+            .cast::<CmaCell>();
+        let Some(other) = other.as_ref() else {
             return throw_coded(ctx, E_TYPE, "Argument 1 must be a sofuu.memory handle");
-        }
-        /* Aliasing guard: the same handle would make `keep` borrow the very
-         * records we drain — refuse instead of reading freed memory. */
-        if std::ptr::eq(other, this_shell as *mut CmaShell) {
+        };
+        if std::ptr::eq(other.as_ptr(), &*this_shell) {
             return qjs::sofuu_js_new_int32(ctx, 0);
         }
-        let other_shell = &*other;
+        // SAFETY: argv keeps the peer object alive and the RefCell disallows
+        // reading it while a re-entrant native call holds its mutable borrow.
+        let Ok(other_shell) = other.try_borrow() else {
+            return throw_coded(ctx, E_LOCKED, "the peer brain handle is already in use");
+        };
         let keep: std::collections::HashSet<&str> = other_shell
             .cma
             .records
@@ -5123,9 +5057,10 @@ mod impl_qtsq {
         if argc < 2 {
             return throw_coded(ctx, E_TYPE, "Expected vec and text[, role, kv_page_id, source]");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         if closed_refusal(ctx, cma) {
             return qjs::sofuu_js_exception();
         }
@@ -5136,7 +5071,7 @@ mod impl_qtsq {
             return throw_coded(ctx, E_LOCKED, "this brain is open readonly (shared lock) — write refused");
         }
 
-        let Some(vec_view) = cma_vec_view(ctx, *argv) else {
+        let Some(vec_view) = cma_vector(ctx, *argv, true) else {
             return qjs::sofuu_js_exception();
         };
         let vec_slice = vec_view.as_slice();
@@ -5194,9 +5129,10 @@ mod impl_qtsq {
         if argc < 1 {
             return throw_coded(ctx, E_TYPE, "Expected ids (Array of numbers, number, or JSON string)");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         let mut ids: Vec<u32> = Vec::new();
         if qjs::JS_IsArray(ctx, *argv) != 0 {
             let len_val = qjs::sofuu_js_get_property_str(ctx, *argv, c"length".as_ptr());
@@ -5251,9 +5187,10 @@ mod impl_qtsq {
         _argc: c_int,
         _argv: *const JSValueConst,
     ) -> JSValue {
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         qjs::sofuu_js_new_int32(ctx, cma.cma.clear_working() as i32)
     }
 
@@ -5263,9 +5200,10 @@ mod impl_qtsq {
         _argc: c_int,
         _argv: *const JSValueConst,
     ) -> JSValue {
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         let layout = cma.layout.as_ref();
         let segments = layout.map(|l| l.segments.len()).unwrap_or(0);
         let versions: usize = layout
@@ -5374,9 +5312,10 @@ mod impl_qtsq {
         _argc: c_int,
         _argv: *const JSValueConst,
     ) -> JSValue {
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         /* W2.2: a readonly handle holds a SHARED lock. Buffering a write it
          * can never flush would be silent data loss, so refuse at the entry
          * point instead of at flush time. */
@@ -5398,9 +5337,10 @@ mod impl_qtsq {
         _argc: c_int,
         _argv: *const JSValueConst,
     ) -> JSValue {
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         let filter = crate::memory::cma::ListFilter::default();
         let records: serde_json::Value =
             serde_json::from_str(&cma.cma.list_json(&filter))
@@ -5452,9 +5392,10 @@ mod impl_qtsq {
         if argc < 1 {
             return throw_coded(ctx, E_TYPE, "Expected vector_index");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         /* W2.2: a readonly handle holds a SHARED lock. Buffering a write it
          * can never flush would be silent data loss, so refuse at the entry
          * point instead of at flush time. */
@@ -5474,9 +5415,10 @@ mod impl_qtsq {
         _argc: c_int,
         _argv: *const JSValueConst,
     ) -> JSValue {
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         /* W2.2: a readonly handle holds a SHARED lock. Buffering a write it
          * can never flush would be silent data loss, so refuse at the entry
          * point instead of at flush time. */
@@ -5494,9 +5436,10 @@ mod impl_qtsq {
         _argc: c_int,
         _argv: *const JSValueConst,
     ) -> JSValue {
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         /* MEM-003 (AUDIT-2026-11-08): count() answered the physical row count,
          * so forget() never moved it. Tombstones are not live records. */
         qjs::sofuu_js_new_uint32(ctx, cma.cma.live_len() as u32)
@@ -5516,9 +5459,10 @@ mod impl_qtsq {
         _argc: c_int,
         _argv: *const JSValueConst,
     ) -> JSValue {
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         if closed_refusal(ctx, cma) {
             return qjs::sofuu_js_exception();
         }
@@ -5575,11 +5519,13 @@ mod impl_qtsq {
     ) -> JSValue {
         /* Deliberately NOT shell_from_this: that materialises. */
         let p = qjs::JS_GetOpaque2(ctx, this_val, CMA_CLASS_ID.load(Ordering::Relaxed))
-            as *mut CmaShell;
-        if p.is_null() {
+            .cast::<CmaCell>();
+        let Some(cell) = p.as_ref() else {
             return qjs::sofuu_js_exception();
-        }
-        let cma = &*p;
+        };
+        let Ok(cma) = cell.try_borrow() else {
+            return throw_coded(ctx, E_LOCKED, "the brain handle is already in use");
+        };
         let obj = qjs::sofuu_js_new_object(ctx);
         qjs::sofuu_js_set_property_str(
             ctx,
@@ -5628,9 +5574,10 @@ mod impl_qtsq {
         _argc: c_int,
         _argv: *const JSValueConst,
     ) -> JSValue {
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         if cma.closed {
             return qjs::sofuu_js_new_bool(ctx, 1); /* idempotent */
         }
@@ -5822,9 +5769,10 @@ mod impl_qtsq {
         if argc < 4 {
             return throw_coded(ctx, E_TYPE, "Expected vec, text, entityName, entityType");
         }
-        let Some(cma) = shell_from_this(ctx, this_val) else {
+        let Some(mut shell) = shell_from_this(ctx, this_val) else {
             return qjs::sofuu_js_exception();
         };
+        let cma = &mut *shell;
         if closed_refusal(ctx, cma) {
             return qjs::sofuu_js_exception();
         }
@@ -5835,7 +5783,7 @@ mod impl_qtsq {
             return throw_coded(ctx, E_LOCKED, "this brain is open readonly (shared lock) — write refused");
         }
 
-        let Some(vec_view) = cma_vec_view(ctx, *argv) else {
+        let Some(vec_view) = cma_vector(ctx, *argv, true) else {
             return qjs::sofuu_js_exception();
         };
         let vec_slice = vec_view.as_slice();
@@ -6632,10 +6580,10 @@ mod impl_qtsq {
                 return throw_coded(ctx, E_STORE, &format!("memory.kv.open: {reason}"));
             }
         };
-        let kv = Box::into_raw(kv);
-
         let obj = qjs::JS_NewObjectClass(ctx, KV_CLASS_ID.load(Ordering::Relaxed) as c_int);
-        qjs::JS_SetOpaque(obj, kv as *mut c_void);
+        if !qjs::is_exception(obj) {
+            qjs::JS_SetOpaque(obj, Box::into_raw(kv).cast());
+        }
         obj
     }
 
@@ -6651,26 +6599,23 @@ mod impl_qtsq {
                 c"Expected K(Float32Array), V(Float32Array), n_tokens".as_ptr(),
             );
         }
-        let Some(kv) = kv_from_this(ctx, this_val) else {
+
+        /* cma_vector throws the CODED refusal (E_TYPE / E_NONFINITE). */
+        let Some(k) = cma_vector(ctx, *argv, false) else {
+            return qjs::sofuu_js_exception();
+        };
+        let Some(v) = cma_vector(ctx, *argv.add(1), false) else {
             return qjs::sofuu_js_exception();
         };
 
-        /* cma_vec_arg throws the CODED refusal (E_TYPE / E_NONFINITE). */
-        let (k_ptr, k_len) = cma_vec_arg(ctx, *argv);
-        if k_ptr.is_null() {
-            return qjs::sofuu_js_exception();
-        }
-        let (v_ptr, v_len) = cma_vec_arg(ctx, *argv.add(1));
-        if v_ptr.is_null() {
-            return qjs::sofuu_js_exception();
-        }
-
         let mut n_tok: u32 = 0;
-        qjs::sofuu_js_to_uint32(ctx, &mut n_tok, *argv.add(2));
-
-        let k = std::slice::from_raw_parts(k_ptr, k_len);
-        let v = std::slice::from_raw_parts(v_ptr, v_len);
-        let pid = kv_page_save(kv, k, v, n_tok as usize, 1.0);
+        if qjs::sofuu_js_to_uint32(ctx, &mut n_tok, *argv.add(2)) != 0 {
+            return qjs::sofuu_js_exception();
+        }
+        let Some(kv) = kv_from_this(ctx, this_val) else {
+            return qjs::sofuu_js_exception();
+        };
+        let pid = kv_page_save(kv, &k, &v, n_tok as usize, 1.0);
         qjs::sofuu_js_new_uint32(ctx, pid)
     }
 
@@ -6686,14 +6631,10 @@ mod impl_qtsq {
                 c"Expected query(Float32Array[64]) and n_hints".as_ptr(),
             );
         }
-        let Some(kv) = kv_from_this(ctx, this_val) else {
+
+        let Some(query) = cma_vector(ctx, *argv, false) else {
             return qjs::sofuu_js_exception();
         };
-
-        let (q_ptr, q_len) = cma_vec_arg(ctx, *argv);
-        if q_ptr.is_null() {
-            return qjs::sofuu_js_exception();
-        }
 
         let mut n_hints: u32 = 0;
         qjs::sofuu_js_to_uint32(ctx, &mut n_hints, *argv.add(1));
@@ -6703,8 +6644,10 @@ mod impl_qtsq {
             n_hints = 1024;
         }
 
-        let query = std::slice::from_raw_parts(q_ptr, q_len);
-        let hints = kv_search(kv, query, n_hints as usize);
+        let Some(kv) = kv_from_this(ctx, this_val) else {
+            return qjs::sofuu_js_exception();
+        };
+        let hints = kv_search(kv, &query, n_hints as usize);
 
         let arr = qjs::JS_NewArray(ctx);
         for (i, id) in hints.iter().enumerate() {
@@ -6741,25 +6684,36 @@ mod impl_qtsq {
      * ══════════════════════════════════════════════════════════════ */
 
     struct Agent {
-        cma: *mut CmaShell, /* Cognitive Memory Architecture reference */
-        kv: *mut Kvs,       /* SSD KV cache reference */
+        cma: JSValue,
+        kv: JSValue,
     }
 
     static AGENT_CLASS_ID: AtomicU32 = AtomicU32::new(0);
 
-    unsafe extern "C" fn agent_finalizer(_rt: *mut qjs::JSRuntime, val: JSValue) {
+    unsafe extern "C" fn agent_finalizer(rt: *mut qjs::JSRuntime, val: JSValue) {
         let agent = qjs::JS_GetOpaque(val, AGENT_CLASS_ID.load(Ordering::Relaxed)) as *mut Agent;
         if !agent.is_null() {
-            /* agent_destroy — only the Agent itself; the underlying CMA/KV
-             * stay owned by their own JS objects. */
-            drop(Box::from_raw(agent));
+            // SAFETY: the class installs exactly one box. Each field owns a
+            // duplicate JS reference on this runtime, independent of properties.
+            let agent = Box::from_raw(agent);
+            qjs::sofuu_js_free_value_rt(rt, agent.cma);
+            qjs::sofuu_js_free_value_rt(rt, agent.kv);
+        }
+    }
+
+    unsafe extern "C" fn agent_mark(rt: *mut qjs::JSRuntime, val: JSValueConst, mark: qjs::JSMarkFunc) {
+        // SAFETY: QuickJS is traversing a live Agent, and both fields are
+        // owned references in the same runtime. Report them for cycle GC.
+        if let Some(agent) = qjs::JS_GetOpaque(val, AGENT_CLASS_ID.load(Ordering::Relaxed)).cast::<Agent>().as_ref() {
+            qjs::JS_MarkValue(rt, agent.cma, mark);
+            qjs::JS_MarkValue(rt, agent.kv, mark);
         }
     }
 
     const AGENT_CLASS_DEF: qjs::JSClassDef = qjs::JSClassDef {
         class_name: c"Agent".as_ptr(),
         finalizer: Some(agent_finalizer),
-        gc_mark: ptr::null_mut(),
+        gc_mark: agent_mark as *mut c_void,
         call: ptr::null_mut(),
         exotic: ptr::null_mut(),
     };
@@ -6767,23 +6721,24 @@ mod impl_qtsq {
     /// agent_prefetch_context — the CMA finds the top-n nearest memories,
     /// returns their distinct kv_page_ids; each page is pulled into the KV
     /// RAM LRU cache. Returns the number of pages prefetched.
-    unsafe fn agent_prefetch_context(agent: *mut Agent, query: &[f32], n_memories: usize) -> c_int {
-        if agent.is_null() || (*agent).cma.is_null() || (*agent).kv.is_null() {
-            return -1;
+    unsafe fn agent_prefetch_context(ctx: *mut JSContext, agent: &Agent, query: &[f32], n_memories: usize) -> Option<c_int> {
+        let mut cma = shell_from_this(ctx, agent.cma)?;
+        if closed_refusal(ctx, &cma) {
+            return None;
         }
-        let cma = &mut *(*agent).cma;
-        if query.len() < cma.vec_dim {
-            return 0; /* short vectors would out-of-bounds read in the C */
-        }
-        let hints = cma.cma.kv_hints(&query[..cma.vec_dim], n_memories);
+        let Some(query) = query.get(..cma.vec_dim) else {
+            return Some(0);
+        };
+        let hints = cma.cma.kv_hints(query, n_memories);
+        drop(cma);
+        let kv = kv_from_this(ctx, agent.kv)?;
         let mut prefetched: u32 = 0;
         for &id in &hints {
-            let kv = &mut *(*agent).kv;
             if kv_get_page(kv, id) {
                 prefetched += 1;
             }
         }
-        prefetched as c_int
+        Some(prefetched as c_int)
     }
 
     unsafe extern "C" fn js_agent_create(
@@ -6795,25 +6750,25 @@ mod impl_qtsq {
         if argc < 3 {
             return qjs::JS_ThrowTypeError(ctx, c"Expected name, cma_obj, kv_obj".as_ptr());
         }
-        let name = qjs::sofuu_js_to_cstring(ctx, *argv);
-
-        /* The C grabbed the opaques blindly (class ids are module globals —
-         * js_agent_create trusts the JS layer to pass CMA/KV objects). */
-        let cma = qjs::JS_GetOpaque(*argv.add(1), CMA_CLASS_ID.load(Ordering::Relaxed)) as *mut CmaShell;
-        let kv = qjs::JS_GetOpaque(*argv.add(2), KV_CLASS_ID.load(Ordering::Relaxed)) as *mut Kvs;
-
-        let agent = Box::new(Agent { cma, kv });
-        if !name.is_null() {
-            qjs::sofuu_js_free_cstring(ctx, name);
+        let cma = *argv.add(1);
+        let kv = *argv.add(2);
+        if qjs::JS_GetOpaque2(ctx, cma, CMA_CLASS_ID.load(Ordering::Relaxed)).is_null()
+            || qjs::JS_GetOpaque2(ctx, kv, KV_CLASS_ID.load(Ordering::Relaxed)).is_null()
+        {
+            return qjs::sofuu_js_exception();
         }
-
-        let agent = Box::into_raw(agent);
         let obj = qjs::JS_NewObjectClass(ctx, AGENT_CLASS_ID.load(Ordering::Relaxed) as c_int);
-        qjs::JS_SetOpaque(obj, agent as *mut c_void);
+        if qjs::is_exception(obj) {
+            return obj;
+        }
+        let agent = Box::new(Agent {
+            cma: qjs::sofuu_js_dup_value(ctx, cma),
+            kv: qjs::sofuu_js_dup_value(ctx, kv),
+        });
+        qjs::JS_SetOpaque(obj, Box::into_raw(agent).cast());
 
-        /* Attach Cma/KV objects so they don't get GC'd */
-        let prop_cma = qjs::sofuu_js_dup_value(ctx, *argv.add(1));
-        let prop_kv = qjs::sofuu_js_dup_value(ctx, *argv.add(2));
+        let prop_cma = qjs::sofuu_js_dup_value(ctx, cma);
+        let prop_kv = qjs::sofuu_js_dup_value(ctx, kv);
         qjs::sofuu_js_set_property_str(ctx, obj, c"memory".as_ptr(), prop_cma);
         qjs::sofuu_js_set_property_str(ctx, obj, c"kv".as_ptr(), prop_kv);
 
@@ -6835,10 +6790,9 @@ mod impl_qtsq {
             return qjs::sofuu_js_exception();
         }
 
-        let (q_ptr, q_len) = cma_vec_arg(ctx, *argv);
-        if q_ptr.is_null() {
+        let Some(query) = cma_vector(ctx, *argv, false) else {
             return qjs::sofuu_js_exception();
-        }
+        };
 
         let mut top_k: u32 = 0;
         qjs::sofuu_js_to_uint32(ctx, &mut top_k, *argv.add(1));
@@ -6846,9 +6800,10 @@ mod impl_qtsq {
             top_k = 1024;
         }
 
-        let query = std::slice::from_raw_parts(q_ptr, q_len);
-        let n = agent_prefetch_context(agent, query, top_k as usize);
-        qjs::sofuu_js_new_int32(ctx, n)
+        match agent_prefetch_context(ctx, &*agent, &query, top_k as usize) {
+            Some(n) => qjs::sofuu_js_new_int32(ctx, n),
+            None => qjs::sofuu_js_exception(),
+        }
     }
 
     thread_local! {
@@ -6939,36 +6894,7 @@ mod impl_qtsq {
         qjs::sofuu_js_set_property_str(ctx, sofuu_obj, c"brain".as_ptr(), mem_obj);
         qjs::sofuu_js_free_value(ctx, sofuu_obj);
 
-        /* R1/T1.3 flat surface (src/js/memory_api.js): the contract documents
-         * `sofuu.memory.remember({...})`, and a QTSQ-free build already
-         * presents exactly that name set (typed-refusal stubs). Install the
-         * same flat methods on the module object here — `sofuu.brain` is an
-         * alias of the same object — delegating to the last-opened brain or
-         * `{handle}`. Compiled out on capability-gated builds by this
-         * function's own cfg, so their stubs stay the surface. */
-        /* AUDIT-2026-10-31 (size lever, workstream D): 24,449 B of source
-         * embedded raw was the largest remaining .rodata item on this path.
-         * Gzipped by build.rs it is 8,742 B, inflated once for the life of
-         * the process when the memory surface is registered. */
-        const MEMORY_FLAT_API_GZ: &[u8] =
-            include_bytes!(concat!(env!("OUT_DIR"), "/memory_api.js.gz"));
-        static MEMORY_FLAT_API_JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            crate::shipped::inflate_gz(MEMORY_FLAT_API_GZ, "src/js/memory_api.js").unwrap_or_else(
-                || {
-                    /* Loud, not silent: without this file there is no flat
-                     * sofuu.memory surface at all, so the install itself says
-                     * why instead of leaving a half-built namespace. */
-                    String::from(
-                        "throw new Error(\"sofuu.memory unavailable: embedded memory_api.js failed to inflate\");\n",
-                    )
-                },
-            )
-        });
-        crate::shipped::eval_shipped(
-            ctx as *mut std::ffi::c_void,
-            &MEMORY_FLAT_API_JS,
-            "<memory-api>",
-        );
+        super::install_flat_api(ctx);
         /* PLAN-PLUGGABLE-MEMORY-ADAPTERS: the router's remote/custom
          * backends live in src/js/memory_adapters.js and are compiled on
          * first use — this only installs the loader, it evals nothing. */
@@ -10083,6 +10009,30 @@ pub fn repair(path: &str) -> RepairReport {
 // `#if SOFUU_MEMORY && defined(SOFUU_QTSQ_PRESENT)` — the C compile sets
 // that define exactly when sofuu-ffi's build.rs finds libqtsq.a, which is
 // the same condition has_qtsq mirrors for this crate.
+
+/// Attach the flat memory API to the namespace installed by the backend.
+#[cfg(any(unix, has_qtsq))]
+pub(crate) unsafe fn install_flat_api(ctx: *mut JSContext) {
+    const MEMORY_FLAT_API_GZ: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/memory_api.js.gz"));
+    static MEMORY_FLAT_API_JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        crate::shipped::inflate_gz(MEMORY_FLAT_API_GZ, "src/js/memory_api.js").unwrap_or_else(
+            || {
+                /* Loud, not silent: without this file there is no flat
+                 * sofuu.memory surface at all, so the install itself says
+                 * why instead of leaving a half-built namespace. */
+                String::from(
+                    "throw new Error(\"sofuu.memory unavailable: embedded memory_api.js failed to inflate\");\n",
+                )
+            },
+        )
+    });
+    crate::shipped::eval_shipped(
+        ctx as *mut std::ffi::c_void,
+        &MEMORY_FLAT_API_JS,
+        "<memory-api>",
+    );
+}
 
 /// Register the sofuu.memory.* JS surface (C symbol mod_memory_register).
 ///

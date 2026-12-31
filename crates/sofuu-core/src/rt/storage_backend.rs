@@ -216,6 +216,48 @@ pub fn is_qtsq_file(path: &Path) -> bool {
     &head == b"QTSQ" || &head == b"QTS\x01"
 }
 
+pub(crate) fn classify_brain_header(header: &[u8], file_len: u64) -> Option<BackendKind> {
+    if header.len() < SQLITE_MAGIC.len() || file_len < SQLITE_MAGIC.len() as u64 {
+        return None;
+    }
+    if header.starts_with(SQLITE_MAGIC) {
+        return (file_len >= 100).then_some(BackendKind::Sqlite);
+    }
+    if header.starts_with(b"QTSQ") || header.starts_with(b"QTS\x01") {
+        return Some(BackendKind::Qtsq);
+    }
+    None
+}
+
+/// Identify an existing brain file before an opener can create a sidecar or
+/// choose a different format. A missing file may still be a new store.
+pub(crate) fn existing_brain_file(path: &Path) -> Result<Option<BackendKind>, StorageError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Validate the opened descriptor even if the path changes type.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(StorageError::io(format!("{}: {e}", path.display()))),
+    };
+    let unrecognized = || {
+        StorageError::corrupt(format!("{}: unrecognized or truncated brain header", path.display()))
+    };
+    let meta = file.metadata().map_err(|e| StorageError::io(format!("{}: {e}", path.display())))?;
+    if !meta.is_file() || meta.len() < SQLITE_MAGIC.len() as u64 {
+        return Err(unrecognized());
+    }
+    let mut header = [0; SQLITE_MAGIC.len()];
+    file.read_exact(&mut header)
+        .map_err(|e| StorageError::io(format!("{}: read brain header: {e}", path.display())))?;
+    classify_brain_header(&header, meta.len()).map(Some).ok_or_else(unrecognized)
+}
+
 /// True when `path` is an existing legacy QTSQ brain store (container magic
 /// or `<path>.d/` segmented directory).
 pub fn is_existing_qtsq_store(path: &Path) -> bool {

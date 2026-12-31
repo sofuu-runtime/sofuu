@@ -262,6 +262,7 @@ fn the_micro_profile_refuses_a_surface_it_does_not_install() {
         ("sofuu.ai.prompt('hi');\n", "ai.invoke"),
         ("sofuu.agent.run('a');\n", "agent.run"),
         ("sofuu.rlm.query('c', 'q');\n", "rlm.query"),
+        #[cfg(feature = "robotics")]
         ("sofuu.drone.mission(d, m);\n", "drone.run"),
     ] {
         let dir = scratch("micro-surface");

@@ -99,6 +99,15 @@ pub fn is_registered_family(family: &str) -> bool {
             .any(|m| m.families.contains(&family))
 }
 
+pub(crate) fn supports_builtin_backend(family: &str, name: &str) -> bool {
+    match family {
+        "memory" => matches!(name, "ephemeral" | "durable")
+            || name.starts_with("file:") || name.starts_with("path:"),
+        "alert" => matches!(name, "stdout" | "stderr") || name.starts_with("file:"),
+        _ => false,
+    }
+}
+
 /// Resolve a declared resource or a dotted receiver to its family.
 pub fn family_of(resource: &str) -> &'static str {
     if let Some(f) = CORE_FAMILIES.iter().find(|f| **f == resource) {
@@ -724,13 +733,19 @@ mod tests {
     /// layer resolves it without knowing any of the words itself.
     #[test]
     fn registered_manifest_supplies_domain_vocabulary() {
-        assert!(families().contains(&"drone"));
         assert!(families().contains(&"memory"));
+        assert_eq!(family_of("memory"), "memory");
+        assert_eq!(family_of("unknown-thing"), "device");
+        assert_eq!(op_arity("memory", "save"), Some((2, 2)));
+        assert_eq!(families().contains(&"drone"), cfg!(feature = "robotics"));
+        if !cfg!(feature = "robotics") {
+            assert!(physical_test_hint().is_empty());
+            assert_eq!(op_arity("drone", "takeoff"), None);
+            return;
+        }
         assert_eq!(family_of("drone"), "drone");
         assert_eq!(family_of("lidar"), "sensor");
         assert_eq!(family_of("fan"), "device");
-        assert_eq!(family_of("memory"), "memory");
-        assert_eq!(family_of("unknown-thing"), "device");
         assert!(is_physical_test_family("drone"));
         assert!(is_physical_test_family("rover"));
         assert!(!is_physical_test_family("sensor"));
@@ -742,10 +757,10 @@ mod tests {
         assert_eq!(op_arity("rover", "forward"), Some((0, 1)));
         assert_eq!(op_arity("sensor", "read"), Some((1, 1)));
         assert_eq!(op_arity("device", "set_relay"), Some((2, 2)));
-        assert_eq!(op_arity("memory", "save"), Some((2, 2)));
         assert_eq!(op_arity("drone", "not_an_op"), None);
     }
 
+    #[cfg(feature = "robotics")]
     #[test]
     fn sim_state_spec_is_validated_through_manifests() {
         let mut state = SimState::default();

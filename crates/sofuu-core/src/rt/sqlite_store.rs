@@ -77,14 +77,77 @@ fn map_err(e: SqliteError) -> StorageError {
 }
 
 fn check_fault(point: &str) -> Result<(), StorageError> {
-    if let Some(code) = fault_inject::take(point) {
-        return match code {
-            "ENOSPC" | "E_ENOSPC" => Err(StorageError::full(format!("fault injected at {point}: {code}"))),
-            "E_CORRUPT" => Err(StorageError::corrupt(format!("fault injected at {point}: {code}"))),
-            _ => Err(StorageError::io(format!("fault injected at {point}: {code}"))),
+    if let Some(fault) = fault_inject::take_boundary(point) {
+        return match fault.code.as_str() {
+            "ENOSPC" | "E_ENOSPC" => Err(StorageError::full(fault.message)),
+            "E_CORRUPT" => Err(StorageError::corrupt(fault.message)),
+            _ => Err(StorageError::io(fault.message)),
         };
     }
     Ok(())
+}
+
+fn check_wal_fault(point: &str) -> Result<(), SqliteError> {
+    if let Some(fault) = fault_inject::take_boundary(point) {
+        use sofuu_ffi::sqlite::{SQLITE_FULL, SQLITE_IOERR};
+        let code = if fault.code == "E_ENOSPC" || fault.message.starts_with("ENOSPC:") {
+            SQLITE_FULL
+        } else {
+            SQLITE_IOERR
+        };
+        return Err(SqliteError::new(code, code, fault.message));
+    }
+    Ok(())
+}
+
+/// Refuse a torn or unrecognized WAL header before SQLite can interpret it
+/// as an empty WAL. A zero-byte WAL is SQLite's valid truncated state.
+fn validate_wal_header(path: &Path) -> Result<(), StorageError> {
+    use std::io::{ErrorKind, Read};
+    let mut name = path.as_os_str().to_os_string();
+    name.push("-wal");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(&name) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(StorageError::io(format!("open WAL {name:?}: {e}"))),
+    };
+    let metadata = file.metadata().map_err(|e| StorageError::io(e.to_string()))?;
+    if !metadata.is_file() {
+        return Err(StorageError::corrupt(format!("SQLite WAL is not a regular file: {name:?}")));
+    }
+    let mut header = [0; 32];
+    if file.read(&mut header[..1]).map_err(|e| StorageError::io(e.to_string()))? == 0 {
+        return Ok(());
+    }
+    let corrupt = || StorageError::corrupt(format!("invalid SQLite WAL header in {name:?}"));
+    file.read_exact(&mut header[1..]).map_err(|e| {
+        if e.kind() == ErrorKind::UnexpectedEof { corrupt() } else { StorageError::io(e.to_string()) }
+    })?;
+    if valid_wal_header(&header) {
+        Ok(())
+    } else {
+        Err(corrupt())
+    }
+}
+
+pub(crate) fn valid_wal_header(header: &[u8]) -> bool {
+    let Ok(header) = <&[u8; 32]>::try_from(header) else {
+        return false;
+    };
+    let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let version = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let page_size = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    matches!(magic, 0x377f_0682 | 0x377f_0683)
+        && version == 3_007_000
+        && page_size.is_power_of_two()
+        && (512..=65536).contains(&page_size)
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +205,8 @@ impl SqliteStore {
             ));
         }
         check_fault("fs.write")?;
+        check_fault("wal.recover")?;
+        validate_wal_header(path)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -219,6 +284,8 @@ impl SqliteStore {
     /// Open an existing SQLite WAL store strictly read-only (never creates it).
     pub fn open_ro(path: &Path) -> Result<Self, StorageError> {
         check_fault("fs.read")?;
+        check_fault("wal.recover")?;
+        validate_wal_header(path)?;
         let mut db = SqliteDb::open_ro(path).map_err(map_err)?;
         db.set_busy_timeout(5000).map_err(map_err)?;
         let schema_res = get_meta_raw(&db, "schema_version");
@@ -477,7 +544,6 @@ impl SqliteStore {
         if recs.is_empty() {
             return Ok(());
         }
-        check_fault("wal.commit")?;
         for rec in recs {
             if self.dim > 0 && rec.vec.len() != self.dim {
                 return Err(StorageError::invalid(format!(
@@ -492,6 +558,7 @@ impl SqliteStore {
         self.db
             .transaction(|db| {
                 for rec in recs {
+                    check_wal_fault("wal.record")?;
                     Self::upsert_one(db, dim, rec)?;
                 }
                 for (id, body) in ops {
@@ -504,7 +571,8 @@ impl SqliteStore {
                         set_meta_raw(db, "dim", &first.vec.len().to_string())?;
                     }
                 }
-                Ok(())
+                check_wal_fault("wal.publish")?;
+                check_wal_fault("wal.commit")
             })
             .map_err(map_err)?;
         if self.dim == 0 {

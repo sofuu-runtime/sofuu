@@ -14,7 +14,8 @@
 // socket. They never guess a PID: the registry entry carries it, and a dead
 // entry is pruned.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::rt::budget_governor::WorkerClass;
+use crate::rt::deadline::{connect_unix, UnixIoDeadline};
 use crate::rt::supervisor::Supervisor;
 use crate::rt::wal;
 
@@ -83,6 +85,16 @@ pub fn live_coordinators() -> Vec<RegistryEntry> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(pid) = name
+            .strip_prefix("coordinator-")
+            .and_then(|rest| rest.strip_suffix(".json.tmp"))
+            .and_then(|pid| pid.parse::<u32>().ok())
+        {
+            if !pid_alive(pid) {
+                drop(ControlFiles::for_pid(pid));
+            }
+            continue;
+        }
         if !name.starts_with("coordinator-") || !name.ends_with(".json") {
             continue;
         }
@@ -96,8 +108,9 @@ pub fn live_coordinators() -> Vec<RegistryEntry> {
         if pid_alive(reg.pid) && Path::new(&reg.socket).exists() {
             out.push(reg);
         } else {
-            let _ = std::fs::remove_file(entry.path());
             let _ = std::fs::remove_file(&reg.socket);
+            drop(ControlFiles::for_pid(reg.pid));
+            let _ = std::fs::remove_file(entry.path());
         }
     }
     out.sort_by_key(|r| r.pid);
@@ -113,9 +126,45 @@ pub fn now_ms() -> u64 {
 
 // ── Control server ───────────────────────────────────────────────────────
 
-pub struct ControlServer {
+struct ControlFiles {
+    pid: u32,
     socket: PathBuf,
     registry: PathBuf,
+    pending: PathBuf,
+}
+
+impl ControlFiles {
+    fn for_pid(pid: u32) -> Self {
+        let registry = registry_path(pid);
+        Self {
+            pid,
+            socket: control_socket_path(pid),
+            pending: registry.with_extension("json.tmp"),
+            registry,
+        }
+    }
+}
+
+impl Drop for ControlFiles {
+    fn drop(&mut self) {
+        crate::rt::brain_worker::remove_worker_sockets(self.pid);
+        for path in [&self.socket, &self.registry, &self.pending] {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(dir) = self.registry.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Used by the watchdog thread before `_exit` when the JS loop cannot
+/// dispatch a signal. Only touches paths owned by the current PID.
+pub(crate) fn cleanup_current_files() {
+    drop(ControlFiles::for_pid(std::process::id()));
+}
+
+pub struct ControlServer {
+    files: ControlFiles,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -125,88 +174,87 @@ impl ControlServer {
         let dir = runtime_dir();
         restrict_dir(&dir);
         let pid = std::process::id();
-        let socket = control_socket_path(pid);
-        let registry = registry_path(pid);
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket)
+        let files = ControlFiles::for_pid(pid);
+        let ControlFiles { socket, registry, pending, .. } = &files;
+        if let Some(parent) = socket.parent() {
+            restrict_dir(parent);
+        }
+        let _ = std::fs::remove_file(socket);
+        let listener = UnixListener::bind(socket)
             .map_err(|e| format!("bind coordinator control {}: {e}", socket.display()))?;
-        restrict_file(&socket);
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        restrict_file(socket);
         let entry = RegistryEntry {
             pid,
             socket: socket.display().to_string(),
             started_ms: now_ms(),
             version: REGISTRY_VERSION,
         };
-        let tmp = registry.with_extension("json.tmp");
         std::fs::write(
-            &tmp,
+            pending,
             serde_json::to_vec_pretty(&entry).map_err(|e| e.to_string())?,
         )
         .map_err(|e| format!("write registry: {e}"))?;
-        if !wal::publish_paths(&tmp, &registry) {
-            let _ = std::fs::remove_file(&socket);
+        if !wal::publish_paths(pending, registry) {
             return Err("publish coordinator registry failed".to_string());
         }
-        restrict_file(&registry);
+        restrict_file(registry);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
-        let thread_socket = socket.clone();
         let handle = std::thread::Builder::new()
             .name("sofuu-coordinator-control".to_string())
             .spawn(move || control_loop(listener, supervisor, thread_stop))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&thread_socket);
-                format!("control thread: {e}")
-            })?;
+            .map_err(|e| format!("control thread: {e}"))?;
         Ok(Self {
-            socket,
-            registry,
+            files,
             stop,
             thread: Mutex::new(Some(handle)),
         })
     }
 
     pub fn socket(&self) -> &Path {
-        &self.socket
+        &self.files.socket
     }
 }
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the blocking accept() with one throwaway connection.
-        let _ = UnixStream::connect(&self.socket);
         if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_file(&self.socket);
-        let _ = std::fs::remove_file(&self.registry);
     }
 }
 
 fn control_loop(listener: UnixListener, supervisor: Arc<Supervisor>, stop: Arc<AtomicBool>) {
+    let mut descriptor = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
     while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let _ = handle_control(stream, &supervisor);
-            }
-            Err(_) => {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+        // SAFETY: listener owns the fd and descriptor is valid for one pollfd.
+        if unsafe { libc::poll(&mut descriptor, 1, 100) } <= 0 {
+            continue;
+        }
+        if let Ok((stream, _)) = listener.accept() {
+            let _ = handle_control(&stream, &supervisor, &stop);
         }
     }
 }
 
-fn handle_control(stream: UnixStream, supervisor: &Supervisor) -> Result<(), String> {
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+fn handle_control(stream: &UnixStream, supervisor: &Supervisor, stop: &AtomicBool) -> Result<(), String> {
+    stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+    let end = Instant::now() + Duration::from_secs(1);
+    let mut reader = BufReader::new(UnixIoDeadline::new(stream, end, Some(stop))).take(4096);
     let mut line = String::new();
     reader
         .read_line(&mut line)
         .map_err(|e| format!("control read: {e}"))?;
-    let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_default();
+    if !line.ends_with('\n') {
+        return Err("incomplete coordinator request".into());
+    }
+    let req: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
     let cmd = req.get("cmd").and_then(|v| v.as_str()).unwrap_or("status");
     let now = now_ms();
     let reply = match cmd {
@@ -242,7 +290,7 @@ fn handle_control(stream: UnixStream, supervisor: &Supervisor) -> Result<(), Str
         }
         other => serde_json::json!({ "ok": false, "error": format!("unknown command {other}") }),
     };
-    let mut writer = stream;
+    let mut writer = UnixIoDeadline::new(stream, Instant::now() + Duration::from_secs(1), Some(stop));
     let body = serde_json::to_vec(&reply).map_err(|e| e.to_string())?;
     writer
         .write_all(&body)
@@ -291,17 +339,16 @@ fn allocator_status_json() -> serde_json::Value {
 
 /// Ask one live coordinator to run a command. Returns its JSON reply.
 pub fn control_call(entry: &RegistryEntry, cmd: &str) -> Result<serde_json::Value, String> {
-    let mut stream =
-        UnixStream::connect(&entry.socket).map_err(|e| format!("connect {}: {e}", entry.socket))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| e.to_string())?;
+    let end = Instant::now() + Duration::from_secs(10);
+    let stream = connect_unix(Path::new(&entry.socket), end)
+        .map_err(|e| format!("connect {}: {e}", entry.socket))?;
+    let mut io = UnixIoDeadline::new(&stream, end, None);
     let req = serde_json::json!({ "cmd": cmd });
-    stream
+    io
         .write_all(serde_json::to_vec(&req).unwrap_or_default().as_slice())
-        .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| io.write_all(b"\n"))
         .map_err(|e| format!("send {cmd}: {e}"))?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(io).take(16 * 1024 * 1024);
     let mut line = String::new();
     reader
         .read_line(&mut line)

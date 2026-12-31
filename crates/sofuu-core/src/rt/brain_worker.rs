@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::domains::memory::cma::Cma;
 use crate::rt::budget_governor::process_start_abstime;
 use crate::rt::continuity::{Envelope, EnvelopeKind};
+use crate::rt::deadline::{connect_unix, reap_child, UnixIoDeadline};
 use crate::rt::supervisor::{
     classify_replay, DrainStats, IdempotencyClass, PrepareReply, ReplayDirective, WorkerExit,
     WorkerProcess,
@@ -56,6 +57,8 @@ const SQLITE_OPS_TABLE: &str = "_worker_ops";
 const OP_ID_MAX: usize = 256;
 const ACK_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_POLL_MS: i32 = 200;
+const WORKER_START_TIMEOUT: Duration = Duration::from_secs(10);
+const WORKER_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const E_WORKER_BACKPRESSURE: &str = "E_WORKER_BACKPRESSURE";
 pub const E_WORKER_PROTOCOL: &str = "E_WORKER_PROTOCOL";
@@ -78,11 +81,12 @@ pub fn write_frame(w: &mut impl Write, value: &serde_json::Value) -> std::io::Re
 
 pub fn read_frame(r: &mut impl Read) -> std::io::Result<Option<serde_json::Value>> {
     let mut len = [0u8; 4];
-    match r.read_exact(&mut len) {
+    match r.read_exact(&mut len[..1]) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
     }
+    r.read_exact(&mut len[1..])?;
     let len = u32::from_be_bytes(len) as usize;
     if len == 0 || len > MAX_FRAME_BYTES {
         return Err(std::io::Error::new(
@@ -217,26 +221,25 @@ fn path_is_sqlite_ext(path: &str) -> bool {
     lower.ends_with(".db") || lower.ends_with(".sqlite") || lower.ends_with(".sqlite3")
 }
 
-fn should_use_sqlite_worker(store_path: &str, dir: &Path) -> bool {
-    if !cfg!(has_sqlite) {
-        return false;
-    }
-    let manifest_path = dir.join("manifest.json");
-    if manifest_path.exists() {
-        // Existing legacy worker store: never silently split-brain.
-        return false;
-    }
-    // Retire legacy `.worker/` JSON+gzip writes for all new stores when
-    // SQLite WAL is linked (both with and without QTSQ).
-    let _ = store_path;
-    true
-}
-
 impl BrainStore {
     fn open(store_path: &str, requested_dim: usize) -> Result<Self, String> {
+        use crate::rt::storage_backend::{existing_brain_file, BackendKind};
+
+        let path = Path::new(store_path);
+        let existing = existing_brain_file(path).map_err(|e| e.to_string())?;
+        if existing == Some(BackendKind::Qtsq) {
+            return Err(format!("{E_WORKER_STORE}: {store_path} requires the native QTSQ backend"));
+        }
+        let existing_sqlite = existing == Some(BackendKind::Sqlite);
+        if existing_sqlite && !cfg!(has_sqlite) {
+            return Err(format!("{E_WORKER_STORE}: {store_path} requires SQLite support"));
+        }
         let dir = PathBuf::from(format!("{store_path}.worker"));
-        let use_sqlite = should_use_sqlite_worker(store_path, &dir);
-        if !use_sqlite || !path_is_sqlite_ext(store_path) {
+        // Preserve legacy worker manifests, but a real SQLite file at the
+        // requested path takes precedence over a sibling worker directory.
+        let use_sqlite = cfg!(has_sqlite) && (existing_sqlite || !dir.join("manifest.json").exists());
+        let direct_sqlite = use_sqlite && (existing_sqlite || path_is_sqlite_ext(store_path));
+        if !direct_sqlite {
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("{E_WORKER_STORE}: create {dir:?}: {e}"))?;
             restrict_dir(&dir);
@@ -252,8 +255,8 @@ impl BrainStore {
         let (sqlite_opt, ops, manifest, records) = if use_sqlite {
             use crate::rt::sqlite_store::{SqliteStore, SqliteStoreConfig};
 
-            let db_path = if path_is_sqlite_ext(store_path) {
-                PathBuf::from(store_path)
+            let db_path = if direct_sqlite {
+                path.to_path_buf()
             } else {
                 dir.join(SQLITE_WORKER_FILE)
             };
@@ -837,12 +840,23 @@ impl BrainStore {
     }
 
     fn shutdown_flusher(&mut self) {
+        if self.tx.is_none() {
+            return;
+        }
         let _ = self.flush_sync(Duration::from_secs(5));
         self.shared.stop.store(true, Ordering::SeqCst);
         // Dropping the sender ends the flusher loop once the queue is drained.
         self.tx.take();
         if let Some(handle) = self.flusher.take() {
-            let _ = handle.join();
+            let end = Instant::now() + Duration::from_millis(500);
+            while !handle.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                eprintln!("[E_TIMEOUT] brain flusher did not stop");
+            }
         }
     }
 
@@ -903,9 +917,13 @@ fn flusher_loop(shared: Arc<Shared>, rx: Receiver<FlushBatch>) {
                         shared.fail_batch(e);
                         return;
                     }
-                    // Never lose the batch: retry until it lands. A shutdown
-                    // barrier that cannot complete must time out (NACK), not
-                    // pretend durability.
+                    // Wake explicit flush callers on the first failure. Keep
+                    // the batch for a background retry while the worker lives.
+                    {
+                        let mut state = shared.state.lock().unwrap_or_else(|poison| poison.into_inner());
+                        state.error = Some(e);
+                        shared.cv.notify_all();
+                    }
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
@@ -1298,7 +1316,25 @@ pub fn socket_path_in_runtime(name: &str) -> PathBuf {
 
 fn socket_path_for(store_path: &str) -> PathBuf {
     let hash = wal::sha256_hex(store_path.as_bytes());
-    socket_path_in_runtime(&format!("brain-{}.sock", &hash[..16]))
+    socket_path_in_runtime(&format!("brain-{}-{}.sock", std::process::id(), &hash[..16]))
+}
+
+pub(crate) fn remove_worker_sockets(owner: u32) {
+    use std::os::unix::fs::FileTypeExt;
+    let prefix = format!("brain-{owner}-");
+    let sample = socket_path_in_runtime(&format!("{prefix}{:016x}.sock", 0));
+    let Some(dir) = sample.parent() else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(hash) = name.to_str().and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|suffix| suffix.strip_suffix(".sock")) else { continue };
+        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && entry.file_type().is_ok_and(|kind| kind.is_socket())
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn restrict_dir(path: &Path) {
@@ -1318,10 +1354,7 @@ fn restrict_socket(path: &Path) {
     }
 }
 
-/// Wait until `fd` has bytes to read or `timeout_ms` elapses. Returns
-/// `Ok(true)` when readable, `Ok(false)` on the idle timeout. A socket read
-/// timeout is deliberately avoided: it can fire mid-frame and corrupt the
-/// length-prefixed stream, whereas poll only gates the start of a frame.
+/// Wait until bytes, EOF, or an error can be read, or the idle tick elapses.
 fn wait_readable(fd: std::os::unix::io::RawFd, timeout_ms: i32) -> bool {
     let mut pfd = libc::pollfd {
         fd,
@@ -1330,7 +1363,7 @@ fn wait_readable(fd: std::os::unix::io::RawFd, timeout_ms: i32) -> bool {
     };
     // SAFETY: one valid pollfd; the call only writes revents.
     let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-    rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
 }
 
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
@@ -1418,6 +1451,12 @@ pub fn run_worker_cli(args: &[String]) -> i32 {
     restrict_socket(&socket);
     let result = serve_loop(&listener, &socket, &store, dim);
     let _ = std::fs::remove_file(&socket);
+    // If the coordinator had to use `_exit`, the worker can be the last
+    // owner in this directory. Leave the shared Darwin fallback alone.
+    let dir = runtime_dir();
+    if socket.parent() == Some(dir.as_path()) {
+        let _ = std::fs::remove_dir(dir);
+    }
     match result {
         Ok(()) => 0,
         Err(e) => {
@@ -1433,9 +1472,13 @@ fn serve_loop(
     store_path: &str,
     dim: usize,
 ) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
     let mut store = BrainStore::open(store_path, dim)?;
     let gate = Gate::default();
     // One coordinator owns the socket. A second connection is refused.
+    if !wait_readable(listener.as_raw_fd(), WORKER_START_TIMEOUT.as_millis() as i32) {
+        return Err("E_TIMEOUT: brain worker waited for its coordinator".into());
+    }
     let (stream, _) = listener
         .accept()
         .map_err(|e| format!("{E_WORKER_PROTOCOL}: accept: {e}"))?;
@@ -1459,15 +1502,8 @@ fn serve_loop(
             "dim": store.dim,
         }
     });
-    let mut writer = stream
-        .try_clone()
-        .map_err(|e| format!("{E_WORKER_PROTOCOL}: clone socket: {e}"))?;
-    write_frame(&mut writer, &hello).map_err(|e| format!("{E_WORKER_PROTOCOL}: hello: {e}"))?;
-    let fd = {
-        use std::os::unix::io::AsRawFd;
-        stream.as_raw_fd()
-    };
-    let mut reader = stream;
+    worker_write(&stream, &hello)?;
+    let fd = stream.as_raw_fd();
     loop {
         if !wait_readable(fd, IDLE_POLL_MS) {
             // No request in flight: this is the async flush window.
@@ -1475,10 +1511,11 @@ fn serve_loop(
             store.promote_idle_ops();
             continue;
         }
+        let mut reader = UnixIoDeadline::new(&stream, Instant::now() + WORKER_FRAME_TIMEOUT, None);
         let frame = match read_frame(&mut reader) {
             Ok(Some(v)) => v,
             Ok(None) => break,
-            Err(e) => return Err(format!("{E_WORKER_PROTOCOL}: read: {e}")),
+            Err(e) => return Err(worker_io_error("read", e)),
         };
         let id = frame.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
         let op = frame.get("op").and_then(|v| v.as_str()).unwrap_or("");
@@ -1512,11 +1549,11 @@ fn serve_loop(
                 .unwrap_or(0);
             if !gate.can_shutdown() || dirty > 0 {
                 if !gate.can_shutdown() {
-                    reply_nack(&mut writer, id, epoch, &stats)?;
+                    reply_nack(&stream, id, epoch, &stats)?;
                     continue;
                 }
                 if !store.flush_sync(ACK_FLUSH_TIMEOUT) {
-                    reply_nack(&mut writer, id, epoch, &drain_stats(&gate, &store))?;
+                    reply_nack(&stream, id, epoch, &drain_stats(&gate, &store))?;
                     continue;
                 }
             }
@@ -1530,14 +1567,26 @@ fn serve_loop(
                 "status": "ack_ready",
                 "data": { "epoch": epoch, "stats": stats, "envelope": envelope },
             });
-            write_frame(&mut writer, &reply)
-                .map_err(|e| format!("{E_WORKER_PROTOCOL}: ack: {e}"))?;
+            worker_write(&stream, &reply)?;
             gate.draining.store(true, Ordering::SeqCst);
             break;
         }
         let _inflight = InFlight::enter(&gate);
+        if op == "brain_remember" {
+            if let Some(fault) = crate::rt::fault_inject::take_boundary("worker.kill_mid_call") {
+                eprintln!("{}", fault.message);
+                // SAFETY: getpid identifies only this worker.
+                unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+                return Err(fault.message);
+            }
+        }
         let reply = (|| -> Result<(IdempotencyClass, serde_json::Value), String> {
             let class = request_class(op, class_raw.as_deref())?;
+            if op == "brain_remember" {
+                if let Some(fault) = crate::rt::fault_inject::take_boundary("worker.oom") {
+                    return Err(fault.message);
+                }
+            }
             if let Some(required) = required_class(op) {
                 if class != required {
                     return Err(format!(
@@ -1751,8 +1800,7 @@ fn serve_loop(
                     "status": "ok",
                     "data": data,
                 });
-                write_frame(&mut writer, &out)
-                    .map_err(|e| format!("{E_WORKER_PROTOCOL}: write: {e}"))?;
+                worker_write(&stream, &out)?;
             }
             Err(e) => {
                 let out = serde_json::json!({
@@ -1762,8 +1810,7 @@ fn serve_loop(
                     "code": e.split(':').next().unwrap_or(E_WORKER_PROTOCOL),
                     "message": e,
                 });
-                write_frame(&mut writer, &out)
-                    .map_err(|e| format!("{E_WORKER_PROTOCOL}: write: {e}"))?;
+                worker_write(&stream, &out)?;
             }
         }
         store.maybe_flush();
@@ -1773,8 +1820,18 @@ fn serve_loop(
     Ok(())
 }
 
+fn worker_write(stream: &UnixStream, value: &serde_json::Value) -> Result<(), String> {
+    let mut io = UnixIoDeadline::new(stream, Instant::now() + WORKER_FRAME_TIMEOUT, None);
+    write_frame(&mut io, value).map_err(|e| worker_io_error("write", e))
+}
+
+fn worker_io_error(operation: &str, e: std::io::Error) -> String {
+    let code = if e.kind() == std::io::ErrorKind::TimedOut { "E_TIMEOUT" } else { E_WORKER_PROTOCOL };
+    format!("{code}: {operation}: {e}")
+}
+
 fn reply_nack(
-    writer: &mut UnixStream,
+    stream: &UnixStream,
     id: u64,
     epoch: u64,
     stats: &serde_json::Value,
@@ -1784,7 +1841,7 @@ fn reply_nack(
         "status": "nack_busy",
         "data": { "epoch": epoch, "stats": stats },
     });
-    write_frame(writer, &reply).map_err(|e| format!("{E_WORKER_PROTOCOL}: nack: {e}"))
+    worker_write(stream, &reply)
 }
 
 fn drain_stats(gate: &Gate, store: &BrainStore) -> serde_json::Value {
@@ -2011,6 +2068,9 @@ impl BrainWorker {
     }
 
     pub fn spawn_with_program(program: &Path, store: &str, dim: usize) -> Result<Self, String> {
+        if let Some(fault) = crate::rt::fault_inject::take_boundary("worker.spawn") {
+            return Err(fault.message);
+        }
         // U0: never start a fresh brain when the spendable budget cannot hold
         // it. The check runs before the socket is unlinked so a refusal leaves
         // an existing (live) worker untouched.
@@ -2039,16 +2099,22 @@ impl BrainWorker {
         } else {
             cmd.stderr(Stdio::null());
         }
-        #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
+            #[cfg(target_os = "linux")]
             let parent_pid = std::process::id() as libc::pid_t;
-            // SAFETY: async-signal-safe syscalls only; no allocation.
+            // SAFETY: the pre-exec hook uses async-signal-safe syscalls.
             unsafe {
                 cmd.pre_exec(move || {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                    if libc::getppid() != parent_pid {
-                        libc::_exit(1);
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                        if libc::getppid() != parent_pid {
+                            libc::_exit(1);
+                        }
                     }
                     Ok(())
                 });
@@ -2065,78 +2131,61 @@ impl BrainWorker {
             crate::rt::budget_governor::BudgetGovernor::global().tier(),
         );
         let _ = crate::rt::win_job::contain(pid, brain_cap);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let stream = loop {
-            match UnixStream::connect(&socket) {
-                Ok(s) => break s,
-                Err(e) => {
-                    if let Some(status) = child.try_wait().ok().flatten() {
-                        let _ = std::fs::remove_file(&socket);
-                        return Err(format!(
-                            "brain worker exited before listening ({status}); socket {} ({e})",
-                            socket.display()
-                        ));
+        crate::rt::orphan_guard::track(pid);
+        let deadline = Instant::now() + WORKER_START_TIMEOUT;
+        let handshake = (|| {
+            let stream = loop {
+                match connect_unix(&socket, deadline) {
+                    Ok(stream) => break stream,
+                    Err(e) => {
+                        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                            return Err(format!(
+                                "brain worker exited before listening ({status}); socket {} ({e})",
+                                socket.display()
+                            ));
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(format!("E_TIMEOUT: brain worker did not listen on {} ({e})", socket.display()));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
                     }
-                    if Instant::now() > deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = std::fs::remove_file(&socket);
-                        return Err(format!(
-                            "brain worker did not listen on {} within 10s ({e})",
-                            socket.display()
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
                 }
+            };
+            let mut io = UnixIoDeadline::new(&stream, deadline, None);
+            let hello = read_frame(&mut io)
+                .map_err(|e| worker_io_error("read hello", e))?
+                .ok_or_else(|| "worker closed before hello".to_string())?;
+            if hello.get("status").and_then(|v| v.as_str()) != Some("hello") {
+                return Err(format!("unexpected worker hello: {hello}"));
+            }
+            let data = &hello["data"];
+            let hello_pid = data["pid"].as_u64().unwrap_or(0) as u32;
+            if hello_pid != pid {
+                return Err(format!("worker claimed pid {hello_pid} but the child is {pid}"));
+            }
+            let start_time = data["start_time"].as_u64().unwrap_or(0);
+            let observed_start = process_start_abstime(pid).unwrap_or(0);
+            if start_time != 0 && observed_start != 0 && start_time != observed_start {
+                return Err("worker start-time mismatch (possible PID reuse)".to_string());
+            }
+            let protocol = data["protocol"].as_u64().unwrap_or(0) as u32;
+            if protocol != PROTOCOL_VERSION {
+                return Err(format!("worker protocol {protocol} != coordinator protocol {PROTOCOL_VERSION}"));
+            }
+            let instance_uuid = data["instance_uuid"].as_str().unwrap_or("").to_string();
+            if instance_uuid.is_empty() {
+                return Err("worker hello carried no instance uuid".to_string());
+            }
+            Ok((stream, start_time, protocol, instance_uuid))
+        })();
+        let (stream, start_time, protocol, instance_uuid) = match handshake {
+            Ok(handshake) => handshake,
+            Err(e) => {
+                kill_and_reap(&mut child);
+                let _ = std::fs::remove_file(&socket);
+                return Err(e);
             }
         };
-        stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .map_err(|e| e.to_string())?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(30)))
-            .map_err(|e| e.to_string())?;
-        // Read the hello from a cloned descriptor: `read_exact` consumes
-        // exactly one frame, leaving the main stream byte-aligned for RPCs.
-        let mut hello_reader = stream.try_clone().map_err(|e| e.to_string())?;
-        let hello = read_frame(&mut hello_reader)
-            .map_err(|e| format!("read hello: {e}"))?
-            .ok_or_else(|| "worker closed before hello".to_string())?;
-        drop(hello_reader);
-        if hello.get("status").and_then(|v| v.as_str()) != Some("hello") {
-            let _ = child.kill();
-            return Err(format!("unexpected worker hello: {hello}"));
-        }
-        let data = hello.get("data").cloned().unwrap_or_default();
-        let hello_pid = data.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        if hello_pid != pid {
-            let _ = child.kill();
-            return Err(format!(
-                "worker claimed pid {hello_pid} but the child is {pid}"
-            ));
-        }
-        let start_time = data.get("start_time").and_then(|v| v.as_u64()).unwrap_or(0);
-        let observed_start = process_start_abstime(pid).unwrap_or(0);
-        if start_time != 0 && observed_start != 0 && start_time != observed_start {
-            let _ = child.kill();
-            return Err("worker start-time mismatch (possible PID reuse)".to_string());
-        }
-        let protocol = data.get("protocol").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        if protocol != PROTOCOL_VERSION {
-            let _ = child.kill();
-            return Err(format!(
-                "worker protocol {protocol} != coordinator protocol {PROTOCOL_VERSION}"
-            ));
-        }
-        let instance_uuid = data
-            .get("instance_uuid")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if instance_uuid.is_empty() {
-            let _ = child.kill();
-            return Err("worker hello carried no instance uuid".to_string());
-        }
         Ok(Self {
             child,
             stream: Some(stream),
@@ -2263,14 +2312,22 @@ impl BrainWorker {
         });
         let stream = self
             .stream
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| format!("{E_WORKER_PROTOCOL}: connection is closed"))?;
-        write_frame(stream, &req).map_err(|e| format!("{E_WORKER_PROTOCOL}: write: {e}"))?;
-        // Read exactly one frame; `read_exact` never consumes bytes past the
-        // frame, so no buffered read-ahead can swallow the next reply.
-        let reply = read_frame(stream)
-            .map_err(|e| format!("{E_WORKER_PROTOCOL}: read: {e}"))?
-            .ok_or_else(|| format!("{E_WORKER_PROTOCOL}: worker closed before replying"))?;
+        let mut io = UnixIoDeadline::new(stream, Instant::now() + WORKER_FRAME_TIMEOUT, None);
+        let frame = write_frame(&mut io, &req)
+            .map_err(|e| worker_io_error("write", e))
+            .and_then(|()| read_frame(&mut io).map_err(|e| worker_io_error("read", e)));
+        let reply = match frame {
+            Ok(Some(reply)) => reply,
+            other => {
+                // A partial frame or late reply makes this stream unusable.
+                self.stream.take();
+                return Err(other.err().unwrap_or_else(|| {
+                    format!("{E_WORKER_PROTOCOL}: worker closed before replying")
+                }));
+            }
+        };
         if reply.get("id").and_then(|v| v.as_u64()) != Some(id) {
             return Err(format!("{E_WORKER_PROTOCOL}: reply id mismatch"));
         }
@@ -2601,13 +2658,21 @@ impl BrainWorker {
     }
 }
 
+fn kill_and_reap(child: &mut Child) {
+    if child.try_wait().ok().flatten().is_none() {
+        let _ = child.kill();
+        if let Err(e) = reap_child(child, Duration::from_millis(500)) {
+            eprintln!("brain worker {}: {e}", child.id());
+            return;
+        }
+    }
+    crate::rt::orphan_guard::untrack(child.id());
+}
+
 impl Drop for BrainWorker {
     fn drop(&mut self) {
         // A dropped handle must never leave a zombie or an orphan worker.
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        kill_and_reap(&mut self.child);
         if !self.socket_path.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&self.socket_path);
         }

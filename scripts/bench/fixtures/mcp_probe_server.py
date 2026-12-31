@@ -7,6 +7,7 @@ process start to $MCP_SPAWN_LOG so the gate can count spawns.
 """
 import json
 import os
+import sqlite3
 import sys
 import time
 
@@ -88,11 +89,17 @@ for line in sys.stdin:
             The gate SIGKILLs this process while the request is in flight:
             the caller must get E_MCP_OUTCOME_UNKNOWN and the reconnect must
             never re-run the body, so MCP_EFFECT_LOG stays at one line."""
+            db_path = os.environ.get("MCP_CRASH_DB")
+            if db_path:
+                transaction = sqlite3.connect(db_path, timeout=2)
+                transaction.execute("begin immediate")
+                transaction.execute("insert into effects values ('uncommitted')")
             log_path = os.environ.get("MCP_EFFECT_LOG")
             if log_path:
                 with open(log_path, "a", encoding="utf-8") as f:
                     f.write("effect %d\n" % os.getpid())
                     f.flush()
+                    os.fsync(f.fileno())
             time.sleep(120)
             text = "unreachable"
         else:

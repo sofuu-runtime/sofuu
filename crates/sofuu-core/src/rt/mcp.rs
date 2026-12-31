@@ -253,8 +253,7 @@ struct PendingCall {
     id: i32,
     promise: *mut PromiseHandle,
     ctx: *mut JSContext,
-    /* M1d (2026-10-23): per-call deadline. None = wait indefinitely (the
-     * caller's own timeout still applies, but no timer is armed). */
+    /* Active calls always carry a deadline. Empty slots carry None. */
     deadline: Option<std::time::Instant>,
     timeout_ms: u64,
 }
@@ -294,6 +293,7 @@ struct McpClient {
      * server never holds the loop open. Counted in the close fence. */
     timeout_timer: *mut UvTimer,
     timer_armed: c_int,
+    stop_deadline: Option<std::time::Instant>,
 
     initialized: c_int,   /* whether initialize handshake done */
     initialize_id: i32,   /* req id of the initialize call */
@@ -480,6 +480,19 @@ unsafe fn mcp_process_line(client: *mut McpClient, line: &[u8]) {
     };
     match crate::mcp::jsonrpc::parse(input) {
         Inbound::Response { id, result, error } => {
+            if id as i32 != (*client).initialize_id {
+                for (point, code) in [
+                    ("mcp.timeout", MCP_ERR_TIMEOUT),
+                    ("mcp.drop_post_send", MCP_ERR_TRANSPORT_LOST),
+                    ("mcp.malformed", -32700),
+                    ("mcp.oversize", MCP_ERR_PAYLOAD_TOO_LARGE),
+                ] {
+                    if let Some(fault) = crate::rt::fault_inject::take_boundary(point) {
+                        mcp_reject_peer(client, code, &fault.message);
+                        return;
+                    }
+                }
+            }
             /* R-30: `RpcError` carries code+message only, so the server's
              * `error.data` is read from the raw line here — it is part of
              * the typed error the caller sees. */
@@ -504,6 +517,26 @@ unsafe fn mcp_process_line(client: *mut McpClient, line: &[u8]) {
         }
         Inbound::Invalid(_) => {}
     }
+}
+
+unsafe fn mcp_reject_peer(client: *mut McpClient, code: i32, message: &str) {
+    let ctx = (*client).ctx;
+    let count = std::mem::take(&mut (*client).pending_count);
+    for pending in &(&(*client).pending)[..count] {
+        if !pending.promise.is_null() {
+            let err = mcp_error_value(ctx, code, message, None);
+            sofuu_promise_reject(pending.promise, err);
+        }
+    }
+    let connect = std::mem::replace(&mut (*client).connect_promise, ptr::null_mut());
+    if !connect.is_null() {
+        let err = mcp_error_value(ctx, code, message, None);
+        sofuu_promise_reject(connect, err);
+    }
+    if !(*client).stdout_pipe.is_null() {
+        uv::uv_read_stop((*client).stdout_pipe as *mut UvStream);
+    }
+    mcp_stop(client, false);
 }
 
 /// Answer a server→client request (AGP-035).
@@ -968,7 +1001,31 @@ unsafe fn mcp_rejected_promise(ctx: *mut JSContext, err: JSValue) -> JSValue {
  * call remains. */
 
 unsafe fn mcp_has_timed_pending(client: *mut McpClient) -> bool {
-    (0..(*client).pending_count).any(|i| (*client).pending[i].deadline.is_some())
+    (*client).stop_deadline.is_some()
+        || (0..(*client).pending_count).any(|i| (*client).pending[i].deadline.is_some())
+}
+
+unsafe fn mcp_stop(client: *mut McpClient, immediate: bool) {
+    let process = (*client).process;
+    if process.is_null() {
+        return;
+    }
+    let pid = uv::uv_process_get_pid(process);
+    if pid <= 1 {
+        return;
+    }
+    if immediate {
+        // libuv gave this child its own session. The positive PID check
+        // above ensures signals cannot reach the caller's own group.
+        #[cfg(unix)]
+        libc::kill(-pid, libc::SIGKILL);
+        #[cfg(not(unix))]
+        uv::uv_process_kill(process, libc::SIGKILL);
+    } else if (*client).stop_deadline.is_none() {
+        terminate_mcp_child(process);
+        (*client).stop_deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+        mcp_arm_timeout(client);
+    }
 }
 
 unsafe fn mcp_maybe_disarm_timeout(client: *mut McpClient) {
@@ -996,6 +1053,10 @@ unsafe extern "C" fn mcp_timeout_tick(timer: *mut UvTimer) {
     }
     let ctx = (*client).ctx;
     let now = std::time::Instant::now();
+    if (*client).stop_deadline.is_some_and(|end| now >= end) {
+        (*client).stop_deadline = None;
+        mcp_stop(client, true);
+    }
     let mut expired_any = false;
     let mut i = 0usize;
     while i < (*client).pending_count {
@@ -1007,6 +1068,20 @@ unsafe extern "C" fn mcp_timeout_tick(timer: *mut UvTimer) {
         let id = (*client).pending[i].id;
         let promise = (*client).pending[i].promise;
         let ms = (*client).pending[i].timeout_ms;
+        (*client).pending[i] = (*client).pending[(*client).pending_count - 1];
+        (*client).pending_count -= 1;
+        if id == (*client).initialize_id && !(*client).connect_promise.is_null() {
+            let connect = std::mem::replace(&mut (*client).connect_promise, ptr::null_mut());
+            let msg = format!("E_TIMEOUT: MCP initialize timed out after {ms} ms");
+            let err = mcp_error_value(ctx, MCP_ERR_TIMEOUT, &msg, None);
+            sofuu_promise_reject(connect, err);
+            mcp_stop(client, true);
+            expired_any = true;
+            continue;
+        }
+        if promise.is_null() {
+            continue;
+        }
         let params = format!(
             "{{\"requestId\":{},\"reason\":\"call timed out after {} ms\"}}",
             id, ms
@@ -1019,8 +1094,6 @@ unsafe extern "C" fn mcp_timeout_tick(timer: *mut UvTimer) {
         let data_text = serde_json::to_string(&data).unwrap_or_else(|_| "null".into());
         let err = mcp_error_value(ctx, MCP_ERR_TIMEOUT, &msg, Some(&data_text));
         sofuu_promise_reject(promise, err); /* consumes err */
-        (*client).pending[i] = (*client).pending[(*client).pending_count - 1];
-        (*client).pending_count -= 1;
         expired_any = true;
     }
     if expired_any {
@@ -1048,20 +1121,9 @@ unsafe extern "C" fn mcp_on_read(stream: *mut UvStream, nread: isize, buf: *cons
                 "MCP payload too large (E_MCP_PAYLOAD_TOO_LARGE): a single JSON-RPC \
                  line exceeded {MCP_MAX_LINE} bytes"
             );
-            for i in 0..c.pending_count {
-                if c.pending[i].promise.is_null() {
-                    continue;
-                }
-                let err = mcp_error_value(c.ctx, MCP_ERR_PAYLOAD_TOO_LARGE, &msg, None);
-                sofuu_promise_reject(c.pending[i].promise, err); /* consumes err */
-            }
-            c.pending_count = 0;
-            if !c.connect_promise.is_null() {
-                let err = mcp_error_value(c.ctx, MCP_ERR_PAYLOAD_TOO_LARGE, &msg, None);
-                sofuu_promise_reject(c.connect_promise, err); /* consumes err */
-                c.connect_promise = ptr::null_mut();
-            }
-            sofuu_flush_jobs(c.ctx);
+            let ctx = c.ctx;
+            mcp_reject_peer(client, MCP_ERR_PAYLOAD_TOO_LARGE, &msg);
+            sofuu_flush_jobs(ctx);
             if !buf.is_null() && !(*buf).base.is_null() {
                 libc::free((*buf).base as *mut c_void);
             }
@@ -1103,35 +1165,15 @@ unsafe extern "C" fn mcp_on_read(stream: *mut UvStream, nread: isize, buf: *cons
          * error must never become. The rejection carries the transport-loss
          * code, so the JS layer reads it as an uncertain completion and
          * never replays a possibly-executed call. */
-        let ctx = (*client).ctx;
-        let mut rejected = 0usize;
-        for i in 0..(*client).pending_count {
-            if (*client).pending[i].promise.is_null() {
-                continue;
-            }
-            let err = mcp_error_value(
-                ctx,
-                MCP_ERR_TRANSPORT_LOST,
-                "MCP server disconnected: stdout closed before the response arrived",
-                None,
-            );
-            sofuu_promise_reject((*client).pending[i].promise, err); /* consumes err */
-            rejected += 1;
-        }
-        (*client).pending_count = 0;
-        mcp_maybe_disarm_timeout(client);
-        if rejected > 0 {
-            sofuu_flush_jobs(ctx);
-        }
-        if nread != uv::UV_EOF as isize && !(*client).connect_promise.is_null() {
-            /* A read ERROR (not a clean EOF) also means the initialize
-             * handshake can never complete. A clean EOF is left to the exit
-             * callback, which reports the child's exit code and stderr — a
-             * better diagnosis than "disconnected". */
-            let err = mcp_error_value(ctx, MCP_ERR_TRANSPORT_LOST, "MCP server disconnected", None);
-            sofuu_promise_reject((*client).connect_promise, err); /* consumes err */
-            sofuu_flush_jobs(ctx);
-            (*client).connect_promise = ptr::null_mut();
+        if (*client).connect_promise.is_null() {
+            mcp_reject_peer(client, MCP_ERR_TRANSPORT_LOST,
+                            "MCP server disconnected: stdout closed before the response arrived");
+            sofuu_flush_jobs((*client).ctx);
+        } else {
+            // Let the exit callback retain the exit/stderr diagnostic.
+            // If the peer stays alive after closing stdout, stop it within
+            // the same finite disconnect grace period.
+            mcp_stop(client, false);
         }
     }
 
@@ -1175,6 +1217,12 @@ unsafe extern "C" fn mcp_on_alloc(_h: *mut UvHandle, suggested: usize, buf: *mut
 unsafe extern "C" fn mcp_on_exit(_proc: *mut UvProcess, exit_status: i64, term_signal: c_int) {
     let pid = uv::uv_process_get_pid(_proc);
     if pid > 0 {
+        #[cfg(unix)]
+        if pid > 1 {
+            // A cooperative leader may exit while one of its descendants
+            // still holds the stdio pipes open.
+            libc::kill(-pid, libc::SIGKILL);
+        }
         crate::rt::orphan_guard::untrack(pid as u32);
         if let Ok(mut lock) = ACTIVE_MCP_CHILDREN.lock() {
             lock.retain(|&p| p != pid);
@@ -1294,7 +1342,7 @@ unsafe extern "C" fn js_mcp_call(
 
     /* M1d: optional call timeout — `{timeoutMs:N}` or a bare number as the
      * third argument. Clamped to 10 minutes. */
-    let mut timeout_ms: u64 = 0;
+    let mut timeout_ms: u64 = 45_000;
     if argc > 2 {
         let opt = *argv.add(2);
         if qjs::is_object(opt) {
@@ -1302,14 +1350,14 @@ unsafe extern "C" fn js_mcp_call(
             if qjs::sofuu_js_is_number(tv) != 0 {
                 let mut f: f64 = 0.0;
                 if qjs::JS_ToFloat64(ctx, &mut f, tv) == 0 && f > 0.0 {
-                    timeout_ms = f as u64;
+                    timeout_ms = (f as u64).max(1);
                 }
             }
             qjs::sofuu_js_free_value(ctx, tv);
         } else if qjs::sofuu_js_is_number(opt) != 0 {
             let mut f: f64 = 0.0;
             if qjs::JS_ToFloat64(ctx, &mut f, opt) == 0 && f > 0.0 {
-                timeout_ms = f as u64;
+                timeout_ms = (f as u64).max(1);
             }
         }
         if timeout_ms > 600_000 {
@@ -1428,9 +1476,7 @@ unsafe extern "C" fn js_mcp_disconnect(
                 lock.retain(|&p| p != pid);
             }
         }
-        /* One guarded SIGTERM to the child's own pid: repeated disconnects are
-         * harmless, and no path can signal the caller's process group. */
-        unsafe { terminate_mcp_child((*client).process) };
+        mcp_stop(client, false);
     }
     qjs::sofuu_js_undefined()
 }
@@ -1952,6 +1998,7 @@ unsafe extern "C" fn js_mcp_connect(
         pending_count: 0,
         timeout_timer: ptr::null_mut(),
         timer_armed: 0,
+        stop_deadline: None,
         initialized: 0,
         initialize_id: 0,
         caps_sampling: 0,
@@ -2191,6 +2238,10 @@ unsafe extern "C" fn js_mcp_connect(
     (*client_ptr).pending[0].id = init_id;
     (*client_ptr).pending[0].promise = ptr::null_mut(); /* handled via connect_promise */
     (*client_ptr).pending[0].ctx = ctx;
+    const INITIALIZE_MS: u64 = 5_000;
+    (*client_ptr).pending[0].timeout_ms = INITIALIZE_MS;
+    (*client_ptr).pending[0].deadline =
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(INITIALIZE_MS));
     (*client_ptr).pending_count = 1;
 
     let rc = mcp_client_send(client_ptr, init_msg.as_bytes());
@@ -2212,7 +2263,10 @@ unsafe extern "C" fn js_mcp_connect(
             (*client_ptr).connect_promise = ptr::null_mut();
         }
         (*client_ptr).pending_count = 0;
+        mcp_stop(client_ptr, true);
         sofuu_flush_jobs(ctx);
+    } else {
+        mcp_arm_timeout(client_ptr);
     }
 
     promise
@@ -2820,7 +2874,7 @@ fn mcp_cursor(params: &Option<serde_json::Value>) -> usize {
 
 fn mcp_page_start(total: usize, cursor: usize, size: usize) -> (usize, usize) {
     let start = cursor.min(total);
-    (start, (start + size).min(total))
+    (start, start.saturating_add(size).min(total))
 }
 
 /// Handle ONE JSON-RPC message and RETURN its response line.
@@ -3185,6 +3239,17 @@ unsafe fn mcp_server_handle_message(srv: *mut McpServer, input: &str) -> Option<
 
     /* --- tools/call (M3: tool failures are in-band isError) --- */
     } else if method == "tools/call" {
+        for (point, rpc_code) in [
+            ("tool.invalid", -32602),
+            ("tool.denied", MCP_ERR_POLICY_DENIED),
+            ("tool.timeout", MCP_ERR_TIMEOUT),
+        ] {
+            if let Some(fault) = crate::rt::fault_inject::take_boundary(point) {
+                let data = serde_json::json!({"code":fault.code});
+                return Some(jsonrpc_error_data_cstr(req_id, rpc_code, &fault.message, &data)
+                    .to_string_lossy().into_owned());
+            }
+        }
         /* H-10: `params.name` must name a registered tool and its
          * `arguments` must satisfy that tool's inputSchema BEFORE anything
          * is dispatched. The old code ran whatever arrived (`echo {}` with
@@ -4596,6 +4661,7 @@ mod tests {
                 pending_count: 0,
                 timeout_timer: ptr::null_mut(),
                 timer_armed: 0,
+                stop_deadline: None,
                 initialized: 0,
                 initialize_id: 0,
                 caps_sampling: 0,
@@ -4718,6 +4784,7 @@ mod tests {
                 pending_count: 0,
                 timeout_timer: ptr::null_mut(),
                 timer_armed: 0,
+                stop_deadline: None,
                 initialized: 0,
                 initialize_id: 0,
                 caps_sampling: 0,

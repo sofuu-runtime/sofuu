@@ -111,10 +111,7 @@ pub fn validate_grant(family: &str, backend: &str) -> Result<(), Denial> {
         return Ok(());
     }
     let fam = crate::sfs::caps::family_of(family);
-    if fam == "memory" && (name == "ephemeral" || name == "durable" || name.starts_with("file:") || name.starts_with("path:")) {
-        return Ok(());
-    }
-    if fam == "alert" && (matches!(name, "stdout" | "stderr") || name.starts_with("file:")) {
+    if crate::sfs::caps::supports_builtin_backend(fam, name) {
         return Ok(());
     }
     if name == "sim" {

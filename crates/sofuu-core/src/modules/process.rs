@@ -399,20 +399,13 @@ unsafe fn install_sigaction(signum: c_int, handler: extern "C" fn(c_int)) {
 #[cfg(target_os = "windows")]
 unsafe fn install_sigaction(_signum: c_int, _handler: extern "C" fn(c_int)) {}
 
-/// CLI hard stop (RUST-side, binary only): make SIGINT end the process with
-/// the conventional 130 even when the JS thread is blocked inside a tool.
-///
-/// SIGTERM already works because nothing installs a handler for it (default
-/// disposition → killed → rc 143). SIGINT used to relay on the same, but once
-/// the loop-owned dispatch path is the only exit, a run blocked in a tool
-/// (bash/exec/fetch) never reaches process_dispatch_pending_signals() and the
-/// flag just sat there — the process hung until SIGKILL.
+/// CLI hard stop (binary only): exit with 130 for SIGINT or 143 for SIGTERM
+/// even when the JS loop is blocked inside a tool or waiting on I/O.
 ///
 /// The handler stores a flag (async-signal-safe) exactly like process.on
 /// ('SIGINT') does, so the loop's dispatch still runs the JS handler or the
 /// graceful exit(130) when it CAN run; a watchdog thread force-exits 130 when
-/// the flag has stayed set, i.e. when the loop is blocked and can never
-/// dispatch it. SIGTERM is deliberately left untouched (rc 143).
+/// the flag has stayed set, i.e. when the loop is blocked and cannot dispatch it.
 #[cfg(not(target_os = "windows"))]
 pub fn cli_install_sigint_stop() {
     // Self-pipe: the handler writes one byte so the watchdog can block in
@@ -425,9 +418,9 @@ pub fn cli_install_sigint_stop() {
             for fd in fds {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
-            let flags = libc::fcntl(fds[1], libc::F_GETFL);
-            let _ = libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
         SIGINT_WAKE_FD.store(fds[1], Ordering::SeqCst);
     }
@@ -468,12 +461,16 @@ pub fn cli_install_sigint_stop() {
             let sigint = GOT_SIGINT.load(Ordering::SeqCst) != 0;
             let sigterm = GOT_SIGTERM.load(Ordering::SeqCst) != 0;
             if sigint || sigterm {
-                let t0 = *since.get_or_insert_with(std::time::Instant::now);
+                let t0 = *since.get_or_insert_with(|| {
+                    crate::rt::host_poke::wake_loop();
+                    std::time::Instant::now()
+                });
                 if t0.elapsed() >= std::time::Duration::from_millis(GRACE_MS as u64) {
                     // _exit, not exit: atexit handlers would run concurrently
                     // with the blocked JS thread. The kernel closes every fd
                     // (listeners included), so nothing is left half-open.
                     crate::rt::process_spawn::kill_all_live_children();
+                    crate::rt::runtime_control::cleanup_current_files();
                     let code: i32 = if sigterm && !sigint { 143 } else { 130 };
                     unsafe { libc::_exit(code) };
                 }

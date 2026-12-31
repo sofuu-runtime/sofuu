@@ -382,21 +382,32 @@ unsafe extern "C" fn sandbox_console_fn(
     if opaque.is_null() {
         return qjs::sofuu_js_undefined();
     }
+    // SAFETY: `opaque` was registered on this sandbox context as a live `SandboxContextState`.
     let st = unsafe { &mut *(opaque as *mut SandboxContextState) };
     let level_idx = (magic.clamp(0, 4)) as usize;
 
     let mut parts: Vec<String> = Vec::new();
-    for i in 0..argc {
-        let v = unsafe { *argv.add(i as usize) };
-        let cstr = unsafe { qjs::sofuu_js_to_cstring(ctx, v) };
-        if !cstr.is_null() {
-            let mut s = unsafe { CStr::from_ptr(cstr) }.to_string_lossy().into_owned();
-            if s.len() > SANDBOX_MAX_LOG_LINE_BYTES {
-                s.truncate(SANDBOX_MAX_LOG_LINE_BYTES);
-                s.push('…');
+    if argc > 0 && !argv.is_null() {
+        for i in 0..argc {
+            // SAFETY: `0 <= i < argc` and `argv` is non-null.
+            let v = unsafe { *argv.add(i as usize) };
+            // SAFETY: `ctx` is live and `v` is a borrowed QuickJS argument.
+            let cstr = unsafe { qjs::sofuu_js_to_cstring(ctx, v) };
+            if !cstr.is_null() {
+                // SAFETY: QuickJS returned a valid NUL-terminated C string.
+                let mut s = unsafe { CStr::from_ptr(cstr) }.to_string_lossy().into_owned();
+                if s.len() > SANDBOX_MAX_LOG_LINE_BYTES {
+                    let mut end = SANDBOX_MAX_LOG_LINE_BYTES;
+                    while end > 0 && !s.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    s.truncate(end);
+                    s.push('…');
+                }
+                parts.push(s);
+                // SAFETY: releases the C string allocated by `sofuu_js_to_cstring`.
+                unsafe { qjs::sofuu_js_free_cstring(ctx, cstr) };
             }
-            parts.push(s);
-            unsafe { qjs::sofuu_js_free_cstring(ctx, cstr) };
         }
     }
 
@@ -601,40 +612,30 @@ unsafe fn inject_globals_json(ctx: *mut JSContext, json_str: &str) -> Result<(),
     if json_str.trim().is_empty() || json_str == "{}" {
         return Ok(());
     }
-    let parsed = unsafe { json_parse(ctx, json_str)? };
-    if !unsafe { qjs::is_object(parsed) } {
-        unsafe { qjs::sofuu_js_free_value(ctx, parsed) };
-        return Ok(());
-    }
-
-    let global = unsafe { qjs::sofuu_js_get_global_object(ctx) };
-    let mut len: u32 = 0;
-    let mut tab: *mut qjs::JSPropertyEnum = std::ptr::null_mut();
-    if unsafe {
-        qjs::JS_GetOwnPropertyNames(
-            ctx,
-            &mut tab,
-            &mut len,
-            parsed,
-            (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK) as c_int,
-        )
-    } == 0
-    {
-        for i in 0..len {
-            let prop = unsafe { *tab.add(i as usize) };
-            let key_cstr = unsafe { qjs::JS_AtomToCString(ctx, prop.atom) };
-            if !key_cstr.is_null() {
-                let val = unsafe { qjs::sofuu_js_get_property(ctx, parsed, prop.atom) };
-                unsafe { qjs::sofuu_js_set_property_str(ctx, global, key_cstr, val) };
-                unsafe { qjs::JS_FreeCString(ctx, key_cstr) };
-            }
-            unsafe { qjs::JS_FreeAtom(ctx, prop.atom) };
-        }
-        unsafe { qjs::js_free(ctx, tab as *mut c_void) };
-    }
+    // SAFETY: the session owns this context. Values and atom references
+    // remain rooted through the setter, including when it throws.
     unsafe {
-        qjs::sofuu_js_free_value(ctx, parsed);
-        qjs::sofuu_js_free_value(ctx, global);
+        let ctx_ptr = qjs::CtxPtr::new(ctx);
+        let parsed = qjs::Rooted::new(ctx_ptr, json_parse(ctx, json_str)?);
+        if !qjs::is_object(parsed.as_value()) {
+            return Ok(());
+        }
+        let global = qjs::Rooted::new(ctx_ptr, qjs::sofuu_js_get_global_object(ctx));
+        let names = qjs::PropertyNames::get(
+            ctx_ptr, parsed.as_value(), qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_SYMBOL_MASK,
+        ).ok_or_else(|| take_exception_message(ctx))?;
+        for atom in names.atoms() {
+            let key = qjs::JS_AtomToCString(ctx, atom);
+            if key.is_null() {
+                return Err(take_exception_message(ctx));
+            }
+            let value = qjs::sofuu_js_get_property(ctx, parsed.as_value(), atom);
+            let rc = qjs::sofuu_js_set_property_str(ctx, global.as_value(), key, value);
+            qjs::JS_FreeCString(ctx, key);
+            if rc < 0 {
+                return Err(take_exception_message(ctx));
+            }
+        }
     }
     Ok(())
 }
@@ -879,7 +880,7 @@ impl SandboxSession {
     unsafe fn arm_interrupts(&mut self, run_config: &SandboxConfig, start: Instant, resume: bool) {
         let st = unsafe { &mut *self.interrupt_state };
         st.ctx = self.ctx;
-        st.deadline = run_config.timeout.map(|d| start + d);
+        st.deadline = run_config.timeout.map(|d| start.checked_add(d).unwrap_or(start));
         st.fuel_limit = run_config.fuel_limit;
         if !resume {
             st.fuel_consumed = 0;
@@ -1562,7 +1563,7 @@ unsafe fn serialize_val_to_json(ctx: *mut JSContext, val: JSValue) -> Option<Str
 
 fn deadline_passed(cfg: &SandboxConfig, start: Instant) -> bool {
     match cfg.timeout {
-        Some(d) => Instant::now() >= start + d,
+        Some(d) => start.checked_add(d).is_none_or(|deadline| Instant::now() >= deadline),
         None => false,
     }
 }
@@ -2387,21 +2388,12 @@ unsafe fn parse_options(
         // ── globals: data → JSON, top-level functions → bridges ──
         let globals_val = get(ctx, opts_val, c"globals".as_ptr());
         if qjs::is_object(globals_val) {
-            let mut len: u32 = 0;
-            let mut tab: *mut qjs::JSPropertyEnum = std::ptr::null_mut();
-            if qjs::JS_GetOwnPropertyNames(
-                ctx,
-                &mut tab,
-                &mut len,
-                globals_val,
-                1, // JS_GPN_STRING_MASK
-            ) == 0
-            {
-                for i in 0..len {
-                    let prop = *tab.add(i as usize);
-                    let key = qjs::JS_AtomToCString(ctx, prop.atom);
+            let ctx_ptr = qjs::CtxPtr::new(ctx);
+            if let Some(names) = qjs::PropertyNames::get(ctx_ptr, globals_val, qjs::JS_GPN_STRING_MASK) {
+                for atom in names.atoms() {
+                    let key = qjs::JS_AtomToCString(ctx, atom);
                     if !key.is_null() {
-                        let v = qjs::sofuu_js_get_property(ctx, globals_val, prop.atom);
+                        let v = qjs::sofuu_js_get_property(ctx, globals_val, atom);
                         if qjs::JS_IsFunction(ctx, v) != 0 {
                             let name = CStr::from_ptr(key).to_string_lossy().into_owned();
                             bridges.push((name, v)); // ownership moves to the bridge
@@ -2410,9 +2402,7 @@ unsafe fn parse_options(
                         }
                         qjs::JS_FreeCString(ctx, key);
                     }
-                    qjs::JS_FreeAtom(ctx, prop.atom);
                 }
-                qjs::js_free(ctx, tab as *mut c_void);
             }
 
             let json_val = qjs::JS_JSONStringify(

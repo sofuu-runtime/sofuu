@@ -126,7 +126,12 @@ unsafe extern "C" fn js_session_write_file(
         )),
         None => p.to_path_buf(),
     };
-    let ok = std::fs::write(&tmp, text.as_bytes()).is_ok() && std::fs::rename(&tmp, p).is_ok();
+    let ok = std::fs::write(&tmp, text.as_bytes()).is_ok()
+        && crate::rt::fault_inject::take_boundary("session.write").is_none()
+        && std::fs::rename(&tmp, p).is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+    }
     qjs::sofuu_js_new_int32(ctx, if ok { 1 } else { 0 })
 }
 

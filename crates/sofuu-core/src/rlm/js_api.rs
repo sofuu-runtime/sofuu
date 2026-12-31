@@ -686,16 +686,6 @@ pub unsafe extern "C" fn sofuu_rust_register_engine_js(ctx: *mut c_void) {
         // `__sofuu_driver_load` for the bytecode on first touch, so a
         // `sofuu eval "1+1"` pays for rlm/agent/tools only.
         install_lazy_drivers(ctx);
-        /* PLAN-ADAPTIVE-COORDINATOR L3: a QTSQ-free build has no in-process
-         * `sofuu.memory`, so the portable W_BRAIN worker is the memory
-         * backend. The shim installs the same open/remember/recall shape the
-         * drivers already probe; the first access spawns the child. A QTSQ
-         * build installs the same shim but `install()` still defaults to the
-         * native brain; `SOFUU_BRAIN_WORKER=1` forces the worker. */
-        #[cfg(unix)]
-        {
-            crate::rt::brain_binding::install(ctx)
-        };
     }
 }
 
@@ -793,6 +783,8 @@ unsafe extern "C" fn js_native_load(
         None => return qjs::sofuu_js_undefined(),
     };
     let ok = match key.as_str() {
+        #[cfg(unix)]
+        "memory-worker" => unsafe { crate::rt::brain_binding::install(ctx) },
         "memory" => {
             // SAFETY: ctx is the live engine context.
             unsafe { crate::rt::memory::mod_memory_register(ctx) };
@@ -839,8 +831,16 @@ unsafe fn install_lazy_drivers(ctx: *mut JSContext) {
     // QTSQ the eager path installs typed-refusal stubs (fail-closed); a lazy
     // getter whose loader is a compiled-out no-op would turn those refusals
     // into `undefined` and break the capability contract.
-    #[cfg(has_qtsq)]
-    props.push_str("lazyNative(['memory', 'brain'], 'memory');");
+    let memory_loader = if cfg!(has_qtsq) { Some("memory") } else { None };
+    #[cfg(unix)]
+    let memory_loader = if crate::rt::brain_binding::uses_worker() {
+        Some("memory-worker")
+    } else {
+        memory_loader
+    };
+    if let Some(key) = memory_loader {
+        props.push_str(&format!("lazyNative(['memory', 'brain'], {key:?});"));
+    }
     let script = format!(
         r#"(function(){{
   var S = globalThis.sofuu;
@@ -1015,7 +1015,7 @@ unsafe fn install_lazy_drivers(ctx: *mut JSContext) {
 /// same set plus the JS drivers; this is the bare-primitive half, used by the
 /// real-model coverage in `real_model.rs` to drive an episode through the
 /// wire without the shipped driver.
-#[cfg(test)]
+#[cfg(all(test, feature = "infer"))]
 pub(crate) fn register_primitives(ctx: *mut JSContext) {
     // SAFETY: ctx is the caller's live context; all fns are 'static.
     unsafe {

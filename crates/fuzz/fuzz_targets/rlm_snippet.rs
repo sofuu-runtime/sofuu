@@ -38,7 +38,7 @@ fuzz_target!(|data: &[u8]| {
         let s = g.as_mut().expect("sandbox present");
         // Short per-eval slice: a `while(1){}` input costs 200ms, not 60s.
         s.reset_eval_deadline(Duration::from_millis(200));
-        let outcome = s.eval_snippet(&src, &[]);
+        let outcome = s.eval_snippet(&src, &[], &[]);
         if matches!(outcome, Outcome::Error { .. }) {
             // Possibly poisoned (interrupt/OOM) — don't reuse it.
             *g = Some(fresh());

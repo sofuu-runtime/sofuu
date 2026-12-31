@@ -23,7 +23,10 @@ pub fn unsupported_construct(src: &str) -> Option<(&'static str, usize, usize)> 
                 } else {
                     skip_block_comment(b, i, len)
                 };
-                let comment = &src[i..end];
+                let Some(comment) = src.get(i..end) else {
+                    i = end.max(i + 1);
+                    continue;
+                };
                 if comment.split_whitespace().any(|part| matches!(part, "@jsx" | "@jsxFrag" | "@jsxRuntime" | "@jsxImportSource")) {
                     let pos = i + comment.find("@jsx").unwrap_or(0);
                     let (line, col) = source_location(src, pos);
@@ -65,12 +68,16 @@ pub fn unsupported_construct(src: &str) -> Option<(&'static str, usize, usize)> 
                     None
                 } else {
                     let close = skip_balanced(b, open, len, b'{', b'}');
-                    let literal = close > open + 1 && b.get(close - 1) == Some(&b'}')
-                        && enum_to_object(&src[start..end], &src[open + 1..close - 1]).is_some();
-                    let prefix = &src[stmt_prefix_start(b, i)?..i];
+                    let literal = close > open + 1
+                        && b.get(close - 1) == Some(&b'}')
+                        && src.get(start..end).zip(src.get(open + 1..close - 1))
+                            .is_some_and(|(n, body)| enum_to_object(n, body).is_some());
+                    let Some(prefix) = src.get(stmt_prefix_start(b, i)?..i) else {
+                        return None;
+                    };
                     if prefix.split_whitespace().any(|word| word == "const") {
                         Some("const enum")
-                    } else if !enums.insert(&src[start..end]) {
+                    } else if src.get(start..end).is_some_and(|n| !enums.insert(n)) {
                         Some("enum merging")
                     } else if literal {
                         None
@@ -97,7 +104,11 @@ pub fn unsupported_construct(src: &str) -> Option<(&'static str, usize, usize)> 
 }
 
 fn source_location(src: &str, offset: usize) -> (usize, usize) {
-    let before = &src[..offset];
+    let mut end = offset.min(src.len());
+    while end > 0 && !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &src[..end];
     let line = 1 + before.bytes().filter(|&b| b == b'\n').count();
     let col = 1 + before.rsplit('\n').next().map_or(0, |s| s.chars().count());
     (line, col)
@@ -1083,18 +1094,24 @@ fn rewrite_enums(src: &str) -> String {
             i += 1;
             continue;
         }
-        let name = &src[name_start..q];
+        let Some(name) = src.get(name_start..q) else {
+            i += 1;
+            continue;
+        };
         q = skip_ws(b, q, len);
         if q >= len || b[q] != b'{' {
             i += 1;
             continue;
         }
         let close = skip_balanced(b, q, len, b'{', b'}');
-        if close <= q + 1 || close > len {
+        if close <= q + 1 || close > len || b.get(close - 1) != Some(&b'}') {
             i += 1;
             continue;
         }
-        let body = &src[q + 1..close - 1];
+        let Some(body) = src.get(q + 1..close - 1) else {
+            i += 1;
+            continue;
+        };
 
         let Some(replacement) = enum_to_object(name, body) else {
             i += 1;
@@ -1113,14 +1130,26 @@ fn rewrite_enums(src: &str) -> String {
             declare
         };
 
-        out.push_str(&src[last..decl_start]);
+        let Some(head) = src.get(last..decl_start) else {
+            i = close;
+            continue;
+        };
+        let Some(decl_prefix) = src.get(decl_start..i) else {
+            i = close;
+            continue;
+        };
+        let Some(decl_full) = src.get(decl_start..close) else {
+            i = close;
+            continue;
+        };
+        out.push_str(head);
         if !is_declare {
-            if src[decl_start..i].split_whitespace().any(|word| word == "export") {
+            if decl_prefix.split_whitespace().any(|word| word == "export") {
                 out.push_str("export ");
             }
             out.push_str(&replacement);
         }
-        for _ in src[decl_start..close].bytes().filter(|c| *c == b'\n') {
+        for _ in decl_full.bytes().filter(|c| *c == b'\n') {
             out.push('\n');
         }
         last = close;
@@ -1723,5 +1752,14 @@ mod tests {
         assert!(unsupported_construct(r#"enum E { A = 'a' + 'b' }"#).is_some());
         assert!(unsupported_construct("const r = /@name/; const x: number = 4;").is_none());
         assert!(unsupported_construct("const x = <a>Twitter (@name) or mail@domain</a>;").is_none());
+    }
+
+    #[test]
+    fn strip_unclosed_enum_with_trailing_utf8_never_panics() {
+        // Reproducer from H3 libFuzzer ts_strip crash (2981abd4...).
+        let input = ";enum c{N\u{0}\u{0}\u{0}\u{fffd}\u{fffd}";
+        let out = strip(input);
+        assert!(out.contains("enum c"), "{out:?}");
+        assert!(unsupported_construct(input).is_some());
     }
 }

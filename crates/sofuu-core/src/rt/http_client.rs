@@ -199,6 +199,8 @@ struct FetchReq {
     /* Manual redirect state (net-4/net-5/P1-3): FOLLOWLOCATION is off, so
      * check_multi_info_global re-issues 3xx hops itself. */
     hops: c_int,
+    deadline: std::time::Instant,
+    injected_body_error: Option<String>,
     /* 1 once opensocket_cb refused a link-local/metadata address (net-4). */
     refused: c_int,
     /* H-02(b) (AUDIT-2026-10-29): the network policy, resolved ONCE per fetch
@@ -1362,6 +1364,10 @@ unsafe extern "C" fn write_body_cb(
     if !valid_req(req) {
         return 0;
     }
+    if let Some(fault) = crate::rt::fault_inject::take_boundary("fetch.drop_mid_stream") {
+        (*req).injected_body_error = Some(fault.message);
+        return 0;
+    }
     /* Keep the full body for text()/json()/arrayBuffer() — capped so a
      * misbehaving endpoint cannot exhaust memory. js-9: the caller may
      * lower the cap per request (maxBodyBytes); crossing it aborts the
@@ -1445,6 +1451,10 @@ unsafe extern "C" fn write_header_cb(
     if (*req).resp.is_null() && is_header_line {
         let mut status: c_long = 0;
         curl::curl_easy_getinfo((*req).easy, curl::CURLINFO_RESPONSE_CODE, &mut status as *mut c_long);
+        if let Some(fault) = fetch_status_fault(status) {
+            (*req).injected_body_error = Some(fault.message);
+            return 0;
+        }
         if !(300..400).contains(&status) {
             let mut final_url: *mut c_char = ptr::null_mut();
             curl::curl_easy_getinfo((*req).easy, curl::CURLINFO_EFFECTIVE_URL, &mut final_url);
@@ -1461,6 +1471,14 @@ unsafe extern "C" fn write_header_cb(
         }
     }
     n
+}
+
+fn fetch_status_fault(status: c_long) -> Option<crate::rt::boundary::BoundaryEnvelope> {
+    match status {
+        429 => crate::rt::fault_inject::take_boundary("fetch.429"),
+        503 => crate::rt::fault_inject::take_boundary("fetch.503"),
+        _ => None,
+    }
 }
 
 /// Enqueue a chunk (called from the curl write callback, loop thread).
@@ -1649,8 +1667,17 @@ unsafe fn check_multi_info_global() {
                  * NOT touch the promise again: reject frees the handle
                  * (promise.rs memory contract), so a second settle would be
                  * a use-after-free. */
+                let injected_status = if (*req).resp.is_null() {
+                    fetch_status_fault(status)
+                } else {
+                    None
+                };
                 let mut rejected = false;
-                if (*req).resp.is_null() && (300..400).contains(&status) {
+                if let Some(fault) = injected_status {
+                    sofuu_promise_reject((*req).promise, new_fetch_error(ctx, &fault.message));
+                    rejected = true;
+                }
+                if !rejected && (*req).resp.is_null() && (300..400).contains(&status) {
                     let cur_url = if final_url.is_null() {
                         String::new()
                     } else {
@@ -1742,8 +1769,14 @@ unsafe fn check_multi_info_global() {
                     CString::new(CStr::from_ptr(curl::curl_easy_strerror(return_code)).to_bytes())
                         .unwrap_or_default()
                 };
-                let err = qjs::JS_NewError(ctx);
-                qjs::sofuu_js_set_property_str(ctx, err, c"message".as_ptr(), qjs::sofuu_js_new_string(ctx, msg_c.as_ptr()));
+                let msg = if let Some(fault) = (*req).injected_body_error.take() {
+                    fault
+                } else if return_code == curl::CURLE_OPERATION_TIMEDOUT {
+                    format!("E_TIMEOUT: {}", msg_c.to_string_lossy())
+                } else {
+                    msg_c.to_string_lossy().into_owned()
+                };
+                let err = new_fetch_error(ctx, &msg);
                 // boundary-v1: classify pre-dispatch vs post-dispatch curl failures
                 // so drops after bytes may have left the process never trigger silent retries.
                 let env = if (*req).refused != 0 {
@@ -1791,7 +1824,7 @@ unsafe fn check_multi_info_global() {
                     (*resp).errored = 1;
                     /* P1-5: capture curl's error text — every consume surface
                      * rejects with this instead of ending cleanly. */
-                    (*resp).err_msg = Some(msg_c.to_string_lossy().into_owned());
+                    (*resp).err_msg = Some(msg);
                     if (*resp).finalized != 0 {
                         /* P1-2: same park as the DONE path — the JS object was
                          * collected mid-transfer, so the error path must not
@@ -1911,59 +1944,12 @@ unsafe extern "C" fn start_timeout(_multi: *mut CurlM, timeout_ms: c_long, _user
 
 // ── SSRF guards + manual redirect machinery (net-4 / net-5 / net-6 / P1-3) ──
 
-/// Entry-level URL guard: loopback, RFC 1918 private subnets, and cloud-metadata
-/// IPs are refused by default unless loopback is allowed explicitly.
-fn ssrf_url_reject(url: &str, policy_loop_ok: bool) -> Option<&'static str> {
-    /* JR-092 (AUDIT-2026-11-08): a set-but-false switch (SOFUU_ALLOW_LOOPBACK=0)
-     * used to switch the guard OFF; only a truthy value may. */
-    if crate::rt::policy::env_truthy("SOFUU_WEB_ALLOW_INTERNAL") {
-        return None;
-    }
-    /* SOFUU_ALLOW_LOOPBACK=1 permits LOOPBACK only; the metadata endpoint and
-     * private ranges stay refused (JR-090/JR-092). */
-    let loop_ok = policy_loop_ok || crate::rt::policy::env_truthy("SOFUU_ALLOW_LOOPBACK");
-    if let Some((_scheme, authority, _path)) = url_parts(url) {
-        let host = authority.rsplit('@').next().unwrap_or(authority);
-        /* JR-092: [::1] used to fall through — splitting an authority on the
-         * first colon turns "[::1]:8080" into "[", which parses as nothing.
-         * A bracketed host is parsed between the brackets instead. */
-        let host_no_port = if let Some(rest) = host.strip_prefix('[') {
-            match rest.find(']') {
-                Some(end) => &rest[..end],
-                None => rest,
-            }
-        } else {
-            host.split(':').next().unwrap_or(host)
-        };
-        if host_no_port.eq_ignore_ascii_case("localhost") || host_no_port.ends_with(".localhost") {
-            if loop_ok {
-                return None;
-            }
-            return Some("fetch blocked: loopback host refused (localhost) — set SOFUU_ALLOW_LOOPBACK=1 to permit it");
-        }
-        if let Ok(ip) = host_no_port.parse::<std::net::IpAddr>() {
-            if let Some(class) = crate::rt::policy::ip_internal_class(ip) {
-                if class == "loopback" && loop_ok {
-                    return None;
-                }
-                /* JR-090: the refusal names the class it refused, so a
-                 * loopback dev server is not reported as a metadata IP. */
-                return Some(match class {
-                    "cloud metadata" => "fetch blocked: cloud metadata address refused (169.254.169.254)",
-                    "loopback" => "fetch blocked: loopback address refused — set SOFUU_ALLOW_LOOPBACK=1 to permit it",
-                    "private" => "fetch blocked: private network address refused (RFC 1918)",
-                    "CGNAT" => "fetch blocked: CGNAT address refused (100.64.0.0/10)",
-                    "link-local" => "fetch blocked: link-local address refused",
-                    "unique-local" => "fetch blocked: unique-local IPv6 address refused (fc00::/7)",
-                    "unspecified" => "fetch blocked: unspecified address refused",
-                    "broadcast" => "fetch blocked: broadcast address refused",
-                    _ => "fetch blocked: internal network address refused",
-                });
-            }
-        }
-    }
-    None
-}
+#[path = "http_url.rs"]
+mod http_url;
+use http_url::{
+    extract_location, host_and_port, origin_of, pin_entry, resolve_location, scheme_ok,
+    ssrf_url_reject, url_parts,
+};
 
 /// M3.4: publish the active libcurl/TLS posture and PQC LAN build state for
 /// sofuu doctor --json. The PQC-LAN route lives behind the opt-in feature;
@@ -1987,156 +1973,17 @@ unsafe fn policy_loopback_ok(ctx: *mut JSContext) -> bool {
     crate::rt::policy::loopback_allowed(&p)
 }
 
-/// fetch only speaks http(s) (web.js's own guard mirrors this).
-fn scheme_ok(url: &str) -> bool {
-    let low = url.to_ascii_lowercase();
-    low.starts_with("http://") || low.starts_with("https://")
-}
-
-/// (scheme, authority, path+query without fragment) for an http(s) URL.
-/// None when the URL has no scheme, a non-http scheme, or an empty
-/// authority (e.g. `http:///x`).
-fn url_parts(url: &str) -> Option<(&str, &str, &str)> {
-    let (s, rest) = url.split_once("://")?;
-    let sl = s.to_ascii_lowercase();
-    if sl != "http" && sl != "https" {
-        return None;
-    }
-    let no_frag = rest.split('#').next().unwrap_or(rest);
-    match no_frag.find('/') {
-        Some(i) => Some((s, &no_frag[..i], &no_frag[i..])),
-        None => Some((s, no_frag, "/")),
-    }
-}
-
-/// scheme://authority (lowercased, scheme included so an https→http
-/// downgrade also counts as an origin change). None when the URL does not
-/// parse to a non-empty authority. Over-matching (case differences) errs
-/// safe: credentials get stripped one hop early.
-fn origin_of(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let low = scheme.to_ascii_lowercase();
-    if low != "http" && low != "https" {
-        return None;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return None;
-    }
-    Some(format!("{}://{}", low, authority.to_ascii_lowercase()))
-}
-
-/// RFC 3986 §5.2.4 remove_dot_segments over a URL path.
-fn remove_dot_segments(path: &str) -> String {
-    let mut segs: Vec<&str> = Vec::new();
-    let mut trailing = false;
-    for seg in path.split('/').skip(1) {
-        match seg {
-            "" | "." => trailing = true,
-            ".." => {
-                segs.pop();
-                trailing = true;
-            }
-            s => {
-                segs.push(s);
-                trailing = false;
-            }
-        }
-    }
-    let mut out = String::new();
-    for s in &segs {
-        out.push('/');
-        out.push_str(s);
-    }
-    if trailing && !out.ends_with('/') {
-        out.push('/');
-    }
-    if out.is_empty() {
-        out.push('/');
-    }
-    out
-}
-
-/// Resolve a Location value against the current URL (RFC 3986 §5, relative
-/// reference rules). Absolute non-http(s) targets → None (net-4: no ftp://
-/// or file:// redirect targets). Dot segments are normalized in the result.
-fn resolve_location(cur: &str, loc_raw: &str) -> Option<String> {
-    let loc = loc_raw.trim();
-    let loc = loc.split('#').next().unwrap_or("");
-    if loc.is_empty() {
-        return None;
-    }
-    /* Absolute URI? ':' before any '/'. Non-http(s) absolute targets are
-     * refused — anything with a scheme that is not http(s) never resolves. */
-    let is_absolute = matches!(
-        loc.char_indices().find(|&(_, c)| c == ':' || c == '/'),
-        Some((_, ':'))
-    );
-    if is_absolute && !(loc.starts_with("http://") || loc.starts_with("https://")) {
-        return None;
-    }
-    let (scheme, auth, cur_path) = url_parts(cur)?;
-    let path_only = cur_path.split('?').next().unwrap_or("/");
-    let merged: String = if is_absolute {
-        loc.to_string()
-    } else if let Some(rest) = loc.strip_prefix("//") {
-        format!("{}://{}", scheme, rest)
-    } else if loc.starts_with('/') {
-        format!("{}://{}{}", scheme, auth, loc)
-    } else if loc.starts_with('?') {
-        format!("{}://{}{}{}", scheme, auth, path_only, loc)
-    } else {
-        let dir = match path_only.rfind('/') {
-            Some(i) => &path_only[..=i],
-            None => "/",
-        };
-        format!("{}://{}{}{}", scheme, auth, dir, loc)
-    };
-    /* Normalize dot segments in the final path (and only the path). */
-    let (s2, a2, p2) = url_parts(&merged)?;
-    if a2.is_empty() {
-        return None;
-    }
-    let (path, query) = match p2.find('?') {
-        Some(i) => (&p2[..i], &p2[i..]),
-        None => (p2, ""),
-    };
-    Some(format!("{}://{}{}{}", s2, a2, remove_dot_segments(path), query))
-}
-
-/// Pull the Location header value out of a raw header block
-/// (case-insensitive name match, first match wins, CR/LF trimmed).
-fn extract_location(headers: &[u8]) -> Option<String> {
-    for line in headers.split(|&b| b == b'\n') {
-        let line = if line.last() == Some(&b'\r') {
-            &line[..line.len() - 1]
-        } else {
-            line
-        };
-        if line.len() >= 9 && line[..9].eq_ignore_ascii_case(b"location:") {
-            return Some(String::from_utf8_lossy(&line[9..]).trim().to_string());
-        }
-    }
-    None
-}
-
 /// True when the address libcurl is about to connect to is link-local — the
 /// metadata class: 169.254/16, IPv4-mapped ::ffff:169.254/16, and
-/// fe80::/10. Wire-level guard: fires for EVERY connection (initial or
-/// redirect hop) on the resolved sockaddr, so alternate IPv4 encodings and
-/// DNS names that resolve into the range are covered with no URL parsing.
-/// sockaddr layout (probe-verified): sockaddr_in.sin_addr at addr+4,
-/// sockaddr_in6.sin6_addr at addr+8, both network byte order.
+/// fe80::/10.
 unsafe fn sockaddr_is_linklocal(sa: *const curl::CurlSockaddr) -> bool {
     let sa = &*sa;
     match sa.family {
         libc::AF_INET => sa.addrlen >= 6 && sa.addr[4] == 169 && sa.addr[5] == 254,
         libc::AF_INET6 => {
-            /* fe80::/10 */
             if sa.addrlen >= 10 && sa.addr[8] == 0xfe && (sa.addr[9] & 0xc0) == 0x80 {
                 return true;
             }
-            /* IPv4-mapped ::ffff:a.b.c.d */
             sa.addrlen >= 24
                 && sa.addr[8..18].iter().all(|&b| b == 0)
                 && sa.addr[18] == 0xff
@@ -2148,8 +1995,7 @@ unsafe fn sockaddr_is_linklocal(sa: *const curl::CurlSockaddr) -> bool {
     }
 }
 
-/// The IP libcurl is about to connect to, decoded from the resolved sockaddr
-/// (same probe-verified layout as sockaddr_is_linklocal).
+/// The IP libcurl is about to connect to, decoded from the resolved sockaddr.
 unsafe fn sockaddr_ip(sa: *const curl::CurlSockaddr) -> Option<std::net::IpAddr> {
     let sa = &*sa;
     match sa.family {
@@ -2174,21 +2020,11 @@ unsafe fn sockaddr_ip(sa: *const curl::CurlSockaddr) -> Option<std::net::IpAddr>
 }
 
 /// H-02(b): does the request's policy refuse the address curl resolved?
-/// Deliberately judged on the SOCKADDR, not on the URL host: a name that
-/// resolves to a denied/private address (and a redirect to one) is caught at
-/// the last moment before connect(2), with no extra DNS lookup.
 unsafe fn policy_refuses_ip(req: *mut FetchReq, ip: std::net::IpAddr) -> Option<&'static str> {
     if crate::rt::policy::ip_denied(&(*req).policy_deny_ips, ip) {
         return Some("R7.1/net.deny");
     }
     if (*req).policy_ssrf != 0 && crate::rt::policy::ip_is_internal(ip) {
-        /* SOFUU_ALLOW_LOOPBACK / net.allow_loopback is the documented escape
-         * hatch for local fixtures, and the URL-level gate honours it
-         * (policy_loopback_ok). The RESOLVED-address gate has to agree, or the
-         * hatch is a no-op for every name that resolves to 127.0.0.1 — which
-         * is how a memory-adapter conformance run died with E_PERMISSION_DENIED
-         * even though the operator had set it. It exempts loopback only:
-         * metadata, private, CGNAT and ULA stay refused. */
         let exempt = crate::rt::policy::ip_internal_class(ip) == Some("loopback")
             && policy_loopback_ok((*req).ctx);
         if !exempt {
@@ -2203,37 +2039,6 @@ unsafe fn policy_refuses_address(
     address: *mut curl::CurlSockaddr,
 ) -> Option<&'static str> {
     policy_refuses_ip(req, sockaddr_ip(address)?)
-}
-
-/// Split an http(s) URL authority into (host, port). Bracketed IPv6 literals
-/// are accepted; credentials stay out of the returned host.
-fn host_and_port(url: &str) -> Option<(String, u16)> {
-    let (scheme, authority, _path) = url_parts(url)?;
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
-    let default = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
-    if let Some(rest) = hostport.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let host = &rest[..end];
-        let tail = &rest[end + 1..];
-        let port = tail
-            .strip_prefix(':')
-            .map(|p| p.parse::<u16>().ok())
-            .unwrap_or(Some(default))?;
-        return Some((host.to_ascii_lowercase(), port));
-    }
-    match hostport.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-            Some((h.to_ascii_lowercase(), p.parse::<u16>().ok()?))
-        }
-        _ => Some((hostport.to_ascii_lowercase(), default)),
-    }
-}
-
-fn pin_entry(host: &str, port: u16, ip: std::net::IpAddr) -> String {
-    match ip {
-        std::net::IpAddr::V6(v6) => format!("{host}:{port}:[{v6}]"),
-        std::net::IpAddr::V4(v4) => format!("{host}:{port}:{v4}"),
-    }
 }
 
 /// M3.1: resolve a hostname once, validate EVERY address against the
@@ -2352,6 +2157,14 @@ fn new_fetch_error(ctx: *mut JSContext, msg: &str) -> JSValue {
             c"message".as_ptr(),
             qjs::sofuu_js_new_string(ctx, mc.as_ptr()),
         );
+        if let Some((code, _)) = msg.split_once(':') {
+            if code.starts_with("E_") && code.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
+                let code = CString::new(code).unwrap_or_default();
+                qjs::sofuu_js_set_property_str(
+                    ctx, err, c"code".as_ptr(), qjs::sofuu_js_new_string(ctx, code.as_ptr()),
+                );
+            }
+        }
         err
     }
 }
@@ -2385,6 +2198,13 @@ unsafe fn redirect_reissue(
     next_url: &str,
 ) -> Result<(), &'static str> {
     let easy = (*req).easy;
+    let budget = (*req).deadline.saturating_duration_since(std::time::Instant::now());
+    if budget.is_zero() {
+        return Err("E_TIMEOUT: fetch deadline exceeded before redirect");
+    }
+    if crate::rt::fault_inject::take_boundary("fetch.ssrf_redirect").is_some() {
+        return Err("E_POLICY_DENIED: injected fault at fetch.ssrf_redirect");
+    }
     if !scheme_ok(next_url) {
         return Err("fetch blocked: redirect target must be http(s)");
     }
@@ -2476,6 +2296,7 @@ unsafe fn redirect_reissue(
     pin_host_for_url(req, next_url)?;
     curl::curl_multi_remove_handle(curl_multi(), easy);
     curl::curl_easy_setopt(easy, curl::CURLOPT_URL, next_c.as_ptr());
+    curl::curl_easy_setopt(easy, curl::CURLOPT_TIMEOUT_MS as c_int, budget.as_millis().max(1) as c_long);
     /* net-12: an unchecked add failure left the transfer outside the multi
      * with nothing driving it — the promise pends forever and the FetchReq
      * leaks. On Err the caller rejects the promise and tears the request
@@ -2549,10 +2370,11 @@ unsafe extern "C" fn js_sofuu_fetch(
             qjs::sofuu_js_free_cstring(ctx, url_ptr);
             return qjs::JS_ThrowTypeError(ctx, c"E_PQC_TLS_UNAVAILABLE: strict fetch requires HTTPS".as_ptr());
         }
-        if let Some(code) = crate::rt::fault_inject::take("fetch") {
+        if let Some(fault) = crate::rt::fault_inject::take_boundary("fetch")
+            .or_else(|| crate::rt::fault_inject::take_boundary("fetch.dns_fail"))
+        {
             qjs::sofuu_js_free_cstring(ctx, url_ptr);
-            let msg = CString::new(format!("{code}: injected fault at fetch")).unwrap_or_default();
-            return qjs::JS_ThrowTypeError(ctx, c"%s".as_ptr(), msg.as_ptr());
+            return qjs::JS_Throw(ctx, new_fetch_error(ctx, &fault.message));
         }
         /* H-02(b) (AUDIT-2026-10-29): the policy's network rules used to be
          * advisory here — sofuu.policy.explain({'op':'net.fetch'}) answered
@@ -2583,6 +2405,8 @@ unsafe extern "C" fn js_sofuu_fetch(
     /* Resolved once: every hop of this fetch is judged against the policy
      * that was in force when the caller asked (see FetchReq.policy_*). */
     let net_policy = crate::rt::policy::net_policy(ctx);
+    const MAX_TRANSFER_MS: u64 = 600_000;
+    let mut timeout_ms = MAX_TRANSFER_MS;
     let mut req = Box::new(FetchReq {
         require_pqc_tls,
         magic: REQ_MAGIC,
@@ -2596,6 +2420,8 @@ unsafe extern "C" fn js_sofuu_fetch(
         req_headers: ptr::null_mut(),
         resolve_list: ptr::null_mut(),
         hops: 0,
+        deadline: std::time::Instant::now(),
+        injected_body_error: None,
         refused: 0,
         policy_ssrf: net_policy.ssrf as c_int,
         policy_deny_ips: net_policy.deny_ips,
@@ -2642,7 +2468,7 @@ unsafe extern "C" fn js_sofuu_fetch(
      * downloads) mid-flight even while actively transferring. Stall
      * detection instead: 30s to connect, then abort only if the transfer
      * crawls below 1 byte/s for 60s. An explicit timeoutMs option still
-     * installs a total cap (js-8, below). */
+     * lowers the total cap (js-8, below). */
     curl::curl_easy_setopt(req.easy, curl::CURLOPT_CONNECTTIMEOUT_MS as c_int, 30_000 as c_long);
     curl::curl_easy_setopt(req.easy, curl::CURLOPT_LOW_SPEED_LIMIT as c_int, 1 as c_long);
     curl::curl_easy_setopt(req.easy, curl::CURLOPT_LOW_SPEED_TIME as c_int, 60 as c_long);
@@ -2709,39 +2535,15 @@ unsafe extern "C" fn js_sofuu_fetch(
          * a timeout promise against the fetch, but the LOSING transfer used
          * to keep running; handing curl the caller's deadline via
          * CURLOPT_TIMEOUT_MS kills the transfer when the race rejects.
-         * Clamped to 1..600000 ms; the same easy handle is re-armed across
-         * redirect hops (redirect_reissue), so the deadline carries over.
-         * Without the option only the stall detector above applies (P3:
-         * no more blanket 120s total-transfer cap). */
+         * Clamped to 1..600000 ms and shared by all redirect hops. */
         let timeout_val = qjs::sofuu_js_get_property_str(ctx, *argv.add(1), c"timeoutMs".as_ptr());
-        let mut explicit_timeout = false;
         if qjs::is_number(timeout_val) {
             let mut tms: f64 = 0.0;
-            qjs::JS_ToFloat64(ctx, &mut tms, timeout_val);
-            if tms > 0.0 && tms <= 600_000.0 {
-                curl::curl_easy_setopt(req.easy, curl::CURLOPT_TIMEOUT_MS as c_int, tms as c_long);
-                explicit_timeout = true;
+            if qjs::JS_ToFloat64(ctx, &mut tms, timeout_val) == 0 && tms.is_finite() && tms > 0.0 {
+                timeout_ms = (tms as u64).clamp(1, MAX_TRANSFER_MS);
             }
         }
         qjs::sofuu_js_free_value(ctx, timeout_val);
-
-        /* M2.7: clamp curl connect / TTFB-idle / total timeouts to the
-         * active QuickJS deadline so an armed plugin/run budget cancels the
-         * in-flight transfer. A small grace lets the JS timer/AbortSignal or
-         * QuickJS deadline settle with its typed E_TIMEOUT/AbortError first
-         * (the signal poll aborts curl within ~10 ms) instead of surfacing
-         * libcurl's generic "Timeout was reached". */
-        if let Some(rem) = crate::rt::deadline::remaining_ms_for_ctx(ctx) {
-            let grace = 250u64;
-            let budget = rem.saturating_add(grace);
-            let connect_ms = budget.clamp(1, 30_000) as c_long;
-            let idle_s = (budget / 1000).clamp(1, 61) as c_long;
-            curl::curl_easy_setopt(req.easy, curl::CURLOPT_CONNECTTIMEOUT_MS as c_int, connect_ms);
-            curl::curl_easy_setopt(req.easy, curl::CURLOPT_LOW_SPEED_TIME as c_int, idle_s);
-            if !explicit_timeout {
-                curl::curl_easy_setopt(req.easy, curl::CURLOPT_TIMEOUT_MS as c_int, budget.max(1) as c_long);
-            }
-        }
 
         /* js-9: per-request body cap (0/absent = the BODY_CAP default). */
         let maxbody_val = qjs::sofuu_js_get_property_str(ctx, *argv.add(1), c"maxBodyBytes".as_ptr());
@@ -2906,6 +2708,12 @@ unsafe extern "C" fn js_sofuu_fetch(
         return promise;
     }
 
+    if let Some(rem) = crate::rt::deadline::remaining_ms_for_ctx(ctx) {
+        // Leave a short grace for QuickJS and AbortSignal to settle first.
+        timeout_ms = timeout_ms.min(rem.saturating_add(250));
+    }
+    req.deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    curl::curl_easy_setopt(req.easy, curl::CURLOPT_TIMEOUT_MS as c_int, timeout_ms as c_long);
     let req_ptr = Box::into_raw(req);
     /* net-12: if the add fails the transfer is never driven — reject the
      * promise and tear the FetchReq down instead of leaking it. The easy
@@ -4088,6 +3896,8 @@ function go(f) {
                 req_headers: ptr::null_mut(),
                 resolve_list: ptr::null_mut(),
                 hops: 0,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                injected_body_error: None,
                 refused: 0,
                 policy_ssrf: 0,
                 policy_deny_ips: Vec::new(),

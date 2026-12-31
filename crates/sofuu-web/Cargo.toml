@@ -14,7 +14,7 @@ name = "sofuu-web"
 path = "src/main.rs"
 
 [dependencies]
-sofuu-core = { path = "../sofuu-core" }
+sofuu-core = { path = "../sofuu-core", features = ["web-legacy"] }
 sofuu-ffi = { path = "../sofuu-ffi" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }

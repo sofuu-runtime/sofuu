@@ -2086,6 +2086,11 @@ mod store {
 
     pub(super) fn verify(path: &str) -> Result<VerifyReport, BrainError> {
         let f = inspect(path)?;
+        if matches!(f, Fmt::Segmented(_) | Fmt::Flat(_)) {
+            if let Some(fault) = crate::rt::fault_inject::take_boundary("qtsq.crc") {
+                return Err(BrainError::new("sofuu.brain.corrupt", fault.message, EXIT_DAMAGE));
+            }
+        }
         match f {
             Fmt::Segmented(m) => Ok(scrub_segmented(path, &m)),
             Fmt::Flat(flat) => Ok(scrub_flat(path, &flat)),

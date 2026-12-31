@@ -14,6 +14,19 @@ make test-area AREA=memory
 make test-rust-filter FILTER=domains::kaze::parser::
 ```
 
+### Fast Local Rust Loop (`rforge` / `0xtlt/forge`)
+
+For local development only, `make dev-forge-test` runs `0xtlt/forge` (`~/.forge/bin/rforge`) with `SOFUU_ALLOW_LOOPBACK=1` and its shared build/native caches (`~/.forge/store`, `~/.forge/native-cache`):
+
+```sh
+make dev-forge-test                                  # sofuu-core --lib
+make dev-forge-test PKG=sofuu-alloc                  # single crate
+make dev-forge-test FILTER=rt::boundary              # filtered sofuu-core --lib
+~/.forge/bin/rforge test -p sofuu-core --lib -- rt::boundary
+```
+
+`dev-forge-test` checks `--forge-version` so it never invokes Foundry's Solidity `forge` binary if present on `PATH`. All release builds, CI gates, mobile builds, and Windows builds stay strictly on `rustc` + LLVM (`make`, `scripts/build_release_host.sh`, `scripts/cross/`). On macOS arm64 (`2026-12-30`), `rforge v0.2.4` (`8df6d5b6ec4e`, `rustc 1.101.0`) passed `rforge test -p sofuu-alloc` (59/59 in 2.24 s) and `rforge test -p sofuu-core --lib -- rt::boundary` (6/6 in 42.92 s cold); fall back to `cargo test` or `rforge --llvm` if a crate hits a backend issue.
+
 The explicit area names and Rust name filters are:
 
 | Area | `sofuu-core` library filter |
@@ -128,7 +141,7 @@ make gate TIER=1                     # one tier: TIER=0|1|2|3 or a comma list
 make gate-full                       # + Tier 3 heavy suites (lifecycle, stability, …)
 make gate GATE_ARGS="--strict"       # FAIL -> exit 1; BLOCKED -> exit 2 (--require-no-blocked)
 python3 scripts/sofuu_gate.py --tier 0 --list
-python3 scripts/sofuu_gate.py --tier 1 --only t1-core-bin,t1-dx-cli-e2e
+python3 scripts/sofuu_gate.py --tier 1 --only t1-core-bin,t1-capi
 ```
 
 Tier 2 (`scripts/gate_tier2_runtime.py`) drives the shipped binary through
@@ -148,17 +161,53 @@ HOME/TMPDIR and enforces the six runtime invariants:
 - **I6** envelope regression vs `scripts/gate-baseline.json` (> +15 % on
   stable metrics, hard 50 ms cap on `qtsq_flush_p99_ms`)
 
+### Hardening freeze verification
+
+Use a freshly built lean CLI. `make gate-fast GATE_ARGS="--binary $binary"`
+checks that binary's size and recompiles the shipped bytecode snapshots with
+it. For the full Tier 2 run, set `SOFUU_T2_BASE_URL` to an existing loopback
+provider's chat-completions endpoint and set `SOFUU_T2_MODEL` to its loaded
+model. Set `SOFUU_T2_PROVIDER` for the matching transport and
+`SOFUU_T2_API_KEY` if the service requires authentication. The web and UI
+scenarios also need their locally built companion binaries.
+
 ```sh
-python3 scripts/gate_tier2_runtime.py --binary ./sofuu
-python3 scripts/gate_tier2_runtime.py --only run,serve,compile
-python3 scripts/gate_tier2_runtime.py --update-baseline   # refresh scripts/gate-baseline.json
+binary=/path/to/staged/sofuu
+make gate-fast GATE_ARGS="--binary $binary"
+for mode in system metered; do
+  SOFUU_ALLOC_MODE="$mode" python3 scripts/gate_tier2_runtime.py \
+    --binary "$binary" \
+    --out "target/gate-logs/hardening-tier2-$mode.json"
+done
+cargo test --offline -p sofuu-core --test hardening_contract -- --test-threads=1
+"$binary" test self-tests --strict
 ```
+
+Chat, agent, and web use the configured provider and report `BLOCKED` when
+it is unavailable. The Tier 1 DX suite still includes canned provider replies
+and is excluded from real-execution verification under `RULES.md` §1.9. Gate
+selections match check ID prefixes. The QTSQ flush probe selects native QTSQ
+explicitly when linked. Keep the checked-in baseline during the freeze and
+record power mode, load, and thermal state for startup comparisons.
+
+```sh
+python3 scripts/sofuu_gate.py --tier 1 --only t1-boundary-matrix --binary "$binary"
+python3 scripts/gate_hardening_h2.py --binary "$binary" \
+  --out target/gate-logs/hardening-h2.json
+```
+
+The H2 run covers the 34 named fault points, malformed or stalled responses
+from real TCP peers, damaged SQLite headers, crash recovery, and 1,000 cycles
+per surface. It uses isolated runtime state. Use `--only fault`, `--only crash`,
+`--only soak`, or `--only agent` to select evidence runs. Crash and soak include
+the real-provider agent when configured. The agent soak needs a provider that
+accepts OpenAI-compatible required-tool selection. The QTSQ fault row needs a
+CLI linked with the native archive. Run this gate on a POSIX host.
 
 The baseline holds `cold_start_ms`, `idle_rss_kb`, `peak_rss_kb`,
 `cpu_ms_per_op`, and `qtsq_flush_p99_ms` with its caps documented in the
-file. Tier 1's `t1-boundary-matrix` and model-dependent contract rows report
-`BLOCKED` (named prerequisites) rather than passing; they are coverage gaps,
-not passes. Exit codes: `0` no `FAIL` (BLOCKED tolerated), `1` any `FAIL`,
+file. Model-dependent Tier 1 contract rows report `BLOCKED` when their
+prerequisites are missing. Exit codes: `0` no `FAIL` (BLOCKED tolerated), `1` any `FAIL`,
 `2` `BLOCKED` under `--require-no-blocked`/`--strict`. Tier 3 chains the
 heavy suites (`whole_system_lifecycle_gate`, `real_world_gates`,
 `allocator_retention`, `stability_gates`, `endurance_1000`, `sdk_verify`,

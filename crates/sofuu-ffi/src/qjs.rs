@@ -24,6 +24,7 @@ use std::ptr;
 pub type JSContext = c_void;
 pub type JSRuntime = c_void;
 pub type JSClassID = u32;
+pub type JSMarkFunc = unsafe extern "C" fn(*mut JSRuntime, *mut c_void);
 
 /// The C `JSValueUnion` — 8 bytes.
 #[repr(C)]
@@ -460,6 +461,7 @@ extern "C" {
     ) -> c_int;
     pub fn JS_AtomToCString(ctx: *mut JSContext, atom: JSAtom) -> *const c_char;
     pub fn JS_FreeAtom(ctx: *mut JSContext, atom: JSAtom);
+    pub fn JS_AtomToString(ctx: *mut JSContext, atom: JSAtom) -> JSValue;
     pub fn js_free(ctx: *mut JSContext, ptr: *mut c_void);
     // ── M4: HTTP client (Response.body accessor + SSE) ──
     pub fn JS_NewAtom(ctx: *mut JSContext, str_: *const c_char) -> JSAtom;
@@ -579,6 +581,7 @@ extern "C" {
     pub fn JS_FreeContext(ctx: *mut JSContext);
     pub fn JS_GetRuntime(ctx: *mut JSContext) -> *mut JSRuntime;
     pub fn JS_RunGC(rt: *mut JSRuntime);
+    pub fn JS_MarkValue(rt: *mut JSRuntime, value: JSValueConst, mark: JSMarkFunc);
     pub fn JS_SetClassProto(ctx: *mut JSContext, class_id: JSClassID, obj: JSValue);
     pub fn JS_NewClassID(pclass_id: *mut JSClassID) -> JSClassID;
     pub fn JS_NewClass(rt: *mut JSRuntime, class_id: JSClassID, class_def: *const JSClassDef) -> c_int;
@@ -608,6 +611,7 @@ extern "C" {
     pub fn JS_ToFloat64(ctx: *mut JSContext, pres: *mut f64, val: JSValueConst) -> c_int;
     pub fn JS_ToBool(ctx: *mut JSContext, val: JSValueConst) -> c_int;
     pub fn JS_NewStringLen(ctx: *mut JSContext, str1: *const c_char, len1: usize) -> JSValue;
+    pub fn sofuu_qjs_is_float32_array(value: JSValueConst) -> c_int;
     pub fn JS_NewError(ctx: *mut JSContext) -> JSValue;
     pub fn JS_ThrowTypeError(ctx: *mut JSContext, fmt: *const c_char, ...) -> JSValue;
     pub fn JS_ThrowInternalError(ctx: *mut JSContext, fmt: *const c_char, ...) -> JSValue; // quickjs.c:642 — real export
@@ -843,6 +847,49 @@ impl<'a> CtxPtr<'a> {
 }
 
 // `CtxPtr` is deliberately !Send: PhantomData<*const ()> makes it so.
+
+/// Owns the property names and atom references returned by QuickJS.
+pub struct PropertyNames<'ctx> {
+    ctx: CtxPtr<'ctx>,
+    table: *mut JSPropertyEnum,
+    len: u32,
+}
+
+impl<'ctx> PropertyNames<'ctx> {
+    /// # Safety
+    /// `object` must be a live value of `ctx`, and the context must outlive
+    /// the returned table. A failure leaves the QuickJS exception pending.
+    pub unsafe fn get(ctx: CtxPtr<'ctx>, object: JSValueConst, flags: c_int) -> Option<Self> {
+        let mut table = ptr::null_mut();
+        let mut len = 0;
+        // SAFETY: object belongs to ctx and both out pointers are writable.
+        if unsafe { JS_GetOwnPropertyNames(ctx.as_ptr(), &mut table, &mut len, object, flags) } != 0 {
+            return None;
+        }
+        Some(Self { ctx, table, len })
+    }
+
+    pub fn atoms(&self) -> impl Iterator<Item = JSAtom> + '_ {
+        (0..self.len as usize).map(|i| {
+            // SAFETY: QuickJS initialized len entries. The iterator borrows
+            // this owner, so the array and its atom references remain live.
+            unsafe { (*self.table.add(i)).atom }
+        })
+    }
+}
+
+impl Drop for PropertyNames<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this table owns one reference to each atom. QuickJS's
+        // allocator also accepts a null pointer for an empty table.
+        unsafe {
+            for atom in self.atoms() {
+                JS_FreeAtom(self.ctx.as_ptr(), atom);
+            }
+            js_free(self.ctx.as_ptr(), self.table.cast());
+        }
+    }
+}
 
 // ── Safe-ish value helpers (all unsafe — caller holds a live ctx) ─
 

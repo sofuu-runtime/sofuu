@@ -69,7 +69,8 @@ function done(name) {
   ok("the committed effect is not unknown", j.unknown.length === 1 && j.unknown[0].effectId === "e3");
   ok("the aborted effect is not unknown", !j.unknown.some((u) => u.effectId === "e2"));
   ok("the commit is indexed by effect id", j.byEffect.e1.commit && j.byEffect.e1.commit.resultRef === "r1");
-  ok("the journal path is per run", j.path.indexOf(runId) >= 0);
+  ok("the journal has a persistent store", j.path.endsWith("/runtime.sqlite3")
+    || j.path.indexOf(runId) >= 0);
 
   // ── reconcile ────────────────────────────────────────────────────
   await acode(() => E.reconcile(runId, {}), "E_EFFECT_UNKNOWN",
@@ -87,6 +88,8 @@ function done(name) {
   await E.intent(abortRun, { effectId: "x1", tool: "bash" });
   await E.reconcile(abortRun, { x1: () => ({ status: "aborted", error: "not applied" }) });
   const ab = await E.read(abortRun);
+  ok("each run exposes only its own journal records",
+    !ab.byEffect.e1 && !(await E.read(runId)).byEffect.x1);
   ok("a resolver can declare an effect not applied", !!ab.byEffect.x1.abort && ab.unknown.length === 0);
 
   // ── replay ───────────────────────────────────────────────────────

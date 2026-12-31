@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,6 +65,13 @@ struct Slot {
 
 static REGISTRY: Mutex<BTreeMap<u32, Slot>> = Mutex::new(BTreeMap::new());
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
+static CLI_WORKER_PROGRAM: AtomicBool = AtomicBool::new(false);
+
+/// Called by the CLI binary that dispatches `__worker brain`. An embedded
+/// runtime cannot assume its host executable implements that entry point.
+pub fn enable_cli_worker_program() {
+    CLI_WORKER_PROGRAM.store(true, Ordering::Relaxed);
+}
 
 fn unix_ms() -> u64 {
     SystemTime::now()
@@ -97,7 +104,10 @@ fn worker_program() -> Result<PathBuf, String> {
             path.display()
         ));
     }
-    std::env::current_exe().map_err(|e| format!("{E_WORKER_SPAWN}: current_exe: {e}"))
+    if CLI_WORKER_PROGRAM.load(Ordering::Relaxed) {
+        return std::env::current_exe().map_err(|e| format!("{E_WORKER_SPAWN}: current_exe: {e}"));
+    }
+    Err(format!("{E_WORKER_SPAWN}: set SOFUU_BRAIN_WORKER_BIN to a Sofuu CLI executable"))
 }
 
 fn map_supervisor_error(err: crate::rt::supervisor::SupervisorError) -> (String, String) {
@@ -338,7 +348,7 @@ fn evict_lru() {
     }
 }
 
-fn open(path: &str, dim: usize, space: &str) -> Result<u32, (String, String)> {
+fn open(path: &str, dim: usize, space: &str, native_modes: bool) -> Result<u32, (String, String)> {
     if path.trim().is_empty() {
         return Err((
             E_WORKER_OP.to_string(),
@@ -351,27 +361,18 @@ fn open(path: &str, dim: usize, space: &str) -> Result<u32, (String, String)> {
             "memory.open: dimension must be > 0".to_string(),
         ));
     }
-    // The binding is per-process and single-threaded at the JS seam. Hold the
-    // registry lock across the idempotent lookup only; the spawn below runs
-    // without it so a slow disk open cannot block another handle's teardown.
+    use crate::rt::storage_backend::{existing_brain_file, is_existing_qtsq_store, BackendKind};
+    let brain_path = std::path::Path::new(path);
+    let existing = existing_brain_file(brain_path).map_err(|e| (e.code.to_string(), e.message))?;
+    if existing == Some(BackendKind::Qtsq)
+        || (existing.is_none() && is_existing_qtsq_store(brain_path))
     {
-        let mut slots = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        let now = unix_ms();
-        if let Some((id, slot)) = slots
-            .iter_mut()
-            .find(|(_, slot)| slot.path == path && slot.dim == dim && slot.space == space)
-        {
-            slot.last_used_ms = now;
-            return Ok(*id);
+        if !cfg!(has_qtsq) {
+            return Err((
+                "E_CAPABILITY".to_string(),
+                format!("existing QTSQ store at {path} requires a build with QTSQ"),
+            ));
         }
-    }
-    if REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_ACTIVE_STORES {
-        evict_lru();
-    }
-    if cfg!(has_qtsq)
-        && crate::rt::storage_backend::is_existing_qtsq_store(std::path::Path::new(path))
-    {
-        use std::sync::atomic::AtomicBool;
         static WARNED: AtomicBool = AtomicBool::new(false);
         if !WARNED.swap(true, Ordering::Relaxed) {
             eprintln!(
@@ -382,6 +383,23 @@ fn open(path: &str, dim: usize, space: &str) -> Result<u32, (String, String)> {
             "E_USE_NATIVE_QTSQ".to_string(),
             format!("existing QTSQ store at {path}; delegating to native QTSQ"),
         ));
+    }
+    if native_modes {
+        return Err(("E_CAPABILITY".into(), "memory.open: the worker does not support readonly, verifyFull or plaintext modes".into()));
+    }
+    // Hold the registry lock across the idempotent lookup only. Spawn
+    // outside the lock so a slow disk open cannot hold up handle teardown.
+    {
+        let mut slots = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((id, slot)) = slots.iter_mut().find(|(_, slot)| {
+            slot.path == path && slot.dim == dim && slot.space == space
+        }) {
+            slot.last_used_ms = unix_ms();
+            return Ok(*id);
+        }
+    }
+    if REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_ACTIVE_STORES {
+        evict_lru();
     }
     let program = worker_program().map_err(|e| (E_WORKER_SPAWN.to_string(), e))?;
     let shared = SharedBrainWorker::respawnable(&program, path, dim)
@@ -484,8 +502,9 @@ unsafe extern "C" fn js_open(
         let path = unsafe { arg_string(ctx, argv, 0) };
         let dim = unsafe { arg_i32(ctx, argv, 1) }.unwrap_or(0);
         let space = unsafe { arg_string(ctx, argv, 2) }.unwrap_or_default();
+        let native_modes = argc >= 4 && unsafe { qjs::JS_ToBool(ctx, *argv.add(3)) } != 0;
         match path {
-            Some(path) if dim > 0 => match open(&path, dim as usize, &space) {
+            Some(path) if dim > 0 => match open(&path, dim as usize, &space, native_modes) {
                 Ok(handle) => ok_json(json!(handle)),
                 Err((code, message)) => error_json(&code, message),
             },
@@ -562,30 +581,27 @@ const SHIM_GZ: &[u8] = include_bytes!("brain_worker_shim.js.gz");
 /// * `SOFUU_BRAIN_WORKER=1` — force the worker even when `has_qtsq` linked
 ///   the native surface; the native object stays reachable as
 ///   `sofuu.nativeMemory` for the same process.
-/// * unset — install only in a codec-less build, where `rt/memory.rs` leaves
-///   `sofuu.memory` entirely absent. A QTSQ build keeps its canonical
-///   `.qtsq` stores.
-///
-/// The shim source is embedded gzipped (`brain_worker_shim.js.gz`), so the
-/// release artifact pays ~2 KB instead of the ~5 KB source; inflate happens
-/// once, on the install path only.
+/// * unset — default to SQLite if the host can launch its worker. A host
+///   with QTSQ linked can open an in-process brain without a CLI executable.
+pub(crate) fn uses_worker() -> bool {
+    match std::env::var("SOFUU_BRAIN_WORKER").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => match crate::rt::storage_backend::env_backend_pref() {
+            Ok(Some(crate::rt::storage_backend::BackendKind::Qtsq)) => false,
+            Ok(Some(crate::rt::storage_backend::BackendKind::Sqlite)) => true,
+            _ => !cfg!(has_qtsq)
+                || (cfg!(has_sqlite) && (CLI_WORKER_PROGRAM.load(Ordering::Relaxed)
+                    || std::env::var_os("SOFUU_BRAIN_WORKER_BIN").is_some())),
+        },
+    }
+}
+
+/// Install the worker-backed namespace on first access.
 ///
 /// # Safety
 /// `ctx` must be the live engine context.
-pub unsafe fn install(ctx: *mut JSContext) {
-    let forced = match std::env::var("SOFUU_BRAIN_WORKER").ok().as_deref() {
-        Some("0") => return,
-        Some("1") => true,
-        _ if std::env::var("SOFUU_STORAGE_BACKEND")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("qtsq")) =>
-        {
-            return;
-        }
-        _ if cfg!(has_sqlite) => cfg!(has_qtsq),
-        _ if cfg!(has_qtsq) => return,
-        _ => false,
-    };
+pub unsafe fn install(ctx: *mut JSContext) -> bool {
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut names: Vec<(&str, JSCFunction)> = vec![
         ("__sofuu_brain_open", js_open as JSCFunction),
@@ -602,16 +618,16 @@ pub unsafe fn install(ctx: *mut JSContext) {
     }
     let Some(shim) = crate::shipped::inflate_gz(SHIM_GZ, "brain_worker_shim.js") else {
         eprintln!("[sofuu/brain-binding] shim failed to inflate; not installed");
-        return;
+        return false;
     };
     let mut source = String::with_capacity(shim.len() + 48);
     source.push_str("globalThis.__sofuu_brain_forced=");
-    source.push_str(if forced { "true" } else { "false" });
+    source.push_str(if cfg!(has_qtsq) { "true" } else { "false" });
     source.push_str(";\n");
     source.push_str(&shim);
     let Ok(source) = CString::new(source) else {
         eprintln!("[sofuu/brain-binding] shim contains NUL; not installed");
-        return;
+        return false;
     };
     let name = c"<brain-worker-shim>";
     // SAFETY: ctx is live; source and name outlive the call.
@@ -624,7 +640,8 @@ pub unsafe fn install(ctx: *mut JSContext) {
             qjs::JS_EVAL_TYPE_GLOBAL,
         )
     };
-    if unsafe { qjs::is_exception(result) } {
+    let ok = !unsafe { qjs::is_exception(result) };
+    if !ok {
         let exc = unsafe { qjs::JS_GetException(ctx) };
         let msg = unsafe { qjs::sofuu_js_to_cstring(ctx, exc) };
         if !msg.is_null() {
@@ -633,9 +650,12 @@ pub unsafe fn install(ctx: *mut JSContext) {
             unsafe { qjs::sofuu_js_free_cstring(ctx, msg) };
         }
         unsafe { qjs::sofuu_js_free_value(ctx, exc) };
-    } else {
-        unsafe { qjs::sofuu_js_free_value(ctx, result) };
     }
+    unsafe { qjs::sofuu_js_free_value(ctx, result) };
+    if ok {
+        unsafe { crate::rt::memory::install_flat_api(ctx) };
+    }
+    ok
 }
 
 /// Test seam: open a handle exactly as the JS shim does. No QuickJS context
@@ -644,7 +664,7 @@ pub unsafe fn install(ctx: *mut JSContext) {
 #[doc(hidden)]
 #[cfg(debug_assertions)]
 pub fn open_handle(path: &str, dim: usize, space: &str) -> Result<u32, String> {
-    open(path, dim, space).map_err(|(_, message)| message)
+    open(path, dim, space, false).map_err(|(_, message)| message)
 }
 
 /// Test seam: dispatch one operation with a JSON payload.

@@ -109,7 +109,7 @@ static WORKSET: LazyLock<Mutex<WorkingSet>> = LazyLock::new(|| {
 });
 
 fn with_ws<R>(f: impl FnOnce(&mut WorkingSet) -> R) -> R {
-    let mut ws = WORKSET.lock().unwrap();
+    let mut ws = WORKSET.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut ws)
 }
 

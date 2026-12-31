@@ -601,21 +601,7 @@ fn options_from(f: &Flags) -> Result<RunOptions, OptErr> {
         return Err(OptErr::Grant(reason));
     }
     let sim = sim_state(f)?;
-    /* KZ-035 (AUDIT-2026-11-08): the guided E_KAZE_PARAM message offers
-     * "or positional argument", so the runner honours it: after the script
-     * path, each positional binds to the next routine parameter (by index, the
-     * same keys bind_args consults for --arg-less calls). A named --arg always
-     * wins over the positional in the same slot. */
-    let mut args = f.args.clone();
-    for (i, raw) in f.positional.iter().skip(1).enumerate() {
-        let key = i.to_string();
-        if args.contains_key(&key) {
-            continue;
-        }
-        let value = serde_json::from_str::<serde_json::Value>(raw)
-            .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
-        args.insert(key, value);
-    }
+    let args = flags_arguments(f);
     Ok(RunOptions {
         entry: f.entry.clone(),
         args,
@@ -639,6 +625,42 @@ fn options_from(f: &Flags) -> Result<RunOptions, OptErr> {
         js_ctx: 0,
         inspect_brk: f.inspect_brk,
     })
+}
+
+fn flags_arguments(f: &Flags) -> serde_json::Map<String, serde_json::Value> {
+    /* KZ-035 (AUDIT-2026-11-08): the guided E_KAZE_PARAM message offers
+     * "or positional argument", so the runner honours it: after the script
+     * path, each positional binds to the next routine parameter (by index, the
+     * same keys bind_args consults for --arg-less calls). A named --arg always
+     * wins over the positional in the same slot. */
+    let mut args = f.args.clone();
+    for (i, raw) in f.positional.iter().skip(1).enumerate() {
+        let key = i.to_string();
+        if args.contains_key(&key) {
+            continue;
+        }
+        let value = serde_json::from_str::<serde_json::Value>(raw)
+            .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
+        args.insert(key, value);
+    }
+    args
+}
+
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_arguments(argv: &[String], config: &str, agent_env: Option<&str>, sofuu_env: Option<&str>) {
+    let cfg = sfs::decode_argument_config(config, "agent.config.json");
+    if let (Ok(flags), Ok(config)) = (parse_flags(argv), cfg) {
+        let params = [String::from("value"), String::from("run-mode")];
+        let args = sfs::merge_argument_layers(config, &flags_arguments(&flags), &params, |key| {
+            match key {
+                "AGENT_VALUE" => agent_env.map(str::to_owned),
+                "SOFUU_VALUE" | "SOFUU_RUN_MODE" => sofuu_env.map(str::to_owned),
+                _ => None,
+            }
+        });
+        let _ = sfs::bind_args_json(&params, &args);
+    }
 }
 
 /// `sofuu script …`; returns the process exit code.
@@ -1601,7 +1623,7 @@ mod tests {
     /// not depend on a missing document being read as a refusal elsewhere.
     #[test]
     fn no_policy_is_a_deny_all_policy_and_nothing_reaches_a_backend() {
-        let f = flags_of(&["--no-policy", "--cap", "drone=sim"]);
+        let f = flags_of(&["--no-policy", "--cap", "alert=stdout"]);
         let opts = match options_from(&f) {
             Ok(opts) => opts,
             Err(e) => panic!("options: {}", e.message()),
@@ -1620,7 +1642,7 @@ mod tests {
         );
 
         let err = sfs::run_source(
-            "needs: drone\naction main():\n    arm drone\n",
+            "needs: alert\naction main():\n    send alert \"denied by policy\"\n",
             "<no-policy>",
             &opts,
         )
@@ -1697,6 +1719,7 @@ mod tests {
     /// A bare `--cap drone` grants the family and selects no backend. It must
     /// never mean simulation: the call is refused at the capability gate
     /// instead of being answered by the physical simulator.
+    #[cfg(feature = "robotics")]
     #[test]
     fn a_bare_grant_never_selects_a_simulator() {
         let f = flags_of(&["--no-policy", "--cap", "drone"]);
@@ -1718,6 +1741,7 @@ mod tests {
 
     /// The simulator is selected explicitly, and `--sim` only sets the state
     /// of the machine it simulates.
+    #[cfg(feature = "robotics")]
     #[test]
     fn a_simulator_needs_an_explicit_test_grant() {
         let f = flags_of(&["--no-policy", "--sim", "battery=15"]);
@@ -1735,6 +1759,7 @@ mod tests {
 
     /// A simulator test may not carry a response for a non-physical
     /// capability: the exception covers physical behaviour only.
+    #[cfg(feature = "robotics")]
     #[test]
     fn a_simulator_cannot_answer_for_ai_or_tools() {
         for key in ["ai=hello", "tool=ok", "memory=42", "alert=sent"] {
@@ -1752,6 +1777,7 @@ mod tests {
 
     /// A key the simulator does not model is refused by the simulator
     /// itself: the modelled state is one list, in one place.
+    #[cfg(feature = "robotics")]
     #[test]
     fn a_simulator_refuses_a_key_it_does_not_model() {
         let f = flags_of(&["--no-policy", "--cap", "drone=sim", "--sim", "temperature=20"]);
@@ -1766,6 +1792,7 @@ mod tests {
 
     /// A grant that names a backend this runtime does not have is refused
     /// before the script runs.
+    #[cfg(feature = "robotics")]
     #[test]
     fn a_grant_that_names_an_unknown_backend_is_refused() {
         let f = flags_of(&["--no-policy", "--cap", "drone=bogus"]);
@@ -1811,6 +1838,7 @@ mod tests {
     /// ROB-1: `--cap device=gpio --pin fan=17` reaches RunOptions as both the
     /// explicit device grant and the pin map. Neither half stands in for the
     /// other.
+    #[cfg(feature = "robotics")]
     #[test]
     fn a_gpio_pin_and_its_device_grant_reach_run_options() {
         let f = flags_of(&["--no-policy", "--cap", "device=gpio", "--pin", "fan=17"]);

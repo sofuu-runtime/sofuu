@@ -123,10 +123,9 @@ make
 # 3. Verify locally
 ./sofuu doctor
 make gate-fast     # unified gate, Tier 0 (static/caps/ABI/docs)
-make gate          # unified gate, Tier 0 + Tier 1 suites + Tier 2 runtime invariants
 ```
 
-See [TESTING.md](TESTING.md) and [SECURITY.md](SECURITY.md) for verification suites and security posture, and [CHANGELOG.md](CHANGELOG.md) for recent changes.
+The hardening gate exercises fault handling, crash recovery, and resource use against the shipped CLI. [Verification commands](TESTING.md#hardening-freeze-verification) · [Security posture](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ---
 

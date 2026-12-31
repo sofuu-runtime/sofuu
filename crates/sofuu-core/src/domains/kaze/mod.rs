@@ -323,6 +323,9 @@ fn bytecode_has_line_map(bytes: &[u8]) -> bool {
 }
 
 pub fn load_bytecode(bytes: Vec<u8>, name: &str) -> Result<Prepared, KazeError> {
+    if let Some(fault) = crate::rt::fault_inject::take_boundary("kaze.bad_bytecode") {
+        return Err(KazeError::new("E_PROTOCOL", fault.message));
+    }
     // The metadata pass is a VM too: use the same SofuuArena backing as the
     // run path so no Kaze VM allocates from the C heap (FX-CORE-3).
     let vm = sofuu_ffi::kaze::Vm::new_arena_backed(&bytes, 1024 * 1024, 1).ok_or_else(|| {
@@ -988,6 +991,9 @@ fn vm_code_static(code: &str) -> &'static str {
 fn run_prepared(prepared: Prepared, opts: &RunOptions) -> Result<RunReport, KazeError> {
     let declared = prepared.needs.clone();
     let selection = resolve_backends(opts, &prepared.name)?;
+    if let Some(fault) = crate::rt::fault_inject::take_boundary("kaze.deny") {
+        return Err(KazeError::new("E_CAP_DENIED", fault.message));
+    }
     let host = build_cap_host(opts, &selection, &declared)?;
     let limits = Limits {
         fuel: opts.fuel.max(1),
@@ -1031,6 +1037,9 @@ fn run_prepared(prepared: Prepared, opts: &RunOptions) -> Result<RunReport, Kaze
 
     // T7/RES-3: the VM arena is a SofuuArena chunk charged to the Kaze
     // account (bounded, purge-aware) instead of the C heap.
+    if let Some(fault) = crate::rt::fault_inject::take_boundary("kaze.oom") {
+        return Err(KazeError::new("E_KAZE_MEMORY", fault.message));
+    }
     let mut vm = sofuu_ffi::kaze::Vm::new_arena_backed(
         &prepared.bytecode,
         limits.arena_bytes.max(1024 * 1024),
@@ -1055,6 +1064,9 @@ fn run_prepared(prepared: Prepared, opts: &RunOptions) -> Result<RunReport, Kaze
                 item_line,
                 line_map_empty,
             ));
+        }
+        if let Some(fault) = crate::rt::fault_inject::take_boundary("kaze.timeout") {
+            return Err(KazeError::new("E_TIMEOUT", fault.message));
         }
         let mut stepping = opts.inspect_brk;
         if stepping {
@@ -1241,48 +1253,49 @@ pub(crate) fn layered_args(
     if !opts.ambient_args {
         return Ok(opts.args.clone());
     }
-    let mut out = serde_json::Map::new();
     let config_path = opts.config_path.as_deref().unwrap_or("agent.config.json");
-    match std::fs::read_to_string(config_path) {
-        Ok(text) => {
-            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-                KazeError::new(
-                    "E_KAZE_ARGS",
-                    format!("invalid configuration '{}': {}", config_path, e),
-                )
-            })?;
-            let mut cfg = parsed.as_object().cloned().ok_or_else(|| {
-                KazeError::new(
-                    "E_KAZE_ARGS",
-                    format!("configuration '{}' must be an object", config_path),
-                )
-            })?;
-            let map = match cfg.remove("args") {
-                Some(serde_json::Value::Object(args)) => args,
-                Some(_) => {
-                    return Err(KazeError::new(
-                        "E_KAZE_ARGS",
-                        format!("configuration '{}' args must be an object", config_path),
-                    ))
-                }
-                None => cfg,
-            };
-            for (k, v) in map {
-                out.insert(k, v);
-            }
+    let config = match std::fs::read_to_string(config_path) {
+        Ok(text) => decode_argument_config(&text, config_path)?,
+        Err(e) if opts.config_path.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+            serde_json::Map::new()
         }
-        Err(e) if opts.config_path.is_none() && e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(KazeError::new(
                 "E_KAZE_IO",
                 format!("cannot read configuration '{}': {}", config_path, e),
             ))
         }
+    };
+    Ok(merge_argument_layers(config, &opts.args, params, |key| std::env::var(key).ok()))
+}
+
+pub(crate) fn decode_argument_config(
+    text: &str,
+    config_path: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, KazeError> {
+    let parsed: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+        KazeError::new("E_KAZE_ARGS", format!("invalid configuration '{config_path}': {e}"))
+    })?;
+    let serde_json::Value::Object(mut config) = parsed else {
+        return Err(KazeError::new("E_KAZE_ARGS", format!("configuration '{config_path}' must be an object")));
+    };
+    match config.remove("args") {
+        Some(serde_json::Value::Object(args)) => Ok(args),
+        Some(_) => Err(KazeError::new("E_KAZE_ARGS", format!("configuration '{config_path}' args must be an object"))),
+        None => Ok(config),
     }
+}
+
+pub(crate) fn merge_argument_layers(
+    mut out: serde_json::Map<String, serde_json::Value>,
+    cli: &serde_json::Map<String, serde_json::Value>,
+    params: &[String],
+    mut read_env: impl FnMut(&str) -> Option<String>,
+) -> serde_json::Map<String, serde_json::Value> {
     for p in params {
         let env_name = p.to_ascii_uppercase().replace('-', "_");
         for key in [format!("AGENT_{env_name}"), format!("SOFUU_{env_name}")] {
-            if let Ok(raw) = std::env::var(&key) {
+            if let Some(raw) = read_env(&key) {
                 let v = serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw));
                 out.insert(p.clone(), v);
                 break;
@@ -1290,14 +1303,14 @@ pub(crate) fn layered_args(
         }
     }
     for (i, p) in params.iter().enumerate() {
-        if let Some(v) = opts.args.get(&i.to_string()) {
+        if let Some(v) = cli.get(&i.to_string()) {
             out.insert(p.clone(), v.clone());
         }
     }
-    for (k, v) in &opts.args {
+    for (k, v) in cli {
         out.insert(k.clone(), v.clone());
     }
-    Ok(out)
+    out
 }
 
 pub struct KazeSubsystem;
@@ -1391,7 +1404,7 @@ if (globalThis.__kazeAsyncArena.code !== 'E_KAZE_MEMORY') throw new Error('wrong
             "ambientArgs": true,
             "configPath": "agent.config.json",
             "sourceName": "agent.kaze",
-            "caps": {"drone": "sim"},
+            "caps": {"memory": "ephemeral"},
             "policy": {"tools": {"deny": []}},
         })))
         .unwrap();
@@ -1446,6 +1459,7 @@ if (globalThis.__kazeAsyncArena.code !== 'E_KAZE_MEMORY') throw new Error('wrong
     /// ROB-1 gate: the same composition through the public host builder for a
     /// pinned (`--cap device=gpio --pin fan=17`) script, plus the alert sink
     /// that used to be dropped by the LiveHost early return.
+    #[cfg(feature = "robotics")]
     #[test]
     fn a_gpio_pin_keeps_its_memory_and_alert_backends() {
         let mut alert_path = std::env::temp_dir();
@@ -1480,6 +1494,7 @@ if (globalThis.__kazeAsyncArena.code !== 'E_KAZE_MEMORY') throw new Error('wrong
         assert!(written.contains("gpio gate alert"), "alert went to: {written:?}");
     }
 
+    #[cfg(feature = "robotics")]
     #[test]
     fn a_gpio_pin_needs_an_explicit_device_grant_and_a_named_line() {
         let grant = vec![("device".to_string(), "gpio".to_string())];

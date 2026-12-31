@@ -463,28 +463,8 @@ fn with_archive_lock<T>(
         .open(&lock_path)
         .map_err(|e| format!("cannot open output archive lock: {e}"))?;
     set_private_permissions(&lock_path, false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let operation = if exclusive {
-            libc::LOCK_EX
-        } else {
-            libc::LOCK_SH
-        };
-        // SAFETY: the descriptor remains open while the closure runs.
-        if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
-            return Err("cannot lock output archive".into());
-        }
-    }
-    #[cfg(windows)]
-    {
-        // std exposes no shared lock on Windows — exclusive for readers too.
-        // Coarser but semantically safe.
-        let _ = exclusive;
-        if file.lock().is_err() {
-            return Err("cannot lock output archive".into());
-        }
-    }
+    sofuu_core::rt::deadline::lock_file(&file, exclusive)
+        .map_err(|e| format!("cannot lock output archive: {e}"))?;
     let _guard = ArchiveLock(file);
     f()
 }

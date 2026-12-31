@@ -40,7 +40,7 @@ QTSQ_LIB_GUARD = $(firstword $(wildcard $(SOFUU_QTSQ_DIR)/libqtsq.a $(SOFUU_QTSQ
 # Targets
 # ──────────────────────────────────────────────────────────────────
 
-.PHONY: dist-dmg dist-deb public-surface-check real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case preflight gate-fast gate gate-full protocol-test serve-test c-only size-check release-pqc release-enterprise sdk-verify real-world-gates docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
+.PHONY: dist-dmg dist-deb public-surface-check real-mcp-check real-memory-check real-kaze-memory-check real-kaze-memory-durable-check real-kaze-alert-check real-kaze-fail-closed-check real-kaze-gguf-check real-gates kaze-js-boundary-check js-swallow-check host-automation-check env-knobs-check swiftpm-consistency-check event-loop-check cold-start-bench all clean install test test-area test-rust-filter test-contract-case dev-forge-test preflight gate-fast gate gate-full protocol-test serve-test c-only size-check release-pqc release-enterprise sdk-verify real-world-gates docs-lint bc-check self-test cargo-build sandbox-stress ui-v2-host-check stability-gates heavy-gates \
 	kaze-drift-check kaze-drift-strict kaze-embed embedded-kaze-gates clippy-ratchet panic-ratchet agent-size-report agent-overhead-check \
 	observability-stress asan fuzz-simd policy-dx modern-npm sbom sign-dist \
         deps scoreboard scoreboard-check cuda-check \
@@ -535,6 +535,21 @@ clean:
 #   SOFUU_ALLOW_LOOPBACK=1 cargo test --release -p sofuu-core --lib rt::policy
 test-rust:
 	@bash scripts/preflight.sh rust
+
+# Opt-in local dev/test helper backed by 0xtlt/forge (installed as rforge to
+# avoid colliding with Foundry's Solidity `forge` binary). Release, CI, mobile,
+# and Windows builds ALWAYS remain on rustc + LLVM (`make`, build_release_host.sh).
+# Usage:
+#   make dev-forge-test                               # sofuu-core --lib
+#   make dev-forge-test PKG=sofuu-alloc               # another crate
+#   make dev-forge-test FILTER=rt::boundary           # filtered sofuu-core --lib
+#   make dev-forge-test PKG=sofuu-core FILTER=mcp:: FORGE_ARGS="--fast"
+FORGE_BIN ?= $(HOME)/.forge/bin/rforge
+PKG ?= sofuu-core
+dev-forge-test:
+	@test -x "$(FORGE_BIN)" || { echo "dev-forge-test: $(FORGE_BIN) not found or not executable. Install 0xtlt/forge with --bin-name rforge, or set FORGE_BIN." >&2; exit 2; }
+	@"$(FORGE_BIN)" --forge-version >/dev/null 2>&1 || { echo "dev-forge-test: $(FORGE_BIN) is not 0xtlt/forge (refusing to invoke Foundry or another 'forge' binary)." >&2; exit 2; }
+	@SOFUU_ALLOW_LOOPBACK=1 "$(FORGE_BIN)" test -p "$(PKG)" $(if $(filter sofuu-core,$(PKG)),--lib) $(FORGE_ARGS) $(if $(FILTER),-- "$(FILTER)")
 
 # Focused development checks never imply the full suite or release passed.
 test-area:

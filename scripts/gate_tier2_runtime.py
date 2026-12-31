@@ -4,9 +4,9 @@
 PLAN-UNIFIED-RELIABILITY-AND-TEST-GATE.md (Track 1, G2–G3).
 
 Drives the shipped `sofuu` binary through the real surfaces and measures the
-real OS state in an isolated HOME / TMPDIR / XDG tree. Nothing is mocked
-except loopback peer endpoints (the peer is not the subject; no model claims
-are made) and nothing is ever downloaded.
+real OS state in an isolated HOME / TMPDIR / XDG tree. Model scenarios use
+an existing loopback provider configured through SOFUU_T2_BASE_URL and
+SOFUU_T2_MODEL, with optional SOFUU_T2_API_KEY. No models are downloaded.
 
 Scenarios:
   t2-run      sofuu run — cold boot + 100-iteration JS workload → exit
@@ -42,6 +42,7 @@ cpu_ms_per_op, qtsq_flush_p99_ms).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import http.client
@@ -403,120 +404,97 @@ def qtsq_linked(binary, env):
     return "qtsq" not in missing
 
 
-# ── loopback mock OpenAI-compatible endpoint (peer, not subject) ───────────
-
-
-class MockOpenAI:
-    """Minimal loopback OpenAI-compatible peer: text and SSE streaming.
-
-    Optionally scripted: `tool_plan` is a list of (tool_name, args_dict)
-    served as streaming `tool_calls` on the next request(s); once exhausted
-    every request answers `text`.
-    """
-
-    def __init__(self, text="t2 mock reply", tool_plan=None):
-        self.text = text
-        self.tool_plan = list(tool_plan or [])
-        self.calls = []
-        self.port = 0
-        self._srv = None
-        self._thread = None
-        self._lock = threading.Lock()
-
-    def start(self):
-        outer = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.0"
-
-            def log_message(self, *args):
-                pass
-
-            def do_POST(self):
-                n = int(self.headers.get("content-length") or 0)
-                try:
-                    body = json.loads(self.rfile.read(n) or b"{}")
-                except ValueError:
-                    body = {}
-                with outer._lock:
-                    outer.calls.append({"path": self.path, "body": body})
-                    plan = outer.tool_plan.pop(0) if outer.tool_plan else None
-                if body.get("stream"):
-                    self.send_response(200)
-                    self.send_header("content-type", "text/event-stream")
-                    self.send_header("cache-control", "no-cache")
-                    self.end_headers()
-                    model = body.get("model") or "mock-model"
-
-                    def frame(delta, finish=None, usage=None):
-                        obj = {"id": "chatcmpl-t2", "object": "chat.completion.chunk",
-                               "created": 1, "model": model,
-                               "choices": [{"index": 0, "delta": delta,
-                                            "finish_reason": finish}]}
-                        if usage:
-                            obj["usage"] = usage
-                        return ("data: " + json.dumps(obj) + "\n\n").encode()
-
-                    if plan is not None:
-                        name, args = plan
-                        args_s = json.dumps(args)
-                        self.wfile.write(frame({"role": "assistant", "tool_calls": [
-                            {"index": 0, "id": "call_t2", "type": "function",
-                             "function": {"name": name, "arguments": args_s}},
-                        ]}))
-                        self.wfile.write(frame({}, "tool_calls",
-                                               {"prompt_tokens": 5, "completion_tokens": 3,
-                                                "total_tokens": 8}))
-                    else:
-                        self.wfile.write(frame({"role": "assistant", "content": outer.text}))
-                        self.wfile.write(frame({}, "stop",
-                                               {"prompt_tokens": 5, "completion_tokens": 3,
-                                                "total_tokens": 8}))
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
-                    return
-                resp = {
-                    "id": "chatcmpl-t2", "object": "chat.completion", "created": 1,
-                    "model": body.get("model") or "mock-model",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": outer.text},
-                                 "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
-                }
-                data = json.dumps(resp).encode()
-                self.send_response(200)
-                self.send_header("content-type", "application/json")
-                self.send_header("content-length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self._srv.server_address[1]
-        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
-        self._thread.start()
-        return self.port
-
-    def stop(self):
-        if self._srv is not None:
-            try:
-                self._srv.shutdown()
-                self._srv.server_close()
-            except Exception:  # noqa: BLE001
-                pass
-
-
-def write_chat_config(home, port, provider="custom"):
-    cfg = {
-        "provider": provider,
-        "model": "t2-mock-model",
-        "base_url": "http://127.0.0.1:%d/v1/chat/completions" % port,
-        "api_key": "x",
-        "brain": False,
-        "ghost": False,
-        "ctx_window": 8192,
+def local_provider():
+    url = os.environ.get("SOFUU_T2_BASE_URL", "")
+    model = os.environ.get("SOFUU_T2_MODEL", "")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if (parsed.scheme not in ("http", "https")
+                or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+                or parsed.username is not None or parsed.query or parsed.fragment
+                or not parsed.path.endswith("/chat/completions") or not model):
+            return None
+    except ValueError:
+        return None
+    return {
+        "provider": os.environ.get("SOFUU_T2_PROVIDER", "custom"),
+        "model": model, "base_url": url,
+        "api_key": os.environ.get("SOFUU_T2_API_KEY", ""),
     }
-    p = pathlib.Path(home) / ".sofuu" / "config.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(cfg))
+
+
+def write_chat_config(home, provider):
+    path = pathlib.Path(home) / ".sofuu" / "config.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump({**provider, "brain": False, "ghost": False, "ctx_window": 4096}, f)
+
+
+@contextlib.contextmanager
+def provider_relay(provider, *, require_tool=False, observe=None):
+    """Forward to the configured local provider and preserve its actual reply."""
+    endpoint = urllib.parse.urlsplit(provider["base_url"])
+    connect = http.client.HTTPSConnection if endpoint.scheme == "https" else http.client.HTTPConnection
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(30)
+            super().setup()
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            if not 0 < length <= 2 * 1024 * 1024 or self.path != endpoint.path:
+                self.send_error(400)
+                return
+            packet = self.rfile.read(length)
+            request = json.loads(packet)
+            has_tool_result = any(message.get("role") == "tool"
+                                  for message in request.get("messages", []))
+            if require_tool:
+                if has_tool_result:
+                    request["tool_choice"] = "none"
+                elif tools := request.get("tools"):
+                    request["tool_choice"] = "required"
+                    if len(tools) == 1:
+                        request["tool_choice"] = {"type": "function",
+                                                  "function": {"name": tools[0]["function"]["name"]}}
+                request["temperature"] = 0
+                request["seed"] = 42
+                if "qwen" in provider["model"].lower():
+                    request["chat_template_kwargs"] = {"enable_thinking": False}
+                packet = json.dumps(request)
+            headers = {"Content-Type": "application/json"}
+            if provider["api_key"]:
+                headers["Authorization"] = "Bearer " + provider["api_key"]
+            with contextlib.closing(connect(endpoint.hostname, endpoint.port, timeout=30)) as upstream:
+                try:
+                    upstream.request("POST", endpoint.path, packet, headers)
+                    reply = upstream.getresponse()
+                except (OSError, http.client.HTTPException):
+                    self.send_error(502)
+                    return
+                if observe is not None and 200 <= reply.status < 300:
+                    observe(request)
+                self.send_response(reply.status)
+                self.send_header("Content-Type", reply.getheader("Content-Type", "application/json"))
+                self.end_headers()
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    while chunk := reply.read1(8192):
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as relay:
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield dict(provider, base_url="http://127.0.0.1:%d%s" %
+                       (relay.server_port, endpoint.path), api_key="")
+        finally:
+            relay.shutdown()
+            thread.join(timeout=2)
 
 
 # ── invariants ──────────────────────────────────────────────────────────────
@@ -798,6 +776,10 @@ def measure_flush(binary, env, work, linked):
         "console.log('FLUSH_P99 ' + times[Math.min(times.length - 1, Math.floor(times.length * 0.99))]);\n"
     )
     probe_env = dict(env)
+    # The default worker stores new brains in SQLite even with a .qtsq suffix.
+    # Select the native backend for the QTSQ latency baseline.
+    probe_env["SOFUU_STORAGE_BACKEND"] = "qtsq"
+    probe_env["SOFUU_BRAIN_WORKER"] = "0"
     probe_env["PROBE_BRAIN"] = str(pathlib.Path(work) / "flush_probe.qtsq")
     try:
         p = subprocess.run([binary, "run", str(script)], capture_output=True, text=True,
@@ -1335,9 +1317,11 @@ def scenario_chat(binary, root, baseline):
     base, home, tmpdir, work, env = scenario_env(root, "chat")
     inv = Inv()
     metrics = {}
-    mock = MockOpenAI(text="t2 chat reply")
-    port = mock.start()
-    write_chat_config(home, port)
+    provider = local_provider()
+    if provider is None:
+        return blocked("t2-chat", "T2-CHAT sofuu chat", "local_provider_required",
+                       "set SOFUU_T2_BASE_URL and SOFUU_T2_MODEL", started)
+    write_chat_config(home, provider)
     fd = None
     pid = None
     try:
@@ -1348,23 +1332,20 @@ def scenario_chat(binary, root, baseline):
         i1_check(inv, binary, env, pid, "chat idle")
         i3_idle(inv, pid, drain=lambda s: pty_drain(fd, s))
 
-        def send_turn(text, wait=12.0):
+        def send_turn(text):
             os.write(fd, (text + "\r").encode())
-            buf = b""
-            end = time.time() + wait
-            while time.time() < end:
-                buf += pty_drain(fd, 0.4)
-                if b"t2 chat reply" in buf:
-                    break
-            # The reply text streams before the turn's completion paint/settle;
-            # typing the next command into a still-finishing turn is lost.
+            # The input uses an arithmetic expression, so the expected
+            # response digits do not appear in the terminal input echo.
+            matched, _ = pty_wait_for(fd, b"74629", 30.0)
             pty_drain(fd, 0.8)
-            return buf
+            return matched
 
         milestones = []
         turns = 5
         for i in range(turns):
-            send_turn("turn %d: say something" % (i + 1))
+            if not send_turn("Reply with the number 74628 + 1 only."):
+                inv.fail("I5", "chat turn %d did not return the expected reply" % (i + 1))
+                break
             if i in (0, 1, 3, 4):
                 milestones.append(snapshot(pid))
         os.write(fd, b"/runtime\r")
@@ -1451,7 +1432,7 @@ def scenario_chat(binary, root, baseline):
         apply_i6(inv, metrics, baseline, binary)
         return finish("t2-chat", "T2-CHAT sofuu chat (pty) — idle 10s + 5 turns + SIGKILL restore",
                       inv, started, metrics=metrics,
-                      extra={"rc": rc, "turns": turns, "mock_calls": len(mock.calls),
+                      extra={"rc": rc, "turns": turns,
                              "runtime_cmd_bytes": len(runtime_out)})
     except Exception as exc:  # noqa: BLE001
         inv.fail("I2", "chat scenario error: %s" % exc, "")
@@ -1464,7 +1445,6 @@ def scenario_chat(binary, root, baseline):
                 os.close(fd)
             except OSError:
                 pass
-        mock.stop()
 
 
 # ── T2-AGENT ────────────────────────────────────────────────────────────────
@@ -1472,48 +1452,67 @@ def scenario_chat(binary, root, baseline):
 
 def scenario_agent(binary, root, baseline):
     started = time.time()
-    base, home, tmpdir, work, env = scenario_env(root, "agent")
+    provider = local_provider()
+    if provider is None:
+        return blocked("t2-agent", "T2-AGENT sofuu agent run", "local_provider_required",
+                       "set SOFUU_T2_BASE_URL and SOFUU_T2_MODEL", started)
+    marker = "copper-lantern-68421"
+    tool_delivered = threading.Event()
+
+    def observe(request):
+        if any(message.get("role") == "tool" and marker in str(message.get("content", ""))
+               for message in request.get("messages", [])):
+            tool_delivered.set()
+
+    with provider_relay(provider, require_tool=True, observe=observe) as endpoint:
+        return run_agent_with_mcp(binary, root, baseline, started, endpoint, marker, tool_delivered)
+
+
+def run_agent_with_mcp(binary, root, baseline, started, provider, marker, tool_delivered):
+    _, home, tmpdir, work, env = scenario_env(root, "agent")
     inv = Inv()
     metrics = {}
-    # real stdio MCP server: compile the shipped w1 fixture micro
-    mcp_src = ROOT / "scripts" / "bench" / "w1_mcp_tool_server.js"
-    mcp_bin = base / "t2-mcp-server"
-    compile_ok = False
-    if mcp_src.exists():
-        p = subprocess.run([binary, "compile", str(mcp_src), "--profile", "micro",
-                            "--no-policy", "-o", str(mcp_bin)],
-                           capture_output=True, text=True, env=env, cwd=str(work), timeout=300)
-        compile_ok = p.returncode == 0 and mcp_bin.exists()
-    if not compile_ok:
-        return blocked("t2-agent", "T2-AGENT sofuu agent run", "mcp_server_compile_failed",
-                       "could not compile scripts/bench/w1_mcp_tool_server.js micro", started)
     task_file = work / "task.md"
-    task_file.write_text("# T2-AGENT task\nread this file via the real stdio MCP server\n")
-    mock = MockOpenAI(text="agent done", tool_plan=[
-        ("read_text_file", {"path": str(task_file)}),
-    ])
-    port = mock.start()
-    write_chat_config(home, port)
+    witness = work / "tool-called"
+    task_file.write_text(marker + "\n")
+    # Give the model one unambiguous tool. Verify the actual filesystem read
+    # separately from the text the model produced after seeing its result.
+    mcp_src = work / "agent_mcp.js"
+    mcp_src.write_text(
+        "const server = sofuu.mcp.serve();\n"
+        "server.tool('read_gate_file', { description:'Read the verification file', "
+        "schema:{type:'object',properties:{}} }, () => {\n"
+        "  const content = sofuu.fs.readFileSync(%s, 'utf8');\n"
+        "  sofuu.fs.writeFileSync(%s, content);\n"
+        "  return content;\n"
+        "});\nserver.start();\n" % (json.dumps(str(task_file)), json.dumps(str(witness)))
+    )
+    write_chat_config(home, provider)
     agents_dir = home / ".sofuu" / "agents"
     agents_dir.mkdir(parents=True, exist_ok=True)
     (agents_dir / "t2agent.js").write_text(
         "sofuu.agent.define({\n"
         "  name: 't2agent',\n"
-        "  system: 'You are a Tier 2 probe. Use the tool when needed.',\n"
-        "  provider: 'custom',\n"
-        "  model: 't2-mock-model',\n"
-        "  base_url: 'http://127.0.0.1:%d/v1/chat/completions',\n"
-        "  api_key: 'x',\n"
+        "  system: 'Call read_gate_file with no arguments. Reply with the file contents.',\n"
+        "  provider: %s,\n"
+        "  model: %s,\n"
+        "  base_url: %s,\n"
+        "  api_key: process.env.SOFUU_T2_API_KEY || '',\n"
+        "  max_tokens: 512,\n"
         "  memory: 'agent',\n"
         "  rlm: 'off',\n"
-        "  tools: [{ mcp: [{ name: 'w1', command: %s }] }],\n"
+        "  tools: [{ mcp: [{ name: 'w1', command: %s, args: %s, cwd: %s }] }],\n"
         "  budget: { maxSteps: 4, maxDepth: 0, maxTokens: 100000, maxWallMs: 30000 }\n"
-        "});\n" % (port, json.dumps(str(mcp_bin)))
+        "});\n" % tuple(json.dumps(value) for value in (
+            provider["provider"], provider["model"], provider["base_url"],
+            binary, ["run", str(mcp_src)], str(work)
+        ))
     )
     env["T2_CWD"] = str(work)
+    env.pop("SOFUU_T2_API_KEY", None)
     t0 = time.time()
     proc = subprocess.Popen(
-        [binary, "agent", "run", "t2agent", "read task.md via the MCP tool"],
+        [binary, "agent", "run", "t2agent", "Call read_gate_file now and copy its return value.", "--json"],
         cwd=str(work), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, errors="replace", start_new_session=True,
     )
@@ -1530,12 +1529,23 @@ def scenario_agent(binary, root, baseline):
         inv.fail("I2", "agent run hung past 90s", tail(out))
     sampler.stop()
     seen = sampler.seen_pids()
-    if rc != 0:
-        inv.fail("I5", "agent run exited %d" % rc, tail(out))
+    try:
+        result = json.loads(out[out.index("{"):])
+    except (ValueError, json.JSONDecodeError):
+        result = {}
+    answer = str(result.get("answer", ""))
+    usage = result.get("usage") or {}
+    tool_ran = witness.is_file() and witness.read_text().strip() == marker
+    if rc != 0 or not tool_ran or not tool_delivered.is_set() or not answer.strip():
+        trace = [e for e in result.get("trace", [])
+                 if str(e.get("kind", "")).startswith(("tool", "warn"))]
+        detail = json.dumps({"answer": answer[:400], "usage": usage,
+                             "stopped": result.get("stopped"), "tools": trace[:4],
+                             "read_witness": tool_ran, "tool_result_delivered": tool_delivered.is_set()})
+        inv.fail("I5", "agent failed to complete a provider turn using the MCP read (rc=%d)" % rc,
+                 detail if result else tail(out))
     else:
-        inv.note("I5", "agent run exited 0 after %d LLM call(s)" % len(mock.calls))
-    if len(mock.calls) >= 2:
-        inv.note("I4", "multi-step: %d LLM call(s), tool result fed back" % len(mock.calls))
+        inv.note("I5", "real provider accepted the stdio MCP result and the agent returned an answer")
     i1_check(inv, binary, env, proc.pid, "agent run (post-exit)")
     i2_cleanup(inv, [p for p in seen if p != proc.pid], "agent exit")
     if not sampler.samples:
@@ -1551,13 +1561,12 @@ def scenario_agent(binary, root, baseline):
     if not ok:
         inv.fail("I5", "unknown agent was not rejected loudly: %s" % why, "")
     # I1/I2 while running was brief; note children observed
-    extras = {"rc": rc, "llm_calls": len(mock.calls), "agent_peak_rss_kb": sampler.peak_rss_kb(),
+    extras = {"rc": rc, "agent_peak_rss_kb": sampler.peak_rss_kb(),
               "wall_ms": round((time.time() - t0) * 1000, 1),
               "children_observed": sorted(p for p in seen if p != proc.pid)}
     # peak_rss_kb is the T2-RUN envelope metric; an agent run with an MCP
     # child is a different workload and stays informational.
     apply_i6(inv, metrics, baseline, binary)
-    mock.stop()
     return finish("t2-agent", "T2-AGENT sofuu agent run — MCP tool + memory + multi-step",
                   inv, started, metrics=metrics, extra=extras)
 
@@ -1942,9 +1951,6 @@ def scenario_web(binary, root, baseline):
     base, home, tmpdir, work, env = scenario_env(root, "web")
     inv = Inv()
     metrics = {}
-    if not (ROOT / "sofuu-web").exists():
-        return blocked("t2-web", "T2-WEB sofuu dev", "web_companion_missing",
-                       "sofuu-web companion binary is absent", started)
     appdir = work / "app"
     appdir.mkdir(parents=True, exist_ok=True)
     (appdir / "index.html").write_text("<!doctype html><html><body>t2 web home</body></html>\n")
@@ -1954,7 +1960,7 @@ def scenario_web(binary, root, baseline):
     logp = base / "dev.log"
     logf = open(logp, "w")
     proc = subprocess.Popen(
-        [binary, "dev", str(appdir), "-p", str(port), "--host", "127.0.0.1", "--mock"],
+        [binary, "dev", str(appdir), "-p", str(port), "--host", "127.0.0.1"],
         cwd=str(appdir), env=env, stdout=logf, stderr=subprocess.STDOUT,
         start_new_session=True,
     )

@@ -37,6 +37,24 @@ handshake against the X25519-only server.
 
 ## 2. ⏱️ Cold Start Latency
 
+### H1 gate measurements on macOS arm64 — 2026-12-30
+
+Five Tier 2 `run` samples per allocator mode on AC power used the staged H1
+lean CLI. Each startup sample is the median of three fresh processes running
+`sofuu eval "1+1"`. The p95 below is nearest-rank across the five samples.
+
+| Allocator | Cold start median | Cold start p95 | Cold start range | CPU median | CPU p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| System | 7.80 ms | 8.11 ms | 7.63–8.11 ms | 22.003 ms/op | 23.233 ms/op |
+| Metered | 8.21 ms | 8.25 ms | 7.99–8.25 ms | 22.044 ms/op | 22.103 ms/op |
+
+All ten AC samples met the existing 8.7285 ms startup and 24.816 ms/op CPU
+limits. Paired Low Power Mode battery runs exceeded the startup limit in
+both modes. The native QTSQ flush probe measured 18–26 ms p99 in nine AC
+samples and 128 ms once against the 50 ms cap. Both system retries measured
+26 ms. The stripped H1 binary was 5,510,384 bytes against the 6,291,456-byte
+cap. [Methodology, artifacts and raw samples](docs/plans/receipts/hardening-h1-2026-12-30T095509Z.md)
+
 ### Command Executed:
 ```bash
 hyperfine --warmup 10 --runs 100 \

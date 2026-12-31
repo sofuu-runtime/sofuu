@@ -1,3 +1,4 @@
+// @sofuu-preserve-filename: QuickJS needs the importer filename for import().
 // evaluators.js — `sofuu.evaluators`: the standardized deterministic rule
 // contract (PLAN-AUTONOMOUS-REACTIVE-RUNTIME Phase 3).
 //

@@ -2516,8 +2516,11 @@ unsafe fn engine_destroy(eng: *mut SofuuEngine) {
     // while ctx is still live (close callbacks free JSValues with it).
     unsafe { crate::rt::ai::ai_abort_requests_for_ctx((*eng).ctx) };
     unsafe { crate::rt::event_loop::sofuu_loop_shutdown_engine((*eng).ctx) };
-    unsafe { crate::rt::event_loop::sofuu_loop_close_engine((*eng).ctx) };
+    // SAFETY: shutdown drained the registered handles while the context
+    // was live. Retain the closed loop through the process handle cleanup.
+    let closed_loop = unsafe { crate::rt::event_loop::sofuu_loop_close_engine((*eng).ctx) };
     unsafe { mod_process_cleanup((*eng).ctx) };
+    drop(closed_loop);
     // Managed CLI commands hold the process-wide coordinator in a static
     // Arc; release it here so its registry entry + control socket are
     // removed at normal exit instead of lingering as temp leftovers.

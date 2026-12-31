@@ -2728,7 +2728,10 @@
             var vec = brainEmbed()(String(mdata.text));
             var role = str(mdata.role) || 'user';
             brR.remember(new Float32Array(vec), String(mdata.text), role, 0, str(mdata.source) || 'server');
-            brR.flush();
+            if (brR.flush() === false) {
+              fail(res, 503, 'Brain flush did not confirm the write', 'server_error', 'E_STORAGE');
+              return;
+            }
             send(res, 200, { ok: true, memories: brR.count() });
           } catch (eRm) {
             fail(res, 500, String(eRm && eRm.message || eRm), 'server_error', 'remember_failed');

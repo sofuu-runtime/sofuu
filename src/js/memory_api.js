@@ -47,7 +47,7 @@
   try {
     capped = !!(S.build && S.build.missing && S.build.missing.indexOf('qtsq') >= 0);
   } catch (eBuild) { /* not registered yet — the Rust cfg gates it */ }
-  if (capped) return;
+  if (capped && !M.__workerBacked) return;
 
   var live = [];
   /* MEM-027 (AUDIT-2026-11-08): remember() buffers rows and only a flush or
@@ -176,23 +176,27 @@
       ? realOpen(path, d, undefined, opts)
       : realOpen(path, d, sid, opts);
     var id = live.indexOf(inst);
-    if (id < 0) {
-      var emptyIdx = live.indexOf(null);
-      if (emptyIdx >= 0) {
-        id = emptyIdx;
-        live[id] = inst;
-      } else {
-        id = live.length;
-        live.push(inst);
-      }
+    if (id >= 0) return inst;
+    id = live.indexOf(null);
+    if (id >= 0) {
+      live[id] = inst;
+    } else {
+      id = live.length;
+      live.push(inst);
     }
     try {
-      Object.defineProperty(inst, '__handle', { value: id, enumerable: false });
+      if (inst.__handle === undefined) {
+        Object.defineProperty(inst, '__handle', { value: id, enumerable: false });
+      }
       /* Uniform backend identity: a native brain and a remote handle both
        * answer __adapter, so host code can tell where a memory lives. */
-      Object.defineProperty(inst, '__adapter', { value: 'qtsq', enumerable: false });
+      if (inst.__adapter === undefined) {
+        Object.defineProperty(inst, '__adapter', { value: 'qtsq', enumerable: false });
+      }
       inst.toJSON = function () {
-        return { handle: id, dim: (function () { try { return d; } catch (e) { return null; } })() };
+        var result = { handle: id, dim: d };
+        if (inst.__adapter === 'worker') result.adapter = 'worker';
+        return result;
       };
       /* AUDIT-2026-10-31 P2-4: the handle's OWN close() must release the
        * registry slot, not just M.close(inst). `live` holds a strong
@@ -207,10 +211,7 @@
         var innerClose = inst.close;
         Object.defineProperty(inst, '__closeWrapped', { value: true, enumerable: false });
         inst.close = function () {
-          try {
-            var slot = inst.__handle;
-            if (live[slot] === inst) live[slot] = null;
-          } catch (eSlot) { /* registry stays as it was */ }
+          if (live[id] === inst) live[id] = null;
           return innerClose.apply(inst, arguments);
         };
       }
@@ -346,12 +347,12 @@
   function invoke(name, mapper) {
     return function () {
       var a = arguments[0];
-      if (isOpts(a)) {
-        var inst = pick(a);
-        return inst[name].apply(inst, mapper ? mapper(a) : []);
+      var opts = isOpts(a);
+      var inst = pick(opts ? a : {});
+      if (typeof inst[name] !== 'function') {
+        throw refuse(Error, 'E_CAPABILITY', 'memory.' + name + ' is unavailable for the active backend');
       }
-      var cur = pick({});
-      return cur[name].apply(cur, Array.prototype.slice.call(arguments));
+      return inst[name].apply(inst, opts ? mapper(a) : arguments);
     };
   }
 
@@ -568,6 +569,7 @@
         .then(function () { return typeof inst.close === 'function' ? inst.close() : true; })
         .then(function () { return true; });
     }
+    if (inst.__adapter === 'worker') return inst.close();
     var flushErr = null;
     try { if (typeof inst.flush === 'function') inst.flush(); } catch (eFlush) { flushErr = eFlush; }
     var id = live.indexOf(inst);

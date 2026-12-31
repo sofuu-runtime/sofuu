@@ -37,6 +37,8 @@ use crate::rt::promise::sofuu_flush_jobs;
 static QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 /// The live async handle; null until `host_poke_init` runs.
 static HANDLE: AtomicPtr<UvAsync> = AtomicPtr::new(ptr::null_mut());
+// Serialize cross-thread sends with uv_close, whose callback frees HANDLE.
+static HANDLE_LIFETIME: Mutex<()> = Mutex::new(());
 /// F-2: the engine context that owns the poke (first init wins, matching
 /// HANDLE). A non-owner engine_destroy must not close it out from under the
 /// surviving engine.
@@ -57,6 +59,12 @@ pub fn host_poke_send(json: &str) {
     if let Ok(mut q) = QUEUE.lock() {
         q.push_back(json.to_string());
     }
+    wake_loop();
+}
+
+/// Wake a blocked uv_run so the CLI loop can dispatch a pending signal.
+pub(crate) fn wake_loop() {
+    let _lifetime = HANDLE_LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
     let h = HANDLE.load(Ordering::Acquire);
     if h.is_null() {
         return; // not initialized yet — the message stays queued
@@ -133,6 +141,7 @@ unsafe extern "C" fn on_poke_close(handle: *mut UvHandle) {
 /// one runtime per process in every embedded host, so this is the only one).
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_host_poke_init(ctx: *mut JSContext) {
+    let _lifetime = HANDLE_LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
     if !HANDLE.load(Ordering::Relaxed).is_null() {
         return;
     }
@@ -170,6 +179,7 @@ pub unsafe extern "C" fn sofuu_host_poke_init(ctx: *mut JSContext) {
 /// callback, freeing the storage).
 #[no_mangle]
 pub unsafe extern "C" fn sofuu_host_poke_shutdown() {
+    let _lifetime = HANDLE_LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
     let h = HANDLE.swap(ptr::null_mut(), Ordering::AcqRel);
     if h.is_null() {
         return;

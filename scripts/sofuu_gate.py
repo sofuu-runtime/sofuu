@@ -409,14 +409,15 @@ def bc_check(ctx):
         return dict(id="t0-bc-check", name="driver bytecode snapshots match sources", tier=0,
                     status=BLOCKED, reason="binary_not_built",
                     detail="no sofuu binary — run `make`", duration_ms=0, command=[], log="")
-    rc, out, timed_out = exec_cmd(["bash", "scripts/check-driver-bc.sh"], ctx.base_env(), 300)
+    cmd = ["bash", "scripts/check-driver-bc.sh", ctx.binary]
+    rc, out, timed_out = exec_cmd(cmd, ctx.base_env(), 300)
     log = write_log(ctx, "t0-bc-check", out)
     status = PASS if rc == 0 and not timed_out else FAIL
     reason = "" if status == PASS else ("timeout" if timed_out else "exit %d" % rc)
     return dict(id="t0-bc-check", name="driver bytecode snapshots match sources", tier=0,
                 status=status, reason=reason, detail=tail(out),
                 duration_ms=int((time.time() - started) * 1000),
-                command=["bash", "scripts/check-driver-bc.sh"], log=log)
+                command=cmd, log=log)
 
 
 # ── Tier 1 — functional, binary & contract matrix ───────────────────────────
@@ -466,11 +467,22 @@ def tier1_checks(ctx):
     specs.append(("check", dict(
         cid="t1-desktop-native", name="desktop native shell check",
         cmd=["make", "desktop-native-check"], timeout=1800)))
-    specs.append(("blocked", (
-        "t1-boundary-matrix", "boundary-v1 recovery matrix + SOFUU_FAULT_INJECT", 1,
-        "boundary_contract_not_landed",
-        "PLAN-UNIVERSAL-BOUNDARY-CONTRACT (Track 2 P0–P6) is not implemented yet")))
+    specs.append(("fn", boundary_matrix_check, "t1-boundary-matrix",
+                  "boundary-v1 recovery matrix + SOFUU_FAULT_INJECT"))
     return specs
+
+
+def boundary_matrix_check(ctx):
+    cid = "t1-boundary-matrix"
+    name = "boundary-v1 recovery matrix + SOFUU_FAULT_INJECT"
+    if os.name != "posix":
+        return blocked_check(cid, name, 1, "posix_prerequisite", "needs Unix sockets and process groups")
+    if not ctx.binary or not os.path.isfile(ctx.binary):
+        return blocked_check(cid, name, 1, "binary_not_built", "build a lean sofuu CLI")
+    return cmd_check(ctx, cid, name, 1, [
+        sys.executable, "scripts/gate_hardening_h2.py", "--binary", ctx.binary,
+        "--only", "fault", "--out", str(ctx.log_dir / "boundary-matrix.json"),
+    ], timeout=180, runtime=True)
 
 
 def dx_cli_check(ctx):

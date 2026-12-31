@@ -193,6 +193,7 @@ npm/NOTICE
 # Local-only project notes: kept on this machine, deliberately not published.
 # (Untracked 2026-10-30; the files stay in the working tree.)
 /AGENTS.md
+/AI-ENGINEERING-DISCIPLINE.md
 /TASKS.md
 /RELEASE-0.2.0-PREP.md
 /RELEASE-0.3.0-PREP.md

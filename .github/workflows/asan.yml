@@ -45,6 +45,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Checkout sofuu-ui
+        uses: actions/checkout@v4
+        with:
+          repository: sofuu-runtime/sofuu-ui
+          path: sofuu-ui
+          fetch-depth: 1
+
       - name: Install build deps
         run: |
           sudo apt-get update

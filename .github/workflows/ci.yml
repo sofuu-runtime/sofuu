@@ -35,6 +35,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Checkout sofuu-ui
+        uses: actions/checkout@v4
+        with:
+          repository: sofuu-runtime/sofuu-ui
+          path: sofuu-ui
+          fetch-depth: 1
+
       - name: Install nightly toolchain (size-cap build)
         # U1: the 6,291,456 B (6.0 MiB) cap does not fit a stable-std macOS build. The
         # release path rebuilds std with panic=abort, which needs nightly plus
@@ -482,6 +489,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Checkout sofuu-ui
+        uses: actions/checkout@v4
+        with:
+          repository: sofuu-runtime/sofuu-ui
+          path: sofuu-ui
+          fetch-depth: 1
+
+      - name: Install nightly toolchain (Linux cross build)
+        if: runner.os == 'Linux'
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+
       - name: Linux build deps
         if: runner.os == 'Linux'
         run: |
@@ -517,6 +535,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
+          mkdir -p "$RUNNER_TEMP/no-qtsq"
+          export SOFUU_QTSQ_DIR="$RUNNER_TEMP/no-qtsq"
           export SOFUU_UV_DIR="$PWD/deps/libuv/build-win/Release"
           cargo build --release -p sofuu-core
           cp target/release/sofuu.exe ./sofuu.exe

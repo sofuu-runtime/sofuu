@@ -21,6 +21,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Checkout sofuu-ui
+        uses: actions/checkout@v4
+        with:
+          repository: sofuu-runtime/sofuu-ui
+          path: sofuu-ui
+          fetch-depth: 1
+
       - name: Install nightly toolchain (size-cap build)
         run: rustup toolchain install nightly --profile minimal --component rust-src
 

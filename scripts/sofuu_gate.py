@@ -527,10 +527,16 @@ def ui_v2_host_check(ctx):
 def pqc_tls_check(ctx):
     cid = "t1-pqc-tls"
     name = "strict hybrid TLS fallback"
-    binary = pathlib.Path(os.environ.get("SOFUU_GATE_PQC_BIN", ROOT / "dist" / "sofuu-pqc"))
+    env_bin = os.environ.get("SOFUU_GATE_PQC_BIN")
+    if env_bin:
+        binary = pathlib.Path(env_bin)
+    else:
+        cand_pqc = ROOT / "dist" / "sofuu-pqc"
+        cand_ent = ROOT / "dist" / "sofuu-enterprise"
+        binary = cand_pqc if cand_pqc.is_file() else cand_ent
     if not binary.is_file():
         return blocked_check(cid, name, 1, "pqc_build_missing",
-                             "run make release-pqc or set SOFUU_GATE_PQC_BIN")
+                             "run make release-pqc or make release-enterprise, or set SOFUU_GATE_PQC_BIN")
     cmd = [sys.executable, str(ROOT / "scripts" / "check_pqc_tls.py"),
            "--pqc-binary", str(binary),
            "--openssl", os.environ.get("SOFUU_GATE_OPENSSL", "openssl")]

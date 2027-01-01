@@ -366,6 +366,7 @@ fn main() {
             .arg(&uv_lib)
             .arg("-DBUILD_TESTING=OFF")
             .arg("-DBUILD_SHARED_LIBS=OFF")
+            .arg("-DCMAKE_POSITION_INDEPENDENT_CODE=ON")
             .status();
         if let Ok(c_status) = configure {
             if c_status.success() {
@@ -812,7 +813,9 @@ void sofuu_qtsq_set_codec(qtsq_context_t *ctx, unsigned char codec) {
         true
     } else if matches!(target_os.as_str(), "macos" | "ios") {
         true
-    } else if matches!(target_os.as_str(), "linux" | "freebsd" | "android") {
+    } else if matches!(target_os.as_str(), "linux" | "freebsd" | "android")
+        && target_env != "musl"
+    {
         Path::new("/usr/include/sqlite3.h").exists()
             || std::process::Command::new("pkg-config")
                 .args(["--exists", "sqlite3"])

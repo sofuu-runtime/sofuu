@@ -144,6 +144,9 @@ build_one() {
     # binary.
     local cc=("$ZIG" cc "${linkargs[@]}" "${QTSQ_OPT:--Oz}" -std=c11 \
               -fno-asynchronous-unwind-tables -fno-unwind-tables -c)
+    if [ "$target" = "x86_64-linux-gnu" ]; then
+        cc+=(-fPIC)
+    fi
     local inc=(-I"$QTSQ_DIR/include" -I"$QTSQ_DIR/compressor/include" \
                -I"$QTSQ_DIR/crypto/common" -I"$QTSQ_DIR/crypto/ml-kem-768" \
                -I"$QTSQ_DIR/crypto/ml-dsa-65" -I"$QTSQ_DIR/crypto/argon2" \

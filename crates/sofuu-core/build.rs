@@ -469,13 +469,16 @@ fn main() {
 
     // Mirror sofuu-ffi's system libsqlite3 probe (PLAN-FIX-QTSQ-AND-SQLITE-FALLBACK Q1).
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let no_sqlite = env::var("SOFUU_NO_SQLITE").ok().as_deref() == Some("1");
     let explicit_sqlite_dir = env::var("SOFUU_SQLITE_LIB_DIR").ok().is_some_and(|s| !s.is_empty());
     let has_sqlite = if no_sqlite {
         false
     } else if explicit_sqlite_dir || matches!(target_os.as_str(), "macos" | "ios") {
         true
-    } else if matches!(target_os.as_str(), "linux" | "freebsd" | "android") {
+    } else if matches!(target_os.as_str(), "linux" | "freebsd" | "android")
+        && target_env != "musl"
+    {
         Path::new("/usr/include/sqlite3.h").exists()
             || Command::new("pkg-config")
                 .args(["--exists", "sqlite3"])

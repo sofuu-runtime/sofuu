@@ -247,7 +247,38 @@ def main() -> int:
     classified_rs = render_classified_rs(reg)
     if "--check" in sys.argv[1:]:
         stale = []
-        for path, want in ((OUT, text), (JSON_OUT, payload), (CLASSIFIED_RS, classified_rs)):
+        if KAZE_SOURCES:
+            checks = ((OUT, text), (JSON_OUT, payload), (CLASSIFIED_RS, classified_rs))
+        else:
+            # kaze/ and /docs/ are gitignored on clean CI clones.
+            # Always enforce diag_classified.rs byte-for-byte, and verify every
+            # non-kaze entry in src/error_codes.json still matches the repo.
+            checks = ((CLASSIFIED_RS, classified_rs),)
+            if not JSON_OUT.is_file():
+                stale.append(f"{JSON_OUT.relative_to(ROOT)}: missing")
+            else:
+                want_rows = {
+                    code: sorted(f for f in e["files"] if not f.startswith("kaze/"))  # type: ignore[union-attr]
+                    for code, e in codes.items()
+                }
+                got_doc = json.loads(JSON_OUT.read_text(encoding="utf-8"))
+                got_by_code = {r["code"]: r for r in got_doc["codes"]}
+                # Entries whose only source files are non-kaze (or empty) must match
+                # their collected sources; mixed kaze+diag_contract entries keep their
+                # kaze-sourced message when kaze/ is absent, so check their non-kaze files.
+                for code, r in got_by_code.items():
+                    non_kaze = sorted(f for f in r["files"] if not f.startswith("kaze/"))
+                    if non_kaze and want_rows.get(code) != non_kaze:
+                        stale.append(f"{JSON_OUT.relative_to(ROOT)}: stale ({code})")
+                        break
+                for code, want_files in want_rows.items():
+                    if not want_files or want_files == ["crates/sofuu-core/src/rt/diag_contract.rs"]:
+                        continue
+                    got = got_by_code.get(code)
+                    if got is None or sorted(f for f in got["files"] if not f.startswith("kaze/")) != want_files:
+                        stale.append(f"{JSON_OUT.relative_to(ROOT)}: stale ({code})")
+                        break
+        for path, want in checks:
             if not path.is_file():
                 stale.append(f"{path.relative_to(ROOT)}: missing")
             elif path.read_text(encoding="utf-8") != want:
@@ -258,7 +289,10 @@ def main() -> int:
                 print("  -", d)
             print("  fix: python3 scripts/gen-error-codes.py")
             return 1
-        print(f"error catalogue: fresh ({len(codes)} codes)")
+        if KAZE_SOURCES:
+            print(f"error catalogue: fresh ({len(codes)} codes)")
+        else:
+            print(f"error catalogue: fresh ({len(codes)} non-kaze codes; kaze/ absent)")
         return 0
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(text, encoding="utf-8")

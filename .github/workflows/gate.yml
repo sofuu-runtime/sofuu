@@ -28,6 +28,14 @@ jobs:
           path: sofuu-ui
           fetch-depth: 1
 
+      - name: Check out and build QTSQ (open source, Apache-2.0)
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 https://github.com/haruhito2666/qtsq "$HOME/qtsq"
+          make -C "$HOME/qtsq" lib
+          test -s "$HOME/qtsq/libqtsq.a"
+          echo "SOFUU_QTSQ_DIR=$HOME/qtsq" >> "$GITHUB_ENV"
+
       - name: Install nightly toolchain (size-cap build)
         run: rustup toolchain install nightly --profile minimal --component rust-src
 

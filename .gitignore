@@ -15,7 +15,7 @@
 /libsofuu_gpu.so
 /dist/
 /build/
-bin/
+/bin/
 tools/
 *.o
 *.a

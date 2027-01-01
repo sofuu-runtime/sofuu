@@ -497,6 +497,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           bash scripts/cross/install_zig.sh
+          git clone --depth 1 https://github.com/haruhito2666/qtsq "$HOME/qtsq"
+          SOFUU_QTSQ_SRC="$HOME/qtsq" bash scripts/cross/build_qtsq_cross.sh
           ARCH=$( [ "${{ matrix.label }}" = "Linux-arm64" ] && echo arm64 || echo x86_64 )
           bash scripts/cross/cross_compile.sh "$ARCH"
           cp dist/sofuu-linux-"$ARCH" ./sofuu && chmod +x ./sofuu

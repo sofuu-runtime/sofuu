@@ -112,7 +112,6 @@ jobs:
     name: Gate static (Windows-x86_64)
     runs-on: windows-latest
     timeout-minutes: 15
-    continue-on-error: true  # native Windows build is fix-forward (see ci.yml platform job)
     defaults:
       run:
         shell: bash

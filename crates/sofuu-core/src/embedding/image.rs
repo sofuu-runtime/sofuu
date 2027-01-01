@@ -428,11 +428,11 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Parsed IMG1 artifact (borrowed views into the baked blob).
 pub struct QuantizedImg<'a> {
     pub w1: &'a [i8],
-    pub s1: &'a [f32],
-    pub b1: &'a [f32],
+    pub s1: Vec<f32>,
+    pub b1: Vec<f32>,
     pub w2: &'a [i8],
-    pub s2: &'a [f32],
-    pub b2: &'a [f32],
+    pub s2: Vec<f32>,
+    pub b2: Vec<f32>,
     pub artifact: u64,
 }
 
@@ -507,18 +507,13 @@ impl<'a> QuantizedImg<'a> {
         {
             return Err("img1 non-finite calibration");
         }
-        // Leak the small calibration vecs into 'static (4×80 f32s, once).
-        // Keeps the struct borrow-only over the blob with owned scales.
-        fn leak(v: Vec<f32>) -> &'static [f32] {
-            Box::leak(v.into_boxed_slice())
-        }
         Ok(Self {
             w1,
-            s1: leak(s1),
-            b1: leak(b1),
+            s1,
+            b1,
             w2,
-            s2: leak(s2),
-            b2: leak(b2),
+            s2,
+            b2,
             artifact,
         })
     }

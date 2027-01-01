@@ -59,7 +59,9 @@ def scoped_files() -> list[str]:
         for dirpath, _dirnames, filenames in os.walk(os.path.join(ROOT, rel_dir)):
             for name in sorted(filenames):
                 if name.endswith(".rs"):
-                    paths.append(os.path.relpath(os.path.join(dirpath, name), ROOT))
+                    paths.append(
+                        os.path.relpath(os.path.join(dirpath, name), ROOT).replace("\\", "/")
+                    )
     return sorted(set(paths))
 
 

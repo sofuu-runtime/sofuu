@@ -172,6 +172,14 @@ class Ctx:
 
 def exec_cmd(cmd, env, timeout, cwd=ROOT):
     """Run one check in its own session; return (rc, output, timed_out)."""
+    if os.name == "nt" and cmd and cmd[0] == "bash":
+        for cand in (
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ):
+            if os.path.isfile(cand):
+                cmd = [cand] + list(cmd[1:])
+                break
     try:
         proc = subprocess.Popen(
             cmd,

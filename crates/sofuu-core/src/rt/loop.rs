@@ -706,8 +706,9 @@ pub(crate) unsafe fn sofuu_loop_close_engine(ctx: *mut JSContext) -> Option<Clos
         sofuu_loop_close();
         return None;
     };
-    // LC5: close curl timers/checks bound to this loop before the walk.
+    // LC5: close curl/ai timers and checks bound to this loop before the walk.
     crate::rt::http_client::close_loop_state(lp);
+    crate::rt::ai::close_loop_state(lp);
     uv::uv_walk(lp, Some(walk_close_cb), ptr::null_mut());
     uv::uv_run(lp, UV_RUN_NOWAIT);
     let rc = uv::uv_loop_close(lp);
@@ -757,8 +758,9 @@ pub unsafe extern "C" fn sofuu_loop_close() {
     if prev > 1 {
         return;
     }
-    /* LC5: close curl timers/checks bound to this loop first */
+    /* LC5: close curl/ai timers and checks bound to this loop first */
     crate::rt::http_client::close_loop_state(lp);
+    crate::rt::ai::close_loop_state(lp);
     /* Walk all active handles and close them */
     uv::uv_walk(lp, Some(walk_close_cb), ptr::null_mut());
 

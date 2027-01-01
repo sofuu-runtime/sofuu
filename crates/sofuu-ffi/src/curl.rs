@@ -191,6 +191,7 @@ extern "C" {
     pub fn curl_slist_append(list: *mut CurlSlist, s: *const c_char) -> *mut CurlSlist;
     pub fn curl_slist_free_all(list: *mut CurlSlist);
     pub fn curl_multi_init() -> *mut CurlM;
+    pub fn curl_multi_cleanup(multi: *mut CurlM) -> c_int;
     pub fn curl_multi_add_handle(multi: *mut CurlM, easy: *mut Curl) -> c_int;
     pub fn curl_multi_remove_handle(multi: *mut CurlM, easy: *mut Curl) -> c_int;
     pub fn curl_multi_info_read(multi: *mut CurlM, msgs_in_queue: *mut c_int) -> *mut CurlMsg;

@@ -1533,7 +1533,9 @@ unsafe fn active_link(req: *mut c_void) {
      * in epoll_wait on the silent provider socket — the exact hang this
      * guard exists to break. */
     let wd = G_WATCHDOG.with(|w| w.get());
-    uv::uv_ref(wd as *mut UvHandle);
+    if !wd.is_null() {
+        uv::uv_ref(wd as *mut UvHandle);
+    }
 }
 
 unsafe fn active_unlink(req: *mut c_void) {
@@ -1562,7 +1564,7 @@ unsafe fn active_unlink(req: *mut c_void) {
     }
 }
 
-/// Create the watchdog once (neutral ref count — active_link/active_unlink
+/// Create the watchdog once per loop (neutral ref count — active_link/active_unlink
 /// hold one ref per in-flight request) and keep it repeating every second.
 unsafe fn ai_watchdog_arm() {
     let wd = G_WATCHDOG.with(|w| w.get());
@@ -1570,8 +1572,13 @@ unsafe fn ai_watchdog_arm() {
         return;
     }
     let timer = libc::malloc(uv::sofuu_uv_timer_size()) as *mut UvTimer;
+    if timer.is_null() {
+        return;
+    }
+    let lp = sofuu_loop_get();
     G_WATCHDOG.with(|w| w.set(timer));
-    uv::uv_timer_init(sofuu_loop_get(), timer);
+    G_WATCHDOG_LOOP.with(|l| l.set(lp));
+    uv::uv_timer_init(lp, timer);
     uv::uv_unref(timer as *mut UvHandle); /* init starts ref'd; neutralize */
     uv::uv_timer_start(timer, Some(ai_watchdog_cb), 1000, 1000);
 }
@@ -1786,16 +1793,19 @@ pub unsafe fn ai_abort_requests_for_ctx(ctx: *mut JSContext) {
 thread_local! {
     static G_MULTI: Cell<*mut CurlM> = const { Cell::new(ptr::null_mut()) };
     static G_TIMER: Cell<*mut UvTimer> = const { Cell::new(ptr::null_mut()) };
+    static G_TIMER_LOOP: Cell<*mut uv::UvLoop> = const { Cell::new(ptr::null_mut()) };
     static G_INIT_DONE: Cell<c_int> = const { Cell::new(0) };
     /* Stall watchdog: repeating unref'd timer + the registry of in-flight
      * AI requests (chained through the AiReqHdr prefix). libcurl's own
      * LOW_SPEED check never self-wakes under the socket-API multi setup,
      * so silence is enforced here instead. */
     static G_WATCHDOG: Cell<*mut UvTimer> = const { Cell::new(ptr::null_mut()) };
+    static G_WATCHDOG_LOOP: Cell<*mut uv::UvLoop> = const { Cell::new(ptr::null_mut()) };
     static G_ACTIVE: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
     /* Deferred stream-flush: one-shot check handle that runs JS microtasks
      * OUTSIDE the curl write callback (see ai_flush_defer). */
     static G_FLUSH_CHECK: Cell<*mut UvCheck> = const { Cell::new(ptr::null_mut()) };
+    static G_FLUSH_CHECK_LOOP: Cell<*mut uv::UvLoop> = const { Cell::new(ptr::null_mut()) };
     static G_FLUSH_CHECK_INIT: Cell<c_int> = const { Cell::new(0) };
     static G_FLUSH_CTX: Cell<*mut JSContext> = const { Cell::new(ptr::null_mut()) };
     /* active streams (LIFO list) + per-stream id source (C statics) */
@@ -2111,6 +2121,9 @@ unsafe extern "C" fn ai_socket_fn(
 
 unsafe extern "C" fn ai_timer_fn(_m: *mut CurlM, ms: c_long, _userp: *mut c_void) -> c_int {
     let timer = G_TIMER.with(|t| t.get());
+    if timer.is_null() {
+        return 0;
+    }
     if ms < 0 {
         uv::uv_timer_stop(timer);
     } else {
@@ -2120,6 +2133,52 @@ unsafe extern "C" fn ai_timer_fn(_m: *mut CurlM, ms: c_long, _userp: *mut c_void
     0
 }
 
+unsafe extern "C" fn free_ai_handle_cb(handle: *mut UvHandle) {
+    libc::free(handle as *mut c_void);
+}
+
+/// Close and free thread-local libuv handles (`G_WATCHDOG`, `G_TIMER`,
+/// `G_FLUSH_CHECK`) bound to `lp` before `uv_loop_close`, preventing both
+/// leaked handle allocations and stale pointers across repeated loop
+/// init/close cycles on the same thread.
+pub(crate) unsafe fn close_loop_state(lp: *mut uv::UvLoop) {
+    if lp.is_null() {
+        return;
+    }
+    if G_WATCHDOG_LOOP.with(|l| l.get()) == lp {
+        let wd = G_WATCHDOG.with(|w| w.replace(ptr::null_mut()));
+        G_WATCHDOG_LOOP.with(|l| l.set(ptr::null_mut()));
+        if !wd.is_null() && uv::uv_is_closing(wd as *mut UvHandle) == 0 {
+            uv::uv_timer_stop(wd);
+            uv::uv_close(wd as *mut UvHandle, Some(free_ai_handle_cb));
+        }
+    }
+    if G_FLUSH_CHECK_LOOP.with(|l| l.get()) == lp {
+        let check = G_FLUSH_CHECK.with(|c| c.replace(ptr::null_mut()));
+        G_FLUSH_CHECK_LOOP.with(|l| l.set(ptr::null_mut()));
+        G_FLUSH_CHECK_INIT.with(|i| i.set(0));
+        if !check.is_null() && uv::uv_is_closing(check as *mut UvHandle) == 0 {
+            uv::uv_check_stop(check);
+            uv::uv_close(check as *mut UvHandle, Some(free_ai_handle_cb));
+        }
+    }
+    if G_TIMER_LOOP.with(|l| l.get()) == lp {
+        let timer = G_TIMER.with(|t| t.replace(ptr::null_mut()));
+        G_TIMER_LOOP.with(|l| l.set(ptr::null_mut()));
+        G_INIT_DONE.with(|d| d.set(0));
+        if G_ACTIVE.with(|a| a.get()).is_null() && G_STREAMS.with(|s| s.get()).is_null() {
+            let multi = G_MULTI.with(|m| m.replace(ptr::null_mut()));
+            if !multi.is_null() {
+                curl::curl_multi_cleanup(multi);
+            }
+        }
+        if !timer.is_null() && uv::uv_is_closing(timer as *mut UvHandle) == 0 {
+            uv::uv_timer_stop(timer);
+            uv::uv_close(timer as *mut UvHandle, Some(free_ai_handle_cb));
+        }
+    }
+}
+
 unsafe fn ai_ensure_init() {
     let done = G_INIT_DONE.with(|d| d.get());
     if done != 0 {
@@ -2127,8 +2186,13 @@ unsafe fn ai_ensure_init() {
     }
     curl::ensure_global_init();
     let timer = libc::malloc(uv::sofuu_uv_timer_size()) as *mut UvTimer;
+    if timer.is_null() {
+        return;
+    }
+    let lp = sofuu_loop_get();
     G_TIMER.with(|t| t.set(timer));
-    uv::uv_timer_init(sofuu_loop_get(), timer);
+    G_TIMER_LOOP.with(|l| l.set(lp));
+    uv::uv_timer_init(lp, timer);
     let multi = curl::curl_multi_init();
     G_MULTI.with(|m| m.set(multi));
     curl::curl_multi_setopt(multi, CURLMOPT_SOCKETFUNCTION, ai_socket_fn as *const c_void);
@@ -2149,8 +2213,13 @@ fn g_multi() -> *mut CurlM {
 unsafe fn ai_flush_defer() {
     if G_FLUSH_CHECK_INIT.with(|i| i.get()) == 0 {
         let check = libc::malloc(uv::sofuu_uv_check_size()) as *mut UvCheck;
+        if check.is_null() {
+            return;
+        }
+        let lp = sofuu_loop_get();
         G_FLUSH_CHECK.with(|c| c.set(check));
-        uv::uv_check_init(sofuu_loop_get(), check);
+        G_FLUSH_CHECK_LOOP.with(|l| l.set(lp));
+        uv::uv_check_init(lp, check);
         G_FLUSH_CHECK_INIT.with(|i| i.set(1));
     }
     let check = G_FLUSH_CHECK.with(|c| c.get());

@@ -894,6 +894,9 @@ def print_check(r):
 
 
 def main(argv):
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument("--tier", default="0",
                     help="0|1|2|3|all|fast|gate|full or comma list (default 0)")

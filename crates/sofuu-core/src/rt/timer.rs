@@ -42,6 +42,17 @@ struct Timer {
 
 const MAX_TIMERS: usize = 65536;
 
+struct TimerHandlePool(Vec<*mut UvTimer>);
+
+impl Drop for TimerHandlePool {
+    fn drop(&mut self) {
+        for h in self.0.drain(..) {
+            // SAFETY: pooled handles are closed and allocated via libc::malloc.
+            unsafe { libc::free(h as *mut c_void) };
+        }
+    }
+}
+
 thread_local! {
     /// MS4.3: id -> timer. The old registry was a `Vec` scanned linearly on
     /// every clearTimeout/setInterval (O(N) in live timers).
@@ -50,13 +61,13 @@ thread_local! {
     static NEXT_ID: RefCell<c_uint> = const { RefCell::new(1) };
     /// MS4.3: recycled uv_timer_t blocks. Handles are fixed-size and all
     /// init on the same loop, so a closed one is immediately reusable.
-    static TIMER_HANDLES: RefCell<Vec<*mut UvTimer>> = const { RefCell::new(Vec::new()) };
+    static TIMER_HANDLES: RefCell<TimerHandlePool> = const { RefCell::new(TimerHandlePool(Vec::new())) };
 }
 
 const TIMER_HANDLE_POOL_MAX: usize = 256;
 
 unsafe fn timer_handle_alloc() -> *mut UvTimer {
-    if let Some(h) = TIMER_HANDLES.with(|p| p.borrow_mut().pop()) {
+    if let Some(h) = TIMER_HANDLES.with(|p| p.borrow_mut().0.pop()) {
         return h;
     }
     libc::malloc(uv::sofuu_uv_timer_size()) as *mut UvTimer
@@ -65,8 +76,8 @@ unsafe fn timer_handle_alloc() -> *mut UvTimer {
 unsafe fn timer_handle_release(handle: *mut UvTimer) {
     let pooled = TIMER_HANDLES.with(|p| {
         let mut p = p.borrow_mut();
-        if p.len() < TIMER_HANDLE_POOL_MAX {
-            p.push(handle);
+        if p.0.len() < TIMER_HANDLE_POOL_MAX {
+            p.0.push(handle);
             true
         } else {
             false

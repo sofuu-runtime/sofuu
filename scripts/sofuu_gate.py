@@ -188,23 +188,27 @@ def exec_cmd(cmd, env, timeout, cwd=ROOT):
     except OSError as exc:
         return 126, "cannot execute %r: %s" % (cmd[:2], exc), False
     timed_out = False
+
+    def kill_tree():
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
     try:
         out, _ = proc.communicate(timeout=timeout)
         rc = proc.returncode
     except subprocess.TimeoutExpired:
         timed_out = True
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        kill_tree()
         out, _ = proc.communicate()
         rc = 124
     finally:
         # Never leave a check's descendants behind.
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        kill_tree()
     return rc, out or "", timed_out
 
 

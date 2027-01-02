@@ -76,6 +76,9 @@ for a in "$@"; do
                     # windows-gnu driver links its own equivalents.
                     -l:libpthread.a|-lgcc|-lmsvcrt|-lwindows) ;;
                     -lgcc_eh) args+=("-lc++") ;;
+                    # Zig 0.13 mingw-w64 ships the api-set def instead of
+                    # libsynchronization.a (WaitOnAddress / WakeByAddress*).
+                    -lsynchronization) args+=("-lapi-ms-win-core-synch-l1-2-0") ;;
                     # rust's compiler_builtins duplicates zig's compiler_rt
                     *libcompiler_builtins-*.rlib) ;;
                     *) args+=("$a") ;;

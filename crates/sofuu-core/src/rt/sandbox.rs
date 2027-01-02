@@ -1005,6 +1005,18 @@ impl SandboxSession {
                 );
             }
         }
+        if etype == "oom" && !msg.starts_with("E_OOM") {
+            if let Some(limit) = unsafe { self.memory_cap_hit() } {
+                return (
+                    format!(
+                        "E_OOM: sandbox memory cap exceeded ({:.0} MB limit)",
+                        limit as f64 / (1024.0 * 1024.0)
+                    ),
+                    etype,
+                );
+            }
+            return (format!("E_OOM: {msg}"), etype);
+        }
         (msg.to_string(), etype)
     }
 

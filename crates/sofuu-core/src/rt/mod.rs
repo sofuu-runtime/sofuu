@@ -28,6 +28,43 @@ pub mod ui_worker; // PLAN-ADAPTIVE-COORDINATOR L4: isolated W_UI renderer proce
 pub mod agent_worker; // PLAN-ADAPTIVE-COORDINATOR L5: task-scoped W_AGENT child
 #[cfg(unix)]
 pub mod runtime_control; // PLAN-ADAPTIVE-COORDINATOR: coordinator socket + `runtime` CLI
+#[cfg(not(unix))]
+pub mod runtime_control {
+    use std::sync::Arc;
+    use crate::rt::budget_governor::WorkerClass;
+    use crate::rt::supervisor::Supervisor;
+
+    pub struct CoordinatorRuntime {
+        pub supervisor: Supervisor,
+    }
+
+    pub fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    pub fn installed() -> Option<Arc<CoordinatorRuntime>> {
+        None
+    }
+
+    pub fn admit_spawn(_class: WorkerClass) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn track_ephemeral(_class: WorkerClass, _label: &str, _pid: u32) -> Option<String> {
+        None
+    }
+
+    pub fn untrack_ephemeral(_key: &str) {}
+
+    pub fn untrack_ephemeral_opt(_key: Option<String>) {}
+
+    pub fn cleanup_current_files() {}
+
+    pub fn shutdown() {}
+}
 // A QTSQ release used to compile this out. The module now builds in both
 // shapes: `SOFUU_BRAIN_WORKER=1` selects the worker-backed `sofuu.memory` in a
 // QTSQ build too, which is the only way to exercise the seam without a

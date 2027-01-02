@@ -493,14 +493,28 @@ impl WorkerProcess for PidOnly {
     }
     fn terminate(&mut self) {
         if self.identity_matches() {
+            #[cfg(unix)]
             // SAFETY: identity was verified immediately above.
             unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &self.pid.to_string(), "/T"])
+                    .status();
+            }
         }
     }
     fn kill(&mut self) {
         if self.identity_matches() {
+            #[cfg(unix)]
             // SAFETY: identity was verified immediately above.
             unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &self.pid.to_string(), "/T", "/F"])
+                    .status();
+            }
         }
     }
     fn start_time(&self) -> Option<u64> {

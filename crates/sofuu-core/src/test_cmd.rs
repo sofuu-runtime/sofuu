@@ -898,6 +898,7 @@ fn process_footprint_bytes() -> u64 {
     peak_rss_bytes()
 }
 
+#[cfg(unix)]
 fn peak_rss_bytes() -> u64 {
     unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
@@ -912,6 +913,11 @@ fn peak_rss_bytes() -> u64 {
             raw * 1024
         }
     }
+}
+
+#[cfg(not(unix))]
+fn peak_rss_bytes() -> u64 {
+    0
 }
 
 fn fd_count() -> usize {

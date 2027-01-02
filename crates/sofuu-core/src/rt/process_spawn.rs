@@ -225,7 +225,7 @@ struct SpawnReq {
     /// `None` for a one-shot CLI process with no coordinator.
     tracked_key: Option<String>,
     /// LC4: pid announced to the orphan guard (0 until spawn succeeds).
-    child_pid: libc::pid_t,
+    child_pid: ChildPid,
 }
 
 /// Classify a spawn by its command line so the supervisor can budget it.
@@ -395,7 +395,7 @@ unsafe extern "C" fn on_process_exit(
     }
     (*req).done = 1;
     let pid = uv::uv_process_get_pid(process as *const uv::UvProcess);
-    untrack_child_pid(pid as libc::pid_t);
+    untrack_child_pid(pid as ChildPid);
     crate::rt::orphan_guard::untrack(pid as u32);
     (*req).child_pid = 0;
     if let Some(key) = (*req).tracked_key.take() {
@@ -461,9 +461,14 @@ unsafe extern "C" fn js_subprocess_finalizer(_rt: *mut qjs::JSRuntime, val: JSVa
     }
 }
 
-static LIVE_CHILD_PIDS: std::sync::Mutex<Vec<libc::pid_t>> = std::sync::Mutex::new(Vec::new());
+#[cfg(unix)]
+type ChildPid = libc::pid_t;
+#[cfg(not(unix))]
+type ChildPid = c_int;
 
-pub fn track_child_pid(pid: libc::pid_t) {
+static LIVE_CHILD_PIDS: std::sync::Mutex<Vec<ChildPid>> = std::sync::Mutex::new(Vec::new());
+
+pub fn track_child_pid(pid: ChildPid) {
     if pid > 1 {
         if let Ok(mut lock) = LIVE_CHILD_PIDS.lock() {
             if !lock.contains(&pid) {
@@ -473,7 +478,7 @@ pub fn track_child_pid(pid: libc::pid_t) {
     }
 }
 
-pub fn untrack_child_pid(pid: libc::pid_t) {
+pub fn untrack_child_pid(pid: ChildPid) {
     if pid > 1 {
         if let Ok(mut lock) = LIVE_CHILD_PIDS.lock() {
             lock.retain(|&p| p != pid);
@@ -916,8 +921,11 @@ unsafe extern "C" fn js_sofuu_spawn(
     req.env_ptr.push(ptr::null_mut());
     req.opts.env = req.env_ptr.as_mut_ptr();
     req.opts.flags = uv::UV_PROCESS_DETACHED;
-    req.opts.uid = 0;
-    req.opts.gid = 0;
+    #[cfg(unix)]
+    {
+        req.opts.uid = 0;
+        req.opts.gid = 0;
+    }
 
     req.stdio[0] = UvStdioContainer {
         flags: uv::UV_CREATE_PIPE | uv::UV_READABLE_PIPE,
@@ -969,7 +977,7 @@ unsafe extern "C" fn js_sofuu_spawn(
 
     (*req_ptr).process = process;
     let pid = uv::uv_process_get_pid(process as *const uv::UvProcess);
-    track_child_pid(pid as libc::pid_t);
+    track_child_pid(pid as ChildPid);
     (*req_ptr).child_pid = pid;
     // LC4: DETACHED made the child a process-group leader; announce it so
     // the guard kills -pid if this process dies without cleanup.
@@ -1058,7 +1066,7 @@ struct ExecReq {
     done: c_int,
     closing: c_int,
     /// LC4: pid announced to the orphan guard (0 until spawn succeeds).
-    child_pid: libc::pid_t,
+    child_pid: ChildPid,
 }
 
 const EXEC_CAP: usize = 64 * 1024 * 1024; /* 64MB hard cap, like C */

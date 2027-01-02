@@ -1976,11 +1976,20 @@ unsafe fn policy_loopback_ok(ctx: *mut JSContext) -> bool {
 /// True when the address libcurl is about to connect to is link-local — the
 /// metadata class: 169.254/16, IPv4-mapped ::ffff:169.254/16, and
 /// fe80::/10.
+#[cfg(unix)]
+const SOCK_AF_INET: c_int = libc::AF_INET;
+#[cfg(windows)]
+const SOCK_AF_INET: c_int = 2;
+#[cfg(unix)]
+const SOCK_AF_INET6: c_int = libc::AF_INET6;
+#[cfg(windows)]
+const SOCK_AF_INET6: c_int = 23;
+
 unsafe fn sockaddr_is_linklocal(sa: *const curl::CurlSockaddr) -> bool {
     let sa = &*sa;
     match sa.family {
-        libc::AF_INET => sa.addrlen >= 6 && sa.addr[4] == 169 && sa.addr[5] == 254,
-        libc::AF_INET6 => {
+        SOCK_AF_INET => sa.addrlen >= 6 && sa.addr[4] == 169 && sa.addr[5] == 254,
+        SOCK_AF_INET6 => {
             if sa.addrlen >= 10 && sa.addr[8] == 0xfe && (sa.addr[9] & 0xc0) == 0x80 {
                 return true;
             }
@@ -1999,7 +2008,7 @@ unsafe fn sockaddr_is_linklocal(sa: *const curl::CurlSockaddr) -> bool {
 unsafe fn sockaddr_ip(sa: *const curl::CurlSockaddr) -> Option<std::net::IpAddr> {
     let sa = &*sa;
     match sa.family {
-        libc::AF_INET => {
+        SOCK_AF_INET => {
             if sa.addrlen < 6 {
                 return None;
             }
@@ -2007,7 +2016,7 @@ unsafe fn sockaddr_ip(sa: *const curl::CurlSockaddr) -> Option<std::net::IpAddr>
                 sa.addr[4], sa.addr[5], sa.addr[6], sa.addr[7],
             )))
         }
-        libc::AF_INET6 => {
+        SOCK_AF_INET6 => {
             if sa.addrlen < 24 {
                 return None;
             }
@@ -2127,7 +2136,7 @@ unsafe extern "C" fn opensocket_cb(
         }
         return curl::CURL_SOCKET_BAD;
     }
-    libc::socket((*address).family, (*address).socktype, (*address).protocol)
+    libc::socket((*address).family, (*address).socktype, (*address).protocol) as c_int
 }
 
 /// P1-2 (AUDIT-2026-10-31): an aborted transfer rejects with name

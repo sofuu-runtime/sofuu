@@ -2003,6 +2003,7 @@ impl SnapshotBytes {
 impl Drop for SnapshotBytes {
     fn drop(&mut self) {
         if self.owned.is_none() && !self.ptr.is_null() {
+            #[cfg(unix)]
             unsafe {
                 libc::munmap(self.ptr, self.len);
             }

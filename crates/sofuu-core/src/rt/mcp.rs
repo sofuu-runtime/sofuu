@@ -167,7 +167,12 @@ fn maybe_shrink_line_buf(buf: &mut LineBuf, read_len: usize) {
 }
 const MAX_TOOLS: usize = 64;
 
-static ACTIVE_MCP_CHILDREN: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+#[cfg(unix)]
+type ChildPid = libc::pid_t;
+#[cfg(not(unix))]
+type ChildPid = c_int;
+
+static ACTIVE_MCP_CHILDREN: Mutex<Vec<ChildPid>> = Mutex::new(Vec::new());
 static MCP_ATEXIT_INIT: Once = Once::new();
 
 /// Terminate ONE MCP child process — never a process group, never pid 0.
@@ -1020,7 +1025,7 @@ unsafe fn mcp_stop(client: *mut McpClient, immediate: bool) {
         #[cfg(unix)]
         libc::kill(-pid, libc::SIGKILL);
         #[cfg(not(unix))]
-        uv::uv_process_kill(process, libc::SIGKILL);
+        uv::uv_process_kill(process, 9);
     } else if (*client).stop_deadline.is_none() {
         terminate_mcp_child(process);
         (*client).stop_deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(250));

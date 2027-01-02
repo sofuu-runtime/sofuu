@@ -471,15 +471,15 @@ jobs:
           path: sofuu-android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 7
 
-  # ── P5: the platform matrix — Linux x86_64 + arm64 + Windows x86_64 ──────
-  # Build + the 32-token fixture-model smoke + the contract suite (report
-  # mode) + the runtime's own conformance report, on every OS the runtime
-  # targets. QTSQ stays capability-gated (see the qtsq job below).
+  # ── P5: the platform matrix — Linux x86_64 + arm64 ───────────────────────
+  # Build + the contract suite (report mode) + the runtime's own conformance
+  # report. Windows builds via zig cc (x86_64-windows-gnu) in the separate
+  # build-windows-gnu / platform-windows jobs below because QuickJS does not
+  # compile under MSVC.
   platform:
     name: Platform (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     defaults:
       run:
         shell: bash
@@ -491,8 +491,6 @@ jobs:
             label: Linux-x86_64
           - os: ubuntu-24.04-arm
             label: Linux-arm64
-          - os: windows-latest
-            label: Windows-x86_64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -505,22 +503,14 @@ jobs:
           fetch-depth: 1
 
       - name: Install nightly toolchain (Linux cross build)
-        if: runner.os == 'Linux'
         run: rustup toolchain install nightly --profile minimal --component rust-src
 
       - name: Linux build deps
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake libcurl4-openssl-dev python3 bash xz-utils
 
       - name: Build via the proven cross path (Linux)
-        # Release artifacts for Linux are zig static-musl builds, so the
-        # matrix runs the same scripts/cross path a release does — not a
-        # native g++ build. x86_64 was the first real exercise of it (the
-        # engine's SIMD lane had grown ARM-only tile/GQA helpers without
-        # non-ARM guards); those are fixed and this job is their gate.
-        if: runner.os == 'Linux'
         run: |
           bash scripts/cross/install_zig.sh
           git clone --depth 1 https://github.com/haruhito2666/qtsq "$HOME/qtsq"
@@ -528,26 +518,6 @@ jobs:
           ARCH=$( [ "${{ matrix.label }}" = "Linux-arm64" ] && echo arm64 || echo x86_64 )
           bash scripts/cross/cross_compile.sh "$ARCH"
           cp dist/sofuu-linux-"$ARCH" ./sofuu && chmod +x ./sofuu
-
-      - name: Build libuv for Windows (cmake uv_a.lib per the build.rs Windows path)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          cmake -S deps/libuv -B deps/libuv/build-win -DBUILD_SHARED_LIBS=OFF -DLIBUV_BUILD_TESTS=OFF
-          cmake --build deps/libuv/build-win --config Release
-
-      - name: Build (QTSQ-free, capability-gated — Windows fix-forward)
-        # The Windows native build is a first-round fix-forward: vendored
-        # QuickJS does not compile under MSVC yet (the vendored-deps lane's
-        # port is recorded in contract/PROGRESS.md). Non-blocking until then.
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/no-qtsq"
-          export SOFUU_QTSQ_DIR="$RUNNER_TEMP/no-qtsq"
-          export SOFUU_UV_DIR="$PWD/deps/libuv/build-win/Release"
-          cargo build --release -p sofuu-core
-          cp target/release/sofuu.exe ./sofuu.exe
 
       - name: Contract suite (report mode)
         shell: bash
@@ -569,6 +539,82 @@ jobs:
         with:
           name: conformance-${{ matrix.label }}
           path: conformance-${{ matrix.label }}.json
+          retention-days: 7
+
+  build-windows-gnu:
+    name: Build (Windows-x86_64 via zig cc)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout sofuu-ui
+        uses: actions/checkout@v4
+        with:
+          repository: sofuu-runtime/sofuu-ui
+          path: sofuu-ui
+          fetch-depth: 1
+
+      - name: Linux build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake python3 bash xz-utils
+
+      - name: Cross-compile Windows x64 binary (x86_64-windows-gnu)
+        run: |
+          bash scripts/cross/install_zig.sh
+          git clone --depth 1 https://github.com/haruhito2666/qtsq "$HOME/qtsq"
+          SOFUU_QTSQ_SRC="$HOME/qtsq" bash scripts/cross/build_qtsq_cross.sh
+          bash scripts/cross/build_windows_x86_64.sh
+
+      - name: Upload Windows binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sofuu-windows-x86_64
+          path: dist/sofuu-windows-x86_64.exe
+          retention-days: 7
+
+  platform-windows:
+    name: Platform (Windows-x86_64)
+    needs: build-windows-gnu
+    runs-on: windows-latest
+    timeout-minutes: 25
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Windows binary
+        uses: actions/download-artifact@v4
+        with:
+          name: sofuu-windows-x86_64
+          path: .
+
+      - name: Rename and smoke-check
+        run: |
+          mv sofuu-windows-x86_64.exe ./sofuu.exe
+          ./sofuu.exe --version
+          ./sofuu.exe eval "1 + 2"
+
+      - name: Contract suite (report mode)
+        run: |
+          SOFUU_BIN="$PWD/sofuu.exe" bash scripts/contract/run_contract_tests.sh \
+            || echo "contract suite: report recorded (non-blocking on a new platform)"
+
+      - name: Conformance report
+        run: |
+          ./sofuu.exe conformance > conformance-Windows-x86_64.json || true
+
+      - name: Upload conformance report
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-Windows-x86_64
+          path: conformance-Windows-x86_64.json
           retention-days: 7
 
   # ── P5: iOS SDK compile gate (Swift typecheck on a macOS runner) ─────────

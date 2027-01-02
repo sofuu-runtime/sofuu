@@ -80,12 +80,10 @@ qtsq_4dgs qtsq_geocrypt qtsq_shamir qtsq_deniable qtsq_region_crypt \
 qtsq_fingerprint qtsq_censorship qtsq_keystore qtsq_seal qtsq_surfel \
 qtsq_tsdf qtsq_seal_freqdct qtsq_turbo qtsq_ionic qtsq_mf_merge qtsq_c2pa"
 
-# Windows keeps the reduced set: it mirrors windows/CMakeLists.txt (the
-# Opus/spatial modules are not part of that port) and bakes qtc INTO the
-# single qtsq.lib, so nothing there links a shared object.
-QTSQ_CORE_WIN="qtsq_utils qtsq_format qtsq_types qtsq_codec qtsq_container \
-qtsq_tensor qtsq_vault qtsq_secure qtsq_sanitize qtsq_keystore \
-qtsq_horizon qtsq_shamir qtsq_singularity"
+# Windows builds the full upstream set too: qtc_core.c dispatches to the
+# audio/accretion/image/video encoders, and sofuu_qtsq_table.c /
+# js_qtsq_session_load call qtsq_decompress (defined in qtsq_radiation.c).
+QTSQ_CORE_WIN="$QTSQ_CORE_POSIX"
 # P3 (AUDIT-2026-09-07): the crypto list came from `ls crypto/*/*.c | sort` —
 # a missing or renamed directory made ls emit the LITERAL glob pattern into
 # the list, breaking the link far away from the cause. Enumerate the four
@@ -102,14 +100,14 @@ for CRYPTO_SUBDIR in crypto/common crypto/ml-kem-768 crypto/ml-dsa-65 crypto/arg
     done
 done
 QTSQ_CRYPTO="$(printf '%s\n' $QTSQ_CRYPTO | sort)"
-# QTC compression core. POSIX = the whole compressor/src set (qtc_core
-# references the audio/accretion/image/video dispatchers); Windows = the
-# minimal tensor/text core the CMake port builds.
+# QTC compression core. Both POSIX and Windows build the full compressor/src
+# set because qtc_core.c dispatches to the audio/accretion/image/video encoders
+# and sofuu-ffi fails to link sofuu.exe without them.
 QTC_SRC_POSIX="qtc_accretion qtc_ans qtc_audio qtc_audio_float qtc_audio_mdct \
 qtc_audio_mdct2 qtc_core qtc_delaunay qtc_detect qtc_image qtc_image_dct \
 qtc_image_mesh qtc_lz qtc_mdct qtc_model qtc_order1 qtc_table qtc_tensor \
 qtc_text qtc_video"
-QTC_SRC_WIN="qtc_core qtc_ans qtc_lz qtc_order1 qtc_model qtc_tensor qtc_text"
+QTC_SRC_WIN="$QTC_SRC_POSIX"
 
 # zlib objects (vendored; no gz* — the QTSQ callers only use the raw
 # compress/uncompress/deflate/inflate/crc32 surface).

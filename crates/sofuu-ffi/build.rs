@@ -548,6 +548,18 @@ fn main() {
                 .include(qtsq_dir.join("include"))
                 .include(qtsq_dir.join("compressor/include"))
                 .file(&table_c);
+            if is_windows {
+                let win_shim = qtsq_dir.join("windows/shim");
+                let compat_h = win_shim.join("qtsq_win_compat.h");
+                if compat_h.exists() {
+                    table_cc.include(&win_shim);
+                    if is_msvc {
+                        table_cc.flag(format!("/FI{}", compat_h.display()));
+                    } else {
+                        table_cc.flag("-include").flag(compat_h);
+                    }
+                }
+            }
             table_cc.compile("sofuu_qtsq_table");
             println!("cargo:rerun-if-changed={}", table_c.display());
             println!(

@@ -154,6 +154,8 @@ build_one() {
     local defines=(-D_DEFAULT_SOURCE)
     local qtsq_list="$QTSQ_CORE_POSIX" qtc_list="$QTC_SRC_POSIX"
     if [ "$win" = 1 ]; then
+        mkdir -p "$out/windows/shim"
+        cp "$QTSQ_DIR/windows/shim/"*.h "$out/windows/shim/"
         qtsq_list="$QTSQ_CORE_WIN"
         qtc_list="$QTC_SRC_WIN"
         defines+=(-D_USE_MATH_DEFINES -D_CRT_SECURE_NO_WARNINGS \

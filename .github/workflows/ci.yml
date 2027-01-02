@@ -545,7 +545,6 @@ jobs:
     name: Build (Windows-x86_64 via zig cc)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -581,7 +580,6 @@ jobs:
     needs: build-windows-gnu
     runs-on: windows-latest
     timeout-minutes: 25
-    continue-on-error: true
     defaults:
       run:
         shell: bash
